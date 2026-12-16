@@ -11,9 +11,11 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.fireworks_ai.rerank.transformation import FireworksAIRerankConfig
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import RerankResponse
+from litellm.types.utils import ModelInfo
 
 
 class TestFireworksAIRerankTransform:
@@ -126,9 +128,7 @@ class TestFireworksAIRerankTransform:
         }
 
         with pytest.raises(ValueError, match="query is required"):
-            self.config.transform_rerank_request(
-                model=self.model, optional_rerank_params=optional_params, headers={}
-            )
+            self.config.transform_rerank_request(model=self.model, optional_rerank_params=optional_params, headers={})
 
     def test_transform_rerank_request_missing_documents(self):
         """Test that transform_rerank_request raises error for missing documents."""
@@ -137,9 +137,7 @@ class TestFireworksAIRerankTransform:
         }
 
         with pytest.raises(ValueError, match="documents is required"):
-            self.config.transform_rerank_request(
-                model=self.model, optional_rerank_params=optional_params, headers={}
-            )
+            self.config.transform_rerank_request(model=self.model, optional_rerank_params=optional_params, headers={})
 
     def test_transform_rerank_response_success(self):
         """Test successful response transformation."""
@@ -189,9 +187,7 @@ class TestFireworksAIRerankTransform:
         assert len(result.results) == 2
         assert result.results[0]["index"] == 0
         assert result.results[0]["relevance_score"] == 0.95
-        assert (
-            result.results[0]["document"]["text"] == "Paris is the capital of France."
-        )
+        assert result.results[0]["document"]["text"] == "Paris is the capital of France."
         assert result.results[1]["index"] == 1
         assert result.results[1]["relevance_score"] == 0.75
         assert result.results[1]["document"]["text"] == "France is a country in Europe."
@@ -301,7 +297,7 @@ class TestFireworksAIRerankTransform:
         mock_logging = MagicMock()
         model_response = RerankResponse()
 
-        with pytest.raises(Exception, match='Failed to parse response: Invalid JSON: line') as exc_info:
+        with pytest.raises(Exception, match="Failed to parse response: Invalid JSON: line") as exc_info:
             self.config.transform_rerank_response(
                 model=self.model,
                 raw_response=mock_response,
@@ -474,3 +470,233 @@ def test_rerank_with_missing_or_blank_instruction_sends_no_task_to_fireworks(ins
         "top_n": 1,
         "return_documents": False,
     }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "fireworks_ai/fireworks/qwen3-reranker-8b",
+        "fireworks_ai/qwen3-reranker-8b",
+        "fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b",
+    ],
+)
+def test_token_priced_rerank_call_is_billed_for_the_tokens_fireworks_reports(model: str):
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    response: Final = _transform(
+        {
+            "data": [{"index": 0, "relevance_score": 0.5}],
+            "usage": {"prompt_tokens": 162, "total_tokens": 162, "completion_tokens": 0},
+        }
+    )
+
+    cost: Final = litellm.completion_cost(completion_response=response, model=model, call_type="rerank")
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+def test_rerank_call_on_a_model_without_a_price_costs_nothing():
+    response: Final = _transform(
+        {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"prompt_tokens": 162, "total_tokens": 162}}
+    )
+
+    assert (
+        litellm.completion_cost(
+            completion_response=response,
+            model="fireworks_ai/accounts/acme/deployments/abc123",
+            call_type="rerank",
+        )
+        == 0.0
+    )
+
+
+_BILLED_RESPONSE: Final = {
+    "data": [{"index": 0, "relevance_score": 0.5}],
+    "usage": {"prompt_tokens": 162, "total_tokens": 162, "completion_tokens": 0},
+}
+
+
+def test_router_deployment_without_its_own_price_is_billed_at_the_catalog_token_price():
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    litellm.Router(
+        model_list=[{"model_name": "reranker", "litellm_params": {"model": model}, "model_info": {"mode": "rerank"}}]
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+@pytest.mark.parametrize(
+    ("token_price", "expected_cost"),
+    [(0.000001, 162 * 0.000001), (0.0, 0.0)],
+)
+def test_deployment_with_its_own_token_price_is_billed_at_that_price_not_the_catalog_price(
+    token_price: float, expected_cost: float
+):
+    deployment_id: Final = uuid.uuid4().hex
+
+    prompt_cost, completion_cost = FireworksAIRerankConfig().calculate_rerank_cost(
+        model=deployment_id,
+        custom_llm_provider="fireworks_ai",
+        billed_units=_transform(_BILLED_RESPONSE).meta["billed_units"],
+        model_info=ModelInfo(key=deployment_id, mode="rerank", input_cost_per_token=token_price),
+    )
+
+    assert (prompt_cost, completion_cost) == (pytest.approx(expected_cost), 0.0)
+
+
+@pytest.mark.parametrize("token_price", [0.000001, 0.0])
+def test_price_registered_for_the_reranker_name_replaces_the_catalog_price(token_price: float):
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+    litellm.register_model({model: {"input_cost_per_token": token_price, "litellm_provider": "fireworks_ai"}})
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+def test_price_another_provider_registers_under_the_bare_reranker_name_does_not_change_the_fireworks_price():
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    litellm.register_model({"qwen3-reranker-8b": {"input_cost_per_token": 0.01, "litellm_provider": "openai"}})
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE),
+        model="qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        call_type="rerank",
+    )
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+def test_price_registered_for_the_reranker_name_without_a_provider_replaces_the_catalog_price():
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+    litellm.register_model({model: {"input_cost_per_token": 0.000001}})
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * 0.000001)
+
+
+def test_deployment_with_a_query_price_keeps_query_billing_when_it_also_sets_a_token_price():
+    billed_units: Final = _transform(_BILLED_RESPONSE).meta["billed_units"]
+    config: Final = FireworksAIRerankConfig()
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+
+    query_only_cost: Final = config.calculate_rerank_cost(
+        model=model,
+        custom_llm_provider="fireworks_ai",
+        billed_units=billed_units,
+        model_info=ModelInfo(key=model, mode="rerank", input_cost_per_query=0.002),
+    )
+    both_prices_cost: Final = config.calculate_rerank_cost(
+        model=model,
+        custom_llm_provider="fireworks_ai",
+        billed_units=billed_units,
+        model_info=ModelInfo(key=model, mode="rerank", input_cost_per_query=0.002, input_cost_per_token=0.00001),
+    )
+
+    assert query_only_cost[0] > 0
+    assert both_prices_cost == query_only_cost
+
+
+def test_deployment_without_a_price_ignores_another_model_registered_under_the_short_reranker_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "qwen3-reranker-8b",
+        {"input_cost_per_token": 9.0, "litellm_provider": "fireworks_ai", "mode": "rerank"},
+    )
+
+    cost: Final = FireworksAIRerankConfig().calculate_rerank_cost(
+        model="fireworks/qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        billed_units={"search_units": 162},
+        model_info=ModelInfo(mode="rerank"),
+    )
+
+    assert cost == (pytest.approx(162 * token_price), 0.0)
+
+
+@pytest.mark.parametrize("model_info", [None, ModelInfo(mode="rerank", input_cost_per_query=0.001)])
+def test_negative_token_count_from_the_upstream_returns_the_results_and_costs_nothing(model_info: ModelInfo | None):
+    response: Final = _transform(
+        {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": -162, "prompt_tokens": -162}}
+    )
+
+    cost: Final = FireworksAIRerankConfig().calculate_rerank_cost(
+        model="fireworks/qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        billed_units=response.meta["billed_units"],
+        model_info=model_info,
+    )
+
+    assert response.results == [{"index": 0, "relevance_score": 0.5}]
+    assert cost == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "other_deployment_id",
+    [
+        "fireworks_ai/qwen3-reranker-8b",
+        "fireworks_ai/fireworks/qwen3-reranker-8b",
+        "fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b",
+    ],
+)
+def test_deployment_without_a_price_ignores_another_deployment_whose_id_is_the_reranker_name(other_deployment_id: str):
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    litellm.Router(
+        model_list=[
+            {"model_name": "reranker", "litellm_params": {"model": model}, "model_info": {"mode": "rerank"}},
+            {
+                "model_name": "other",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": other_deployment_id, "input_cost_per_token": 9.0},
+            },
+        ]
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * token_price)
+
+
+def test_deployment_whose_own_id_is_the_reranker_name_is_billed_at_its_own_query_price():
+    model: Final = "fireworks_ai/qwen3-reranker-8b"
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "reranker",
+                "litellm_params": {"model": model},
+                "model_info": {"id": model, "mode": "rerank", "input_cost_per_query": 0.0001},
+            }
+        ]
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=_transform(_BILLED_RESPONSE), model=model, call_type="rerank"
+    )
+
+    assert cost == pytest.approx(162 * 0.0001)

@@ -1,5 +1,4 @@
 import json
-import select
 import socket
 import socketserver
 import ssl
@@ -73,7 +72,7 @@ def _buffered_reply(body: Mapping[str, JsonValue]) -> bytes:
 
 @contextmanager
 def _upstream(
-    tls: ssl.SSLContext, port: int, outcome: _Outcome
+    tls: ssl.SSLContext, port: int, outcome: _Outcome, first_delta_seen: threading.Event
 ) -> Iterator[tuple[SimpleQueue[None], SimpleQueue[tuple[str, str, Mapping[str, JsonValue]]]]]:
     connections: Final[SimpleQueue[None]] = SimpleQueue()
     requests: Final[SimpleQueue[tuple[str, str, Mapping[str, JsonValue]]]] = SimpleQueue()
@@ -117,11 +116,11 @@ def _upstream(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                     + f"Content-Length: {len(head) + len(tail)}\r\nConnection: close\r\n\r\n".encode()
                 )
-                if not select.select((peer,), (), (), 0.25)[0]:
-                    with suppress(ConnectionError, ssl.SSLEOFError):
-                        peer.sendall(head)
-                        if outcome != "truncated":
-                            peer.sendall(tail)
+                with suppress(ConnectionError, ssl.SSLEOFError):
+                    peer.sendall(head)
+                    first_delta_seen.wait()
+                    if outcome != "truncated":
+                        peer.sendall(tail)
 
     class Server(socketserver.ThreadingTCPServer):
         def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
@@ -161,6 +160,23 @@ def _stream_result(endpoint: str, text: str) -> tuple[str, bool]:
         "".join(string_value(object_value(choice["delta"]).get("content") or "") for choice in choices),
         any(choice.get("finish_reason") == "stop" for choice in choices) and text.rstrip().endswith("data: [DONE]"),
     )
+
+
+def _read_stream(
+    proxy: Gateway, endpoint: str, payload: Mapping[str, JsonValue], first_delta_seen: threading.Event
+) -> tuple[int, str, bool]:
+    try:
+        with proxy.client.stream(
+            "POST", endpoint, json=payload, headers={"Authorization": f"Bearer {proxy.key}"}
+        ) as response:
+            def observe(line: str) -> str:
+                if line.startswith("data: ") and _PIECES[0] in line:
+                    first_delta_seen.set()
+                return line
+
+            return response.status_code, "\n".join(map(observe, response.iter_lines())), first_delta_seen.is_set()
+    finally:
+        first_delta_seen.set()
 
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
@@ -218,39 +234,40 @@ def test_response_after_a_connection_reset(
             }
         )
     )
+    first_delta_seen: Final = threading.Event()
     with (
         owned_proxy(gateway, tmp_path, {"SSL_CERT_FILE": str(cert)}, config=config, workers=2) as proxy,
-        _upstream(server_context(cert, key), port, outcome) as (connections, requests),
+        _upstream(server_context(cert, key), port, outcome, first_delta_seen) as (connections, requests),
     ):
         stream: Final = outcome != "buffered"
-        response: Final = proxy.request("POST", endpoint, {"model": _MODEL, "stream": stream, **payload})
+        body: Final = {"model": _MODEL, "stream": stream, **payload}
+        if outcome in ("complete", "truncated"):
+            status, text, first_delta_observed = _read_stream(proxy, endpoint, body, first_delta_seen)
+            assert first_delta_observed, text
+        else:
+            response: Final = proxy.request("POST", endpoint, body)
+            status, text = response.status_code, response.text
         observed: Final = tuple(requests.get_nowait() for _ in range(requests.qsize()))
-        assert connections.qsize() == 2, response.text
+        assert connections.qsize() == 2, text
         if outcome == "retry-reset":
             assert observed == (), observed
-            assert response.status_code == 500, response.text
-            error: Final = response.json()["error"]
-            assert (error["type"], error["code"]) == ("internal_server_error", "500"), response.text
+            assert status == 500, text
+            error: Final = object_value(JSON_OBJECT.validate_json(text)["error"])
+            assert (error["type"], error["code"]) == ("internal_server_error", "500"), text
             return
         assert tuple((method, path, body["stream"]) for method, path, body in observed) == (
             ("POST", upstream_path, stream),
-        ), response.text
+        ), text
         if outcome == "buffered":
-            assert response.status_code == 200, response.text
-            choice: Final = response.json()["choices"][0]
-            assert (choice["message"]["content"], choice["finish_reason"]) == (_ANSWER, "stop"), response.text
+            assert status == 200, text
+            choice: Final = json.loads(text)["choices"][0]
+            assert (choice["message"]["content"], choice["finish_reason"]) == (_ANSWER, "stop"), text
             return
         if outcome == "retry-rejected":
-            assert response.status_code == 400 and _REJECTION in response.json()["error"]["message"], response.text
+            assert status == 400 and _REJECTION in json.loads(text)["error"]["message"], text
             return
         if outcome == "truncated":
-            assert response.status_code == 200 and _stream_result(endpoint, response.text) == (_PIECES[0], False), (
-                response.status_code,
-                response.text,
-            )
-            assert sum(event["type"] == "response.failed" for event in data_frames(response.text)) == 1, response.text
+            assert status == 200 and _stream_result(endpoint, text) == (_PIECES[0], False), (status, text)
+            assert sum(event["type"] == "response.failed" for event in data_frames(text)) == 1, text
             return
-        assert response.status_code == 200 and _stream_result(endpoint, response.text) == (_ANSWER, True), (
-            response.status_code,
-            response.text,
-        )
+        assert status == 200 and _stream_result(endpoint, text) == (_ANSWER, True), (status, text)

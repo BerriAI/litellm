@@ -927,7 +927,11 @@ def test_get_provider_specific_params():
     assert "optional_params" in fields
 
     # Check the structure of a simple field
-    assert fields["api_key"]["description"] == "API key for the Azure Content Safety Prompt Shield guardrail"
+    assert fields["api_key"]["description"] == (
+        "API key for the Azure Content Safety resource. Optional: omit it to authenticate with "
+        "Microsoft Entra ID, which needs the Cognitive Services User role on the resource and a "
+        "custom subdomain api_base"
+    )
     assert fields["api_key"]["required"] == False
     assert fields["api_key"]["type"] == "string"  # Should be string, not None
 
@@ -3993,6 +3997,29 @@ async def test_add_guardrail_rolls_back_a_custom_code_guardrail_that_fails_to_co
     assert exc_info.value.status_code == 400
     assert "apply_guardrail" in exc_info.value.detail
     delete_row.assert_awaited_once_with(mocker.ANY, where={"guardrail_id": "custom-code-broken"})
+
+
+@pytest.mark.asyncio
+async def test_add_guardrail_rolls_back_a_content_filter_with_an_uncompilable_regex(mocker: MockerFixture) -> None:
+    table: Final = Mock()
+    table.create = AsyncMock(return_value=Mock(guardrail_id="content-filter-bad-regex"))
+    table.delete = AsyncMock()
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", Mock(db=Mock(litellm_guardrailstable=table)))
+    guardrail: Final = Guardrail(
+        guardrail_name="content-filter-bad-regex",
+        litellm_params=LitellmParams(
+            guardrail="litellm_content_filter",
+            mode="pre_call",
+            patterns=[{"pattern_type": "regex", "pattern": "([a-z", "name": "bad", "action": "MASK"}],
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await create_guardrail(CreateGuardrailRequest(guardrail=guardrail), user_api_key_dict=MOCK_ADMIN_USER)
+
+    assert exc_info.value.status_code == 400
+    assert "'bad'" in exc_info.value.detail
+    table.delete.assert_awaited_once_with(where={"guardrail_id": "content-filter-bad-regex"})
 
 
 @pytest.mark.asyncio
