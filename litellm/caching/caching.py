@@ -814,13 +814,22 @@ class Cache:
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
 
+    def _semantic_cache_tenant_partition(self, kwargs: Mapping[str, object]) -> str | None:
+        tenant_scope: Final = self._get_semantic_cache_tenant_scope(kwargs)
+        return _hash_cache_key_fragments((tenant_scope,)) if tenant_scope else None
+
     def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
-        """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
+        """Place ``cache_key`` inside the caller's partition: its tenant scope on a semantic cache, else the
+        exact-cache partition stamped on ``kwargs``.
 
         Every key in a partition ends with ``:<partition>``, so a key the caller chose, or one already scoped,
-        stays in the caller's own partition. Semantic caches and unstamped requests keep ``cache_key`` as is.
+        stays in the caller's own partition. Requests with no tenant scope or stamp keep ``cache_key`` as is.
         """
-        partition: Final = None if self._is_semantic_cache() else stamped_exact_cache_partition(kwargs)
+        partition: Final = (
+            self._semantic_cache_tenant_partition(kwargs)
+            if self._is_semantic_cache()
+            else stamped_exact_cache_partition(kwargs)
+        )
         if partition is None or cache_key.endswith(f":{partition}"):
             return cache_key
         return f"{cache_key}:{partition}"
@@ -894,12 +903,9 @@ class Cache:
                 yield param, forwarded
 
     def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
-        is_semantic_cache: Final = self._is_semantic_cache()
-        for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
+        for param, param_value in self._keyed_param_values(kwargs, self._is_semantic_cache()):
             yield f"{param}: "
             yield from _format_fragments(param_value)
-        if is_semantic_cache:
-            yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         if reasoning_summary is not None:
