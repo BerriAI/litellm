@@ -420,9 +420,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         held: Final = get_request_stash()
         shared: Final = None if held is None else limiter_state(held.native_state)
         lender: Final = None if held is None else limiter_state(held.slot_lender)
+        own_state: Final = held is not None and held.keeps_own_limiter_state
         state: Final = (
             shared
-            or (limiter_state(ctx.state.handle) if lender is None and isinstance(ctx.state, RustState) else None)
+            or (limiter_state(ctx.state.handle) if not own_state and isinstance(ctx.state, RustState) else None)
             or self.bridge.request_state()
         )
         limiter: Final = self.limiter

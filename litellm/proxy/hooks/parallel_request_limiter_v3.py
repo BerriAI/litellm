@@ -859,6 +859,7 @@ class RequestRateLimiterStash:
     )
     native_state: "ParallelRequestLimiterState | None" = None
     slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -930,7 +931,9 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
 @contextmanager
 def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
     token: Final = _request_stash.set(
-        RequestRateLimiterStash(slot_lender=None if lender is None else lender.native_state)
+        RequestRateLimiterStash(
+            slot_lender=None if lender is None else lender.native_state, keeps_own_limiter_state=True
+        )
     )
     try:
         yield

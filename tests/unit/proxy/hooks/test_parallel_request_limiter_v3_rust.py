@@ -4481,6 +4481,52 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
 
 
 @pytest.mark.asyncio
+async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_own() -> None:
+    api_key: Final = hash_token("mcp-listing-sampling-key")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=2)
+    parallel_key: Final = RateLimitScope("api_key", api_key).gauge
+    outer_request_state: Final = handler.native_logger.request_state()
+
+    def in_flight() -> int:
+        return _gauge_in_flight(handler, _local(handler, parallel_key))
+
+    async def pre_call(data: dict[str, object]) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data=data,
+            call_type=CallTypes.acompletion.value,
+            request_state=outer_request_state,
+        )
+
+    outer: Final[dict[str, object]] = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "list tools"}]}
+    await pre_call(outer)
+    with borrowing_request_slot(None):
+        await pre_call(
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "sampled while listing tools"}],
+                "litellm_call_id": "listing-sampling",
+            }
+        )
+        assert in_flight() == 2
+        await handler.async_log_success_event(
+            kwargs={"litellm_call_id": "listing-sampling", "call_type": CallTypes.acompletion.value},
+            response_obj=None,
+            start_time=None,
+            end_time=None,
+        )
+    assert in_flight() == 1
+
+    await handler.async_log_success_event(
+        kwargs={"litellm_call_id": outer["litellm_call_id"]}, response_obj=None, start_time=None, end_time=None
+    )
+    assert in_flight() == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tools_reached_their_pre_calls",
     [True, False],
