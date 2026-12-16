@@ -169,6 +169,7 @@ from ..common_utils import (
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
+    tool_search_tools_to_replay,
     tools_marked_for_a_tool_config_point,
     validated_object_mapping,
     without_stale_tool_search_results,
@@ -2978,25 +2979,24 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         ## Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         _all_tools: Final = optional_params.get("tools") or []
         _has_advisor = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _all_tools)
+        sent_tools: Final = _TOOLS_ADAPTER.validate_python(_all_tools)
         anthropic_messages = list(
             without_stale_tool_search_results(
                 anthropic_messages
                 if _has_advisor
                 else strip_advisor_blocks_from_messages(anthropic_messages, drop_params=drop_params, model=model),
-                _TOOLS_ADAPTER.validate_python(_all_tools),
+                sent_tools,
             )
         )
+        replayed_search_tools: Final = tool_search_tools_to_replay(anthropic_messages, sent_tools)
 
         ## Add code_execution tool if container_upload is in messages
-        _tools: Final = (
-            cast(
-                list[AllAnthropicToolsValues | dict] | None,
-                optional_params.get("tools"),
-            )
-            or []
-        )
+        _tools: Final = [
+            *(cast(list[AllAnthropicToolsValues | dict] | None, optional_params.get("tools")) or []),
+            *replayed_search_tools,
+        ]
         tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
-        if len(tools) > 1:
+        if len(tools) > 1 or replayed_search_tools:
             optional_params["tools"] = tools
 
         ## Load Config

@@ -82,6 +82,8 @@ from litellm.types.llms.anthropic import (
     AnthropicMcpServerTool,
     AnthropicMessagesToolChoice,
     AnthropicThinkingParam,
+    AnthropicToolSearchToolBM25,
+    AnthropicToolSearchToolRegex,
     AnthropicToolSearchToolResultBlock,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -2165,17 +2167,12 @@ def _assistant_blocks(message: AllAnthropicPassThroughMessageValues) -> tuple[ob
     return parts_of(message["content"]) if message["role"] == "assistant" else ()
 
 
-def _replayed_tool_search_results(
-    messages: Sequence[AllAnthropicPassThroughMessageValues],
+def _results_with_unloaded_tools(
+    messages: Sequence[AllAnthropicPassThroughMessageValues], tool_names: frozenset[str]
 ) -> tuple[AnthropicToolSearchToolResultBlock, ...]:
     blocks: Final = chain.from_iterable(map(_assistant_blocks, messages))
-    return tuple(result for result in map(anthropic_tool_search_result, blocks) if result is not None)
-
-
-def _is_stale_tool_search(result: AnthropicToolSearchToolResultBlock, tool_names: frozenset[str]) -> bool:
-    offers_tool_search: Final = not tool_names.isdisjoint(ANTHROPIC_TOOL_SEARCH_TOOL_NAMES)
-    found_tools_gone: Final = bool(result.tool_names) and tool_names.isdisjoint(result.tool_names)
-    return not offers_tool_search or found_tools_gone
+    results: Final = (result for result in map(anthropic_tool_search_result, blocks) if result is not None)
+    return tuple(result for result in results if not tool_names.issuperset(result.tool_names))
 
 
 def _is_stale_tool_search_block(block: object, stale_ids: frozenset[str]) -> bool:
@@ -2256,28 +2253,64 @@ def without_stale_tool_search_results(
     """
     Leave out the tools a replayed tool search found that are no longer in ``tools``,
     and the whole search, its ``server_tool_use`` and its ``tool_search_tool_result``,
-    when none of them are left or ``tools`` offers no search tool. Anthropic rejects
-    a search whose tools are gone with "Tool reference '<name>' not found in available
-    tools", and Claude reads a search the request no longer offers as a call to a tool
-    it was never given. A search between two thinking blocks stays, with only its
+    when none of them are left. Anthropic rejects such a history with "Tool reference
+    '<name>' not found in available tools", for example after a follow-up turn removes
+    a tool or sends none. A search between two thinking blocks stays, with only its
     found tools trimmed, since Anthropic rejects the joined thinking blocks as modified.
     """
     tool_names: Final = frozenset(name for tool in tools if isinstance(name := message_field(tool, "name"), str))
-    results: Final = _replayed_tool_search_results(messages)
-    stale_ids: Final = frozenset(result.tool_use_id for result in results if _is_stale_tool_search(result, tool_names))
-    unloaded_tools: Final = frozenset(chain.from_iterable(result.tool_names for result in results)) - tool_names
-    if not stale_ids and not unloaded_tools:
+    unloaded: Final = _results_with_unloaded_tools(messages, tool_names)
+    if not unloaded:
         return tuple(messages)
     litellm.verbose_logger.debug(
-        "Leaving out replayed tool searches %s and the tools they found that this request no longer sends: %s",
-        sorted(stale_ids),
-        sorted(unloaded_tools),
+        "Leaving out the tools a replayed tool search found that this request no longer sends: %s",
+        sorted(frozenset(chain.from_iterable(result.tool_names for result in unloaded)) - tool_names),
     )
+    stale_ids: Final = frozenset(result.tool_use_id for result in unloaded if tool_names.isdisjoint(result.tool_names))
     return tuple(
         kept
         for message in messages
         if (kept := _with_loaded_tool_searches_only(message, stale_ids, tool_names)) is not None
     )
+
+
+def _replayed_server_tool_names(messages: Sequence[AllAnthropicPassThroughMessageValues]) -> frozenset[str]:
+    blocks: Final = chain.from_iterable(map(_assistant_blocks, messages))
+    names: Final = (
+        string_field(block, "name") for block in blocks if message_field(block, "type") == "server_tool_use"
+    )
+    return frozenset(name for name in names if name is not None)
+
+
+def _tool_search_tool(name: str) -> AnthropicToolSearchToolRegex | AnthropicToolSearchToolBM25 | None:
+    match name:
+        case "tool_search_tool_regex":
+            return AnthropicToolSearchToolRegex(type="tool_search_tool_regex_20251119", name=name)
+        case "tool_search_tool_bm25":
+            return AnthropicToolSearchToolBM25(type="tool_search_tool_bm25_20251119", name=name)
+        case _:
+            return None
+
+
+def _is_tool_search_tool(tool: object) -> bool:
+    return (
+        string_field(tool, "type") in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        or string_field(tool, "name") in ANTHROPIC_TOOL_SEARCH_TOOL_NAMES
+    )
+
+
+def tool_search_tools_to_replay(
+    messages: Sequence[AllAnthropicPassThroughMessageValues], tools: Sequence[object]
+) -> tuple[AnthropicToolSearchToolRegex | AnthropicToolSearchToolBM25, ...]:
+    """
+    The search tools behind the tool searches ``messages`` replay, when ``tools`` offers none.
+    Without one, Claude reads its replayed search as a call to a tool it was never given, and
+    leaving the search out instead makes it take back the search its own text describes.
+    """
+    if any(map(_is_tool_search_tool, tools)):
+        return ()
+    searches: Final = (_tool_search_tool(name) for name in sorted(_replayed_server_tool_names(messages)))
+    return tuple(search for search in searches if search is not None)
 
 
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:

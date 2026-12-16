@@ -745,7 +745,7 @@ def test_tool_search_call_is_replayed_with_its_result_instead_of_executed(respx_
     answer: Final = litellm.run_tool_loop(
         model="anthropic/claude-opus-5-5",
         messages=[{"role": "user", "content": "weather in Paris?"}],
-        tools=[{"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}, *WEATHER_TOOLS],
+        tools=WEATHER_TOOLS,
         execute_tool=executor,
         api_key="sk-ant-test",
     )

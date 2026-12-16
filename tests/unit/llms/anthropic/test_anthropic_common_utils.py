@@ -34,6 +34,7 @@ from litellm.llms.anthropic.common_utils import (
     is_claude_tool_target,
     process_anthropic_headers,
     strip_advisor_blocks_from_messages,
+    tool_search_tools_to_replay,
     tools_without_strict,
     without_stale_tool_search_results,
 )
@@ -4807,49 +4808,9 @@ def test_dropping_a_stale_tool_search_keeps_every_other_turn_as_it_was_sent() ->
         {"role": "user", "content": "And in Osaka?"},
     ]
 
-    kept: Final = without_stale_tool_search_results(
-        messages, [{"name": "tool_search_tool_regex"}, {"name": "get_local_time"}]
-    )
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
 
     assert kept == (messages[0], {"role": "assistant", "content": [weather_call]}, *messages[2:])
-
-
-@pytest.mark.parametrize(
-    ("search_tools", "keeps_search"),
-    [
-        pytest.param([], False, id="no_search_tool"),
-        pytest.param([{"name": "tool_search_tool_regex"}], True, id="same_search_tool"),
-        pytest.param([{"name": "tool_search_tool_bm25"}], True, id="other_search_tool"),
-    ],
-)
-def test_a_replayed_tool_search_is_sent_only_when_the_follow_up_offers_a_search_tool(
-    search_tools: list[dict[str, str]], keeps_search: bool
-) -> None:
-    search_use: Final = {
-        "type": "server_tool_use",
-        "id": "srvtoolu_01Search",
-        "name": "tool_search_tool_regex",
-        "input": {"pattern": "weather"},
-    }
-    search_result: Final = {
-        "type": "tool_search_tool_result",
-        "tool_use_id": "srvtoolu_01Search",
-        "content": {
-            "type": "tool_search_tool_search_result",
-            "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
-        },
-    }
-    weather_call: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
-    messages: Final = [
-        {"role": "user", "content": "What is the weather in Paris?"},
-        {"role": "assistant", "content": [search_use, search_result, weather_call]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
-    ]
-
-    kept: Final = without_stale_tool_search_results(messages, [*search_tools, {"name": "get_weather"}])
-
-    sent_assistant_content: Final = [search_use, search_result, weather_call] if keeps_search else [weather_call]
-    assert kept == (messages[0], {"role": "assistant", "content": sent_assistant_content}, messages[2])
 
 
 def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_still_sends() -> None:
@@ -4880,9 +4841,7 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
     ]
 
-    kept: Final = without_stale_tool_search_results(
-        messages, [{"name": "tool_search_tool_regex"}, {"name": "get_weather"}, {"name": "get_news"}]
-    )
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_weather"}, {"name": "get_news"}])
 
     assert kept == (
         messages[0],
@@ -4891,21 +4850,23 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
     )
 
 
-_INTERLEAVED_SEARCH_USE: Final = {
+_REPLAYED_SEARCH_USE: Final = {
     "type": "server_tool_use",
     "id": "srvtoolu_01Search",
     "name": "tool_search_tool_regex",
     "input": {"pattern": "weather"},
 }
-_INTERLEAVED_WEATHER_CALL: Final = {
+_REPLAYED_WEATHER_CALL: Final = {
     "type": "tool_use",
     "id": "toolu_01Weather",
     "name": "get_weather",
     "input": {"city": "Paris"},
 }
+_REGEX_SEARCH_TOOL: Final = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+_BM25_SEARCH_TOOL: Final = {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}
 
 
-def _interleaved_search_result(*names: str) -> dict[str, object]:
+def _replayed_search_result(*names: str) -> dict[str, object]:
     return {
         "type": "tool_search_tool_result",
         "tool_use_id": "srvtoolu_01Search",
@@ -4929,6 +4890,58 @@ def _searched_turn(*assistant_content: object, later_turns: bool) -> list[dict[s
     ]
 
 
+@pytest.mark.parametrize(
+    ("tools", "search_tools"),
+    [
+        pytest.param([{"name": "get_weather"}], [_REGEX_SEARCH_TOOL], id="no_search_tool"),
+        pytest.param([], [_REGEX_SEARCH_TOOL], id="no_tools"),
+        pytest.param([_REGEX_SEARCH_TOOL, {"name": "get_weather"}], [], id="same_search_tool"),
+        pytest.param([_BM25_SEARCH_TOOL, {"name": "get_weather"}], [], id="other_search_tool"),
+        pytest.param(
+            [{**_REGEX_SEARCH_TOOL, "name": "find_tools"}, {"name": "get_weather"}], [], id="renamed_search_tool"
+        ),
+    ],
+)
+def test_a_follow_up_that_offers_no_search_tool_gets_the_one_its_replayed_search_ran(
+    tools: list[dict[str, str]], search_tools: list[dict[str, str]]
+) -> None:
+    messages: Final = _searched_turn(
+        _REPLAYED_SEARCH_USE, _replayed_search_result("get_weather"), _REPLAYED_WEATHER_CALL, later_turns=True
+    )
+
+    assert list(tool_search_tools_to_replay(messages, tools)) == search_tools
+
+
+def test_each_search_tool_a_replayed_history_ran_is_offered_once_and_other_server_tools_are_not() -> None:
+    bm25_search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_02Search",
+        "name": "tool_search_tool_bm25",
+        "input": {"query": "weather"},
+    }
+    web_search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_03Web",
+        "name": "web_search",
+        "input": {"query": "Paris weather"},
+    }
+    messages: Final = [
+        *_searched_turn(_REPLAYED_SEARCH_USE, _replayed_search_result("get_weather"), later_turns=False),
+        {"role": "assistant", "content": [bm25_search_use, web_search_use, _REPLAYED_SEARCH_USE]},
+    ]
+
+    assert list(tool_search_tools_to_replay(messages, [{"name": "get_weather"}])) == [
+        _BM25_SEARCH_TOOL,
+        _REGEX_SEARCH_TOOL,
+    ]
+
+
+def test_a_history_with_no_replayed_search_gets_no_search_tool() -> None:
+    messages: Final = _searched_turn(_REPLAYED_WEATHER_CALL, later_turns=True)
+
+    assert tool_search_tools_to_replay(messages, [{"name": "get_weather"}]) == ()
+
+
 @pytest.mark.parametrize("later_turns", [False, True], ids=["latest_turn", "earlier_turn"])
 @pytest.mark.parametrize(
     "second_thinking",
@@ -4938,54 +4951,17 @@ def _searched_turn(*assistant_content: object, later_turns: bool) -> list[dict[s
     ],
     ids=["thinking", "redacted_thinking"],
 )
-def test_a_replayed_tool_search_between_two_thinking_blocks_is_sent_so_they_stay_apart(
+def test_a_replayed_tool_search_between_thinking_blocks_drops_only_the_tools_the_follow_up_no_longer_sends(
     second_thinking: dict[str, str], later_turns: bool
 ) -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "I should search for a weather tool.", "signature": "sig1"}
     messages: Final = _searched_turn(
-        {"type": "thinking", "thinking": "I should search for a weather tool.", "signature": "sig1"},
-        _INTERLEAVED_SEARCH_USE,
-        _interleaved_search_result("get_weather"),
+        first_thinking,
+        _REPLAYED_SEARCH_USE,
+        _replayed_search_result("get_weather"),
         second_thinking,
-        _INTERLEAVED_WEATHER_CALL,
+        _REPLAYED_WEATHER_CALL,
         later_turns=later_turns,
-    )
-
-    assert without_stale_tool_search_results(messages, [{"name": "get_weather"}]) == tuple(messages)
-
-
-def test_a_replayed_tool_search_is_left_out_when_text_keeps_the_thinking_blocks_apart() -> None:
-    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
-    text: Final = {"type": "text", "text": "Let me find a weather tool."}
-    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
-    messages: Final = _searched_turn(
-        first_thinking,
-        text,
-        _INTERLEAVED_SEARCH_USE,
-        _interleaved_search_result("get_weather"),
-        second_thinking,
-        _INTERLEAVED_WEATHER_CALL,
-        later_turns=False,
-    )
-
-    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_weather"}])
-
-    assert kept == (
-        messages[0],
-        {"role": "assistant", "content": [first_thinking, text, second_thinking, _INTERLEAVED_WEATHER_CALL]},
-        messages[2],
-    )
-
-
-def test_a_replayed_tool_search_between_thinking_blocks_drops_only_the_tools_the_follow_up_no_longer_sends() -> None:
-    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
-    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
-    messages: Final = _searched_turn(
-        first_thinking,
-        _INTERLEAVED_SEARCH_USE,
-        _interleaved_search_result("get_weather"),
-        second_thinking,
-        _INTERLEAVED_WEATHER_CALL,
-        later_turns=True,
     )
 
     kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
@@ -4996,13 +4972,36 @@ def test_a_replayed_tool_search_between_thinking_blocks_drops_only_the_tools_the
             "role": "assistant",
             "content": [
                 first_thinking,
-                _INTERLEAVED_SEARCH_USE,
-                _interleaved_search_result(),
+                _REPLAYED_SEARCH_USE,
+                _replayed_search_result(),
                 second_thinking,
-                _INTERLEAVED_WEATHER_CALL,
+                _REPLAYED_WEATHER_CALL,
             ],
         },
         *messages[2:],
+    )
+
+
+def test_a_replayed_tool_search_whose_tools_are_gone_is_left_out_when_text_keeps_the_thinking_blocks_apart() -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "I should search.", "signature": "sig1"}
+    text: Final = {"type": "text", "text": "Let me find a weather tool."}
+    second_thinking: Final = {"type": "thinking", "thinking": "Found it.", "signature": "sig2"}
+    messages: Final = _searched_turn(
+        first_thinking,
+        text,
+        _REPLAYED_SEARCH_USE,
+        _replayed_search_result("get_weather"),
+        second_thinking,
+        _REPLAYED_WEATHER_CALL,
+        later_turns=False,
+    )
+
+    kept: Final = without_stale_tool_search_results(messages, [{"name": "get_local_time"}])
+
+    assert kept == (
+        messages[0],
+        {"role": "assistant", "content": [first_thinking, text, second_thinking, _REPLAYED_WEATHER_CALL]},
+        messages[2],
     )
 
 

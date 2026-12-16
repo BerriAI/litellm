@@ -1267,27 +1267,24 @@ _PLAIN_WEATHER_CALL: Final = {
 }
 
 
-_BM25_SEARCH_TOOL: Final = {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}
-
-
 @pytest.mark.parametrize(
-    ("assistant_turn", "search_tools", "expected_betas", "expected_block_types"),
+    ("model", "assistant_turn", "expected_betas"),
     [
-        pytest.param(_REPLAYED_WEATHER_SEARCH, [], None, ["tool_use"], id="replayed_search_without_search_tool"),
         pytest.param(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             _REPLAYED_WEATHER_SEARCH,
-            [_BM25_SEARCH_TOOL],
             ["tool-search-tool-2025-10-19"],
-            ["server_tool_use", "tool_search_tool_result", "tool_use"],
-            id="replayed_search_with_other_search_tool",
+            id="replayed_search",
         ),
-        pytest.param(_PLAIN_WEATHER_CALL, [], None, ["tool_use"], id="no_search"),
+        pytest.param("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _PLAIN_WEATHER_CALL, None, id="no_search"),
+        pytest.param(
+            "us.anthropic.claude-opus-4-1-20250805-v1:0", _REPLAYED_WEATHER_SEARCH, None, id="opus_4_1_unsupported"
+        ),
     ],
 )
-def test_bedrock_chat_invoke_replays_a_search_only_when_the_follow_up_offers_a_search_tool(
-    local_model_cost_map, local_beta_headers_config, assistant_turn, search_tools, expected_betas, expected_block_types
+def test_bedrock_chat_invoke_sends_the_tool_search_beta_for_a_search_replayed_without_the_search_tool(
+    local_model_cost_map, local_beta_headers_config, model, assistant_turn, expected_betas
 ):
-    model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
     config: Final = AmazonAnthropicClaudeConfig()
     result: Final = config.transform_request(
         model=model,
@@ -1301,14 +1298,13 @@ def test_bedrock_chat_invoke_replays_a_search_only_when_the_follow_up_offers_a_s
             non_default_params={
                 "max_tokens": 64,
                 "tools": [
-                    *search_tools,
                     {
                         "type": "function",
                         "function": {
                             "name": "get_weather",
                             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
                         },
-                    },
+                    }
                 ],
             },
             optional_params={},
@@ -1320,7 +1316,6 @@ def test_bedrock_chat_invoke_replays_a_search_only_when_the_follow_up_offers_a_s
     )
 
     assert result.get("anthropic_beta") == expected_betas
-    assert [block["type"] for block in result["messages"][1]["content"]] == expected_block_types
 
 
 def test_bedrock_chat_invoke_adds_thinking_display_updates_beta(

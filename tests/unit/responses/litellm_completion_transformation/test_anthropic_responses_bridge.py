@@ -1963,7 +1963,9 @@ async def test_previous_response_id_sends_back_a_search_the_stored_turn_got_as_i
 
 
 @pytest.mark.asyncio
-async def test_previous_response_id_leaves_out_a_stored_search_when_the_follow_up_sends_no_search_tool() -> None:
+async def test_previous_response_id_keeps_a_stored_search_and_offers_its_search_tool_when_the_follow_up_sends_none() -> (
+    None
+):
     anthropic: Final = _RecordingRawAnthropicMessages()
     loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
 
@@ -1977,8 +1979,14 @@ async def test_previous_response_id_leaves_out_a_stored_search_when_the_follow_u
             client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
         )
 
-    messages: Final = json.loads(anthropic.body)["messages"]
-    assert next(message["content"] for message in messages if message["role"] == "assistant") == [_WEATHER_USE]
+    body: Final = json.loads(anthropic.body)
+    assert next(message["content"] for message in body["messages"] if message["role"] == "assistant") == [
+        _SEARCH_USE,
+        _SEARCH_RESULT,
+        _WEATHER_USE,
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather", "tool_search_tool_regex"]
+    assert body["tools"][1] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 
 
 _SERVER_HELD_SEARCH_TURN: Final = {
@@ -2022,20 +2030,15 @@ _SERVER_HELD_SEARCH_TURN: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tools", "sent_assistant_content"),
+    "tools",
     [
-        pytest.param(
-            list(_SEARCHABLE_TOOLS), [_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE], id="follow_up_sends_the_search_tool"
-        ),
-        pytest.param(
-            [{key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}],
-            [_WEATHER_USE],
-            id="follow_up_sends_no_search_tool",
-        ),
+        list(_SEARCHABLE_TOOLS),
+        [{key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}],
     ],
+    ids=["follow_up_sends_the_search_tool", "follow_up_sends_no_search_tool"],
 )
-async def test_previous_response_id_replays_a_search_claude_ran_only_when_the_follow_up_sends_a_search_tool(
-    tools: list[Mapping[str, object]], sent_assistant_content: list[Mapping[str, object]]
+async def test_previous_response_id_replays_a_search_claude_ran_whatever_search_tool_the_follow_up_sends(
+    tools: list[Mapping[str, object]],
 ) -> None:
     anthropic: Final = _RecordingRawAnthropicMessages()
 
@@ -2050,7 +2053,11 @@ async def test_previous_response_id_replays_a_search_claude_ran_only_when_the_fo
         )
 
     messages: Final = json.loads(anthropic.body)["messages"]
-    assert next(message["content"] for message in messages if message["role"] == "assistant") == sent_assistant_content
+    assert next(message["content"] for message in messages if message["role"] == "assistant") == [
+        _SEARCH_USE,
+        _SEARCH_RESULT,
+        _WEATHER_USE,
+    ]
 
 
 @pytest.mark.asyncio
