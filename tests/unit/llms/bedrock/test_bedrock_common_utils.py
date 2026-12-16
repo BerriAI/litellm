@@ -13,6 +13,7 @@ from litellm.llms.bedrock.common_utils import (
     NativeOutputFallback,
     _bedrock_native_output_flag,
     _warn_deprecated_bedrock_native_output_model_info,
+    bedrock_capability_model,
     bedrock_refuses_logit_bias,
     bedrock_strict_tools_fallback,
     bedrock_chat_uses_native_structured_output,
@@ -2654,15 +2655,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         ("us.anthropic.claude-opus-4-8", {"supports_native_structured_output": False}, False, "bedrock", False),
         ("us.anthropic.claude-opus-4-8", {"supports_bedrock_native_structured_output": False}, False, "bedrock", False),
         ("us.anthropic.claude-4-5", {"supports_bedrock_native_structured_output": True}, True, "bedrock", True),
-        ("anthropic.claude-fable-5-2", None, None, "bedrock", True),
-        ("bedrock/mantle/anthropic.claude-opus-5-5", None, None, "bedrock", True),
-        (
-            "bedrock_mantle/us-gov-west-1/anthropic.claude-fable-5-1",
-            None,
-            None,
-            "bedrock_mantle",
-            True,
-        ),
+        ("anthropic.claude-opus-5", None, True, "bedrock_converse", True),
+        ("anthropic.claude-opus-5", {"supports_native_structured_output": False}, False, "bedrock_converse", False),
     ],
     ids=[
         "default_model",
@@ -2672,9 +2666,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         "deployment_opt_out",
         "deprecated_opt_out",
         "deprecated_opt_in_honored",
-        "fable-5-2-unsupported-forced-tool",
-        "mantle-opus-5-5-unsupported-forced-tool",
-        "gov-west-fable-5-1-unsupported-forced-tool",
+        "default_bare_model",
+        "bare_model_deployment_opt_out",
     ],
 )
 def test_bedrock_native_output_uses_map_defaults_and_deployment_overrides(
@@ -2687,6 +2680,48 @@ def test_bedrock_native_output_uses_map_defaults_and_deployment_overrides(
 ) -> None:
     assert _bedrock_native_output_flag(model, custom_llm_provider, model_info) is expected
     assert bedrock_chat_uses_native_structured_output(model, custom_llm_provider, model_info) is expected_native
+
+
+def test_a_model_without_a_native_output_flag_that_cannot_force_a_tool_still_goes_native(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "anthropic.claude-unforceable-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_forced_tool_use": False},
+    )
+
+    assert _bedrock_native_output_flag(model, "bedrock_converse", None) is None
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None) is True
+
+
+_COMMERCIAL_PROFILE_PREFIXES: Final = ("us.", "eu.", "apac.", "au.", "jp.", "global.", "ca.", "in.")
+
+
+def _bare_claude_ids_and_their_commercial_profiles() -> Iterator[tuple[str, str]]:
+    for bare in tuple(litellm.model_cost):
+        if not bare.startswith("anthropic.claude"):
+            continue
+        profiles: Final = (f"{prefix}{bare}" for prefix in _COMMERCIAL_PROFILE_PREFIXES)
+        yield from ((bare, profile) for profile in profiles if profile in litellm.model_cost)
+
+
+def test_a_deployment_whose_base_model_is_a_bare_claude_id_takes_the_output_path_of_its_profiles(
+    local_model_cost_map: None,
+) -> None:
+    arn: Final = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/abc123"
+    pairs: Final = tuple(_bare_claude_ids_and_their_commercial_profiles())
+
+    def goes_native(model: str) -> bool:
+        return bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None)
+
+    assert pairs
+    assert [
+        (bare, profile)
+        for bare, profile in pairs
+        if goes_native(bedrock_capability_model(arn, bare)) != goes_native(profile)
+    ] == []
 
 
 @pytest.mark.parametrize(

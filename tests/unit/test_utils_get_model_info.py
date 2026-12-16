@@ -439,13 +439,6 @@ def test_get_model_info_bedrock_cross_region_capability_parity():
             ):
                 assert base_value is False, f"{cap} is already enabled on bare model {base_model_key}"
                 continue
-            if (
-                cap == "supports_bedrock_native_structured_output_by_default"
-                and base_model_key == "anthropic.claude-fable-5-2"
-                and v[cap] is True
-            ):
-                assert base_value is False, f"{cap} is already enabled on bare model {base_model_key}"
-                continue
             assert v[cap] == base_value, f"{cap} is {v[cap]} on {k} but {base_value} on {base_model_key}"
 
     assert checked > 0, "no cross-region bedrock profiles found - the filter is inert"
