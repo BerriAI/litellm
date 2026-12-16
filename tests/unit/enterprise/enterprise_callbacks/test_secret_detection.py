@@ -1199,6 +1199,24 @@ def test_guardrail_whose_plugin_file_does_not_load_the_bundled_name_it_gives_sca
     assert guardrail.redact_text(token) == "[REDACTED]"
 
 
+def test_guardrail_whose_mislabeled_plugin_file_defines_another_named_detector_keeps_loading_it(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="mislabeled-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": path}, {"name": "OpenAIApiKeyDetector"}]
+        },
+    )
+
+    assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",
