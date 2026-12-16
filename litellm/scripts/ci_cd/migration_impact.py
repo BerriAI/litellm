@@ -764,12 +764,9 @@ def _rule_new_table(site: _Site) -> Finding | None:
     if create is not None or _ALTER_TABLE.search(site.statement) is not None:
         parents: Final = (match.group("table") for match in _REFERENCE.finditer(site.statement))
         for parent in parents:
-            if (
-                parent
-                and parent != site.table
-                and parent not in site.context.fresh_tables
-                and site.context.knows_table(parent)
-            ):
+            if not parent or parent == site.table or parent in site.context.fresh_tables:
+                continue
+            if site.context.knows_table(parent):
                 return site.rate(LOCK, f"Adding a foreign key can block writes to {_inline_code(parent)} until commit.")
     if create is not None:
         return site.rate(INFO, "New table. The previous version does not read or write it.")

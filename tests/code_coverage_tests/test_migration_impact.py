@@ -901,9 +901,7 @@ def test_type_change_on_a_column_the_old_client_does_not_know_is_informational()
 )
 def test_drop_table_checks_every_table_it_lists(statement: str) -> None:
     assert _classify(statement, schema=_base_schema()).severity == impact.BREAKING
-    assert (
-        _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp"', schema=_base_schema()).severity == impact.INFO
-    )
+    assert _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp"', schema=_base_schema()).severity == impact.INFO
 
 
 @pytest.mark.parametrize(
@@ -917,7 +915,9 @@ def test_drop_table_checks_every_table_it_lists(statement: str) -> None:
 def test_drop_table_led_by_a_table_this_upgrade_created_still_checks_the_rest(statement: str) -> None:
     fresh = frozenset({"LiteLLM_NewTable"})
     assert _classify(statement, fresh=fresh, schema=_base_schema()).severity == impact.BREAKING
-    assert _classify('DROP TABLE "LiteLLM_NewTable" CASCADE', fresh=fresh, schema=_base_schema()).severity == impact.INFO
+    assert (
+        _classify('DROP TABLE "LiteLLM_NewTable" CASCADE', fresh=fresh, schema=_base_schema()).severity == impact.INFO
+    )
 
 
 @pytest.mark.parametrize("schema", (None, "base"))
@@ -935,7 +935,7 @@ def test_schema_qualified_drop_of_a_table_this_upgrade_created_is_informational(
 def test_bare_drop_behind_a_guard_is_rated_when_a_later_clause_holds_a_case_expression() -> None:
     statement = (
         'DO $$ BEGIN IF EXISTS (SELECT 1) THEN ALTER TABLE "LiteLLM_VerificationToken" DROP "key_name", '
-        'ADD "tier" TEXT DEFAULT CASE WHEN 1 = 1 THEN \'a\' ELSE \'b\' END; END IF; END $$;'
+        "ADD \"tier\" TEXT DEFAULT CASE WHEN 1 = 1 THEN 'a' ELSE 'b' END; END IF; END $$;"
     )
     rated = [
         impact.classify("20260713230852_guarded", part, _context(schema=_base_schema()))
