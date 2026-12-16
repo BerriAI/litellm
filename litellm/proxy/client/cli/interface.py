@@ -6,6 +6,9 @@ from typing import Final, TypeAlias
 # third party imports
 import click
 
+from litellm._version import version as litellm_version
+from litellm.proxy.client.oss_telemetry import record_cli_command
+
 from .commands.auth import cli_context_obj, context_secret_vault
 from .presentation import ACCENT, show_banner
 
@@ -131,6 +134,11 @@ def execute_command(path: ShellScope, ctx: click.Context, cli: click.Group) -> N
                 standalone_mode=False,
             )
             return
+        record_cli_command(
+            command=ctx.info_name or "lite",
+            subcommand=path[0],
+            litellm_version=litellm_version,
+        )
         with ctx.scope():
             cli.commands[path[0]].main(list(path[1:]), prog_name=path[0], parent=ctx, standalone_mode=False)
 
