@@ -358,6 +358,7 @@ from .llms.nvidia_riva.audio_transcription.transformation import (
 from .llms.ollama.completion import handler as ollama
 from .llms.oobabooga.chat import oobabooga
 from .llms.openai.completion.handler import OpenAITextCompletion
+from .llms.openai.completion.utils import is_tokens_or_list_of_tokens
 from .llms.openai.image_variations.handler import OpenAIImageVariationsHandler
 from .llms.openai.openai import OpenAIChatCompletion
 from .llms.openai.transcriptions.handler import OpenAIAudioTranscription
@@ -9089,7 +9090,7 @@ def text_completion(
         )
         and isinstance(prompt, list)
         and len(prompt) > 0
-        and (isinstance(prompt[0], list) or isinstance(prompt[0], int))
+        and is_tokens_or_list_of_tokens(prompt)
     ):
         # Support for token IDs as prompt (list of integers or list of lists of integers)
         messages = [{"role": "user", "content": prompt}]

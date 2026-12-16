@@ -143,3 +143,10 @@ def test_token_id_prompt_is_a_bad_request_for_together_ai(monkeypatch: pytest.Mo
 
     with pytest.raises(litellm.BadRequestError, match="does not support integers"):
         text_completion(model="together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", prompt=[151644, 872, 198])
+
+
+@pytest.mark.parametrize("provider", ["openai", "hosted_vllm"])
+@pytest.mark.parametrize("prompt", [[["a", "b"]], [1, "a"], [[1, 2], "a"]])
+def test_mixed_token_and_string_prompt_is_a_bad_request(provider: str, prompt: list[object]) -> None:
+    with pytest.raises(litellm.BadRequestError, match="Unmapped prompt format"):
+        text_completion(model=f"{provider}/Qwen/Qwen3-8B", prompt=prompt, api_base="http://vllm.test/v1")
