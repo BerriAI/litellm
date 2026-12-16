@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy.hooks.litellm_skills.main import SkillsInjectionHook
 
@@ -65,3 +66,57 @@ async def test_execute_code_loop_dispatches_litellm_skill_tool():
     mock_exec.assert_awaited_once()
     assert mock_exec.await_args.args[0] == SKILL_TOOL_NAME
     assert result is final_response
+
+
+class _Citation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    cited_text: str
+
+
+class _TextBlock(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    text: str
+    citations: list[_Citation]
+
+
+class _ToolUseBlock(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    id: str
+    name: str
+    input: dict[str, object]
+
+
+class _MessagesResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    stop_reason: str
+    content: list[_TextBlock | _ToolUseBlock]
+
+
+@pytest.mark.asyncio
+async def test_execute_code_loop_sends_pydantic_content_blocks_back_as_plain_dicts():
+    hook = SkillsInjectionHook()
+    text_block = _TextBlock(type="text", text="running it", citations=[_Citation(cited_text="docs")])
+    tool_block = _ToolUseBlock(type="tool_use", id="toolu_1", name="get_weather", input={})
+    next_turn = AsyncMock(return_value={"stop_reason": "end_turn", "content": []})
+
+    with patch("litellm.anthropic.acreate", new=next_turn):
+        await hook._execute_code_loop_messages_api(
+            data=_request_data(),
+            response=_MessagesResponse(stop_reason="tool_use", content=[text_block, tool_block]),
+            skill_files={"main.py": b"print('hi')"},
+        )
+
+    assistant_turn = next_turn.await_args.kwargs["messages"][1]
+    assert assistant_turn == {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "running it", "citations": [{"cited_text": "docs"}]},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+        ],
+    }, assistant_turn

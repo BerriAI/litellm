@@ -58,7 +58,15 @@ const formatShortDate = (value: string | null | undefined): string | null => {
   return Number.isNaN(date.getTime()) ? null : formatCellDate(date, "date");
 };
 
-function ModelInformationCell({ model, displayName }: { model: ModelData; displayName: string }) {
+function ModelInformationCell({
+  model,
+  displayName,
+  onOpen,
+}: {
+  model: ModelData;
+  displayName: string;
+  onOpen: (modelId: string) => void;
+}) {
   const { t } = useTranslation();
   const litellmModelName = model.litellm_model_name || "-";
 
@@ -77,9 +85,14 @@ function ModelInformationCell({ model, displayName }: { model: ModelData; displa
           </span>
         )}
         <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="max-w-60 truncate text-sm font-medium text-foreground" title={displayName}>
+          <button
+            type="button"
+            onClick={() => onOpen(model.model_info.id)}
+            className="max-w-72 truncate rounded-sm text-left text-sm font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+            title={displayName}
+          >
             {displayName}
-          </span>
+          </button>
           <span className="max-w-60 truncate font-mono text-xs text-muted-foreground" title={litellmModelName}>
             {litellmModelName}
           </span>
@@ -202,21 +215,30 @@ function CredentialsCell({ credentialName, label }: { credentialName: string | u
   );
 }
 
-function CreatedByCell({ model }: { model: ModelData }) {
+function createdByText(model: ModelData, premiumUser: boolean, t: TFunction): { primary: string; secondary: string } {
+  if (!model.model_info?.db_model) {
+    return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.definedInConfig"), secondary: "-" };
+  }
+  const { created_by: createdBy, created_at: createdAt } = model.model_info;
+  if (!premiumUser && !createdBy && !createdAt) {
+    return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.enterpriseFeature"), secondary: "-" };
+  }
+  return {
+    primary: createdBy || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown"),
+    secondary: formatShortDate(createdAt) ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate"),
+  };
+}
+
+function CreatedByCell({ model, premiumUser }: { model: ModelData; premiumUser: boolean }) {
   const { t } = useTranslation();
-  const isConfigModel = !model.model_info?.db_model;
-  const createdAt = formatShortDate(model.model_info.created_at);
-  const primary = isConfigModel
-    ? t("modelsAndEndpoints.modelsTableColumns.createdBy.definedInConfig")
-    : model.model_info.created_by || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown");
-  const secondaryForDbModel = createdAt ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate");
+  const { primary, secondary } = createdByText(model, premiumUser, t);
 
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="max-w-44 truncate text-sm text-foreground" title={primary}>
         {primary}
       </span>
-      <span className="truncate text-xs text-muted-foreground">{isConfigModel ? "-" : secondaryForDbModel}</span>
+      <span className="truncate text-xs text-muted-foreground">{secondary}</span>
     </div>
   );
 }
@@ -224,7 +246,7 @@ function CreatedByCell({ model }: { model: ModelData }) {
 function CostRow({ label, value }: { label: string; value: string }) {
   return (
     <span className="flex items-baseline gap-1.5">
-      <span className="text-[10px] font-semibold tracking-wider text-muted-foreground">{label}</span>
+      <span className="text-xs text-muted-foreground">{label}</span>
       <span className="text-xs font-medium tabular-nums text-foreground">{value}</span>
     </span>
   );
@@ -408,6 +430,7 @@ export interface ModelsTableColumnDeps {
   userRole: string;
   userID: string;
   isViewOnly: boolean;
+  premiumUser: boolean;
   onModelIdClick: (modelId: string) => void;
   onTeamIdClick: (teamId: string) => void;
   onDeleteClick?: (modelId: string) => void;
@@ -421,6 +444,7 @@ export const getModelsTableColumns = (
     userRole,
     userID,
     isViewOnly,
+    premiumUser,
     onModelIdClick,
     onTeamIdClick,
     onDeleteClick,
@@ -430,6 +454,27 @@ export const getModelsTableColumns = (
   }: ModelsTableColumnDeps,
   t: TFunction = i18n.t.bind(i18n),
 ): ColumnDef<ModelData>[] => [
+  {
+    id: MODEL_NAME_COLUMN_ID,
+    accessorFn: (row) => row.model_name ?? "",
+    meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation"), skeleton: "twoLine" },
+    header: ({ column }) => (
+      <DataTableSortHeader
+        column={column}
+        title={t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation")}
+      />
+    ),
+    enableSorting: true,
+    size: 320,
+    minSize: 160,
+    cell: ({ row }) => (
+      <ModelInformationCell
+        model={row.original}
+        displayName={getDisplayModelName(row.original) || "-"}
+        onOpen={onModelIdClick}
+      />
+    ),
+  },
   {
     id: MODEL_ID_COLUMN_ID,
     accessorFn: (row) => row.model_info.id,
@@ -444,23 +489,6 @@ export const getModelsTableColumns = (
         onClick={onModelIdClick}
         dataTestId={`model-id-${row.original.model_info.id}`}
       />
-    ),
-  },
-  {
-    id: MODEL_NAME_COLUMN_ID,
-    accessorFn: (row) => row.model_name ?? "",
-    meta: { title: t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation"), skeleton: "twoLine" },
-    header: ({ column }) => (
-      <DataTableSortHeader
-        column={column}
-        title={t("modelsAndEndpoints.modelsTableColumns.columns.modelInformation")}
-      />
-    ),
-    enableSorting: true,
-    size: 280,
-    minSize: 160,
-    cell: ({ row }) => (
-      <ModelInformationCell model={row.original} displayName={getDisplayModelName(row.original) || "-"} />
     ),
   },
   {
@@ -491,7 +519,7 @@ export const getModelsTableColumns = (
     enableSorting: true,
     size: 180,
     minSize: 110,
-    cell: ({ row }) => <CreatedByCell model={row.original} />,
+    cell: ({ row }) => <CreatedByCell model={row.original} premiumUser={premiumUser} />,
   },
   {
     id: UPDATED_AT_COLUMN_ID,

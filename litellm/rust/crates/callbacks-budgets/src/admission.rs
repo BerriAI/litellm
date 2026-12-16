@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use litellm_callbacks::{BudgetPlan, BudgetReservation, ReservationEntry};
-use litellm_redis_store::spend_counters::SpendCounters;
+use litellm_callbacks::{BudgetPlan, BudgetReservation, Host, ReservationEntry};
+use litellm_redis_store::{RequestRedis, spend_counters::SpendCounters};
 use litellm_tracing::Logger;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    charge::{self, CounterOutcome, CounterStep},
     engine::{self, BudgetCounterSpend, EngineError, Reservation, Settle, Settlement, UNAVAILABLE},
     plan::Plan,
     window::Moment,
@@ -25,6 +26,8 @@ pub enum Admission {
     },
 }
 
+/// The budget engine over one spend counter store: admission holds, settlements, and the post-call
+/// counter step.
 pub struct Budgets {
     store: Arc<SpendCounters>,
     logger: Option<Logger>,
@@ -35,6 +38,9 @@ fn refusal(error: &EngineError) -> Admission {
         EngineError::Exceeded(exceeded) => (
             "budget_exceeded",
             Map::from_iter([
+                ("counter_key".to_owned(), json!(exceeded.counter_key)),
+                ("observed_spend".to_owned(), json!(exceeded.observed_spend)),
+                ("estimate_only".to_owned(), json!(exceeded.estimate_only)),
                 ("current_cost".to_owned(), json!(exceeded.current_cost)),
                 ("max_budget".to_owned(), json!(exceeded.max_budget)),
                 ("message".to_owned(), json!(exceeded.message)),
@@ -87,6 +93,10 @@ impl Budgets {
         }
     }
 
+    pub fn store(&self) -> &Arc<SpendCounters> {
+        &self.store
+    }
+
     pub fn with_logger(self, logger: Logger) -> Self {
         Self {
             logger: Some(logger),
@@ -94,7 +104,7 @@ impl Budgets {
         }
     }
 
-    async fn logged<T>(&self, future: impl Future<Output = T>) -> T {
+    async fn instrument<T>(&self, future: impl Future<Output = T>) -> T {
         match &self.logger {
             Some(logger) => logger.instrument(future).await,
             None => future.await,
@@ -102,8 +112,26 @@ impl Budgets {
     }
 
     pub async fn settle(&self, request: &Settle<'_>) -> Result<Settlement, EngineError> {
-        self.logged(engine::settle(&self.store, request, &Moment::now()))
+        self.instrument(engine::settle(&self.store, request, &Moment::now()))
             .await
+    }
+
+    /// The whole post-call counter step for one charged request; see [`charge::charge_counters`].
+    pub async fn charge_counters(
+        &self,
+        host: &Host,
+        request: Option<&RequestRedis>,
+        step: &CounterStep,
+        reservation: Option<&BudgetReservation>,
+    ) -> CounterOutcome {
+        self.instrument(charge::charge_counters(
+            &self.store,
+            host,
+            request,
+            step,
+            reservation,
+        ))
+        .await
     }
 
     pub async fn admit(
@@ -114,7 +142,7 @@ impl Budgets {
         let plan = Plan::try_from(plan).map_err(|error| error.to_string())?;
         Ok(
             match self
-                .logged(engine::reserve(&self.store, &plan, observed))
+                .instrument(engine::reserve(&self.store, &plan, observed))
                 .await
             {
                 Ok(None) => Admission::Skipped,
