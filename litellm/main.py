@@ -2123,7 +2123,7 @@ _PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
 
 
 def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    provider: Final = ctx.custom_llm_provider
+    provider: Final = "cohere_chat" if ctx.custom_llm_provider == "cohere" else ctx.custom_llm_provider
     requested: Final = ChatCallTarget(
         model=ctx.model,
         api_key=ctx.api_key,

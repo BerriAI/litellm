@@ -16473,6 +16473,28 @@ def _sent_request(monkeypatch: pytest.MonkeyPatch, model: str, **call: object) -
     return sent[0]
 
 
+@pytest.mark.parametrize("provider", ["cohere", "cohere_chat"])
+def test_cohere_calls_do_not_go_out_on_the_callers_client(provider: str) -> None:
+    sent: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    with pytest.raises(litellm.InternalServerError):
+        litellm.completion(
+            model="command-r",
+            custom_llm_provider=provider,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="-".join(["caller", "key"]),
+            api_base="http://127.0.0.1:9/v1/chat",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            num_retries=0,
+        )
+
+    assert sent == []
+
+
 def test_groq_key_set_on_litellm_reaches_groq_at_the_env_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
     key: Final = "-".join(["groq", "module", "key"])
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
