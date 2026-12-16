@@ -1580,10 +1580,12 @@ class RustAuthStep:
 
     @final
     class CachedDocument(RustAuthStep):
-        __match_args__: tuple[Literal["key"]] = ("key",)
-        def __new__(cls, key: str) -> RustAuthStep.CachedDocument: ...
+        __match_args__: tuple[Literal["key"], Literal["shared"]] = ("key", "shared")
+        def __new__(cls, key: str, shared: bool) -> RustAuthStep.CachedDocument: ...
         @property
         def key(self) -> str: ...
+        @property
+        def shared(self) -> bool: ...
 
     @final
     class CacheDocument(RustAuthStep):

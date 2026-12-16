@@ -553,7 +553,7 @@ async fn held_copy(
         return Ok(Held::Missing { refreshing });
     };
     let refused_at = host
-        .cached_document(&format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}"))
+        .shared_document(&format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}"))
         .await?;
     if refused_at.is_none_or(|at| at.as_f64().is_some_and(|at| at < written_at)) {
         Ok(Held::Graced(stale))
@@ -582,6 +582,12 @@ async fn refresh_or_serve_stale(
     let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
     let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
     let marks = stale_ttl > 0.0 && !refreshing;
+    let marker = marks.then(|| RefreshMarker {
+        host,
+        key: &refreshing_key,
+        window: refresh_window,
+        settled: false,
+    });
     if marks {
         host.cache_document(&refreshing_key, &Value::Bool(true), refresh_window)
             .await?;
@@ -590,6 +596,9 @@ async fn refresh_or_serve_stale(
     if marks && !matches!(refreshed, Ok(Ok(_))) {
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
+    }
+    if let Some(marker) = marker {
+        marker.settle();
     }
     if stale_ttl > 0.0 && !matches!(refreshed, Ok(Ok(_) | Err(KeyFailure::Unreachable { .. }))) {
         record_refusal(host, cache_key, ttl + stale_ttl, now).await?;
@@ -602,8 +611,32 @@ async fn refresh_or_serve_stale(
     }
 }
 
-/// Stamped no earlier than the copy cached when the refusal came back, so the refusal also ends the grace of a copy
-/// that a refresh started after this request wrote first.
+/// Clears the refresh marker when the request that set it is dropped before its refresh settles, since nothing
+/// refreshes after that and the requests that find the marker would serve the stale copy until it expires.
+struct RefreshMarker<'a, H: AuthHost> {
+    host: &'a H,
+    key: &'a str,
+    window: Duration,
+    settled: bool,
+}
+
+impl<H: AuthHost> RefreshMarker<'_, H> {
+    fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl<H: AuthHost> Drop for RefreshMarker<'_, H> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.host
+                .cache_document_detached(self.key, &Value::Bool(false), self.window);
+        }
+    }
+}
+
+/// Stamped no earlier than the newest copy any process cached when the refusal came back, so the refusal also ends
+/// the grace of a copy that a refresh started after this request wrote first.
 async fn record_refusal(
     host: &impl AuthHost,
     cache_key: &str,
@@ -611,7 +644,7 @@ async fn record_refusal(
     now: Timestamp,
 ) -> Result<(), Error> {
     let written_at = host
-        .cached_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
+        .shared_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
         .await?;
     let Some(written_at) = written_at.as_ref().and_then(Value::as_f64) else {
         return Ok(());

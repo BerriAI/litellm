@@ -22,6 +22,7 @@ from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPE
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import request_redis_batch_scope
+from litellm.caching.redis_cache import RedisCache
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
@@ -363,7 +364,38 @@ async def test_a_document_rewritten_to_replace_its_ttl_outlives_the_first_writes
         await host.cache_document("marker", 10, 16, replace_ttl=True)
         traveller.shift(10)
 
-        assert await host.cached_document("marker") == 10
+        assert await host.cached_document("marker", shared=False) == 10
+
+
+class _SharedRedis(RedisCache):
+    """The Redis every worker of a test writes to and reads from."""
+
+    def __init__(self) -> None:
+        self.held: dict[str, object] = {}  # mutable-ok: the shared store the workers write through
+
+    async def async_set_cache(self, key: str | None, value: object, **kwargs: object) -> None:
+        self.held[str(key)] = value
+
+    async def async_get_cache(  # pyright: ignore[reportIncompatibleMethodOverride]  # a dict stands in for the server
+        self, key: str, parent_otel_span: object = None, **kwargs: object
+    ) -> object:
+        return self.held.get(key)
+
+
+@pytest.mark.asyncio
+async def test_a_shared_document_read_returns_another_workers_newer_write_and_falls_back_to_its_own() -> None:
+    redis: Final = _SharedRedis()
+    worker: Final = _host(jwks_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis))
+    other_worker: Final = _host(jwks_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis))
+    await worker.cache_document("refused", 1.0, 600, replace_ttl=True)
+    await other_worker.cache_document("refused", 2.0, 600, replace_ttl=True)
+
+    own: Final = await worker.cached_document("refused", shared=False)
+    newest: Final = await worker.cached_document("refused", shared=True)
+    redis.held.clear()
+    after_redis_lost_it: Final = await worker.cached_document("refused", shared=True)
+
+    assert (own, newest, after_redis_lost_it) == (1.0, 2.0, 1.0)
 
 
 @pytest.mark.asyncio

@@ -352,6 +352,7 @@ pub(crate) enum AuthStep {
     },
     CachedDocument {
         key: String,
+        shared: bool,
     },
     CacheDocument {
         key: String,
@@ -1104,7 +1105,10 @@ impl AuthStep {
                 endpoint: endpoint.clone(),
                 token: token.expose().to_owned(),
             },
-            AuthHostCall::CachedDocument { key, .. } => Self::CachedDocument { key: key.clone() },
+            AuthHostCall::CachedDocument { key, shared, .. } => Self::CachedDocument {
+                key: key.clone(),
+                shared: *shared,
+            },
             AuthHostCall::CacheDocument {
                 key,
                 value,

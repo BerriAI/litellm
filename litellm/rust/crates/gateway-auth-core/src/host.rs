@@ -162,6 +162,13 @@ pub trait AuthHost: Send + Sync {
         key: &str,
     ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
 
+    /// `cached_document` as the processes sharing this cache last wrote it, so a copy this process
+    /// still keeps cannot hide a newer write from another one. A host whose cache is not shared reads its own.
+    fn shared_document(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
+
     fn cache_document(
         &self,
         key: &str,
@@ -177,6 +184,10 @@ pub trait AuthHost: Send + Sync {
         value: &Value,
         ttl: Duration,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// `cache_document` from a request that is being dropped and so cannot wait for the write. A
+    /// host that never drops a request mid-step may skip it.
+    fn cache_document_detached(&self, key: &str, value: &Value, ttl: Duration);
 
     /// What the auth cache holds for `claim`: the hash of the key it maps to, or a sentinel.
     /// Management endpoints evict it under the key the host caches the claim by.

@@ -144,13 +144,12 @@ impl ScriptedHost {
         Ok(self.json_cache.lock().unwrap().get(key).cloned())
     }
 
-    fn cache(&self, write: &str, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+    fn cache(&self, write: &str, key: &str, value: &Value, ttl: Duration) {
         self.record(format!("{write} {key} {}", ttl.as_secs_f64()));
         self.json_cache
             .lock()
             .unwrap()
             .insert(key.to_owned(), value.clone());
-        Ok(())
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -342,11 +341,24 @@ impl AuthHost for ScriptedHost {
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
         self.get_cached(key)
     }
+    async fn shared_document(&self, key: &str) -> Result<Option<Value>, Error> {
+        self.record(format!("shared get {key}"));
+        Ok(self
+            .shared_cache
+            .get(key)
+            .cloned()
+            .or_else(|| self.json_cache.lock().unwrap().get(key).cloned()))
+    }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.cache("set", key, value, ttl)
+        self.cache("set", key, value, ttl);
+        Ok(())
     }
     async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.cache("replace", key, value, ttl)
+        self.cache("replace", key, value, ttl);
+        Ok(())
+    }
+    fn cache_document_detached(&self, key: &str, value: &Value, ttl: Duration) {
+        self.cache("detached set", key, value, ttl);
     }
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         self.get_cached(&mapping_key(claim))
@@ -357,7 +369,8 @@ impl AuthHost for ScriptedHost {
         value: &Value,
         ttl: Duration,
     ) -> Result<(), Error> {
-        self.cache("set", &mapping_key(claim), value, ttl)
+        self.cache("set", &mapping_key(claim), value, ttl);
+        Ok(())
     }
     async fn forget_key_mapping(&self, claim: MappedClaim<'_>) -> Result<(), Error> {
         let key = mapping_key(claim);

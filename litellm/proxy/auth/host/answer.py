@@ -126,8 +126,8 @@ async def _jwt_io(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -> b
                     call.json(document)
         case RustAuthStep.FetchUserinfo(endpoint=endpoint, token=token):
             call.json(await host.fetch_userinfo(endpoint, token))
-        case RustAuthStep.CachedDocument(key=key):
-            call.json(await host.cached_document(key))
+        case RustAuthStep.CachedDocument(key=key, shared=shared):
+            call.json(await host.cached_document(key, shared))
         case RustAuthStep.CacheDocument(key=key, value=value, ttl_seconds=ttl_seconds, replace_ttl=replace_ttl):
             await host.cache_document(key, value, ttl_seconds, replace_ttl)
             call.reply_done()

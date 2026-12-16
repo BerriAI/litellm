@@ -574,8 +574,12 @@ class PythonAuthHost:
             raise Exception(f"Failed to fetch OIDC UserInfo: {e}")
 
     @with_service_target(AUTH_OBJECTS_TARGET)
-    async def cached_document(self, key: str) -> object:
-        return _DECODED_JSON.validate_python(await self.jwks_cache.async_get_cache(key))
+    async def cached_document(self, key: str, shared: bool) -> object:
+        redis: Final = self.jwks_cache.redis_cache if shared else None
+        newest: Final = None if redis is None else _DECODED_JSON.validate_python(await redis.async_get_cache(key))
+        if newest is not None:
+            return newest
+        return _DECODED_JSON.validate_python(await self.jwks_cache.async_get_cache(key, local_only=redis is not None))
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cache_document(self, key: str, value: object, ttl_seconds: float, replace_ttl: bool) -> None:
