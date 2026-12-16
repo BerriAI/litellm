@@ -1523,6 +1523,50 @@ async def test_a_plain_tool_is_still_callable_when_the_server_caches_are_invalid
     assert called_tools == ["report"]
 
 
+@pytest.mark.asyncio
+async def test_a_plain_tool_is_still_callable_when_the_upstream_cannot_be_listed_for_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called_tools: Final[list[str]] = []
+    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients([], called_tools)
+    failing_listings_left: Final = [0]
+
+    def upstream_whose_next_listing_fails(request: httpx2.Request) -> httpx2.Response:
+        if failing_listings_left[0] and b'"tools/list"' in request.content:
+            failing_listings_left[0] -= 1
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": json.loads(request.content)["id"],
+                    "error": {"code": -32000, "message": "listing temporarily down"},
+                },
+            )
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream_whose_next_listing_fails))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    failing_listings_left[0] = 1
+
+    result: Final = await manager.call_tool("docs", "report", {}, user_api_key_auth=context.user_api_key_auth)
+
+    assert isinstance(result, CallToolResult)
+    assert result.content[0].text == "ran report"
+    assert called_tools == ["report"]
+
+
 class _ReportHidingGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="hide-report", event_hook=GuardrailEventHooks.pre_mcp_call, default_on=True)
