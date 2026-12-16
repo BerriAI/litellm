@@ -596,13 +596,67 @@ def test_a_private_key_body_changed_under_an_unchanged_header_is_checked(
     assert [(f.path, f.line_no, f.kind) for f in findings] == expected
 
 
-def test_an_unchanged_private_key_line_does_not_flag_the_added_line_below_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("M" + "IIEvQIBADANBgkqhkiG9w0BAQEFAASC", [("litellm/proxy/auth_docs.py", 2, "credential")]),
+        ("YourBase64EncodedPrivateKeyHere", []),
+    ],
+    ids=["real_body", "placeholder_body"],
+)
+def test_a_private_key_header_added_above_an_unchanged_body_is_checked(
+    tmp_path: Path, body: str, expected: list[tuple[str, int, str]]
+) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""Doc\n' + body + '\n"""\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""Doc\n' + "-----BEGIN PRIVATE KEY-----\n" + body + '\n"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == expected
+
+
+def test_a_private_key_header_added_above_a_moved_body_is_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    body: Final = "M" + "IIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+    _write(tmp_path, "litellm/proxy/old_docs.py", f'"""\n{body}\n"""\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/old_docs.py", "")
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""\n' + "-----BEGIN PRIVATE KEY-----\n" + body + '\n"""\n')
+    _git(tmp_path, "add", "-A")
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/auth_docs.py", 2, "credential")]
+
+
+@pytest.mark.parametrize("added_above", [False, True], ids=["added_below", "added_above"])
+def test_an_unchanged_private_key_line_does_not_flag_an_added_line_next_to_it(
+    tmp_path: Path, added_above: bool
+) -> None:
     _init_repo(tmp_path)
     key_line: Final = 'KEY = "-----BEGIN PRIVATE KEY-----' + "\\n" + "M" + 'IIEvQIBADANBgkqhkiG9w0BAQEFAASC"\n'
+    added_line: Final = 'TYPE = "service_account"\n'
     _write(tmp_path, "litellm/proxy/auth_docs.py", key_line)
     _commit_all(tmp_path)
 
-    _write(tmp_path, "litellm/proxy/auth_docs.py", key_line + 'TYPE = "service_account"\n')
+    _write(tmp_path, "litellm/proxy/auth_docs.py", added_line + key_line if added_above else key_line + added_line)
+
+    assert checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path) == ()
+
+
+def test_a_copy_in_an_unchecked_file_does_not_use_up_a_moved_line_pass(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/old_module.py", f'import os\nOWNER = "{TEAM_EMAIL}"\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/old_module.py", "import os\n")
+    _write(tmp_path, "litellm/proxy/README.md", f'OWNER = "{TEAM_EMAIL}"\n')
+    _write(tmp_path, "litellm/proxy/new_module.py", f'OWNER = "{TEAM_EMAIL}"\n')
+    _git(tmp_path, "add", "-A")
 
     assert checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path) == ()
 

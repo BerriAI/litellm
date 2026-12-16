@@ -387,9 +387,10 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
     if untracked.returncode != 0:
         return DiffError(untracked.stderr.decode("utf-8", errors="replace").strip())
 
-    candidates: Final = tuple(
-        itertools.chain(_parse_diff_added_lines(diff.stdout), _read_untracked_lines(untracked.stdout, repo_root))
+    all_added: Final = itertools.chain(
+        _parse_diff_added_lines(diff.stdout), _read_untracked_lines(untracked.stdout, repo_root)
     )
+    candidates: Final = tuple(line for line in all_added if is_checked_path(line[0]))
     moved_indexes: Final = _moved_line_indexes(
         tuple(line[2].strip() for line in candidates), _removed_line_counts(diff.stdout)
     )
@@ -411,14 +412,16 @@ def _unchanged_previous_line(
     return "".join(source_lines.get(path, ())[line_no - 2 : line_no - 1])
 
 
+def _following_line(path: str, line_no: int, source_lines: Mapping[str, Sequence[str]]) -> str:
+    return "".join(source_lines.get(path, ())[line_no : line_no + 1])
+
+
 def _iter_findings(lines: Sequence[AddedLine], source_lines: Mapping[str, Sequence[str]]) -> Iterator[Finding]:
     texts_by_location: Final = MappingProxyType({(path, line_no): text for path, line_no, text in lines})
     for path, line_no, text in lines:
-        if not is_checked_path(path):
-            continue
         for kind in example_pii_kinds(
             text,
-            texts_by_location.get((path, line_no + 1), ""),
+            _following_line(path, line_no, source_lines),
             _unchanged_previous_line(path, line_no, texts_by_location, source_lines),
         ):
             yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind, path))
@@ -433,8 +436,8 @@ def example_pii_findings(
     lines_result: Final = added_lines(base_ref, rel_roots, repo_root)
     if isinstance(lines_result, DiffError):
         return lines_result
-    checked_paths: Final = frozenset(path for path, _, _ in lines_result if is_checked_path(path))
-    source_lines: Final = MappingProxyType({path: _source_file_lines(repo_root, path) for path in checked_paths})
+    changed_paths: Final = frozenset(path for path, _, _ in lines_result)
+    source_lines: Final = MappingProxyType({path: _source_file_lines(repo_root, path) for path in changed_paths})
     return tuple(_iter_findings(lines_result, source_lines))
 
 
