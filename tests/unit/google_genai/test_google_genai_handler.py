@@ -611,3 +611,56 @@ async def test_stream_wrapper_async_iteration_ends_with_one_stop_event(
 
     assert [event["candidates"][0].get("finishReason") for event in events] == [None, "STOP"]
     assert events[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+
+
+async def _call_generate_content_twice(entrypoint: str, request_kwargs: dict[str, object]) -> None:
+    for _ in range(2):
+        response = getattr(litellm.google_genai, entrypoint)(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Pick a number"}]}],
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            **request_kwargs,
+        )
+        if asyncio.iscoroutine(response):
+            response = await response
+        if entrypoint == "agenerate_content_stream":
+            await _drain(response)
+        await asyncio.sleep(0.5)
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "request_kwargs", "upstream_calls"),
+    [
+        ("agenerate_content", {}, 1),
+        ("agenerate_content", {"caching": False}, 2),
+        ("agenerate_content", {"cache": {"no-cache": True}}, 2),
+        ("agenerate_content", {"cache": {"no-store": True}}, 2),
+        ("generate_content", {}, 1),
+        ("generate_content", {"caching": False}, 2),
+        ("agenerate_content_stream", {}, 1),
+        ("agenerate_content_stream", {"cache": {"no-cache": True}}, 2),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_adapter_honors_request_cache_controls(
+    _httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    request_kwargs: dict[str, object],
+    upstream_calls: int,
+):
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    stream: Final = entrypoint == "agenerate_content_stream"
+
+    with respx.mock() as upstream:
+        route = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        await _call_generate_content_twice(entrypoint, request_kwargs)
+
+    assert route.call_count == upstream_calls

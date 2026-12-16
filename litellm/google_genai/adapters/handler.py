@@ -15,6 +15,7 @@ from .transformation import GoogleGenAIAdapter
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+REQUEST_CACHE_CONTROL_PARAMS: Final = ("caching", "cache")
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -76,6 +77,9 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            completion_kwargs.update(
+                {key: extra_kwargs[key] for key in REQUEST_CACHE_CONTROL_PARAMS if key in extra_kwargs}
+            )
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj
