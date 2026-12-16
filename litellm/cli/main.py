@@ -279,7 +279,7 @@ def run_lite(
     its files. A command that already started is never run again, since it may have changed saved state"""
     try:
         lite: Final = load()
-    except ImportError:
+    except (ImportError, OSError):
         if not may_rerun or not waited_for_upgrade(lock_path, timeout):
             raise
         sys.exit(rerun())
