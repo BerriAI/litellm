@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+from typing import Final
+
+import pytest
+from copilot.harness import CopilotHarness
+from copilot.setups import SETUPS, ModelSetup, Wire
+from e2e_config import unique_marker
+from models import SpendLogRow
+from proxy_client import ProxyClient
+from pydantic import BaseModel, ConfigDict
+
+pytestmark = pytest.mark.e2e
+
+EFFORT: Final = "high"
+
+
+class _OutputConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    effort: str | None = None
+
+
+class _RequestedEffort(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    reasoning_effort: str | None = None
+    output_config: _OutputConfig | None = None
+
+    def effort(self, wire: Wire) -> str | None:
+        match wire:
+            case "chat":
+                return self.reasoning_effort
+            case "messages":
+                return self.output_config.effort if self.output_config else None
+
+
+def _requested_efforts(rows: list[SpendLogRow], wire: Wire) -> tuple[str | None, ...]:
+    assert all(row.proxy_server_request for row in rows), (
+        "the gateway logged no request body, so this test needs store_prompts_in_spend_logs on",
+        rows,
+    )
+    return tuple(_RequestedEffort.model_validate(row.proxy_server_request).effort(wire) for row in rows)
+
+
+@pytest.mark.parametrize("deployment", SETUPS)
+class TestCopilotReasoningEffort:
+    def test_reasons_at_high_effort_over_numbers_it_read_through_the_gateway(
+        self, copilot: CopilotHarness, setup: ModelSetup, proxy: ProxyClient
+    ) -> None:
+        numbers: Final = tuple(100 + int(unique_marker()[:4], 16) % 900 for _ in range(3))
+        workspace: Final = copilot.new_workspace(files={"numbers.txt": "\n".join(map(str, numbers)) + "\n"})
+        run: Final = copilot.exec(
+            "Run `cat numbers.txt` and no other command, then work out the sum of the squares of the numbers it"
+            " printed yourself. Reply with that sum as digits only.",
+            cwd=workspace,
+            flags=(f"--reasoning-effort={EFFORT}",),
+        )
+        assert run.exit_code == 0, run
+        assert str(sum(number * number for number in numbers)) in run.answer, run
+        assert any(usage.reasoning_tokens > 0 for usage in run.usage.values()), run
+        rows: Final = proxy.poll_logs_for_key(setup.api_key, min_rows=run.model_calls)
+        requested: Final = _requested_efforts(rows, setup.wire)
+        assert requested and all(effort == EFFORT for effort in requested), requested
