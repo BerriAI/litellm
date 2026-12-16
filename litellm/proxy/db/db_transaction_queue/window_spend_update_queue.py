@@ -15,7 +15,7 @@ from typing import Final, TypedDict
 
 from typing_extensions import NotRequired, ReadOnly
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
 from litellm.proxy.db.db_transaction_queue.base_update_queue import BaseUpdateQueue
 
@@ -147,10 +147,10 @@ class WindowSpendUpdateQueue(BaseUpdateQueue):
 
     async def add_update(self, update: WindowSpendTransaction) -> None:
         """Enqueue an update."""
-        verbose_proxy_logger.debug("Adding budget window spend update to queue: %s", update)
+        verbose_db_logger.debug("Adding budget window spend update to queue: %s", update)
         await self.update_queue.put((update,))
         if self.update_queue.qsize() >= self.MAX_SIZE_IN_MEMORY_QUEUE:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Budget window spend update queue is full. Aggregating all entries in queue to concatenate entries."
             )
             await self.aggregate_queue_updates()
@@ -166,7 +166,7 @@ class WindowSpendUpdateQueue(BaseUpdateQueue):
         """Drain the queue and return the increments aggregated per window."""
         updates: Final[list[tuple[WindowSpendTransaction, ...]]] = await self.flush_all_updates_from_in_memory_queue()
         if len(updates) > 0:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - flushed %d budget window spend update batches from in-memory queue",
                 len(updates),
             )

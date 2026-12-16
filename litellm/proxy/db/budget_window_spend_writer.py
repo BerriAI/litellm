@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString, ReadOnly, TypedDict
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.litellm_core_utils.core_helpers import float_of
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_span import db_span
@@ -504,7 +504,7 @@ async def commit_window_spend_updates(
     )
 
     now: Final = to_naive_utc(datetime.now(timezone.utc))
-    verbose_proxy_logger.debug(
+    verbose_db_logger.debug(
         "Spend tracking - committing %d budget window spend upserts over %d existing rows",
         len(ordered),
         len(existing_primary_keys),

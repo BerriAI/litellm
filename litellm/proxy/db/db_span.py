@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Final, TypeVar
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.proxy.db.log_db_metrics import (  # noqa: F401  # legacy module exports
     _is_exception_related_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -67,7 +67,7 @@ async def _emit_failure(
             event_metadata=dict(event_metadata),
         )
     except Exception as hook_error:
-        verbose_proxy_logger.debug("db_span: failure hook raised for %s: %s", call_type, hook_error)
+        verbose_db_logger.debug("db_span: failure hook raised for %s: %s", call_type, hook_error)
 
 
 @asynccontextmanager

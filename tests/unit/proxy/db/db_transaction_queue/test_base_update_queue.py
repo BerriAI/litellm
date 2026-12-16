@@ -52,7 +52,7 @@ def test_misconfigured_queue_thresholds_warns():
     with (
         patch.object(bq_module, "MAX_SIZE_IN_MEMORY_QUEUE", 2000),
         patch.object(bq_module, "LITELLM_ASYNCIO_QUEUE_MAXSIZE", 1000),
-        patch.object(bq_module.verbose_proxy_logger, "warning") as mock_warning,
+        patch.object(bq_module.verbose_db_logger, "warning") as mock_warning,
     ):
         BaseUpdateQueue()
         mock_warning.assert_called_once()

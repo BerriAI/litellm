@@ -8,7 +8,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy._types import ToolDiscoveryQueueItem
 
 _ITEM: Final = TypeAdapter(ToolDiscoveryQueueItem)
@@ -44,7 +44,7 @@ class ToolDiscoveryQueue:
         if not tool_name:
             return
         self._pending[tool_name] = _merged(self._pending.get(tool_name), item)
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "ToolDiscoveryQueue: tool %s call_count=%s (origin=%s)",
             tool_name,
             self._pending[tool_name].get("call_count"),

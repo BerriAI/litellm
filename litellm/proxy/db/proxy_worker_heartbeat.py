@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import TypeAdapter
 from typing_extensions import LiteralString, ReadOnly, TypedDict
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm._uuid import uuid
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
@@ -124,14 +124,14 @@ class ProxyWorkerHeartbeat:
             async with db_span("prune_proxy_worker_heartbeats", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)
         except Exception as beat_err:  # noqa: BLE001  # a missed heartbeat must never take down the worker
-            verbose_proxy_logger.debug("Proxy worker heartbeat write failed: %s", beat_err)
+            verbose_db_logger.debug("Proxy worker heartbeat write failed: %s", beat_err)
 
     async def deregister(self) -> None:
         try:
             async with db_span("deregister_proxy_worker", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(DEREGISTER_SQL, self.worker_id)
         except Exception as deregister_err:  # noqa: BLE001  # best-effort cleanup; the liveness window ages the row out anyway
-            verbose_proxy_logger.debug("Proxy worker heartbeat deregister failed: %s", deregister_err)
+            verbose_db_logger.debug("Proxy worker heartbeat deregister failed: %s", deregister_err)
 
 
 async def count_live_proxy_workers(prisma_client: PrismaClient) -> int | None:
@@ -151,5 +151,5 @@ async def count_live_proxy_workers(prisma_client: PrismaClient) -> int | None:
             )
         return _COUNT_ROWS_ADAPTER.validate_python(rows)[0]["live_workers"]
     except Exception as count_err:  # noqa: BLE001  # an unknown count must degrade to "warn", never to a 503
-        verbose_proxy_logger.debug("Live proxy worker count unavailable: %s", count_err)
+        verbose_db_logger.debug("Live proxy worker count unavailable: %s", count_err)
         return None

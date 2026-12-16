@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 
 QUERY_ENGINE_COMM_PREFIX: Final = "query-engine"
 REAPER_SCAN_INTERVAL_SECONDS: Final = 5.0
@@ -137,7 +137,7 @@ def terminate_and_reap_all(
     shared deadline keeps cleanup time bounded when several workers die
     at once instead of paying the grace period once per orphan."""
     for pid in pids:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Reaping orphaned prisma query-engine PID %s (its worker process exited without cleanup).",
             pid,
         )
@@ -146,7 +146,7 @@ def terminate_and_reap_all(
     if not survivors:
         return
     for pid in survivors:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Orphaned prisma query-engine PID %s did not exit within %.1fs of SIGTERM; sending SIGKILL.",
             pid,
             grace_seconds,
@@ -154,7 +154,7 @@ def terminate_and_reap_all(
         _send_signal(pid, signal.SIGKILL)
     unkillable: Final = _await_reaped(survivors, 5.0)
     for pid in unkillable:
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Orphaned prisma query-engine PID %s survived SIGKILL; will retry on the next scan.",
             pid,
         )
@@ -173,7 +173,7 @@ def _reaper_loop(parent_pid: int) -> None:
         try:
             reap_orphaned_engines(parent_pid)
         except Exception as scan_error:  # noqa: BLE001  # reaper thread must survive any scan failure
-            verbose_proxy_logger.debug("Orphaned query-engine scan failed: %s", scan_error)
+            verbose_db_logger.debug("Orphaned query-engine scan failed: %s", scan_error)
         time.sleep(REAPER_SCAN_INTERVAL_SECONDS)
 
 
@@ -205,7 +205,7 @@ def start_query_engine_reaper() -> threading.Thread | None:
         name=REAPER_THREAD_NAME,
     )
     reaper_thread.start()
-    verbose_proxy_logger.info(
+    verbose_db_logger.info(
         "Started orphaned prisma query-engine reaper in supervisor process %s.",
         os.getpid(),
     )
