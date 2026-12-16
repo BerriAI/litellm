@@ -34,6 +34,11 @@ _COUNT_OPTIONS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mappin
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 
+class BedrockMantleUnreachableError(BedrockError):
+    def __init__(self, error: httpx.ConnectError) -> None:
+        super().__init__(status_code=500, message=f"bedrock-mantle count_tokens processing error: {error}")
+
+
 def _count_request_problem(error: ValidationError) -> str:
     first: Final = error.errors()[0]
     return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
@@ -142,6 +147,8 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 headers=e.response.headers,
                 response=e.response,
             )
+        except httpx.ConnectError as e:
+            raise BedrockMantleUnreachableError(e) from e
         except Exception as e:
             credentials_error: Final = aws_credentials_error(e)
             if credentials_error is not None:

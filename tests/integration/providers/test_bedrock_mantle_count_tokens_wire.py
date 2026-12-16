@@ -1220,7 +1220,7 @@ def test_mantle_outage_between_concurrent_lifted_waves_errors_then_recovers(
         assert len(_runtime_count_targets(runtime)) == 3 * len(clients)
 
 
-@pytest.mark.parametrize("status", [400, 403, 429])
+@pytest.mark.parametrize("status", [400, 403, 429, 500, 503])
 def test_messages_count_tokens_surfaces_the_mantle_status_when_mantle_errors(
     counting_proxy: OwnedProxy, mantle_port: int, status: int
 ) -> None:
@@ -1238,30 +1238,12 @@ def test_messages_count_tokens_surfaces_the_mantle_status_when_mantle_errors(
         assert _mantle_bodies(mantle) == (_MANTLE_FULL,)
 
 
-@pytest.mark.parametrize("status", [500, 503])
-def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_fails_with_a_5xx(
-    counting_proxy: OwnedProxy, mantle_port: int, status: int
-) -> None:
-    gateway: Final = counting_proxy.gateway
-    with (
-        wire_server(_runtime) as runtime,
-        wire_server(_mantle(_rejecting(status)), port=mantle_port) as mantle,
-        gateway.scenario() as scenario,
-    ):
-        model: Final = _fallback_deployment(scenario, runtime.url)
-        response: Final = _count(gateway, _full(model))
-        assert response.status_code == 400, response.text
-        assert _UNSUPPORTED in response.text and "input_tokens" not in response.text, response.text
-        assert len(_runtime_count_targets(runtime)) == 1
-        assert _mantle_bodies(mantle) == (_MANTLE_FULL,)
-
-
 @pytest.mark.parametrize(
     "body",
     [b'{"inputTokens": 7}', b"not json at all", b"{}"],
     ids=["runtime_key", "not_json", "empty_object"],
 )
-def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_answers_without_input_tokens(
+def test_messages_count_tokens_errors_when_mantle_answers_without_input_tokens(
     counting_proxy: OwnedProxy, mantle_port: int, body: bytes
 ) -> None:
     gateway: Final = counting_proxy.gateway
@@ -1272,7 +1254,7 @@ def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_answers_w
     ):
         model: Final = _fallback_deployment(scenario, runtime.url)
         response: Final = _count(gateway, _bare(model))
-        assert response.status_code == 400 and _UNSUPPORTED in response.text, response.text
+        assert 500 <= response.status_code < 600, response.text
         assert len(_runtime_count_targets(runtime)) == 1
         assert _mantle_bodies(mantle) == (_MANTLE_BARE,)
 
@@ -1289,9 +1271,7 @@ def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_is_unreac
         assert len(_runtime_count_targets(runtime)) == 1
 
 
-def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_never_answers(
-    counting_proxy: OwnedProxy, mantle_port: int
-) -> None:
+def test_messages_count_tokens_errors_when_mantle_never_answers(counting_proxy: OwnedProxy, mantle_port: int) -> None:
     gateway: Final = counting_proxy.gateway
     held: Final[SimpleQueue[str]] = SimpleQueue()
     release: Final = threading.Event()
@@ -1316,7 +1296,7 @@ def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_never_ans
         assert _local_count(gateway, body) > 0
         assert not future.done()
         status, tokens = future.result(timeout=120)
-        assert (status, tokens) == (400, None)
+        assert 500 <= status < 600 and tokens is None, (status, tokens)
         assert len(_runtime_count_targets(runtime)) == 1
         assert len(mantle.drain()) == 1
 

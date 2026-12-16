@@ -401,7 +401,8 @@ MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in 
         ((400, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
         ((400, UNSUPPORTED), MANTLE_DENIED, "mantle"),
         ((400, UNSUPPORTED), MANTLE_THROTTLED, "mantle"),
-        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
+        ((404, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
         ((400, UNSUPPORTED), MANTLE_UNREACHABLE, "runtime"),
         ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
         (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "runtime"),
@@ -436,11 +437,53 @@ async def test_failed_mantle_retry_reports_the_runtime_error_unless_mantle_answe
         if isinstance(mantle, httpx.ConnectError)
         else (RUNTIME_HOST, MANTLE_HOST)
     )
-    assert [(record.levelno, record.getMessage()) for record in _count_failure_warnings(caplog)] == [
+    last_warning: Final = _count_failure_warnings(caplog)[-1]
+    assert (last_warning.levelno, last_warning.getMessage()) == (
+        logging.WARNING,
+        f"{reported_tokenizer} CountTokens API error: status={reported_status}, message={result.error_message}",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime", "mantle", "warned"),
+    (
+        (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, (("bedrock_api", 404, "stderr"),)),
+        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, (("bedrock_mantle_api", 503, "stderr"),)),
         (
-            logging.WARNING,
-            f"{reported_tokenizer} CountTokens API error: status={reported_status}, message={result.error_message}",
+            RUNTIME_BODY_REJECTION,
+            MANTLE_UNAVAILABLE,
+            (("bedrock_mantle_api", 503, "stderr"), ("bedrock_api", 400, "stderr")),
+        ),
+        (
+            (400, UNSUPPORTED),
+            MANTLE_UNREACHABLE,
+            (("bedrock_mantle_api", 500, "stderr"), ("bedrock_api", 400, "stdout")),
+        ),
+    ),
+)
+async def test_mantle_outage_behind_the_reported_runtime_error_is_still_warned_to_the_operator(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    runtime: tuple[int, Mapping[str, object]],
+    mantle: BedrockAnswer,
+    warned: tuple[tuple[str, int, str], ...],
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        _ = await _counter(_Bedrock(runtime=runtime, mantle=mantle)).count_tokens(
+            model_to_use="us.anthropic.claude-sonnet-4-6",
+            messages=MESSAGES,
+            contents=None,
+            deployment=DEPLOYMENT,
+            request_model="claude-sonnet-4-6",
         )
+
+    assert [
+        (record.levelno, record.getMessage().partition(", message=")[0], _default_handler_stream(record, capsys))
+        for record in _count_failure_warnings(caplog)
+    ] == [
+        (logging.WARNING, f"{tokenizer} CountTokens API error: status={status}", stream)
+        for tokenizer, status, stream in warned
     ]
 
 
