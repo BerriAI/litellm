@@ -12,7 +12,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig
+from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig, HostedVLLMRerankError
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -423,7 +423,7 @@ def test_hosted_vllm_rerank_unparseable_reply_stays_out_of_the_error() -> None:
         function_id="hosted-vllm-rerank-transform",
     )
 
-    with pytest.raises(ValueError, match="200 response could not be parsed") as raised:
+    with pytest.raises(HostedVLLMRerankError, match="200 response could not be parsed") as raised:
         HostedVLLMRerankConfig().transform_rerank_response(
             model="hosted-vllm-model",
             raw_response=raw_response,
@@ -431,8 +431,34 @@ def test_hosted_vllm_rerank_unparseable_reply_stays_out_of_the_error() -> None:
             logging_obj=logging_obj,
         )
 
+    assert raised.value.status_code == 200
     assert reply_text not in str(raised.value)
     assert reply_text not in "".join(traceback.format_exception(raised.value))
+
+
+def test_hosted_vllm_rerank_reply_cut_at_429_bytes_is_not_reported_as_a_rate_limit() -> None:
+    reply_start: Final = b'{"id": "score-1", "results": [{"index": 0, "relevance_score": 0.5, "document": {"text": "'
+    cut_reply: Final = reply_start + b"x" * (429 - len(reply_start))
+    client: Final = HTTPHandler()
+    reply: Final = httpx.Response(
+        200,
+        content=cut_reply,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "http://vllm.local:8000/rerank"),
+    )
+
+    with patch.object(client, "post", return_value=reply), pytest.raises(litellm.APIError) as raised:
+        litellm.rerank(
+            model="hosted_vllm/BAAI/bge-reranker-base",
+            api_base="http://vllm.local:8000",
+            query="List all the unique case ids",
+            documents=["a document"],
+            client=client,
+        )
+
+    assert "429 bytes" in str(raised.value)
+    assert not isinstance(raised.value, litellm.RateLimitError)
+    assert raised.value.status_code != 429
 
 
 @pytest.mark.parametrize(

@@ -134,6 +134,31 @@ def test_a_2xx_text_page_reporting_a_rate_limit_is_still_classified_as_one(
     assert content.decode().strip() not in message
 
 
+@pytest.mark.parametrize(
+    ("content", "reads_as_context_window"),
+    [
+        pytest.param(
+            b"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+            True,
+            id="context-window-page",
+        ),
+        pytest.param(b"Input tokens exceed the configured limit of 4096 tokens", True, id="configured-limit-page"),
+        pytest.param(
+            b'{"choices":[{"message":{"content":"This model\'s maximum context length is', False, id="cut-reply"
+        ),
+        pytest.param(b"<html>Service Unavailable</html>", False, id="other-page"),
+    ],
+)
+def test_a_2xx_text_page_reporting_a_context_window_overflow_is_still_classified_as_one(
+    content: bytes, reads_as_context_window: bool
+) -> None:
+    message: Final = unparseable_response_message(_reply(200, content), _json_decode_error(content))
+
+    assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
+    assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is False
+    assert content.decode().strip() not in message
+
+
 def test_a_reply_without_a_content_type_is_described_by_its_size_alone() -> None:
     reply: Final = httpx.Response(200, content=_CUT_REPLY, request=httpx.Request("POST", "https://example.invalid"))
 

@@ -3,13 +3,13 @@ import re
 import traceback
 from collections.abc import Sequence
 from pathlib import PurePath
-from typing import Final
+from typing import Final, Protocol
 
 import httpx
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails
 
-from litellm.litellm_core_utils.rate_limit_wording import mentions_rate_limit
+from litellm.litellm_core_utils.error_wording import mentions_context_window_exceeded, mentions_rate_limit
 
 _FIELD_NAME: Final = re.compile(r"[A-Za-z_][\w\-\[\],]{0,63}")
 _MAX_LISTED_PROBLEMS: Final = 5
@@ -17,6 +17,23 @@ _MAX_LISTED_PROBLEMS: Final = 5
 
 class UnparseableReplyError(ValueError):
     pass
+
+
+class ProviderReply(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def is_error(self) -> bool: ...
+
+    @property
+    def headers(self) -> httpx.Headers: ...
+
+    @property
+    def content(self) -> bytes: ...
+
+    @property
+    def text(self) -> str: ...
 
 
 def _safe_location(location: Sequence[int | str]) -> tuple[int | str, ...]:
@@ -75,20 +92,27 @@ def _raised_at(error: Exception) -> str:
     return f" in {frames[-1].name} ({PurePath(frames[-1].filename).name})"
 
 
-def rate_limit_note(reply: object) -> str:
+def reply_wording_note(reply: object) -> str:
     match reply:
-        case str() as text if not text.lstrip().startswith(("{", "[")) and mentions_rate_limit(text):
-            return "; the reply text reads as a rate limit"
+        case str() as text if not text.lstrip().startswith(("{", "[")):
+            return "".join(
+                (
+                    "; the reply text reads as a rate limit" if mentions_rate_limit(text) else "",
+                    "; the reply text says the input is longer than the model's context length"
+                    if mentions_context_window_exceeded(text)
+                    else "",
+                )
+            )
         case _:
             return ""
 
 
-def unparseable_response_message(response: httpx.Response, reason: Exception | str) -> str:
+def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:
     if response.is_error:
         return response.text
     details: Final = ", ".join((*response.headers.get_list("content-type"), f"{len(response.content)} bytes"))
     reason_text: Final = reason if isinstance(reason, str) else parse_failure_reason(reason)
     return (
         f"The provider's {response.status_code} response could not be parsed ({details}): "
-        f"{reason_text}{rate_limit_note(response.text)}"
+        f"{reason_text}{reply_wording_note(response.text)}"
     )

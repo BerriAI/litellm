@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 
 import httpx
 from httpx._types import RequestFiles
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import override
 
 from litellm.images.utils import image_to_data_url
@@ -139,10 +139,10 @@ class TencentImageEditConfig(BaseImageEditConfig):
         logging_obj: "LiteLLMLoggingObj",
     ) -> ImageResponse:
         image_response: Final = tokenhub_image_response(raw_response)
-        if image_response is None:
+        if isinstance(image_response, ValidationError):
             raise BaseLLMException(
                 status_code=raw_response.status_code,
-                message=unparseable_response_message(raw_response, "not a TokenHub image response"),
+                message=unparseable_response_message(raw_response, image_response),
                 headers=raw_response.headers,
             ) from None
         return image_response

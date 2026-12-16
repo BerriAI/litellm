@@ -704,5 +704,6 @@ def test_completion_sagemaker_reply_it_cannot_read_stays_out_of_the_error(respx_
         )
 
     assert "The provider's 200 response could not be parsed" in str(raised.value)
+    assert "generation is a dict, not a string" in str(raised.value)
     assert reply_text not in str(raised.value)
     assert reply_text not in "".join(traceback.format_exception(raised.value))

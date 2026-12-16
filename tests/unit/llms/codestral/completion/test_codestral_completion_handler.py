@@ -91,6 +91,8 @@ def test_process_text_completion_response_keeps_an_unparseable_reply_out_of_the_
         )
 
     assert exc_info.value.status_code == 422
-    assert "200 response could not be parsed" in str(exc_info.value)
+    assert f"200 response could not be parsed (application/json, {len(truncated.content)} bytes)" in str(
+        exc_info.value
+    )
     assert _CANARY not in str(exc_info.value)
     assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

@@ -200,7 +200,11 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception as e:
-            raise ValueError(unparseable_response_message(raw_response, e)) from None
+            raise HostedVLLMRerankError(
+                status_code=raw_response.status_code,
+                message=unparseable_response_message(raw_response, e),
+                headers=raw_response.headers,
+            ) from None
 
         return self._transform_response(dict(decoded_json_object(raw_response_json)))
 

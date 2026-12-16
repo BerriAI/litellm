@@ -109,11 +109,11 @@ def tokenhub_image_params(params: Mapping[str, object], model: str, drop_params:
     }
 
 
-def tokenhub_image_response(raw_response: httpx.Response) -> ImageResponse | None:
+def tokenhub_image_response(raw_response: httpx.Response) -> ImageResponse | ValidationError:
     try:
         parsed: Final = _TokenHubImageResponse.model_validate_json(raw_response.content)
-    except ValidationError:
-        return None
+    except ValidationError as error:
+        return error
     total_tokens: Final = parsed.tokenhub_usage.total_tokens if parsed.tokenhub_usage is not None else 0
     first_image: Final = parsed.data[0] if parsed.data else _TokenHubImage()
     return ImageResponse(
@@ -200,10 +200,10 @@ class TencentImageGenerationConfig(BaseImageGenerationConfig):
         json_mode: bool | None = None,
     ) -> ImageResponse:
         image_response: Final = tokenhub_image_response(raw_response)
-        if image_response is None:
+        if isinstance(image_response, ValidationError):
             raise BaseLLMException(
                 status_code=raw_response.status_code,
-                message=unparseable_response_message(raw_response, "not a TokenHub image response"),
+                message=unparseable_response_message(raw_response, image_response),
                 headers=raw_response.headers,
             ) from None
         return image_response

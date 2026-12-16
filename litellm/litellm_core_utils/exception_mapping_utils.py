@@ -34,7 +34,7 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
-from litellm.litellm_core_utils.rate_limit_wording import mentions_rate_limit
+from litellm.litellm_core_utils.error_wording import mentions_context_window_exceeded, mentions_rate_limit
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
@@ -100,41 +100,7 @@ class ExceptionCheckers:
         """
         Check if an error string indicates a context window exceeded error.
         """
-        _error_str_lowercase: Final = error_str.lower()
-        # Exclude param validation errors (e.g. OpenAI "user" param max 64 chars)
-        if "string_above_max_length" in _error_str_lowercase:
-            return False
-        if "invalid 'user'" in _error_str_lowercase and "string too long" in _error_str_lowercase:
-            return False
-        known_exception_substrings: Final = [
-            "exceed context limit",
-            "this model's maximum context length is",
-            "requested token count exceeds the model's maximum context length",
-            "string too long. expected a string with maximum length",
-            "model's maximum context limit",
-            "is longer than the model's context length",
-            "input tokens exceed the configured limit",
-            "`inputs` tokens + `max_new_tokens` must be",
-            "exceeds the available context size",  # llama.cpp/Lemonade
-            "exceeds the maximum number of tokens allowed",  # Gemini
-            '"code": "context_length_exceeded"',
-            "prompt is too long",
-        ]
-        for substring in known_exception_substrings:
-            if substring in _error_str_lowercase:
-                return True
-
-        # Cerebras pattern: "Current length is X while limit is Y"
-        if "current length is" in _error_str_lowercase and "while limit is" in _error_str_lowercase:
-            return True
-
-        if "maximum input length is" in _error_str_lowercase and "tokens" in _error_str_lowercase:
-            return True
-
-        if "input too long:" in _error_str_lowercase and "input tokens, limit is" in _error_str_lowercase:
-            return True
-
-        return False
+        return mentions_context_window_exceeded(error_str)
 
     @staticmethod
     def is_azure_content_policy_violation_error(error_str: str) -> bool:

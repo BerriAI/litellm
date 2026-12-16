@@ -253,5 +253,6 @@ def test_generation_reply_that_is_not_a_tokenhub_image_stays_out_of_the_error() 
 
     assert raised.value.status_code == 200
     assert "could not be parsed" in str(raised.value)
+    assert "ValidationError (json_invalid)" in str(raised.value)
     assert reply_text not in str(raised.value)
     assert reply_text not in "".join(traceback.format_exception(raised.value))
