@@ -108,3 +108,37 @@ describe("GuardrailsMonitor LogViewer not_run rows", () => {
     expect(within(row).queryByText("Blocked")).not.toBeInTheDocument();
   });
 });
+
+describe("GuardrailsMonitor LogViewer paging", () => {
+  const passedLogs = Array.from({ length: 60 }, (_, index) => ({
+    ...guardrailLog,
+    id: `run-${index + 1}`,
+    input_snippet: `prompt ${index + 1}`,
+  }));
+  const shownPrompts = () => screen.getAllByText(/^prompt \d+$/).length;
+  const pagination = { page: 1, pageSize: 50, onPageChange: vi.fn(), onPageSizeChange: vi.fn() };
+
+  it("keeps the Sample buttons and cuts the list to the sample when no pagination is passed", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<LogViewer logs={passedLogs} totalLogs={60} />);
+
+    expect(shownPrompts()).toBe(10);
+    expect(screen.queryByRole("button", { name: "Go to next page" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "50" }));
+    expect(shownPrompts()).toBe(50);
+  });
+
+  it("keeps the page controls when a page comes back empty but the range still has runs", () => {
+    renderWithProviders(<LogViewer logs={[]} totalLogs={120} pagination={pagination} />);
+
+    expect(screen.getByTestId("pagination-range")).toHaveTextContent("Showing 51-100 of 120");
+    expect(screen.getByRole("button", { name: "Go to previous page" })).toBeEnabled();
+  });
+
+  it("shows no page controls when the range has no runs", () => {
+    renderWithProviders(<LogViewer logs={[]} totalLogs={0} pagination={pagination} />);
+
+    expect(screen.queryByTestId("pagination-range")).not.toBeInTheDocument();
+  });
+});

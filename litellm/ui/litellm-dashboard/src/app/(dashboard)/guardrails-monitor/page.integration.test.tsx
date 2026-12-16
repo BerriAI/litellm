@@ -1,7 +1,9 @@
 import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailsMonitor from "./page";
-import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
+import type { GuardrailUsageDetail } from "@/app/(dashboard)/hooks/guardrails/useGuardrailsUsage";
+import { chooseSelectOption, renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 
 const { useAuthorizedMock } = vi.hoisted(() => ({ useAuthorizedMock: vi.fn() }));
 
@@ -62,4 +64,112 @@ describe("Guardrails Monitor page access by role", () => {
       await waitFor(() => expect(requestedUrls().filter((url) => url.includes("/guardrails/usage"))).toEqual([]));
     },
   );
+});
+
+const GUARDRAIL_ID = "content-filter";
+const TOTAL_RUNS = 120;
+
+const guardrailDetail: GuardrailUsageDetail = {
+  guardrail_id: GUARDRAIL_ID,
+  guardrail_name: GUARDRAIL_ID,
+  description: null,
+  status: "healthy",
+  provider: "litellm",
+  type: "content_filter",
+  requestsEvaluated: TOTAL_RUNS,
+  failRate: 2.5,
+  avgScore: null,
+  avgLatency: null,
+  trend: "stable",
+  time_series: [],
+  usage_units: {},
+  usage_units_daily: [],
+  usage_units_by_team: {},
+  usage_units_by_key: {},
+  cost: null,
+  cost_by_unit: {},
+  cost_by_team: {},
+  cost_by_key: {},
+  untracked_usage_units: {},
+  untracked_usage_units_by_team: {},
+  untracked_usage_units_by_key: {},
+};
+
+const logsQueries = () =>
+  requestedUrls()
+    .filter((url) => url.includes("/guardrails/usage/logs"))
+    .map((url) => Object.fromEntries(new URL(url, "http://dashboard.test").searchParams));
+
+const runsPage = (query: Record<string, string>) => {
+  const page = Number(query.page);
+  const pageSize = Number(query.page_size);
+  const first = (page - 1) * pageSize + 1;
+  const count = Math.max(0, Math.min(pageSize, TOTAL_RUNS - first + 1));
+  return {
+    logs: Array.from({ length: count }, (_, index) => ({
+      id: `run-${first + index}`,
+      timestamp: "2026-12-15 10:00:00",
+      action: "passed",
+      score: null,
+      latency_ms: null,
+      model: null,
+      input_snippet: `prompt ${first + index}`,
+      output_snippet: null,
+      reason: null,
+    })),
+    total: TOTAL_RUNS,
+    page,
+    page_size: pageSize,
+  };
+};
+
+describe("Guardrails Monitor guardrail logs", () => {
+  beforeEach(() => {
+    testQueryClient.clear();
+    vi.clearAllMocks();
+    useAuthorizedMock.mockReturnValue({ accessToken: "sk-test", userId: "u1", userRole: "Admin" });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(requestUrl(input), "http://dashboard.test");
+      const query = Object.fromEntries(url.searchParams);
+      if (url.pathname.endsWith("/guardrails/usage/logs")) return jsonResponse(runsPage(query));
+      if (url.pathname.includes("/guardrails/usage/detail/")) return jsonResponse(guardrailDetail);
+      return jsonResponse(emptyOverview);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  it("pages through every run in the date range from the Logs tab", async () => {
+    const user = userEvent.setup();
+    let releasePage2 = () => {};
+    const page2Held = new Promise<void>((resolve) => {
+      releasePage2 = () => resolve();
+    });
+    const respond = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (new URL(requestUrl(input), "http://dashboard.test").searchParams.get("page") === "2") await page2Held;
+      return respond(input);
+    });
+    renderWithProviders(<GuardrailsMonitor />, { searchParams: `?guardrail=${GUARDRAIL_ID}` });
+
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Go to next page" }));
+    await waitFor(() => expect(logsQueries()).toContainEqual(expect.objectContaining({ page: "2", page_size: "50" })));
+    expect(screen.getByText("prompt 1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to next page" })).toBeInTheDocument();
+
+    releasePage2();
+    expect(await screen.findByText("prompt 51")).toBeInTheDocument();
+    expect(screen.getByText("prompt 100")).toBeInTheDocument();
+    expect(screen.queryByText("prompt 1")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sample:")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 2 of 3");
+
+    await chooseSelectOption(user, screen.getByTestId("pagination-page-size"), "100");
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+    expect(screen.getByText("prompt 100")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 2");
+    expect(logsQueries().at(-1)).toEqual(expect.objectContaining({ page: "1", page_size: "100" }));
+  });
 });

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Settings, Shield, TriangleAlert } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -29,12 +29,22 @@ const STATUS_TONE: Record<string, StatusTone> = {
   critical: "error",
 };
 
+function usePageForRange(startDate: string, endDate: string) {
+  const [page, setPage] = useState(1);
+  const [range, setRange] = useState({ startDate, endDate });
+  if (range.startDate !== startDate || range.endDate !== endDate) {
+    setRange({ startDate, endDate });
+    setPage(1);
+  }
+  return [page, setPage] as const;
+}
+
 export function GuardrailDetail({ guardrailId, onBack, accessToken = null, startDate, endDate }: GuardrailDetailProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState("overview");
   const [evaluationModalOpen, setEvaluationModalOpen] = useState(false);
-  const [logsPage] = useState(1);
-  const logsPageSize = 50;
+  const [logsPage, setLogsPage] = usePageForRange(startDate, endDate);
+  const [logsPageSize, setLogsPageSize] = useState(50);
 
   const {
     data: detailData,
@@ -42,7 +52,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
     error: detailError,
   } = useGuardrailsUsageDetail(guardrailId, { accessToken, startDate, endDate });
   const { data: logsData, isLoading: logsLoading } = useQuery({
-    queryKey: ["guardrails-usage-logs", guardrailId, logsPage, logsPageSize],
+    queryKey: ["guardrails-usage-logs", guardrailId, logsPage, logsPageSize, startDate, endDate],
     queryFn: () =>
       getGuardrailsUsageLogs(accessToken!, {
         guardrailId,
@@ -52,6 +62,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
         endDate,
       }),
     enabled: !!accessToken && !!guardrailId,
+    placeholderData: keepPreviousData,
   });
 
   const logs: LogEntry[] = useMemo(() => {
@@ -116,6 +127,11 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
     );
   }
 
+  const handleLogsPageSizeChange = (pageSize: number) => {
+    setLogsPageSize(pageSize);
+    setLogsPage(1);
+  };
+
   const logViewer = (filterAction?: "all") => (
     <LogViewer
       guardrailName={data.name}
@@ -126,6 +142,12 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
       accessToken={accessToken}
       startDate={startDate}
       endDate={endDate}
+      pagination={{
+        page: logsPage - 1,
+        pageSize: logsPageSize,
+        onPageChange: (pageIndex) => setLogsPage(pageIndex + 1),
+        onPageSizeChange: handleLogsPageSizeChange,
+      }}
     />
   );
 
