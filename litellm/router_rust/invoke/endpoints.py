@@ -679,18 +679,6 @@ _UNBRANCHED: Final = frozenset(
         "cancel_interaction",
     }
 )
-_ASSISTANTS: Final = frozenset(
-    {
-        "acreate_assistants",
-        "adelete_assistant",
-        "aget_assistants",
-        "acreate_thread",
-        "aget_thread",
-        "a_add_message",
-        "aget_messages",
-        "arun_thread",
-    }
-)
 _MANAGED_AGENTS: Final[Mapping[str, str]] = MappingProxyType(
     {  # comprehension-ok: a flat walk of nested rows
         f"{prefix}{name}": f"interactions.agents.{prefix}{target}"
@@ -820,7 +808,6 @@ def endpoint_names() -> frozenset[str]:
             *_VIDEO_DIRECT,
             *_SYNC_GENERIC,
             *_UNBRANCHED,
-            *_ASSISTANTS,
             *_MANAGED_AGENTS,
             *_SYNC_VECTOR_STORE_FILES,
             *_DIRECT_ENDPOINTS,
@@ -948,6 +935,10 @@ class Counters:
     def started(self, plan: Plan, call: AttemptCall) -> None:
         if plan.total_key is not None:
             self.total_calls[self._key(plan.total_key, call.model_name, call.group)] += 1
+
+    def retract_start(self, plan: Plan, call: AttemptCall) -> None:
+        if plan.total_key is not None:
+            self.total_calls[self._key(plan.total_key, call.model_name, call.group)] -= 1
 
     def succeeded(self, plan: Plan, call: AttemptCall) -> None:
         if plan.success_key is not None:
@@ -1251,7 +1242,15 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
         )
-    _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
+    _start_generic_silent_experiments(
+        core,
+        plan,
+        data,
+        {**kwargs, "store": False}
+        if _opts_out_of_storage(plan.endpoint, data, core.shaping.default_litellm_params, kwargs)
+        else kwargs,
+        mirror_state,
+    )
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
@@ -1575,6 +1574,20 @@ def _nested_json_values(
     )
 
 
+_TOOL_SCHEMA_KEYS: Final = frozenset(("input_schema", "parameters"))
+
+
+def _without_tool_schema(tool: JsonValue) -> JsonValue:
+    if not isinstance(tool, Mapping):
+        return tool
+    return {key: value for key, value in tool.items() if key not in _TOOL_SCHEMA_KEYS}
+
+
+def _without_tool_schemas(extra_body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    tools: Final = extra_body.get("tools")
+    return {**extra_body, "tools": list(map(_without_tool_schema, tools))} if isinstance(tools, list) else extra_body
+
+
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
     levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
     mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
@@ -1608,6 +1621,14 @@ def _generic_shadow_extras(
             else {}
         ),
     }
+
+
+def _opts_out_of_storage(
+    endpoint: str, deployment: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> bool:
+    configured: Final = {key: value for key, value in defaults.items() if value is not None}
+    sent: Final = {**_deployment_call_params(endpoint, deployment, kwargs), **configured, **kwargs}
+    return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
 def _generic_silent_snapshot(
@@ -1724,7 +1745,7 @@ def _start_generic_silent_experiments(
         extra_body: Final = _GENERIC_MIRROR_EXTRA_BODY.validate_python(kwargs.get("extra_body"))
     except ValidationError:
         return
-    if extra_body and (_has_shadow_body_override(extra_body) or _has_mcp_config(extra_body)):
+    if extra_body and (_has_shadow_body_override(_without_tool_schemas(extra_body)) or _has_mcp_config(extra_body)):
         return
     try:
         loop: Final = asyncio.get_running_loop()
@@ -1943,9 +1964,6 @@ class RustEndpoints:
         self._stream_timeout: Final = config.get("stream_timeout")
         # apply() flips it after construction, as on the Python core
         self._cache_responses: bool = bool(config.get("cache_responses"))
-        self._assistants_config: Final = (
-            as_dict(config.get("assistants_config")) if config.get("assistants_config") else None
-        )
         # These three are assigned by apply() after construction, as on the Python core.
         tools: Final = list(_as_items(config.get("search_tools")))
         self._search_tools: list[object] = tools  # mutable-ok: the router's live list
@@ -2086,8 +2104,6 @@ class RustEndpoints:
         """The public endpoint ``name``, bound to this core, or None when the core has none."""
         if name in _UNBRANCHED:
             return _answers_none
-        if name in _ASSISTANTS:
-            return self._assistants(name)
         if name in _MANAGED_AGENTS:
             return self._managed_agents(name)
         if name in _SYNC_VECTOR_STORE_FILES:
@@ -2362,28 +2378,6 @@ class RustEndpoints:
             return self._invoke(op)(custom_llm_provider=custom_llm_provider, client=client, **kwargs)
 
         return vector_store_file_sync_wrapper
-
-    def _assistants(self, name: str) -> Callable[..., Awaitable[object]]:
-        async def assistants_wrapper(
-            custom_llm_provider: str | None = None,
-            client: object = None,
-            **kwargs: object,  # kwargs-ok: the request
-        ) -> object:
-            """`_pass_through_assistants_endpoint_factory`."""
-            provider: object = custom_llm_provider  # rebind-ok: the assistants config's when none is given
-            sent: Final = dict(kwargs)
-            if provider is None:
-                if self._assistants_config is None:
-                    raise Exception(  # noqa: TRY002  # the Python router raises a bare Exception
-                        "'custom_llm_provider' must be set. Either via:\n `Router(assistants_config={'custom_llm_provider': ..})` \nor\n `router.arun_thread(custom_llm_provider=..)`"
-                    )
-                provider = self._assistants_config[  # rebind-ok: rebound as the Python router rebinds it
-                    "custom_llm_provider"
-                ]
-                sent.update(as_dict(self._assistants_config.get("litellm_params")))
-            return await self._direct(name, {"custom_llm_provider": provider, "client": client, **sent})
-
-        return assistants_wrapper
 
     # -- completions, priority and prompt management ----------------------------------------
 

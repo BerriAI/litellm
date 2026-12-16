@@ -1,4 +1,5 @@
 import { getProxyBaseUrl, getUiSettings } from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useQuery } from "@tanstack/react-query";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
@@ -38,6 +39,7 @@ export const useUISettings = (options?: {
   enabled?: boolean;
   retryOnMount?: boolean;
 }) => {
+  const controlPlane = useControlPlane();
   const proxyBaseUrl = getProxyBaseUrl();
   const queryOptions = {
     queryKey: [...uiSettingsKeys.list({}), proxyBaseUrl],
@@ -45,7 +47,7 @@ export const useUISettings = (options?: {
     staleTime: options?.staleTime ?? 60 * 60 * 1000, // 1 hour - data rarely changes
     gcTime: 60 * 60 * 1000, // 1 hour - keep in cache for 1 hour
     refetchInterval: options?.refetchInterval,
-    enabled: options?.enabled,
+    enabled: !controlPlane && options?.enabled !== false,
     retryOnMount: options?.retryOnMount,
   };
   return useQuery<UISettings>(queryOptions);

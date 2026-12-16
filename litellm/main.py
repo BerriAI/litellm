@@ -191,6 +191,9 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.perplexity.responses.transformation import (
+    perplexity_agent_api_tool_params,  # pyright: ignore[reportUnusedImport]  # used in completion(), which basedpyright finds too complex to analyze
+)
 from litellm.llms.vertex_ai.common_utils import (
     VertexAIModelRoute,
     get_vertex_ai_model_route,
@@ -211,7 +214,7 @@ from litellm.types.litellm_params import (
     prompt_template_applied,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
+from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
@@ -221,7 +224,6 @@ from litellm.types.utils import (
     ProviderRoutingHints,
     RawRequestTypedDict,
     StreamingChoices,
-    is_decisions_model_mode,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -3141,7 +3143,11 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if JSONProviderRegistry.exists(custom_llm_provider or ""):
         return None
-    return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
+
+
+def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
+    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -4828,6 +4834,7 @@ _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _FORWARDED_HEADERS_ADAPTER: Final = TypeAdapter[Mapping[str, object] | None](Mapping[str, object] | None)
+_PROXY_SERVER_REQUEST_ADAPTER: Final = TypeAdapter(object)
 _PROVIDER_ROUTING_HINTS: Final = TypeAdapter(ProviderRoutingHints)
 _BASE_URL_HINT: Final = TypeAdapter(BaseUrlRoutingHint)
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
@@ -5067,6 +5074,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if converse_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
         response = call_with_unresolved_arn_thinking_hint(
             converse_model, litellm_params.get("base_model"), converse_call
@@ -5132,6 +5140,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if invoke_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
 
     return response
@@ -6475,6 +6484,7 @@ def completion(
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
         api_base=base_url or kwargs.get("api_base"),
         model_info=routed_model_info(cast(object, model_info)),  # cast-ok: untyped kwargs
+        base_model=base_model if isinstance(base_model, str) else None,
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
@@ -6576,6 +6586,7 @@ def completion(
             web_search_options=web_search_options,
             api_base=api_base,
             deployment_model_info=deployment_model_info,
+            model_is_provider_local=True,
         )
         drop_unsupported_reasoning: Final = (
             litellm.drop_params is True or normalize_drop_params(routing_kwargs.get("drop_params")) is True
@@ -6720,7 +6731,11 @@ def completion(
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
         allowed_openai_params: Final[list[str] | None] = (
-            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), "reasoning_effort"]
+            [
+                *allowed_openai_param_names(kwargs.get("allowed_openai_params")),
+                "reasoning_effort",
+                *(perplexity_agent_api_tool_params(model, custom_llm_provider) if bridges_to_responses_api else ()),
+            ]
             if bridges_to_responses_api
             or reasoning_effort_needs_allowing(
                 chat_reasoning.effort,
@@ -9940,13 +9955,25 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        headers = headers or litellm.headers
+        forwarded_stamp: Final = (
+            as_str_mapping(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(proxy_server_request)) or {}
+        ).get("forwarded_client_headers")
+        proxy_forwarded: Final = (
+            ForwardedClientHeaders.model_validate(forwarded_stamp) if forwarded_stamp is not None else None
+        )
+        request_headers: Final = {
+            name: value
+            for name, value in oauth_credential_free_headers(as_str_mapping(headers)).items()
+            if isinstance(value, str) and proxy_forwarded is not None and proxy_forwarded.still_forwarded(name, value)
+        }
 
         response = openai_chat_completions.audio_speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=optional_params,
+            optional_params={**optional_params, "extra_headers": request_headers}
+            if request_headers
+            else optional_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
@@ -10103,7 +10130,7 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -10126,7 +10153,7 @@ def speech(
                 stream=stream_audio,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider == "gradium":
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":
@@ -10361,7 +10388,7 @@ async def ahealth_check(
     """
     from litellm.litellm_core_utils.cached_imports import get_litellm_logging_class
     from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers, default_health_check_mode
-    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS
+    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS, normalize_legacy_decisions_mode
 
     # Use cached import helper to lazy-load Logging class (only loads when function is called)
     Logging: Final = get_litellm_logging_class()
@@ -10406,6 +10433,7 @@ async def ahealth_check(
         mode = mode or default_health_check_mode(
             requested_model=requested_model, model=model, custom_llm_provider=custom_llm_provider
         )
+        health_mode: Final = normalize_legacy_decisions_mode(mode)
         litellm_logging_obj.model = requested_model
         litellm_logging_obj.call_type = {
             "completion": "atext_completion",
@@ -10423,7 +10451,7 @@ async def ahealth_check(
             "decisions": "asystemone",
             "extraction": "aextraction",
             "batch": ("alist_batches" if custom_llm_provider in LIST_BATCHES_SUPPORTED_PROVIDERS else "acompletion"),
-        }.get("decisions" if is_decisions_model_mode(mode) else mode, "acompletion")
+        }.get(health_mode, "acompletion")
         if "*" in model:
             with without_global_fallbacks():
                 return await HealthCheckHelpers.ahealth_check_wildcard_models(
@@ -10441,10 +10469,9 @@ async def ahealth_check(
             input=input,
         )
 
-        handler_mode: Final = "decisions" if is_decisions_model_mode(mode) else mode
-        if handler_mode in mode_handlers:
+        if health_mode in mode_handlers:
             with without_global_fallbacks():
-                _response: Final = await mode_handlers[handler_mode]()
+                _response: Final = await mode_handlers[health_mode]()
             _response_headers: Final = cast(  # cast-ok: provider headers are stored as a string-keyed mapping
                 Mapping[str, object], (get_hidden_params(_response) or {}).get("headers", {}) or {}
             )
