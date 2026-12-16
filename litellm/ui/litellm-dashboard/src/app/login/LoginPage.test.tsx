@@ -78,6 +78,7 @@ describe("LoginPage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
     mockPush.mockClear();
     mockReplace.mockClear();
     mockMutate.mockReset();
@@ -304,7 +305,6 @@ describe("LoginPage", () => {
     const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
     expect(lightLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
     expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
-    vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
   });
 
   it("falls back to the bundled logo when the proxy logo fails to load", async () => {
