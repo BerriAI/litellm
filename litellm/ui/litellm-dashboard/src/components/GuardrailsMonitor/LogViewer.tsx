@@ -62,7 +62,7 @@ interface LogViewerProps {
   accessToken?: string | null;
   startDate?: string;
   endDate?: string;
-  pagination?: Pick<DataTablePaginationProps, "page" | "pageSize" | "onPageChange" | "onPageSizeChange">;
+  pagination?: Pick<DataTablePaginationProps, "page" | "pageSize" | "isLoading" | "onPageChange" | "onPageSizeChange">;
 }
 
 export function LogViewer({

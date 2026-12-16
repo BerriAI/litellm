@@ -157,10 +157,11 @@ describe("Guardrails Monitor guardrail logs", () => {
     await user.click(screen.getByRole("button", { name: "Go to next page" }));
     await waitFor(() => expect(logsQueries()).toContainEqual(expect.objectContaining({ page: "2", page_size: "50" })));
     expect(screen.getByText("prompt 1")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Go to next page" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to next page" })).toBeDisabled();
 
     releasePage2();
     expect(await screen.findByText("prompt 51")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to next page" })).toBeEnabled();
     expect(screen.getByText("prompt 100")).toBeInTheDocument();
     expect(screen.queryByText("prompt 1")).not.toBeInTheDocument();
     expect(screen.queryByText("Sample:")).not.toBeInTheDocument();

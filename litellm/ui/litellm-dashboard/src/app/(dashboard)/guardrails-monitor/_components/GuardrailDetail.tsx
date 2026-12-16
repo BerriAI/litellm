@@ -51,7 +51,11 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
     isLoading: detailLoading,
     error: detailError,
   } = useGuardrailsUsageDetail(guardrailId, { accessToken, startDate, endDate });
-  const { data: logsData, isLoading: logsLoading } = useQuery({
+  const {
+    data: logsData,
+    isLoading: logsLoading,
+    isPlaceholderData: showingPreviousLogs,
+  } = useQuery({
     queryKey: ["guardrails-usage-logs", guardrailId, logsPage, logsPageSize, startDate, endDate],
     queryFn: () =>
       getGuardrailsUsageLogs(accessToken!, {
@@ -145,6 +149,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
       pagination={{
         page: logsPage - 1,
         pageSize: logsPageSize,
+        isLoading: showingPreviousLogs,
         onPageChange: (pageIndex) => setLogsPage(pageIndex + 1),
         onPageSizeChange: handleLogsPageSizeChange,
       }}
