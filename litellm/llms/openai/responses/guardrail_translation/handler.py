@@ -85,6 +85,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
+    effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     list_field,
@@ -577,7 +578,7 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_tool_call_input_item(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("type") in _TOOL_CALL_ITEM_TYPES
+    return isinstance(item, Mapping) and item.get("type") in _OUTPUT_TOOL_CALL_ITEM_TYPES
 
 
 def _write_back_history_tool_calls(
@@ -585,11 +586,20 @@ def _write_back_history_tool_calls(
     sent_tool_calls: Sequence[ChatCompletionToolCallChunk],
     returned_tool_calls: Sequence[object] | None,
     guardrail_name: str | None,
+    *,
+    strict: bool,
 ) -> None:
+    """Write a guardrail's tool-call answer back to the input items.
+
+    An answer that cannot be applied fails the request when ``strict``; otherwise it is
+    ignored and the call is sent as it was, as the chat path does.
+    """
     if returned_tool_calls is None:
         return
     if len(returned_tool_calls) != len(sent_tool_calls):
-        raise unappliable_request_rewrite(guardrail_name)
+        if strict:
+            raise unappliable_request_rewrite(guardrail_name)
+        return
     rewrites: Final = (
         (
             item,
@@ -602,8 +612,13 @@ def _write_back_history_tool_calls(
         if returned_arguments == sent_arguments:
             continue
         if not isinstance(item, dict) or not isinstance(returned_arguments, str):
-            raise unappliable_request_rewrite(guardrail_name)
-        item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name)
+            continue
+        if item.get("type") == _TOOL_SEARCH_CALL_TYPE:
+            item.update(_tool_search_rewrite(returned_arguments))
+        else:
+            item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -1480,6 +1495,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 history_tool_calls,
                 guardrailed_inputs.get("tool_calls") if history_tool_calls else None,
                 guardrail_to_apply.guardrail_name,
+                strict=effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply),
             )
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data

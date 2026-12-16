@@ -237,6 +237,13 @@ def test_pre_call_masks_an_earlier_responses_tool_call_before_the_provider_sees_
                         "arguments": json.dumps({"to": EMAIL, "body": f"Call me on {PHONE}"}),
                     },
                     {"type": "function_call_output", "call_id": "call_1", "output": f"Sent to {EMAIL}"},
+                    {
+                        "type": "tool_search_call",
+                        "id": "ts_1",
+                        "call_id": "ts_1",
+                        "status": "completed",
+                        "arguments": {"query": f"contacts for {EMAIL}"},
+                    },
                     {"role": "user", "content": "Who did you send it to?"},
                 ],
             },
@@ -247,6 +254,8 @@ def test_pre_call_masks_an_earlier_responses_tool_call_before_the_provider_sees_
         assert sent[0][0]["content"] == "Email <EMAIL_ADDRESS> the agenda", sent
         assert sent[0][2]["output"] == "Sent to <EMAIL_ADDRESS>", sent
         assert json.loads(sent[0][1]["arguments"]) == {"to": "<EMAIL_ADDRESS>", "body": "Call me on <PHONE_NUMBER>"}
+        tool_searches: Final = [item for item in sent[0] if item.get("type") == "tool_search_call"]
+        assert [item["arguments"] for item in tool_searches] == [{"query": "contacts for <EMAIL_ADDRESS>"}], sent
 
 
 @pytest.mark.parametrize("entities", [None, {}])

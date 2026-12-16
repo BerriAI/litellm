@@ -296,25 +296,22 @@ def _only_scanning_tool_results(guardrail: CustomGuardrail) -> CustomGuardrail:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("make_guardrail", "second_arguments"),
+    ("make_guardrail", "masked"),
     [
-        (lambda: PersimmonMaskingGuardrail(guardrail_name="mask"), '{"note": "[MASKED]"}'),
+        (lambda: PersimmonMaskingGuardrail(guardrail_name="mask"), "[MASKED]"),
         (
             lambda: ContentFilterGuardrail(
                 guardrail_name="mask-persimmon",
                 blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
             ),
-            '{"note": "[KEYWORD_REDACTED]"}',
+            "[KEYWORD_REDACTED]",
         ),
-        (
-            lambda: _only_scanning_tool_results(PersimmonMaskingGuardrail(guardrail_name="mask")),
-            '{"note": "persimmon"}',
-        ),
+        (lambda: _only_scanning_tool_results(PersimmonMaskingGuardrail(guardrail_name="mask")), "persimmon"),
     ],
     ids=["guardrail-returns-new-calls", "guardrail-edits-calls-in-place", "only-tool-results-in-scope"],
 )
 async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_tool_call_text_flag(
-    make_guardrail: Callable[[], CustomGuardrail], second_arguments: str
+    make_guardrail: Callable[[], CustomGuardrail], masked: str
 ) -> None:
     data: Final = {
         "model": "gpt-4o",
@@ -322,12 +319,39 @@ async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_to
             {"type": "message", "role": "user", "content": "pay the invoice"},
             {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note": "plain"}'},
             {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note": "persimmon"}'},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
         ],
     }
 
     await OpenAIResponsesHandler().process_input_messages(data, make_guardrail())
 
-    assert [item.get("arguments") for item in data["input"]] == [None, '{"note": "plain"}', second_arguments]
+    assert [item.get("arguments") for item in data["input"]] == [
+        None,
+        '{"note": "plain"}',
+        f'{{"note": "{masked}"}}',
+        {"query": masked},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail_type", [DroppingGuardrail, FlatShapeGuardrail], ids=["different-count", "no-arguments-string"]
+)
+async def test_history_tool_call_answer_that_cannot_be_written_back_is_ignored_without_the_tool_call_text_flag(
+    guardrail_type: type[CustomGuardrail],
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "send_payment", "arguments": '{"note": "x"}'},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail_type(guardrail_name="dropper"))
+
+    assert data["input"] == original["input"]
 
 
 CUSTOM_TOOL_CALL_ITEM = {
