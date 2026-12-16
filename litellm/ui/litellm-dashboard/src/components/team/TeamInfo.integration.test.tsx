@@ -77,6 +77,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({
@@ -505,6 +509,27 @@ describe("TeamInfoView - member budget reset prompt", () => {
       expect.objectContaining({ teamID: "123", ownerUserID: "dev-example" }),
     );
     expect(networking.teamMemberUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("offers access-group models alongside the team's own models in a member's Allowed Models", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4o", "claude-haiku-4-5"],
+        access_group_models: ["claude-haiku-4-5", "gemini-2.5-pro"],
+      }) as TeamData,
+    );
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    await user.click(await screen.findByPlaceholderText("Leave empty to inherit all team models"));
+
+    expect(await screen.findByRole("option", { name: "gemini-2.5-pro" })).toBeInTheDocument();
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "gpt-4o",
+      "claude-haiku-4-5",
+      "gemini-2.5-pro",
+    ]);
   });
 
   it("holds the save behind the prompt when the default changes while a member has a custom budget", async () => {
@@ -950,6 +975,55 @@ describe("TeamInfoView - team settings", () => {
     expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1]).toEqual(
       expect.objectContaining({ metadata: expect.objectContaining({ store_prompts_in_spend_logs: false }) }),
     );
+  });
+
+  it("displays stored budget_limits in read-only Settings and sends updates or [] when cleared", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: [],
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+        budget_limits_usage: { "24h": { current_spend: 2.5 } },
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4"]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    const settings = within(screen.getByRole("tabpanel", { name: "Settings" }));
+    expect(settings.getByText(/Budget Window \(24h\): \$15.*spent \$2\.5/i)).toBeVisible();
+
+    await user.click(settings.getByRole("button", { name: /edit settings/i }));
+    const windowInput = await screen.findByPlaceholderText("Max Budget");
+    expect(windowInput).toHaveValue(15);
+
+    fireEvent.change(windowInput, { target: { value: "40" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].budget_limits).toStrictEqual([
+      { budget_duration: "24h", max_budget: 40 },
+    ]);
+
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(await screen.findByRole("button", { name: "✕" }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[1][1].budget_limits).toStrictEqual([]);
+  });
+
+  it("omits budget_limits when stored windows are left untouched", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: [],
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4"]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1]).not.toHaveProperty("budget_limits");
   });
 
   afterEach(() => {

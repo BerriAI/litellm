@@ -31,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -610,7 +610,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             for choice in response.choices:
-                if getattr(choice, "logprobs", None) is not None:
+                if attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
@@ -1173,7 +1173,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             choice = cast(Choices, response.choices[choice_idx])
 
             if (
-                getattr(choice, "logprobs", None) is not None
+                attribute_or_none(choice, "logprobs") is not None
                 and _mapped_text(choice, content_idx_optional) != guardrail_response
             ):
                 choice.logprobs = None
@@ -1414,7 +1414,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
             for choice in response.choices:
-                if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
+                if choice.index in rewritten_choice_indices and attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
