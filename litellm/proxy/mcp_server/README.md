@@ -53,7 +53,7 @@ When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][
 
 # Serve a delegated server's discovery document
 
-Use this YAML configuration when an MCP client checks that the protected resource matches the URL it called and the upstream accepts tokens issued for that gateway URL. Register the public LiteLLM MCP URL with your identity provider first. If the provider only accepts the upstream URL, leave `use_litellm_resource_url` off.
+Use this configuration when an MCP client checks that the protected resource matches the URL it called. Before enabling `use_litellm_resource_url`, register the public LiteLLM MCP URL with your identity provider and verify that the upstream MCP server accepts tokens issued for that URL. If your provider only supports the upstream URL, leave `use_litellm_resource_url` off.
 
 ```yaml
 mcp_servers:
@@ -68,11 +68,13 @@ mcp_servers:
 
 Configure one entry per client ID. These settings apply to `oauth_delegate` without `dcr_bridge`. The client supplies its LiteLLM key in `x-litellm-api-key`. With no upstream token, LiteLLM returns a 401 pointing to its own discovery endpoint. The client follows the original `authorization_servers` list and handles sign-in and token exchange. It retries with the upstream token in `Authorization` and the LiteLLM key in its separate header.
 
-Use a query-free public MCP route. Put the client ID in the two upstream URLs. Browser sign-in through the dashboard resolves missing endpoints on demand from the configured document. If your issuer requires manual configuration, set `authorization_url`, `token_url`, and `registration_url` as needed. A pinned issuer takes precedence over manual endpoints. Reload the server configuration to change resolved dashboard endpoints. The TTL below applies to the protected resource document.
+Use a query-free public MCP route. Put the client ID in the two upstream URLs. Browser sign-in through the dashboard resolves missing endpoints on demand from the configured document. Reload the server configuration to change resolved dashboard endpoints. The TTL below applies to the protected resource document.
 
 Dashboard sign-in uses the first matching issuer with usable authorization and token endpoints. LiteLLM tries each issuer's discovery URLs in order. When the document lists multiple issuers, LiteLLM splits the remaining discovery time among them, then among each issuer's URLs. A slow URL can time out before the overall deadline. Each worker resolves the issuer independently. Pin an issuer if different workers could see different issuer availability or ordering.
 
-If the dashboard needs to register a client and the selected issuer lacks a registration endpoint, pin an issuer that supports dynamic registration or configure a client ID. LiteLLM reuses temporary clients for the same server, gateway origin and registration URL.
+On a shared identity host, a discovery response without an `issuer` field can contain the default tenant's endpoints. Set `issuer` to the intended tenant's URL to require the response to identify that tenant. If the provider omits `issuer`, leave the pin unset and configure `authorization_url` and `token_url` for the intended tenant. A pinned issuer takes precedence over manual endpoints.
+
+If the selected issuer has no registration endpoint, set `client_id` to a client already registered with that issuer. To have the dashboard register a client, pin an issuer that supports dynamic client registration or set `registration_url` when configuring the endpoints manually. LiteLLM reuses temporary clients for the same server, gateway origin, and registration URL.
 
 Use HTTPS with certificate verification for cross-origin dashboard endpoints. The configured discovery flow checks these endpoints even when global URL validation is off. LiteLLM accepts URLs that pass its outbound policy unchanged. This excludes hostnames that require rewriting to an IP address. An allowed IP literal can pass unchanged even over HTTP. If you set `authorization_url`, LiteLLM looks for an issuer that advertises the same authorization endpoint.
 
