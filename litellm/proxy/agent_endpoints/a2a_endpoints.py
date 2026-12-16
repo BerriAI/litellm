@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
@@ -50,7 +50,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
@@ -343,7 +343,9 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     )
 
     error: Final = refusal if isinstance(refusal, ProxyException) else status_typed_proxy_exception(refusal)
-    _close_dangling_otel_server_span(request, int(error.code), exc=refusal)
+    raised_status: Final = http_response_status(error.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
+    _close_dangling_otel_server_span(request, status_code, exc=refusal)
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
@@ -351,11 +353,15 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             "error": {
                 "code": -32000,
                 "message": error.message,
-                "data": {"type": error.type, "param": error.param, "code": error.code},
+                "data": {
+                    "type": error.type,
+                    "param": error.param,
+                    "code": error.code if raised_status is not None else str(status_code),
+                },
             },
         },
-        status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        status_code=status_code,
+        headers=sendable_headers(error.headers),
     )
 
 
@@ -1053,7 +1059,13 @@ async def invoke_agent_a2a(
             agent_extra_headers=merged_agent_headers,
             backend_auth_header=backend_auth.header,
         )
-        forwarded_litellm_params: Final = backend_auth.litellm_params
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
+
+        forwarded_litellm_params: Final = bind_caller_token(
+            request,
+            backend_auth.litellm_params,
+            proxy_config.agentcore_caller_token_runtime_arns,
+        )
 
         # Merge agent-level guardrails into data so post_call_success_hook and
         # _handle_stream_message both pick them up.  A2A agents use model

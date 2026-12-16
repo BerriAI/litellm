@@ -25,11 +25,12 @@ The (feature, provider) for this cell is inferred from the file path by
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import pytest
-
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
+
 from claude_code._env import require_proxy
 from claude_code.cli_driver import (
     ClaudeCLIError,
@@ -41,7 +42,7 @@ AZURE_OPENAI_MODELS = [
     "gpt-6-1-sol-azure-openai",
     "gpt-5-6-terra-azure-openai",
     "gpt-6-luna-azure-openai",
-    "gpt-6-astra-azure-openai",
+    "gpt-6-3-astra-azure-openai",
 ]
 
 TOOL_USE_PROMPT = (

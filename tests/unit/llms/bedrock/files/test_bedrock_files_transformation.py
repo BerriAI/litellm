@@ -1802,6 +1802,21 @@ class TestBedrockBatchNonChatEndpointRecords:
         }
         assert "tools" not in model_input, "an empty tools array must not be shipped to Bedrock"
 
+    def test_responses_record_refuses_a_message_without_a_role_like_real_time(self):
+        from litellm.exceptions import MissingResponsesMessageRoleError
+
+        with pytest.raises(MissingResponsesMessageRoleError) as refused:
+            self._transform(
+                {
+                    "custom_id": "3",
+                    "method": "POST",
+                    "url": "/v1/responses",
+                    "body": {"model": self.ANTHROPIC_MODEL, "input": [{"content": "Say hi in two words."}]},
+                }
+            )
+
+        assert refused.value.param == "input[0].role"
+
     def test_anthropic_responses_record_maps_instructions_and_input_items(self):
         """The Responses-specific params go through the same bridge as real time."""
         model_input = self._transform(

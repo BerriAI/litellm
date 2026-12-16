@@ -347,6 +347,7 @@ model LiteLLM_VerifiedSubject {
 
 
 model LiteLLM_OrganizationTable {
+    threshold_emails LiteLLM_OrganizationBudgetEmail[]
 		organization_id String @id @default(uuid())
     organization_alias  String
     budget_id String
@@ -416,7 +417,7 @@ model LiteLLM_TeamTable {
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
-    ai_tool_spend LiteLLM_TeamAIToolSpend[]
+    artifacts LiteLLM_ArtifactTable[]
 
     @@index([organization_id])
     @@index([team_alias])
@@ -500,6 +501,8 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -538,6 +541,8 @@ model LiteLLM_UserTable {
     invitations_created LiteLLM_InvitationLink[] @relation("CreatedBy")
     invitations_updated LiteLLM_InvitationLink[] @relation("UpdatedBy")
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
+    artifacts LiteLLM_ArtifactTable[]
+    artifact_shares LiteLLM_ArtifactShareTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
 }
 
@@ -554,6 +559,8 @@ model LiteLLM_ObjectPermissionTable {
   mcp_toolsets          String[]       @default([]) // Toolset IDs granted to this key/team/user
   search_tools          String[]       @default([]) // search_tool_name values this key/team/user may call
   mcp_tool_search_enabled Boolean?
+  mcp_tool_search_ranking String?
+  mcp_tool_search_embedding_model String?
   mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
@@ -608,6 +615,7 @@ model LiteLLM_MCPServerTable {
   token_url          String?
   registration_url   String?
   oauth2_flow        String?
+  oauth_identity_binding Json?
   token_exchange_endpoint String?
   // Named for the RFC 8693 "audience" token-exchange request parameter (that flow only).
   // RFC 8707 resource indicators are a separate concept, named "resource" in the v2 egress types.
@@ -739,6 +747,7 @@ model LiteLLM_VerificationToken {
     budget_reset_at DateTime?
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
+    allowed_ips      String[] @default([])
     key_type         String?
     policies         String[] @default([])
     access_group_ids String[] @default([])
@@ -775,6 +784,7 @@ model LiteLLM_VerificationToken {
 
     // SELECT ... FROM "public"."LiteLLM_VerificationToken" WHERE (("public"."LiteLLM_VerificationToken"."expires" IS NULL OR "public"."LiteLLM_VerificationToken"."expires" > $1) AND "public"."LiteLLM_VerificationToken"."budget_reset_at" < $2) OFFSET $3
     @@index([budget_reset_at, expires])
+    @@index([key_alias])
 }
 
 model LiteLLM_JWTKeyMapping {
@@ -842,6 +852,7 @@ model LiteLLM_DeletedVerificationToken {
     budget_reset_at         DateTime?
     allowed_cache_controls  String[] @default([])
     allowed_routes          String[] @default([])
+    allowed_ips             String[] @default([])
     key_type                String?
     policies                String[] @default([])
     access_group_ids String[] @default([])
@@ -1021,34 +1032,7 @@ model LiteLLM_TeamMembership {
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
-  ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
   @@id([user_id, team_id])
-}
-
-model LiteLLM_TeamAIToolSpend {
-  team_id    String
-  tool_id    String
-  spend      Float @default(0)
-  max_budget Float?
-  default_member_max_budget Float?
-  budget_duration String?
-  window_spend Float @default(0)
-  window_end DateTime?
-  team       LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
-  @@id([team_id, tool_id])
-}
-
-model LiteLLM_TeamMemberAIToolSpend {
-  team_id    String
-  user_id    String
-  tool_id    String
-  spend      Float @default(0)
-  max_budget Float?
-  budget_duration String?
-  window_spend Float @default(0)
-  window_end DateTime?
-  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
-  @@id([team_id, user_id, tool_id])
 }
 
 model LiteLLM_OrganizationMembership {
@@ -1442,6 +1426,15 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
+}
+
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
+  migration_name String   @id
+  applied_at     DateTime @default(now())
 }
 
 // Track the status of cron jobs running. Only allow one pod to run the job at a time
@@ -1572,6 +1565,7 @@ model LiteLLM_ManagedVectorStoresTable {
 model LiteLLM_GuardrailsTable {
   guardrail_id String @id @default(uuid())
   guardrail_name String @unique
+  activated_mounted_class String?
   litellm_params Json
   guardrail_info Json?
   team_id String?
@@ -2050,6 +2044,50 @@ model LiteLLM_MemoryTable {
   @@index([team_id])
 }
 
+// Pages that agents publish through the gateway's MCP tools. A page stored in Postgres is the artifact's
+// LiteLLM_ArtifactPageTable row, and one stored in S3 or Azure Blob is named by `storage_url`. Deleting the
+// owner deletes the artifact.
+model LiteLLM_ArtifactTable {
+  artifact_id String   @id @default(uuid())
+  user_id     String
+  team_id     String?
+  title       String
+  visibility  String   @default("private")
+  format      String   @default("html")
+  storage_url String?
+  created_at  DateTime @default(now())
+  updated_at  DateTime @default(now()) @updatedAt
+
+  owner  LiteLLM_UserTable            @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  team   LiteLLM_TeamTable?           @relation(fields: [team_id], references: [team_id], onDelete: SetNull)
+  shares LiteLLM_ArtifactShareTable[]
+  pages  LiteLLM_ArtifactPageTable[]
+
+  @@index([user_id])
+  @@index([team_id])
+}
+
+// The contents of an artifact stored in Postgres, at most one row per artifact. It is its own table so that listing
+// artifacts or changing their sharing never reads the page. Deleting the artifact deletes it.
+model LiteLLM_ArtifactPageTable {
+  artifact_id String @id
+  content     String @map("html")
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+}
+
+// One row per user an artifact's owner invited. Deleting the user or the artifact deletes the invite.
+model LiteLLM_ArtifactShareTable {
+  artifact_id String
+  user_id     String
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+  user     LiteLLM_UserTable     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@id([artifact_id, user_id])
+  @@index([user_id])
+}
+
 // Per-(router, request_type, model) Beta posterior for the adaptive router.
 model LiteLLM_AdaptiveRouterState {
   router_name     String
@@ -2515,6 +2553,22 @@ model LiteLLM_SpendLogDelivery {
   @@index([request_id])
 }
 
+model LiteLLM_OrganizationBudgetEmail {
+  organization_id String
+  period          String
+  percentage      String
+  budget_reset_at DateTime?
+  spend           Float
+  max_budget      Float
+  pending         String[]
+  next_attempt_at DateTime? @default(now())
+  attempt         Int       @default(0)
+  organization    LiteLLM_OrganizationTable @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
+
+  @@id([organization_id, period, percentage])
+  @@index([next_attempt_at, budget_reset_at], map: "organization_budget_email_due_idx")
+}
+
 model LiteLLM_SubscriptionAccountTable {
   subscription_account_id String @id @default(uuid())
   custom_llm_provider String
@@ -2564,4 +2618,38 @@ model LiteLLM_PerformanceAlertState {
   start_after  String    @default("") @client.VarChar(1024)
   completed_at DateTime?
   updated_at   DateTime  @default(now()) @updatedAt
+}
+
+model LiteLLM_ChatUIConversation {
+  id             String                @id
+  owner          String
+  title          String
+  default_model  String?
+  a2a_agent_id   String?
+  pinned         Boolean               @default(false)
+  archived       Boolean               @default(false)
+  revision       Int                   @default(0)
+  a2a_context_id String?
+  a2a_task_id    String?
+  active         Json?
+  created_at     DateTime              @default(now())
+  updated_at     DateTime              @default(now()) @updatedAt
+  messages       LiteLLM_ChatUIMessage[]
+
+  @@index([owner, id])
+}
+
+model LiteLLM_ChatUIMessage {
+  conversation_id String
+  seq             Int
+  id              String
+  role            String
+  parts           Json
+  model           Json?
+  a2a_agent_id    String?
+  status          String
+  created_at      DateTime                 @default(now())
+  conversation    LiteLLM_ChatUIConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
+
+  @@id([conversation_id, seq])
 }
