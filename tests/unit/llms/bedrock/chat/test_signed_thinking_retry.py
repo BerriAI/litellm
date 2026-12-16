@@ -335,7 +335,8 @@ def test_resend_that_fails_again_raises_its_own_error_without_a_third_call(
 
     assert text_rejection in raised.value.message
     assert len(bedrock.bodies) == 2
-    assert "signed_thinking_drop" not in caplog.text
+    assert caplog.text.count("signed_thinking_drop") == 1
+    assert "base_model" in caplog.text
     assert not logging_obj.recovered_provider_errors
 
 
