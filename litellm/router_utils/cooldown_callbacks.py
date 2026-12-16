@@ -45,16 +45,6 @@ def _api_provider(model: str, custom_llm_provider: str | None) -> str:
     return provider
 
 
-def _count_cooldown(prometheus: PrometheusLogger, labels: _DeploymentLabels, exception_status: str | int) -> None:
-    prometheus.increment_deployment_cooled_down(
-        litellm_model_name=labels.model_name,
-        model_id=str(labels.model_id),
-        api_base=labels.api_base,
-        api_provider=labels.api_provider,
-        exception_status=str(exception_status),
-    )
-
-
 @renamed_router_param("litellm_router_instance")
 async def router_cooldown_event_callback(
     ctx: "RoutingContext",
@@ -86,13 +76,27 @@ async def router_cooldown_event_callback(
         api_base=labels.api_base,
         api_provider=labels.api_provider,
     )
-    _count_cooldown(prometheusLogger, labels, exception_status)
+    prometheusLogger.increment_deployment_cooled_down(
+        litellm_model_name=labels.model_name,
+        model_id=str(labels.model_id),
+        api_base=labels.api_base,
+        api_provider=labels.api_provider,
+        exception_status=str(exception_status),
+    )
 
 
 def pod_cooldown_event(deployment: "Deployment", exception_status: str | int) -> None:
     prometheus: Final = get_prometheus_logger_from_callbacks()
-    if prometheus is not None:
-        _count_cooldown(prometheus, _deployment_labels(deployment), exception_status)
+    if prometheus is None:
+        return
+    labels: Final = _deployment_labels(deployment)
+    prometheus.increment_deployment_pod_cooled_down(
+        litellm_model_name=labels.model_name,
+        model_id=str(labels.model_id),
+        api_base=labels.api_base,
+        api_provider=labels.api_provider,
+        exception_status=str(exception_status),
+    )
 
 
 def get_prometheus_logger_from_callbacks() -> PrometheusLogger | None:

@@ -1258,45 +1258,36 @@ async fn a_pod_rate_limit_cools_the_pod_and_keeps_the_deployment_up(config: Rout
 #[tokio::test]
 async fn a_pod_out_of_rotation_sends_the_retry_to_another_deployment_of_the_group(
     config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
 ) {
-    for seed in 0..16 {
-        let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
-        let router = seeded_router(
-            config.clone(),
-            json!({"num_retries": 2}),
-            seed,
-            host.clone(),
-        );
-        router
-            .call(Op::from("acompletion"), request())
-            .await
-            .unwrap();
-        let selected = host.selected();
-        assert!(
-            selected.len() == 2 && selected[0] != selected[1],
-            "seed {seed} picked {selected:?}"
-        );
-    }
+    let selected = picks_with_seed(&config, &[pod_failure(429)], seed).await;
+    assert!(
+        selected.len() == 2 && selected[0] != selected[1],
+        "picked {selected:?}"
+    );
 }
 
-async fn picks_over_seeds(config: &RouterConfig, failures: &[AttemptError]) -> Vec<Vec<String>> {
-    let mut picks = Vec::new();
-    for seed in 0..16 {
-        let host = Arc::new(ScriptedHost::failing("primary", failures.to_vec()));
-        let router = seeded_router(
-            config.clone(),
-            json!({"num_retries": 2}),
-            seed,
-            host.clone(),
-        );
-        router
-            .call(Op::from("acompletion"), request())
-            .await
-            .unwrap();
-        picks.push(host.selected());
-    }
-    picks
+async fn picks_with_seed(
+    config: &RouterConfig,
+    failures: &[AttemptError],
+    seed: u64,
+) -> Vec<String> {
+    let host = Arc::new(ScriptedHost::failing("primary", failures.to_vec()));
+    let router = seeded_router(
+        config.clone(),
+        json!({"num_retries": 2}),
+        seed,
+        host.clone(),
+    );
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    host.selected()
 }
+
+const SEED_THAT_REPICKS_THE_FIRST_DEPLOYMENT: u64 = 0;
+const SEED_THAT_RETURNS_TO_THE_FIRST_DEPLOYMENT_THIRD: u64 = 2;
 
 #[rstest]
 #[case::cooldowns_off(429, true)]
@@ -1308,25 +1299,25 @@ async fn a_pod_left_in_rotation_leaves_its_deployment_to_the_retry(
     #[case] cooldowns_off: bool,
 ) {
     config.disable_cooldowns = cooldowns_off;
-    let picks = picks_over_seeds(&config, &[pod_failure(status)]).await;
-    assert!(
-        picks
-            .iter()
-            .any(|picked| picked.len() == 2 && picked[0] == picked[1]),
-        "{picks:?}"
-    );
+    let picked = picks_with_seed(
+        &config,
+        &[pod_failure(status)],
+        SEED_THAT_REPICKS_THE_FIRST_DEPLOYMENT,
+    )
+    .await;
+    assert!(picked.len() == 2 && picked[0] == picked[1], "{picked:?}");
 }
 
 #[rstest]
 #[tokio::test]
 async fn a_deployment_benched_for_its_pod_comes_back_once_the_others_failed(config: RouterConfig) {
-    let picks = picks_over_seeds(&config, &[pod_failure(429), server_error()]).await;
-    assert!(
-        picks
-            .iter()
-            .any(|picked| picked.len() == 3 && picked[2] == picked[0]),
-        "{picks:?}"
-    );
+    let picked = picks_with_seed(
+        &config,
+        &[pod_failure(429), server_error()],
+        SEED_THAT_RETURNS_TO_THE_FIRST_DEPLOYMENT_THIRD,
+    )
+    .await;
+    assert!(picked.len() == 3 && picked[2] == picked[0], "{picked:?}");
 }
 
 #[rstest]
@@ -3115,51 +3106,49 @@ fn stream_request() -> RouterRequest {
 #[tokio::test]
 async fn a_stream_pod_out_of_rotation_sends_its_retry_to_another_deployment_of_the_group(
     config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
 ) {
-    for seed in 0..16 {
-        let host = Arc::new(ScriptedHost::default());
-        let router = seeded_router(config.clone(), json!({}), seed, host.clone());
-        router
-            .health()
-            .add_cooldown(POD, &pod_failure(429), Duration::from_secs(60))
-            .await
-            .unwrap();
-        router
-            .retry_stream(
-                Op::from("acompletion"),
-                stream_request(),
-                origin(json!({"deployment_id": "a1"})),
-                pod_failure(429),
-            )
-            .await
-            .unwrap();
-        assert_eq!(host.selected(), ["a2"], "seed {seed}");
-    }
+    let host = Arc::new(ScriptedHost::default());
+    let router = seeded_router(config, json!({}), seed, host.clone());
+    router
+        .health()
+        .add_cooldown(POD, &pod_failure(429), Duration::from_secs(60))
+        .await
+        .unwrap();
+    router
+        .retry_stream(
+            Op::from("acompletion"),
+            stream_request(),
+            origin(json!({"deployment_id": "a1"})),
+            pod_failure(429),
+        )
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["a2"]);
 }
 
 #[rstest]
 #[tokio::test]
 async fn a_pod_failure_of_a_stream_retry_sends_the_next_retry_to_another_deployment(
     config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
 ) {
-    for seed in 0..16 {
-        let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
-        let router = seeded_router(config.clone(), json!({}), seed, host.clone());
-        router
-            .retry_stream(
-                Op::from("acompletion"),
-                stream_request(),
-                stream_origin(),
-                server_error(),
-            )
-            .await
-            .unwrap();
-        let selected = host.selected();
-        assert!(
-            selected.len() == 2 && selected[0] != selected[1],
-            "seed {seed} picked {selected:?}"
-        );
-    }
+    let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
+    let router = seeded_router(config, json!({}), seed, host.clone());
+    router
+        .retry_stream(
+            Op::from("acompletion"),
+            stream_request(),
+            stream_origin(),
+            server_error(),
+        )
+        .await
+        .unwrap();
+    let selected = host.selected();
+    assert!(
+        selected.len() == 2 && selected[0] != selected[1],
+        "picked {selected:?}"
+    );
 }
 
 #[rstest]

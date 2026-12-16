@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import patch
 
 import pytest_asyncio
@@ -22,7 +23,7 @@ import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
+from litellm.router_utils.cooldown_callbacks import pod_cooldown_event, router_cooldown_event_callback
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import BudgetConfig, GenericBudgetConfigType
 
@@ -319,3 +320,30 @@ async def test_router_cooldown_event_callback_no_prometheus():
 
     # Assert that the router's deployment lookup was called
     mock_ctx.registry.return_value.deployment.assert_called_once_with("test-deployment")
+
+
+def test_a_pod_cooldown_counts_under_the_pod_metric_and_not_the_deployments(
+    prometheus_logger: PrometheusLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [prometheus_logger])
+    deployment: Final = Deployment(
+        model_name="gpt-5-mini",
+        litellm_params=LiteLLM_Params(model="gpt-5-mini"),
+        model_info=ModelInfo(id="pods"),
+    )
+    labels: Final = {
+        "litellm_model_name": "gpt-5-mini",
+        "model_id": "pods",
+        "api_base": "https://api.openai.com",
+        "api_provider": "openai",
+        "exception_status": "429",
+    }
+
+    pod_cooldown_event(deployment, 429)
+    pod_cooldown_event(deployment, 429)
+
+    assert (
+        REGISTRY.get_sample_value("litellm_deployment_pod_cooled_down_total", labels),
+        REGISTRY.get_sample_value("litellm_deployment_cooled_down_total", labels),
+    ) == (2.0, None)

@@ -50,15 +50,11 @@ local selected = 2
 if session == '1' then
     local moved = pin and not pinned
     pinned = pinned or best
-    redis.call('SET', KEYS[1], KEYS[pinned], 'EX', pin_ttl)
     selected = pinned
     if retry > 0 and not moved then
-        local alternate = retry % (#KEYS - 1)
-        if alternate > 0 then
-            selected = alternate + 1
-            if selected >= pinned then selected = selected + 1 end
-        end
+        selected = (pinned - 1) % (#KEYS - 1) + 2
     end
+    redis.call('SET', KEYS[1], KEYS[selected], 'EX', pin_ttl)
 end
 redis.call('ZADD', KEYS[selected], now + lease_ttl, id)
 redis.call('EXPIRE', KEYS[selected], lease_ttl)
@@ -264,10 +260,13 @@ class RouterPodSessionStore:
                 if expiry > now and pinned in pods
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
-            ranked: Final = (primary, *(pod for pod in pods if pod != primary))
-            selected: Final = ranked[retry % len(pods)] if session is not None and not moved else primary
+            selected: Final = (
+                pods[(pods.index(primary) + 1) % len(pods)]
+                if session is not None and retry > 0 and not moved
+                else primary
+            )
             if can_pin:
-                self._pins[pin_key] = (primary, now + KUBERNETES_POD_SESSION_TTL_SECONDS)
+                self._pins[pin_key] = (selected, now + KUBERNETES_POD_SESSION_TTL_SECONDS)
                 self._pins.move_to_end(pin_key)
             deadline: Final = now + KUBERNETES_POD_ATTEMPT_TTL_SECONDS
             leases: Final = self._leases.setdefault(selected, OrderedDict())

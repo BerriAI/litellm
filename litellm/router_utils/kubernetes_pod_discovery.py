@@ -644,13 +644,12 @@ class KubernetesPodDiscovery:
             if cached is None or not cached.ips:
                 return None
             pod_count: Final = len(cached.ips)
-            live_ips: Final = _live_ips(cached.ips, cooled)
             ip: Final = (
-                live_ips[cached.cursor % len(live_ips)]
+                _first_live_ip(cached.ips, cached.cursor, cooled)
                 if session_id is None
-                else _session_pick(_rank_ips(cached.ips, session_id), retry_count, cooled)
+                else _first_live_ip(_rank_ips(cached.ips, session_id), retry_count, cooled)
             )
-            next_cursor: Final = (cached.cursor + 1) % len(live_ips) if session_id is None else cached.cursor
+            next_cursor: Final = (cached.ips.index(ip) + 1) % pod_count if session_id is None else cached.cursor
             self._cache = MappingProxyType(
                 {
                     **self._cache,
@@ -765,9 +764,9 @@ def _rank_ips(ips: tuple[str, ...], session: str) -> tuple[str, ...]:
     return tuple(sorted(ips, key=rank))
 
 
-def _session_pick(ranked: tuple[str, ...], retry: int, cooled: frozenset[str]) -> str:
-    start: Final = retry % len(ranked)
-    rotated: Final = ranked[start:] + ranked[:start]
+def _first_live_ip(ips: tuple[str, ...], position: int, cooled: frozenset[str]) -> str:
+    start: Final = position % len(ips)
+    rotated: Final = ips[start:] + ips[:start]
     return next((ip for ip in rotated if ip not in cooled), rotated[0])
 
 

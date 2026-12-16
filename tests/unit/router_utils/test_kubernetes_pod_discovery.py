@@ -3225,6 +3225,17 @@ def _second_pod_failing_and_third_failing_half(stream: bool) -> Callable[[httpx.
     return response_for
 
 
+def _third_pod_failing_three_of_five(stream: bool) -> Callable[[httpx.Request], httpx.Response]:
+    third_pod_calls: Final = count()
+
+    def response_for(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "10.0.0.3" and next(third_pod_calls) % 2 == 0:
+            return httpx.Response(500, json={"error": {"message": "pod failed", "type": "error"}}, request=request)
+        return _stream_response(request) if stream else httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+    return response_for
+
+
 _REQUESTS_UNTIL_THE_SECOND_POD_COOLS: Final = DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS * 3 - 1
 _REQUESTS_AFTER_IT_COOLS: Final = DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS * 4
 _THIRD_POD_REQUESTS: Final = DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS - 1 + _REQUESTS_AFTER_IT_COOLS // 2
@@ -3512,6 +3523,25 @@ async def test_pod_failing_its_calls_is_taken_out_and_one_failing_half_stays(
     assert hosts.count("10.0.0.3") == _THIRD_POD_REQUESTS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("calls", "streams"))
+async def test_pod_failing_three_of_its_first_five_calls_is_taken_out_at_its_fifth(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_third_pod_failing_three_of_five(stream)
+        )
+        router: Final = Router(model_list=[_deployment()], num_retries=0, cooldown_time=600)
+
+        await (_read_streams if stream else _send_chats)(router, "gpu-model", DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS * 6)
+        hosts: Final = _hosts(pod_route)
+
+    assert hosts.count("10.0.0.3") == DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
+
+
 @pytest.mark.parametrize("stream", (False, True), ids=("calls", "streams"))
 def test_pod_failing_its_sync_calls_is_taken_out_and_one_failing_half_stays(
     monkeypatch: pytest.MonkeyPatch, stream: bool
@@ -3795,6 +3825,56 @@ def test_every_pod_cooled_keeps_rotating_over_all_pods(monkeypatch: pytest.Monke
     assert later_hosts == ("10.0.0.2", "10.0.0.3", "10.0.0.1")
 
 
+def test_a_pod_cooling_mid_rotation_hands_its_turn_to_the_pod_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    cooldowns: Final = _shared_cooldowns()
+    discovery: Final = KubernetesPodDiscovery(
+        clock=lambda: 0.0, proxy_environment=_empty_proxy_environment, cooldowns=cooldowns
+    )
+
+    def next_host() -> str:
+        return httpx.URL(_api_base(discovery.resolve_deployment(_deployment()))).host
+
+    before: Final = (next_host(), next_host())
+    _cool_pods(cooldowns, "10.0.0.2", started=time.time())
+    during: Final = tuple(next_host() for _ in range(4))
+
+    assert (before, during) == (("10.0.0.1", "10.0.0.2"), ("10.0.0.3", "10.0.0.1", "10.0.0.3", "10.0.0.1"))
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_pod_keeps_failing_moves_to_the_pod_its_retry_answered_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    hosts: Final[list[str]] = []  # mutable-ok: records each pod call in order
+
+    def response_for(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == hosts[0]:
+            return httpx.Response(500, json={"error": {"message": "pod failed", "type": "error"}}, request=request)
+        return httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=response_for)
+        router: Final = Router(model_list=[_deployment()], num_retries=1)
+        answers: Final = [
+            (
+                await router.acompletion(
+                    model="gpu-model",
+                    messages=[{"role": "user", "content": "hello"}],
+                    metadata={"session_id": "chat-1"},
+                )
+            ).id
+            for _ in range(4)
+        ]
+
+    assert answers == [_CHAT_RESPONSE["id"]] * 4
+    assert hosts.count(hosts[0]) == 1
+    assert len(set(hosts[1:])) == 1
+
+
 def test_a_session_retry_off_its_cooling_pod_lands_where_its_later_requests_go(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
     cooldowns: Final = _shared_cooldowns()
@@ -3977,6 +4057,7 @@ async def test_every_pod_of_a_single_deployment_group_rate_limiting_keeps_reques
 class _CooldownMetrics:
     def __init__(self) -> None:
         self.cooled: Final[list[tuple[str, str]]] = []  # mutable-ok: appended as cooldowns are counted
+        self.pods_cooled: Final[list[tuple[str, str]]] = []  # mutable-ok: same
         self.outages: Final[list[object]] = []  # mutable-ok: same
 
     def set_deployment_complete_outage(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
@@ -3985,9 +4066,12 @@ class _CooldownMetrics:
     def increment_deployment_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
         self.cooled.append((str(labels["model_id"]), str(labels["exception_status"])))
 
+    def increment_deployment_pod_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
+        self.pods_cooled.append((str(labels["model_id"]), str(labels["exception_status"])))
+
 
 @pytest.mark.asyncio
-async def test_a_pod_cooldown_counts_under_its_deployments_cooldown_metric_without_marking_it_down(
+async def test_a_pod_cooldown_counts_under_the_pod_cooldown_metric_and_leaves_the_deployments_metrics_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _stub_async_three_pod_dns(monkeypatch)
@@ -4001,12 +4085,11 @@ async def test_a_pod_cooldown_counts_under_its_deployments_cooldown_metric_witho
 
         await _send_chats(router, "gpu-model", 4)
 
-    assert metrics.cooled == [("pods", "429")]
-    assert metrics.outages == []
+    assert (metrics.pods_cooled, metrics.cooled, metrics.outages) == ([("pods", "429")], [], [])
 
 
 class _BrokenCooldownMetrics:
-    def increment_deployment_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
+    def increment_deployment_pod_cooled_down(self, **labels: object) -> None:  # kwargs-ok: the metric's labels
         raise RuntimeError("metrics backend down")
 
 
