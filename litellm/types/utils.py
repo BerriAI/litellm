@@ -4799,6 +4799,7 @@ class LlmProviders(str, Enum):
     VERTEX_AI_BETA = "vertex_ai_beta"
     GEMINI = "gemini"
     ABLITERATION = "abliteration"
+    AERLESS = "aerless"
     AI21 = "ai21"
     BASETEN = "baseten"
     BLACK_FOREST_LABS = "black_forest_labs"
