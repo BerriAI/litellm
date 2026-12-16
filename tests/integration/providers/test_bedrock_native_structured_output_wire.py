@@ -757,6 +757,22 @@ def test_a_deployment_native_output_opt_in_stays_on_the_deployment_that_sets_it(
         assert _sent_native_schema(gateway, wire, entry, opted_in) == _SCHEMA
 
 
+@pytest.mark.parametrize(
+    "entry", ["converse_chat", "converse_responses", "converse_messages", "invoke_chat", "invoke_messages"]
+)
+def test_a_deployment_native_output_opt_out_turns_native_output_off_on_every_route(
+    gateway: Gateway, entry: str
+) -> None:
+    route: Final = entry.split("_", 1)[0]
+    with wire_server(_bedrock) as wire, gateway.scenario() as scenario:
+        opted_out: Final = _deployment(
+            scenario, wire, route, _BEDROCK_KEY_ONLY, {"supports_native_structured_output": False}
+        )
+        sibling: Final = _deployment(scenario, wire, route, _BEDROCK_KEY_ONLY)
+        assert _sent_native_schema(gateway, wire, entry, sibling) is not None
+        assert _sent_native_schema(gateway, wire, entry, opted_out) is None
+
+
 def _limits_answer(gateway: Gateway, entry: str, model: str, marker: str) -> JsonValue:
     output_config: Final[dict[str, JsonValue]] = {"format": {"type": "json_schema", "schema": _LIMITS_SCHEMA}}
     match entry:

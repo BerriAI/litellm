@@ -246,8 +246,9 @@ pub fn bedrock_model_capabilities(
         native_output: NativeOutputSupport {
             enabled: declared(NATIVE_OUTPUT)
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
-            opt_in: declared(BEDROCK_NATIVE_OUTPUT)
-                .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
+            opt_in: declared(NATIVE_OUTPUT) != Some(false)
+                && declared(BEDROCK_NATIVE_OUTPUT)
+                    .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
             replaces_unforceable_tool: backstop(
                 catalog,
@@ -853,13 +854,13 @@ mod tests {
 
     #[rstest]
     #[case::native_on("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, false]))]
-    #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, true, true, false]))]
+    #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::bedrock_native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::per_turn_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_per_turn_control", false)], (XHIGH, [true, true, true, false, true, true, true, false]))]
     #[case::native_off_opt_in(
         "bedrock/us.anthropic.claude-opus-4-8",
         &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
-        (XHIGH, [true, true, true, true, false, true, true, false])
+        (XHIGH, [true, true, true, true, false, false, true, false])
     )]
     #[case::unforceable_native_on("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, false, true, true]))]
     #[case::unforceable_opt_in("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, true]))]
