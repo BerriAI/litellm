@@ -1817,7 +1817,12 @@ class CustomStreamWrapper:
                     self._add_mcp_list_tools_to_first_chunk(model_response)
                 # get any function call arguments
                 model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-                    map_finish_reason(finish_reason=self.received_finish_reason), model_response.choices[0].index
+                    map_finish_reason(
+                        finish_reason=self.received_finish_reasons.get(
+                            model_response.choices[0].index, self.received_finish_reason
+                        )
+                    ),
+                    model_response.choices[0].index,
                 )  # ensure consistent output to openai
                 self._apply_finish_choice_fields(model_response.choices[0])
                 if (
