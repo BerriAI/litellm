@@ -2065,6 +2065,20 @@ class TestPIIMaskingScenario:
                 ["pick", "up", "bread,", "then", "go"],
             ),
             ("a ; b ; c", ["a;", "b;", "c"], "a ; b", "a , b", ["a,", "b;", "c"]),
+            (
+                "call Dana @#$% now",
+                ["call", "Dana@#$%", "now"],
+                "Dana @#$%",
+                "[PERSON] [SECRET]",
+                ["call", "[PERSON][SECRET]", "now"],
+            ),
+            (
+                "call @#$% Dana now",
+                ["call", "@#$%Dana", "now"],
+                "@#$% Dana",
+                "[SECRET] [PERSON]",
+                ["call", "[SECRET][PERSON]", "now"],
+            ),
         ],
     )
     async def test_a_changed_symbol_glued_to_a_kept_word_carries_the_change_and_keeps_the_word(

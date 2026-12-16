@@ -552,19 +552,19 @@ def _glue_around(
 
 
 def _reglued(
-    copy: str, original: str, glue: tuple[Mapping[str, str], Mapping[str, str]], symbols: frozenset[str]
+    copy: str, original: str, change: str, glue: tuple[Mapping[str, str], Mapping[str, str]], symbols: frozenset[str]
 ) -> str | None:
     copy_lead, copy_trail = _punctuation_around(copy)
     original_lead, original_trail = _punctuation_around(original)
     if not (copy_lead.endswith(original_lead) and copy_trail.startswith(original_trail)):
-        return None if _glues_a_symbol(copy, original, symbols) else copy
+        return None if _glues_a_symbol(copy, original, symbols) else _carried_token(copy, original, change)
     before, after = glue
     lead_glue: Final = copy_lead.removesuffix(original_lead)
     trail_glue: Final = copy_trail.removeprefix(original_trail)
     symbol_characters: Final = frozenset("".join(symbols))
     return (
         _symbol_glue(lead_glue, before, symbol_characters)
-        + copy[len(lead_glue) : len(copy) - len(trail_glue)]
+        + _carried_token(copy[len(lead_glue) : len(copy) - len(trail_glue)], original, change)
         + _symbol_glue(trail_glue, after, symbol_characters)
     )
 
@@ -572,8 +572,7 @@ def _reglued(
 def _carried_word(
     copy: str, originals: tuple[str, ...], changes: tuple[str, ...], index: int, symbols: frozenset[str]
 ) -> str:
-    reglued: Final = _reglued(copy, originals[index], _glue_around(originals, changes, index), symbols)
-    return "" if reglued is None else _carried_token(reglued, originals[index], changes[index])
+    return _reglued(copy, originals[index], changes[index], _glue_around(originals, changes, index), symbols) or ""
 
 
 def _carried_span(
