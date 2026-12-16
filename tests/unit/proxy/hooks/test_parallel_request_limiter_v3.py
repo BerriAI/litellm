@@ -3,9 +3,10 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 """
 
 import asyncio
+import base64
 import logging
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Final
@@ -17,7 +18,7 @@ from fastapi import HTTPException
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -38,6 +39,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     current_time,
     enforce_mcp_server_rate_limits,
     estimate_precise_input_tokens,
+    estimate_tokens_and_unpriced_media,
     fallback_target_allowed,
     get_or_create_request_stash,
     handle_rate_limit_error,
@@ -1583,8 +1585,12 @@ async def test_embedding_served_after_a_failed_attempt_still_charges_its_tpm_est
         {"input": [_MP4_DATA_URI]},
         {"input": [{"image": {"bytesBase64Encoded": _JPEG_DATA_URI.split(",", 1)[1]}}]},
         {"input": [{"audio": {"bytesBase64Encoded": "A" * 4096}}]},
-        {"input": _JPEG_DATA_URI.split(",", 1)[1], "input_type": "image"},
+        {"input": _MP4_DATA_URI.split(",", 1)[1], "input_type": "video"},
         {"input": ["s3://bucket/clip.mp4"], "inputType": "video"},
+        {
+            "input": ["s3://bucket/photo.jpg", {"image": {"bytesBase64Encoded": _JPEG_DATA_URI.split(",", 1)[1]}}],
+            "input_type": "image",
+        },
     ],
 )
 async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_when_reported_as_zero_tokens(
@@ -1599,6 +1605,30 @@ async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_
     )
 
     assert counted == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {"input": _JPEG_DATA_URI.split(",", 1)[1], "input_type": "image"},
+        {"input": "a photo of scones", "input_type": "text_image", "media_source": _JPEG_DATA_URI.split(",", 1)[1]},
+        {"input": "a photo of scones", "inputType": "multi_input", "media_sources": {"front": _JPEG_DATA_URI}},
+    ],
+)
+async def test_embedding_image_marengo_reads_as_an_image_keeps_its_tpm_reservation_when_reported_as_zero_tokens(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object]
+) -> None:
+    reserved, counted = await _settle_tpm_for_call(
+        monkeypatch,
+        call_type="aembedding",
+        data={"model": "titan-embed-image", **request_fields},
+        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        media_models=("bedrock/async_invoke/us.twelvelabs.marengo-embed-3-0-v1:0",),
+    )
+
+    assert reserved >= DEFAULT_IMAGE_TOKEN_COUNT
+    assert counted == reserved
 
 
 @pytest.mark.asyncio
@@ -2861,6 +2891,95 @@ def test_media_models_resolve_to_each_deployment_base_model():
     assert _resolve_media_models(None, "whisper", None) == ("whisper",)
     assert _resolve_media_models(router, "whisper", None) == ("azure/whisper-1",)
     assert _resolve_media_models(router, "unknown", None) == ("unknown",)
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "expected"),
+    [
+        ({"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
+        ({"model": "voyage/voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
+        ({"model": "litellm_proxy/photos", "custom_llm_provider": "litellm_proxy"}, {"base_model": "gpt-4o"}, "gpt-4o"),
+        ({"model": "voyage/voyage-multimodal-3.5"}, {"base_model": "voyage-multimodal-3"}, "voyage/voyage-multimodal-3"),
+        (
+            {"model": "twelvelabs.marengo-embed-3-0-v1:0", "custom_llm_provider": "bedrock"},
+            {"base_model": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/photos"},
+            "twelvelabs.marengo-embed-3-0-v1:0",
+        ),
+        (
+            {
+                "model": "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/photos",
+                "model_id": "us.twelvelabs.marengo-embed-3-0-v1:0",
+            },
+            {},
+            "bedrock/us.twelvelabs.marengo-embed-3-0-v1:0",
+        ),
+        ({"model": "gpt-4o", "custom_llm_provider": "litellm_proxy"}, {}, "gpt-4o"),
+        ({"model": "claude-sonnet-4-5@20250929", "custom_llm_provider": "vertex_ai"}, {}, "claude-sonnet-4-5@20250929"),
+    ],
+    ids=[
+        "bare_model_with_provider",
+        "prefixed_model_with_provider",
+        "chat_base_model_kept_as_set",
+        "bare_embedding_base_model_takes_the_model_provider",
+        "unpriced_arn_base_model_falls_back_to_the_deployment_model",
+        "application_profile_reads_its_model_id",
+        "chat_model_unknown_under_its_provider_stays_bare",
+        "chat_model_priced_under_its_provider_stays_bare",
+    ],
+)
+def test_media_models_carry_the_deployment_provider_only_for_an_embedding_model_priced_under_it(
+    litellm_params: dict[str, str], model_info: dict[str, str], expected: str
+) -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "photos",
+                "litellm_params": {**litellm_params, "api_key": "k"},
+                "model_info": {"id": "p1", **model_info},
+            }
+        ]
+    )
+    assert _resolve_media_models(router, "photos", None) == (expected,)
+
+
+def _png_photo(width: int, height: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+    size: Final = width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    return "data:image/png;base64," + base64.b64encode(header + size + b"\x08\x06\x00\x00\x00").decode()
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [("gpt-4o", "litellm_proxy"), ("gpt-6-astra", "hosted_vllm"), ("claude-sonnet-4-5@20250929", "vertex_ai")],
+)
+def test_a_chat_photo_estimate_ignores_a_custom_llm_provider_set_apart_from_the_model(model: str, provider: str) -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "photos",
+                "litellm_params": {"model": model, "custom_llm_provider": provider, "api_key": "k"},
+            }
+        ]
+    )
+    photo_request: Final = {
+        "model": "photos",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _png_photo(1024, 768)}}]}
+        ],
+    }
+
+    def estimate(resolver: Callable[[str, str | None], tuple[str, ...]]) -> int:
+        return estimate_tokens_and_unpriced_media(
+            photo_request, call_type="acompletion", media_model_resolver=resolver
+        ).input_tokens
+
+    assert estimate(lambda requested, team_id: _resolve_media_models(router, requested, team_id)) == estimate(
+        lambda _requested, _team_id: (model,)
+    )
 
 
 @pytest.mark.asyncio
