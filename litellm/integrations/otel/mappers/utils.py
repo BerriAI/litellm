@@ -33,13 +33,19 @@ class MessageToolCall:
         }
 
     def to_semconv_part(self) -> Mapping[str, object]:
+        """The call as a ``tool_call`` part, with JSON-object arguments decoded.
+
+        Anything else stays the provider's text: a custom tool's ``input`` is free-form, and it reaches
+        this mapper typed ``function`` when the Responses API bridge rewrote it.
+        """
+        decoded: Final = as_str_mapping(
+            safe_json_loads_value(self.arguments, default=None) if self.arguments and self.type != "custom" else None
+        )
         return {
             "type": "tool_call",
             "id": self.id,
             "name": self.name,
-            "arguments": safe_json_loads_value(self.arguments, default=self.arguments)
-            if self.arguments and self.type != "custom"
-            else self.arguments,
+            "arguments": decoded if decoded is not None else self.arguments,
         }
 
 
