@@ -6,6 +6,7 @@ from typing import Final, Literal
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -41,17 +42,22 @@ _RERANKED_CONTENT: Final = frozenset(("query", "documents"))
 _CREDENTIAL_NAMES: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset(("apikey",)), split_camel_case=True)
 
 
-def _without_credentials(value: object) -> object:
+def _without_credentials(value: object, depth: int = 0) -> object:
+    within_bound: Final = depth < DEFAULT_MAX_RECURSE_DEPTH
     nested_params: Final = as_str_mapping(value)
     if nested_params is not None:
-        return {
-            name: _without_credentials(nested)
-            for name, nested in nested_params.items()
-            if not _CREDENTIAL_NAMES.is_sensitive_key(name)
-        }
+        return (
+            {
+                name: _without_credentials(nested, depth + 1)
+                for name, nested in nested_params.items()
+                if not _CREDENTIAL_NAMES.is_sensitive_key(name)
+            }
+            if within_bound
+            else None
+        )
     items: Final = as_object_list(value)
     if items is not None:
-        return [_without_credentials(item) for item in items]
+        return [_without_credentials(item, depth + 1) for item in items] if within_bound else None
     return value
 
 

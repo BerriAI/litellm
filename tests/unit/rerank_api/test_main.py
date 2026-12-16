@@ -15,6 +15,7 @@ import respx
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.rerank import RerankResponse
@@ -746,6 +747,7 @@ class _RerankCallbackParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.optional_params: dict[str, dict[str, object]] = {}
+        self.outcome_logged: Final = threading.Event()
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
         self.optional_params["pre_call"] = dict(kwargs["optional_params"])
@@ -754,11 +756,13 @@ class _RerankCallbackParamsRecorder(CustomLogger):
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.optional_params["success"] = dict(kwargs["optional_params"])
+        self.outcome_logged.set()
 
     def log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.optional_params["failure"] = dict(kwargs["optional_params"])
+        self.outcome_logged.set()
 
 
 def _runtime_built_credential(provider: str) -> str:
@@ -828,9 +832,7 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
         with pytest.raises(litellm.InternalServerError):
             call_rerank()
 
-    deadline: Final = datetime.now().timestamp() + 10
-    while event not in recorder.optional_params and datetime.now().timestamp() < deadline:
-        threading.Event().wait(0.01)
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
@@ -865,6 +867,7 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credential
         "return_documents": True,
         "extra_body": {"priority": "high", "upstreams": [{"name": "a"}]},
     }
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
         recorder.optional_params
     )
@@ -906,6 +909,46 @@ def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_creden
 
     expected_params: Final = {"query": "hello", "documents": ["hello", "world"], "top_n": 1, "return_documents": True}
     assert set(credentials_seen_by_google_auth) == {vertex_credentials}, "the provider call must still authenticate"
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, "failure": expected_params}, (
         recorder.optional_params
     )
+
+
+def _nested_under_inner(levels: int, innermost: object) -> object:
+    value = innermost
+    for _ in range(levels):
+        value = {"inner": value}
+    return value
+
+
+def test_nvidia_nim_rerank_succeeds_and_logs_a_bounded_copy_of_a_deeply_nested_param(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
+        200, json={"rankings": [{"index": 0, "logit": 1.0}]}
+    )
+
+    response: Final = litellm.rerank(
+        model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        query="hello",
+        documents=["hello"],
+        api_key=_runtime_built_credential("nvidia_nim"),
+        api_base="https://nim.example",
+        routing_hints=_nested_under_inner(DEFAULT_MAX_RECURSE_DEPTH + 50, "leaf"),
+    )
+
+    expected_params: Final = {
+        "query": "hello",
+        "documents": ["hello"],
+        "return_documents": True,
+        "routing_hints": _nested_under_inner(DEFAULT_MAX_RECURSE_DEPTH, None),
+    }
+    assert [result["index"] for result in response.results or []] == [0], response
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
+        recorder.optional_params
+    )
+
