@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from typing import Final
 
@@ -67,3 +68,36 @@ def test_does_not_fall_back_to_another_distribution(tmp_path: Path, monkeypatch:
     with pytest.raises(ValueError, match="installed distribution name"):
         register_provider_plugin("sampleplugin", "../test-provider")
     assert all(item["provider"] != "sampleplugin" for item in litellm.custom_provider_map)
+
+
+def test_gateway_loads_installed_and_dotted_providers_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.proxy_server import _load_provider_map
+
+    (tmp_path / "gateway_example.py").write_text(
+        "from litellm import CustomLLM\nplugin = CustomLLM()\nlegacy = CustomLLM()\n"
+    )
+    _install(tmp_path, monkeypatch, "[litellm.providers.v1]\npackaged = gateway_example:plugin\n")
+
+    providers: Final = _load_provider_map(
+        [
+            {"provider": "packaged", "custom_handler": "plugin:test-provider"},
+            {"provider": "existing", "custom_handler": "gateway_example.legacy"},
+        ],
+        None,
+    )
+
+    module: Final = sys.modules["gateway_example"]
+    assert {item["provider"]: item["custom_handler"] for item in providers} == {
+        "packaged": module.plugin,
+        "existing": module.legacy,
+    }
+
+
+@pytest.mark.parametrize("plugin_first", [True, False])
+def test_gateway_rejects_duplicate_prefix_before_import(plugin_first: bool) -> None:
+    from litellm.proxy.proxy_server import _load_provider_map
+
+    plugin: Final = {"provider": "overlap", "custom_handler": "plugin:missing-package"}
+    dotted: Final = {"provider": "overlap", "custom_handler": "missing_package.handler"}
+    with pytest.raises(ValueError, match="Duplicate plugin provider 'overlap'"):
+        _load_provider_map((plugin, dotted) if plugin_first else (dotted, plugin), None)
