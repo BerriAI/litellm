@@ -12675,6 +12675,32 @@ def test_openai_stream_keeps_the_text_of_a_finishing_later_choice_packed_behind_
     ], emitted
 
 
+def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [1, 2]},
+                    {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"},
+                ]
+            ),
+        ),
+    )
+
+    assert [
+        (choice.index, choice.delta.content, choice.finish_reason) for choice in emitted[-1].choices
+    ] == [(0, None, "stop"), (1, " there", "length")], emitted
+
+
 def test_openai_stream_keeps_the_last_text_of_choice_0_packed_behind_a_choice_without_text(
     logging_obj: Logging,
 ) -> None:

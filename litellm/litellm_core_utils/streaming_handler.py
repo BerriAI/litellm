@@ -348,7 +348,7 @@ def _carries_payload(choice: StreamingChoices) -> bool:
 def _later_upstream_choice_carries_payload_its_finish_does_not_relay(upstream_chunk: object) -> bool:
     finish_chunk_yields_to_first_choice_fields: Final = bool(
         _non_null_upstream_choice_fields(upstream_chunk, STREAM_CHUNK_CHOICE_FIELDS)
-    )
+    ) and not attribute_or_none(_upstream_first_choice(upstream_chunk), "finish_reason")
     return any(
         (
             finish_chunk_yields_to_first_choice_fields
