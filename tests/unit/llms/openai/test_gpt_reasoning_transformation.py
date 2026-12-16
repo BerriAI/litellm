@@ -66,7 +66,7 @@ def test_gpt5_maps_max_tokens(config: OpenAIConfig):
 
 
 def test_gateway_path_naming_gpt5_keeps_another_models_temperature_and_max_tokens(config: OpenAIConfig):
-    params = config.map_openai_params(
+    params: Final = config.map_openai_params(
         non_default_params={"temperature": 0.2, "max_tokens": 10},
         optional_params={},
         model="gpt-5-gateway/claude-3-5-sonnet",

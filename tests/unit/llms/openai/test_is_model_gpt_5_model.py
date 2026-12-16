@@ -96,8 +96,7 @@ NON_GPT5_MODELS = [
     "o3-mini",
 ]
 
-# Other models served behind a gateway path that names a GPT reasoning series
-GATEWAY_PREFIXED_NON_GPT5_MODELS = [
+GATEWAY_PREFIXED_NON_GPT5_MODELS: Final = [
     "gpt-5-gateway/claude-3-5-sonnet",
     "gpt-5-team/llama-3.3-70b",
     "gpt-6-proxy/mistral-large",
