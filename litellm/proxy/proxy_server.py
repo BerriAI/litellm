@@ -2296,7 +2296,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         oss_telemetry_start: Final = asyncio.create_task(
             oss_telemetry_runtime.start(
                 litellm_version=version,
-                is_enterprise=lambda: premium_user or _license_check.is_premium(),
+                is_enterprise=lambda: premium_user,
                 db=lambda: (  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
                     prisma_client.writer_db if prisma_client is not None else None
                 ),
