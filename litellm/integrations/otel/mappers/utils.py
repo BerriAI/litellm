@@ -12,7 +12,9 @@ from typing import Final
 
 from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue
 from litellm.integrations.otel.model.payloads import LLMCallSpanData, ToolDefinition
+from litellm.integrations.otel.model.utils import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 
 
@@ -28,6 +30,16 @@ class MessageToolCall:
             "id": self.id,
             "type": self.type,
             "function": {"name": self.name, "arguments": self.arguments},
+        }
+
+    def to_semconv_part(self) -> Mapping[str, object]:
+        return {
+            "type": "tool_call",
+            "id": self.id,
+            "name": self.name,
+            "arguments": safe_json_loads_value(self.arguments, default=self.arguments)
+            if self.arguments
+            else self.arguments,
         }
 
 
@@ -140,6 +152,53 @@ def message_content(message: object) -> str | None:
 def output_messages(data: LLMCallSpanData) -> list[object]:
     """The ``message`` payload of each response choice."""
     return [c.get("message") for c in data.choices_out if isinstance(c, dict)]
+
+
+def semconv_input_messages(messages: Sequence[Mapping[str, object]]) -> str | None:
+    """``messages`` in the GenAI semantic-convention ``{"role", "parts"}`` shape."""
+    converted: Final = [_semconv_message(message, default_role="user") for message in messages]
+    return json_or_none(converted) if converted else None
+
+
+def semconv_output_messages(data: LLMCallSpanData) -> str | None:
+    """Response choices in the GenAI semantic-convention shape, each with its ``finish_reason``."""
+    converted: Final = [
+        {**_semconv_message(message, default_role="assistant"), **_finish_reason(choice)}
+        for choice in data.choices_out
+        if (message := as_str_mapping(choice.get("message"))) is not None
+    ]
+    return json_or_none(converted) if converted else None
+
+
+def _finish_reason(choice: Mapping[str, object]) -> Mapping[str, object]:
+    finish_reason: Final = choice.get("finish_reason")
+    return {"finish_reason": finish_reason} if finish_reason else {}
+
+
+def _semconv_message(message: Mapping[str, object], default_role: str) -> Mapping[str, object]:
+    role: Final = message.get("role") or default_role
+    content: Final = message.get("content")
+    tool_call_id: Final = message.get("tool_call_id")
+    parts: Final = (
+        ({"type": "tool_call_response", "id": tool_call_id, "response": content},)
+        if role == "tool" and tool_call_id is not None
+        else (*_semconv_content_parts(content), *(call.to_semconv_part() for call in message_tool_calls(message)))
+    )
+    return {"role": role, "parts": parts}
+
+
+def _semconv_content_parts(content: object) -> tuple[object, ...]:
+    if isinstance(content, str):
+        return ({"type": "text", "content": content},) if content else ()
+    return tuple(_semconv_content_part(part) for part in parts_of(content))
+
+
+def _semconv_content_part(part: object) -> object:
+    fields: Final = as_str_mapping(part)
+    if fields is None:
+        return {"type": "text", "content": str(part)}
+    text: Final = fields.get("text")
+    return {"type": "text", "content": text} if fields.get("type") == "text" and isinstance(text, str) else part
 
 
 def message_tool_calls(message: object) -> tuple[MessageToolCall, ...]:
