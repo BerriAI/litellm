@@ -690,13 +690,17 @@ def test_vertex_gemini_flash_rows_carry_the_documented_retirement_date(prices: d
     assert prices[f"{prefix}{model}"]["deprecation_date"] == VERTEX_GEMINI_FLASH_RETIREMENT_DATES[model]
 
 
-# https://developers.openai.com/api/docs/deprecations, the 2026-10-14 GPT-4 series notice
+# https://developers.openai.com/api/docs/deprecations dates the GPT-4 series snapshots in its 2026-10-14 notice and
+# the search preview snapshots (2026-07-23) in its 2026-04-22 one. GET https://api.openai.com/v1/models/<alias> gave
+# the undated search preview aliases the same shutdown_date on 2026-12-15
 OPENAI_GPT_4_SERIES_SNAPSHOTS: Final = MappingProxyType(
     {
         "gpt-4o": ("gpt-4o-2024-08-06", "gpt-4o-2024-11-20"),
         "gpt-4o-mini": ("gpt-4o-mini-2024-07-18",),
         "gpt-4.1": ("gpt-4.1-2025-04-14",),
         "gpt-4.1-mini": ("gpt-4.1-mini-2025-04-14",),
+        "gpt-4o-search-preview": ("gpt-4o-search-preview-2025-03-11",),
+        "gpt-4o-mini-search-preview": ("gpt-4o-mini-search-preview-2025-03-11",),
     }
 )
 
@@ -713,11 +717,10 @@ class _ShutdownRow(BaseModel):
 @pytest.mark.parametrize("alias", sorted(OPENAI_GPT_4_SERIES_SNAPSHOTS))
 def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, alias: str) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    snapshot_dates: Final = frozenset(
-        _ShutdownRow.model_validate(prices[snapshot]).deprecation_date
-        for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
+    snapshot_shutdowns: Final = frozenset(
+        _ShutdownRow.model_validate(prices[snapshot]) for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
-    assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
+    assert snapshot_shutdowns == {_ShutdownRow.model_validate(prices[alias])}
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
