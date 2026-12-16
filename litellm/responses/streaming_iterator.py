@@ -4139,8 +4139,12 @@ class ManagedResponsesWebSocketHandler:
         if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
             return msg_obj
         warmup: Final = self._warmup_chain(previous_response_id)
-        served_here: Final = warmup.previous_response_id is not None and bool(
-            self._get_history_messages(warmup.previous_response_id, ())
+        served_here: Final = (
+            warmup.previous_response_id is not None
+            and ResponsesAPIRequestUtils.decode_responses_api_response_id(warmup.previous_response_id).get(
+                "response_id", warmup.previous_response_id
+            )
+            in self._session_history
         )
         turn: Final[Mapping[str, object]] = {
             **{key: value for key, value in params.items() if key != "previous_response_id"},
