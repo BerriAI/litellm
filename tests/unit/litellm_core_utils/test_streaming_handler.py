@@ -12603,14 +12603,14 @@ def test_openai_stream_keeps_the_text_of_a_later_choice_packed_behind_a_choice_w
 
 
 @pytest.mark.parametrize(
-    "later_choice_tail",
+    "first_listed_choice",
     [
-        pytest.param((), id="later-choice-finishes-in-the-same-chunk"),
-        pytest.param((" friend",), id="later-choice-goes-on"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
     ],
 )
-def test_openai_stream_relays_the_finish_of_choice_0_in_the_chunk_that_packs_it_before_the_text_of_a_later_choice(
-    logging_obj: Logging, later_choice_tail: Sequence[str]
+def test_openai_stream_finishes_a_later_choice_in_the_chunk_that_packs_its_last_text_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
 ) -> None:
     emitted: Final = _openai_chat_stream(
         logging_obj,
@@ -12622,22 +12622,11 @@ def test_openai_stream_relays_the_finish_of_choice_0_in_the_chunk_that_packs_it_
                 for index in (0, 1)
             ),
             _openai_chat_chunk(
-                [
-                    {"index": 0, "delta": {}, "finish_reason": "stop"},
-                    {
-                        "index": 1,
-                        "delta": {"content": " there"},
-                        "finish_reason": None if later_choice_tail else "length",
-                    },
-                ]
+                [first_listed_choice, {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"}]
             ),
             *(
-                _openai_chat_chunk([{"index": 1, "delta": {"content": text}, "finish_reason": None}])
-                for text in later_choice_tail
-            ),
-            *(
-                (_openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "length"}]),)
-                if later_choice_tail
+                (_openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),)
+                if first_listed_choice["finish_reason"] is None
                 else ()
             ),
         ),
@@ -12648,9 +12637,11 @@ def test_openai_stream_relays_the_finish_of_choice_0_in_the_chunk_that_packs_it_
     ] == [
         [(0, "Hi", None)],
         [(1, "Hi", None)],
-        [(0, None, "stop"), (1, " there", None if later_choice_tail else "length")],
-        *([(1, text, None)] for text in later_choice_tail),
-        *([[(1, None, "length")]] if later_choice_tail else []),
+        *(
+            [[(1, " there", "length")], [(0, None, "stop")]]
+            if first_listed_choice["finish_reason"] is None
+            else [[(0, None, "stop"), (1, " there", "length")]]
+        ),
     ], emitted
 
 
