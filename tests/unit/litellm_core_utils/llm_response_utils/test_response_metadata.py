@@ -928,15 +928,49 @@ def test_vertex_reported_api_base_matches_the_logged_url_called(
     assert reported == logged == called_url
 
 
-def test_vertex_reported_api_base_keeps_the_deployment_api_base_the_call_went_to() -> None:
-    reported, _ = _call_reported_api_base(
-        "vertex_ai/chirp",
-        "aspeech",
-        {"vertex_project": "proj", "vertex_location": "eu", "api_base": "https://tts-gateway.example.com"},
-        "https://tts-gateway.example.com/v1/text:synthesize",
-    )
+_MODEL_PATH_API_BASE: Final = (
+    "https://psc.example.internal/v1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+)
 
-    assert reported == "https://tts-gateway.example.com"
+
+@pytest.mark.parametrize(
+    ("model", "call_type", "api_base", "called_url"),
+    [
+        (
+            "vertex_ai/chirp",
+            "aspeech",
+            "https://tts-gateway.example.com",
+            "https://tts-gateway.example.com/v1/text:synthesize",
+        ),
+        ("vertex_ai/gemini-2.5-flash", "acompletion", _MODEL_PATH_API_BASE, f"{_MODEL_PATH_API_BASE}:generateContent"),
+        ("vertex_ai/gemini-2.5-flash", "acompletion", f"{_MODEL_PATH_API_BASE}/", f"{_MODEL_PATH_API_BASE}:predict"),
+    ],
+)
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_the_call_went_to(
+    model: str, call_type: str, api_base: str, called_url: str
+) -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": api_base}
+
+    reported, _ = _call_reported_api_base(model, call_type, deployment, called_url)
+
+    assert reported == api_base
+
+
+@pytest.mark.parametrize(
+    "called_url",
+    [
+        f"{_MODEL_PATH_API_BASE}-lite:generateContent",
+        _MODEL_PATH_API_BASE.replace("psc.example.internal", "psc.example.internal:8443") + ":generateContent",
+        _MODEL_PATH_API_BASE.replace("https://", "http://") + ":generateContent",
+        _MODEL_PATH_API_BASE.replace("psc.example.internal", "other.example.internal") + ":generateContent",
+    ],
+)
+def test_vertex_reported_api_base_names_the_called_url_when_it_left_the_deployment_api_base(called_url: str) -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": _MODEL_PATH_API_BASE}
+
+    reported, logged = _call_reported_api_base("vertex_ai/gemini-2.5-flash", "acompletion", deployment, called_url)
+
+    assert reported == logged == called_url
 
 
 def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() -> None:
@@ -948,19 +982,29 @@ def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() 
     assert reported == get_api_base(model="vertex_ai/chat-bison", optional_params=deployment)
 
 
-@pytest.mark.parametrize(
-    "deployment",
-    [
-        {"vertex_project": "proj", "vertex_location": "us-central1"},
-        {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": "https://vertex-gateway.example.com"},
-    ],
-)
-def test_vertex_reported_api_base_names_no_url_on_a_cache_hit(deployment: dict[str, str]) -> None:
+def test_vertex_reported_api_base_names_no_url_on_a_cache_hit_without_a_deployment_api_base() -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
     reported, _ = _call_reported_api_base(
         "vertex_ai/gemini-3.8-flash", "acompletion", deployment, None, cache_hit=True
     )
 
     assert reported is None
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_on_a_cache_hit(custom_llm_provider: str) -> None:
+    deployment: Final = {
+        "vertex_project": "proj",
+        "vertex_location": "us-central1",
+        "api_base": "https://us-central1-aiplatform.googleapis.com",
+    }
+
+    reported, _ = _call_reported_api_base(
+        "vertex_ai/gemini-2.5-flash-lite", "acompletion", deployment, None, custom_llm_provider, cache_hit=True
+    )
+
+    assert reported == "https://us-central1-aiplatform.googleapis.com"
 
 
 def test_reported_api_base_of_a_provider_without_a_called_url_rule_stays_the_configured_one() -> None:

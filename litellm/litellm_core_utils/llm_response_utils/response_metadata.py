@@ -159,14 +159,21 @@ def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
 
 
 def _is_under(url: str, base: str | None) -> bool:
-    return base is not None and (url == base or url.startswith(f"{base.rstrip('/')}/"))
+    if base is None:
+        return False
+    called: Final = urlsplit(url)
+    configured: Final = urlsplit(base)
+    prefix: Final = configured.path.rstrip("/")
+    return (called.scheme, called.netloc) == (configured.scheme, configured.netloc) and (
+        called.path == prefix or called.path.startswith((f"{prefix}/", f"{prefix}:"))
+    )
 
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> str | None:
     called: Final = _called_url(logging_obj)
     match getattr(logging_obj, "custom_llm_provider", None):
         case "vertex_ai" | "vertex_ai_beta" if cache_hit is True:
-            return None
+            return called
         case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
             return called
         case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
