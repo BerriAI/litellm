@@ -14,6 +14,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    ZOOM_AI_BYOL_LLM_KEY,
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
@@ -378,6 +379,9 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
+_SESSION_TIME_BILLED_PROVIDERS: Final = frozenset({LlmProviders.XAI.value, LlmProviders.ZOOM_AI.value})
+
+
 def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
     if litellm_logging_obj is None:
         return 0.0
@@ -437,6 +441,18 @@ def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> Real
     return usage if isinstance(usage, RealtimeMeteredUsage) else None
 
 
+def _zoom_ai_byol_llm(
+    custom_llm_provider: str, litellm_logging_obj: LitellmLoggingObject | None
+) -> tuple[str, str] | None:
+    if custom_llm_provider != LlmProviders.ZOOM_AI.value or litellm_logging_obj is None:
+        return None
+    byol_llm: Final = litellm_logging_obj.model_call_details.get(ZOOM_AI_BYOL_LLM_KEY)
+    if not isinstance(byol_llm, str):
+        return None
+    provider, _, model = byol_llm.partition("/")
+    return provider, model
+
+
 def _live_response_token_costs(
     response: _LiveResponsePayload,
     custom_llm_provider: str,
@@ -488,7 +504,15 @@ def _candidate_realtime_token_costs(
         return None
 
 
-def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) -> bool:
+def _prices_tokens(entry: Mapping[str, object]) -> bool:
+    return any(value is not None and "cost_per" in field and "token" in field for field, value in entry.items())
+
+
+def _cost_map_entry_declares_pricing(
+    model_name: str,
+    custom_llm_provider: str,
+    prices: Callable[[Mapping[str, object]], bool] = cost_map_entry_prices_anything,
+) -> bool:
     """Whether the entry behind ``model_name`` sets any rate of its own, even a zero one.
 
     The name is resolved the way ``get_model_info`` resolves it before the raw entry is read,
@@ -502,7 +526,7 @@ def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) 
         litellm.model_cost.get(model_name),
         litellm.model_cost.get(f"{custom_llm_provider}/{model_name}"),
     )
-    return any(entry is not None and cost_map_entry_prices_anything(entry) for entry in entries)
+    return any(entry is not None and prices(entry) for entry in entries)
 
 
 def _first_priced_realtime_token_costs(
@@ -576,6 +600,7 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
+    zoom_ai_byol_llm: Final = _zoom_ai_byol_llm(custom_llm_provider, litellm_logging_obj)
     input_cost_per_token, output_cost_per_token = (
         generic_cost_per_token(
             model=litellm_model_name,
@@ -585,6 +610,17 @@ def handle_realtime_stream_cost_calculation(
             model_info=token_model_info,
         )
         if token_model_info is not None
+        else _first_priced_realtime_token_costs(
+            potential_model_names=(zoom_ai_byol_llm[1],),
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=zoom_ai_byol_llm[0],
+            data_residency=None,
+        )
+        if zoom_ai_byol_llm is not None
+        and not (
+            custom_pricing_model is not None
+            and _cost_map_entry_declares_pricing(custom_pricing_model, custom_llm_provider, _prices_tokens)
+        )
         else _first_priced_realtime_token_costs(
             potential_model_names=potential_model_names,
             combined_usage_object=combined_usage_object,
@@ -601,7 +637,8 @@ def handle_realtime_stream_cost_calculation(
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
             deployment_model_info=token_model_info,
         )
-        if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
+        if custom_llm_provider != LlmProviders.ZOOM_AI.value
+        and any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
         else 0.0
     )
     translation_cost: Final = handle_realtime_translation_cost_calculation(
@@ -639,14 +676,14 @@ def handle_realtime_stream_cost_calculation(
     xai_metered: Final = (
         _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
     )
-    xai_audio_seconds: Final = (
+    billed_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
         else _live_session_wall_clock_seconds(litellm_logging_obj)
-        if custom_llm_provider == LlmProviders.XAI.value
+        if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
-    audio_duration_cost: Final = xai_audio_seconds * _first_live_model_rate(
+    audio_duration_cost: Final = billed_audio_seconds * _first_live_model_rate(
         potential_model_names,
         custom_llm_provider,
         "input_cost_per_second",
