@@ -149,8 +149,9 @@ def test_documented_aws_example_key_and_region_constants_pass() -> None:
         "sk-" + "6454dc3a3868d805" + "88acc2cbdb6dc906",
         "sk-or-v1-" + "1590fe1313dc2b7231bec048204f7350" + "72c012aaafa96766a123461496fb448e",
         "xoxp-" + "900648952705-978578862751-490626953420-" + "09d5a2aba1f411bf" + "dcbaf895c8945d7b",
+        "sk-" + "408340e5b053" + "10e1c8049d42",
     ],
-    ids=["hex_below_the_base64_entropy_floor", "long_hex_with_one_run", "slack_hex_secret_with_one_run"],
+    ids=["hex_below_the_base64_entropy_floor", "long_hex_with_one_run", "slack_hex_secret_with_one_run", "short_hex"],
 )
 def test_random_hex_keys_are_flagged_despite_their_smaller_alphabet(key: str) -> None:
     assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
@@ -177,6 +178,37 @@ def test_patterned_hex_placeholders_pass(suffix: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        "AKIA" + "X" * 16,
+        "AKIA" + "0" * 16,
+        "ASIA" + "X" * 16,
+        "sk-" + "fedcba9876543210" * 2,
+        "sk-" + "zyxwvutsrqponmlkjihgfedcba",
+        "sk-" + "q7w3e9r1t5" * 4,
+        "sk-" + "83920174658302917465",
+        "sk-" + "qwertyuiopasdfghjkl",
+        "sk-" + "DeadBeefCafeF00d" + "DeadBeefFaceB00c",
+        "xoxb-" + "123456789012-1234567890123-" + "YourSlackBotTokenGoesHere",
+    ],
+    ids=[
+        "aws_all_x",
+        "aws_all_zero",
+        "sts_all_x",
+        "descending_hex",
+        "descending_letters",
+        "repeated_short_pattern",
+        "digits_only",
+        "single_case_letters",
+        "mixed_case_hex_words",
+        "slack_placeholder_words",
+    ],
+)
+def test_repeated_descending_and_word_placeholders_pass(value: str) -> None:
+    assert checks.example_pii_kinds(f'api_key="{value}"') == ()
+
+
+@pytest.mark.parametrize(
     ("value", "kind"),
     [
         (REAL_KEY, "key"),
@@ -186,12 +218,22 @@ def test_patterned_hex_placeholders_pass(suffix: str) -> None:
     ],
     ids=["sk_key", "aws_key_id", "phone", "email"],
 )
-def test_values_starting_an_escaped_line_in_the_snapshot_are_flagged(value: str, kind: str) -> None:
-    assert checks.example_pii_kinds('"description": "Example:\\n' + value + '"') == (kind,)
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\t", "\\u2014"], ids=["newline", "return", "tab", "unicode"])
+def test_values_right_after_an_escape_in_the_snapshot_are_flagged(value: str, kind: str, escape: str) -> None:
+    assert checks.example_pii_kinds('"description": "Example:' + escape + value + '"') == (kind,)
 
 
-def test_public_inbox_starting_an_escaped_line_in_the_snapshot_passes() -> None:
-    assert checks.example_pii_kinds('"description": "Contact:\\n' + "support" + "@" + "berri.ai" + '"') == ()
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\t", "\\u2014"], ids=["newline", "return", "tab", "unicode"])
+def test_public_inbox_right_after_an_escape_in_the_snapshot_passes(escape: str) -> None:
+    assert checks.example_pii_kinds('"description": "Contact:' + escape + "support" + "@" + "berri.ai" + '"') == ()
+
+
+@pytest.mark.parametrize(
+    "path", ["litellm/proxy/_lazy_openapi_snapshot.json", "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts"]
+)
+def test_findings_in_generated_files_point_to_the_source_they_come_from(path: str) -> None:
+    assert "in the source this file is generated from" in checks.example_pii_message("key", path)
+    assert "generated" not in checks.example_pii_message("key", "litellm/proxy/_types.py")
 
 
 def test_keys_without_mixed_case_are_flagged_and_low_entropy_or_sequential_placeholders_pass() -> None:
@@ -286,6 +328,36 @@ def test_a_line_moved_to_another_file_passes_and_an_edited_one_is_flagged(tmp_pa
     findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
     assert not isinstance(findings, checks.DiffError)
     assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/new_module.py", 3, "key")]
+
+
+def test_lines_moved_out_of_a_deleted_file_pass(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/old_module.py", f'KEY = "{REAL_KEY}"\n')
+    _commit_all(tmp_path)
+
+    (tmp_path / "litellm/proxy/old_module.py").unlink()
+    _write(
+        tmp_path,
+        "litellm/proxy/new_module.py",
+        f'import json\nimport logging\n\nlogger = logging.getLogger(__name__)\n\n\nclass Settings:\n    KEY = "{REAL_KEY}"\n',
+    )
+    _git(tmp_path, "add", "-A")
+
+    assert checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path) == ()
+
+
+def test_a_value_moved_from_an_unchecked_file_into_a_checked_one_is_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/example_config.yaml", f'api_key: "{REAL_KEY}"\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/example_config.yaml", "")
+    _write(tmp_path, "litellm/proxy/cli.py", f'"""\napi_key: "{REAL_KEY}"\n"""\n')
+    _git(tmp_path, "add", "-A")
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/cli.py", 2, "key")]
 
 
 def test_added_lines_starting_with_plus_signs_are_checked(tmp_path: Path) -> None:

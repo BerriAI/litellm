@@ -8,7 +8,7 @@ types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails,
 numbers, and realistic keys do not re-enter API docstrings or generated types. The rules
 follow the litellm-docs example-pii check, plus this repo's public inboxes, ``%40``
 decoding, the common non-``sk-`` key prefixes, and a lower entropy floor for hex keys,
-and a line whose exact text the same diff removes counts as moved, not added.
+and a line whose exact text the same diff removes from a checked file counts as moved, not added.
 There is no per-line opt-out, because the line that holds a value is the line FastAPI
 publishes.
 
@@ -33,12 +33,12 @@ from typing import Final, Literal, NamedTuple
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 DEFAULT_ROOTS: Final[tuple[str, ...]] = ("litellm",)
 GENERATED_TYPES_DIR: Final = "litellm/ui/litellm-dashboard/src/lib/http/"
-ESCAPED_LINE_BREAK: Final = r"(?<=\\[nrt])"
+ESCAPE_BOUNDARY: Final = r"(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4})"
 
 Kind = Literal["email address", "phone number", "key"]
 
 EXAMPLE_EMAIL_RE: Final = re.compile(
-    rf"(?:(?<![\w.%+\\-])|{ESCAPED_LINE_BREAK})"
+    rf"(?:(?<![\w.%+\\-])|{ESCAPE_BOUNDARY})"
     r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])"
 )
 EXAMPLE_EMAIL_DOMAIN_RE: Final = re.compile(
@@ -55,24 +55,25 @@ GITHUB_NOREPLY_DOMAINS: Final[frozenset[str]] = frozenset(
     ("noreply.github.com", "users.noreply.github.com")
 )
 EXAMPLE_PHONE_RE: Final = re.compile(
-    rf"(?:(?<![\w.+-])|{ESCAPED_LINE_BREAK})(?<!\d[ \t])"
+    rf"(?:(?<![\w.+-])|{ESCAPE_BOUNDARY})(?<!\d[ \t])"
     r"(?:\+1(\d{3})(\d{3})\d{4}"
     r"|(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\((\d{3})\)[\s.-]?|(\d{3})[\s.-])(\d{3})[\s.-]\d{4})(?![\w-]|[ \t]+\d[\d.]*(?![\w/:]))"
 )
 EXAMPLE_KEY_RE: Final = re.compile(
-    rf"(?:(?<![\w-])|{ESCAPED_LINE_BREAK})"
+    rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
     r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza)([A-Za-z0-9_-]{16,})"
     r"|xox[abprs]-([A-Za-z0-9-]{16,})"
     r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-]))"
 )
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
 PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test", re.IGNORECASE)
-HEX_SECRET_RE: Final = re.compile(r"(?:^|-)(?:[0-9a-f]{16,}|[0-9A-F]{16,})$")
+HEX_KEY_RE: Final = re.compile(r"[0-9a-f]+|[0-9A-F]+")
 CHARS_PER_ALLOWED_RUN: Final = 64
 MIN_KEY_BITS_PER_CHAR: Final = 3.5
 MIN_HEX_KEY_BITS_PER_CHAR: Final = 3.0
 DIFF_FILE_RE: Final = re.compile(r"^diff --git .*$", re.MULTILINE)
 DIFF_HUNK_RE: Final = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@.*$", re.MULTILINE)
+DIFF_OLD_PATH_RE: Final = re.compile(r"^--- (.*)$", re.MULTILINE)
 DIFF_NEW_PATH_RE: Final = re.compile(r"^\+\+\+ (.*)$", re.MULTILINE)
 PERCENT_AT_RE: Final = re.compile(r"%40", re.IGNORECASE)
 
@@ -125,12 +126,12 @@ def patterned_run_count(text: str) -> int:
     )
 
 
-def has_hex_secret(suffix: str) -> bool:
-    return HEX_SECRET_RE.search(suffix) is not None
+def is_hex_key(suffix: str) -> bool:
+    return HEX_KEY_RE.fullmatch(suffix) is not None
 
 
 def allowed_patterned_runs(suffix: str) -> int:
-    return max(len(suffix) // CHARS_PER_ALLOWED_RUN, int(has_hex_secret(suffix)))
+    return max(len(suffix) // CHARS_PER_ALLOWED_RUN, int(is_hex_key(suffix)))
 
 
 def is_placeholder_key(suffix: str) -> bool:
@@ -143,7 +144,7 @@ def has_key_alphabet(suffix: str) -> bool:
 
 
 def is_real_key(suffix: str) -> bool:
-    min_bits: Final = MIN_HEX_KEY_BITS_PER_CHAR if has_hex_secret(suffix) else MIN_KEY_BITS_PER_CHAR
+    min_bits: Final = MIN_HEX_KEY_BITS_PER_CHAR if is_hex_key(suffix) else MIN_KEY_BITS_PER_CHAR
     return not is_placeholder_key(suffix) and has_key_alphabet(suffix) and bits_per_char(suffix) >= min_bits
 
 
@@ -152,8 +153,7 @@ def is_real_key_match(match: re.Match[str]) -> bool:
     if prefixed_suffix is not None:
         return is_real_key(prefixed_suffix)
     if slack_suffix is not None:
-        slack_secret: Final = slack_suffix.rsplit("-", 1)[-1]
-        return not is_placeholder_key(slack_secret) and has_key_alphabet(slack_secret)
+        return is_real_key(slack_suffix.rsplit("-", 1)[-1])
     return not is_placeholder_key(aws_suffix)
 
 
@@ -198,12 +198,12 @@ def unquote_git_path(raw_path: str) -> str:
     return body.encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", errors="replace")
 
 
-def _new_path(file_header: str) -> str | None:
-    path_match: Final = DIFF_NEW_PATH_RE.search(file_header)
+def _header_path(file_header: str, path_re: re.Pattern[str], prefix: str) -> str | None:
+    path_match: Final = path_re.search(file_header)
     if path_match is None:
         return None
-    new_path: Final = unquote_git_path(path_match.group(1))
-    return new_path[2:] if new_path.startswith("b/") else None
+    path: Final = unquote_git_path(path_match.group(1))
+    return path.removeprefix(prefix) if path.startswith(prefix) else None
 
 
 def _hunk_added_lines(path: str, start: str, body: str) -> Iterator[AddedLine]:
@@ -213,7 +213,7 @@ def _hunk_added_lines(path: str, start: str, body: str) -> Iterator[AddedLine]:
 
 def _file_added_lines(file_diff: str) -> Iterator[AddedLine]:
     header, *hunks = DIFF_HUNK_RE.split(file_diff)
-    path: Final = _new_path(header)
+    path: Final = _header_path(header, DIFF_NEW_PATH_RE, "b/")
     if path is None:
         return iter(())
     return itertools.chain.from_iterable(
@@ -225,12 +225,19 @@ def _parse_diff_added_lines(stdout: str) -> Iterator[AddedLine]:
     return itertools.chain.from_iterable(_file_added_lines(file_diff) for file_diff in DIFF_FILE_RE.split(stdout))
 
 
+def _file_removed_texts(file_diff: str) -> Iterator[str]:
+    header, *hunks = DIFF_HUNK_RE.split(file_diff)
+    path: Final = _header_path(header, DIFF_OLD_PATH_RE, "a/")
+    if path is None or not is_checked_path(path):
+        return iter(())
+    diff_lines: Final = itertools.chain.from_iterable(body.split("\n") for body in hunks[1::2])
+    return (line[1:].strip() for line in diff_lines if line.startswith("-"))
+
+
 def _removed_line_texts(stdout: str) -> frozenset[str]:
-    hunk_bodies: Final = itertools.chain.from_iterable(
-        DIFF_HUNK_RE.split(file_diff)[2::2] for file_diff in DIFF_FILE_RE.split(stdout)
+    return frozenset(
+        itertools.chain.from_iterable(_file_removed_texts(file_diff) for file_diff in DIFF_FILE_RE.split(stdout))
     )
-    diff_lines: Final = itertools.chain.from_iterable(body.split("\n") for body in hunk_bodies)
-    return frozenset(line[1:].strip() for line in diff_lines if line.startswith("-"))
 
 
 def _untracked_file_lines(repo_root: Path, raw_entry: bytes) -> Iterator[AddedLine]:
