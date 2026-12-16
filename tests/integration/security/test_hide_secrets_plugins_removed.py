@@ -165,13 +165,13 @@ def _default_on_calls(count: int) -> tuple[Call, ...]:
     )
 
 
-def _guardrail(variant: Variant, *, default_on: bool = False) -> JsonValue:
+def _guardrail(variant: Variant, *, default_on: bool = False, mode: str = "pre_call") -> JsonValue:
     detection: Final[Mapping[str, JsonValue]] = (
         {} if variant.config is None else {"detect_secrets_config": variant.config}
     )
     return {
         "guardrail_name": variant.guardrail,
-        "litellm_params": {"guardrail": "hide-secrets", "mode": "pre_call", "default_on": default_on, **detection},
+        "litellm_params": {"guardrail": "hide-secrets", "mode": mode, "default_on": default_on, **detection},
     }
 
 
@@ -900,14 +900,17 @@ def test_bundled_detector_name_defined_inside_a_block_of_its_own_plugin_file_use
         _assert_redacted(rig, calls, nested.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
 
 
+METERED_PLUGIN: Final = (
+    "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\nfrom prometheus_client import Counter\n\n"
+    "IMPORTS = Counter('hide_secrets_metered_plugin_imports', 'Imports of this hide-secrets plugin file')\n\n\n"
+    "class MeteredDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
+    "    denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
+)
+
+
 def test_guardrails_sharing_an_own_plugin_file_that_registers_a_metric_both_redact(tmp_path: Path) -> None:
     plugin: Final = tmp_path / "metered.py"
-    plugin.write_text(
-        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\nfrom prometheus_client import Counter\n\n"
-        "IMPORTS = Counter('hide_secrets_metered_plugin_imports', 'Imports of this hide-secrets plugin file')\n\n\n"
-        "class MeteredDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
-        "    denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
-    )
+    plugin.write_text(METERED_PLUGIN)
     metered: Final = {"name": "MeteredDetector", "path": f"file://{plugin}"}
     github: Final = {"name": "GitHubTokenCustomDetector", "path": f"file://{BUNDLED_PLUGINS / 'github_token.py'}"}
     github_and_metered: Final = Variant("hs-github-and-metered", {"plugins_used": [github, metered]}, frozenset(TOKENS))
@@ -923,6 +926,226 @@ def test_guardrails_sharing_an_own_plugin_file_that_registers_a_metric_both_reda
             {GITHUB_DETECTED_AS: GITHUB_TOKEN, "Own Token": OWN_TOKEN},
             exact=True,
         )
+
+
+@pytest.mark.parametrize("spelling", ("dot-segment", "symlink"))
+def test_one_own_plugin_file_named_under_two_path_spellings_is_imported_once(tmp_path: Path, spelling: str) -> None:
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "metered.py").write_text(METERED_PLUGIN)
+    (tmp_path / "plugins-link").symlink_to(plugins, target_is_directory=True)
+    spelled_paths: Final = {
+        "dot-segment": f"file://{plugins}/./metered.py",
+        "symlink": f"file://{tmp_path}/plugins-link/metered.py",
+    }
+    metered: Final = Variant(
+        "hs-metered",
+        {"plugins_used": [{"name": "MeteredDetector", "path": f"file://{plugins}/metered.py"}]},
+        frozenset(),
+    )
+    spelled: Final = Variant(
+        "hs-metered-spelled",
+        {"plugins_used": [{"name": "MeteredDetector", "path": spelled_paths[spelling]}]},
+        frozenset(),
+    )
+    calls: Final = _calls_carrying(spelled.guardrail, f"own {OWN_TOKEN}")
+    configure: Final = _configure((_guardrail(metered, default_on=True), _guardrail(spelled)))
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        _assert_redacted(rig, calls, metered.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert runs[spelled.guardrail]["guardrail_status"] == "success", (call, runs)
+        applied: Final = rig.proxy.request(
+            "POST", "/guardrails/apply_guardrail", {"guardrail_name": spelled.guardrail, "text": f"own {OWN_TOKEN}"}
+        )
+        assert applied.status_code == 200 and OWN_TOKEN not in applied.text, applied.text
+        assert "[REDACTED]" in applied.text, applied.text
+
+
+PLUGIN_HEADER: Final = "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+
+
+def _detector_class(class_name: str, secret_type: str, prefix: str) -> str:
+    return (
+        f"class {class_name}(RegexBasedDetector):\n    secret_type = {secret_type!r}\n"
+        f"    denylist = (re.compile(r'{prefix}_[0-9a-f]{{20}}'),)\n\n\n"
+    )
+
+
+SIBLING_ON_PATH: Final = "import sys\nfrom pathlib import Path\n\nsys.path.insert(0, str(Path(__file__).parent))\n\n"
+BOUND_WITHOUT_A_CLASS_STATEMENT: Final = {
+    "factory": PLUGIN_HEADER
+    + "GitHubTokenCustomDetector = type(\n    'GitHubTokenCustomDetector',\n    (RegexBasedDetector,),\n"
+    + "    {'secret_type': 'Own Token', 'denylist': (re.compile(r'owntok_[0-9a-f]{20}'),)},\n)\n",
+    "assignment": SIBLING_ON_PATH
+    + "import own_github_detectors\n\nGitHubTokenCustomDetector = own_github_detectors.GitHubTokenCustomDetector\n",
+    "star-import": SIBLING_ON_PATH + "from own_github_detectors import *\n",
+}
+
+
+@pytest.mark.parametrize("binding", tuple(BOUND_WITHOUT_A_CLASS_STATEMENT))
+def test_bundled_detector_name_bound_in_its_own_plugin_file_without_a_class_statement_uses_that_file(
+    tmp_path: Path, binding: str
+) -> None:
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "own_github_detectors.py").write_text(
+        PLUGIN_HEADER + _detector_class("GitHubTokenCustomDetector", "Own Token", "owntok")
+    )
+    (plugins / "own_github.py").write_text(BOUND_WITHOUT_A_CLASS_STATEMENT[binding])
+    bound: Final = Variant(
+        "hs-github-bound",
+        {"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugins}/own_github.py"}]},
+        frozenset(TOKENS),
+    )
+    calls: Final = _calls_carrying(bound.guardrail, f"github {GITHUB_TOKEN}\nown {OWN_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(bound),))) as rig:
+        rig.wire.drain()
+        _assert_redacted(rig, calls, bound.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
+
+
+def _assert_failed_closed(rig: Rig, closed: Sequence[Call], served: Sequence[Call]) -> tuple[Request, ...]:
+    refused: Final = _burst(rig.proxy, closed)
+    answered: Final = _burst(rig.proxy, served)
+    captured: Final = rig.wire.drain()
+    for call, response in zip(closed, refused):
+        assert response.status_code == 500, (call, response.status_code, response.text)
+        assert not _attempts(captured, call.marker), call
+    for call, response in zip(served, answered):
+        assert response.status_code == 200 and "accepted" in response.text, (call, response.text)
+        assert len(_attempts(captured, call.marker)) == 1, call
+    return captured
+
+
+def test_own_plugin_file_defining_a_bundled_name_that_raises_on_import_fails_its_guardrail_closed(
+    tmp_path: Path,
+) -> None:
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "raising.py").write_text(
+        PLUGIN_HEADER
+        + _detector_class("GitHubTokenCustomDetector", "Own Token", "owntok")
+        + "raise RuntimeError('own plugin settings are not set')\n"
+    )
+    raising: Final = Variant(
+        "hs-github-raising",
+        {"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugins}/raising.py"}]},
+        frozenset(TOKENS),
+    )
+    line: Final = f"github {GITHUB_TOKEN}\nown {OWN_TOKEN}"
+    closed: Final = _calls_carrying(raising.guardrail, line)
+    unguarded: Final = tuple(Call(call.endpoint, (), call.stream, _marker(), line) for call in closed)
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(raising),))) as rig:
+        rig.wire.drain()
+        _assert_failed_closed(rig, closed, unguarded)
+
+
+def test_guardrails_listing_the_same_plugin_files_in_opposite_orders_each_keep_their_own_order(
+    tmp_path: Path,
+) -> None:
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "own_rev.py").write_text(
+        PLUGIN_HEADER
+        + _detector_class("OpenAIApiKeyDetector", "Own OpenAI Key", "ownshared")
+        + _detector_class("OwnDetector", "Own Token", "owntok")
+    )
+    bundled: Final[JsonValue] = {
+        "name": "OpenAIApiKeyDetector",
+        "path": f"file://{BUNDLED_PLUGINS / 'openai_api_key.py'}",
+    }
+    own: Final[JsonValue] = {"name": "OwnDetector", "path": f"file://{plugins}/own_rev.py"}
+    bundled_first: Final = Variant("hs-bundled-file-first", {"plugins_used": [bundled, own]}, frozenset(TOKENS))
+    own_first: Final = Variant("hs-own-file-first", {"plugins_used": [own, bundled]}, frozenset(TOKENS))
+    redacted: Final = {
+        bundled_first.guardrail: {"Strict OpenAI API Key": OPENAI_KEY, "Own Token": OWN_TOKEN},
+        own_first.guardrail: {"Own OpenAI Key": OWN_SHARED_TOKEN, "Own Token": OWN_TOKEN},
+    }
+    line: Final = f"key {OPENAI_KEY}\nown {OWN_SHARED_TOKEN}\nown {OWN_TOKEN}"
+    configure: Final = _configure((_guardrail(bundled_first), _guardrail(own_first)))
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        rig.wire.drain()
+        for guardrail in (bundled_first.guardrail, own_first.guardrail) * 2:
+            _assert_redacted(rig, _calls_carrying(guardrail, line), guardrail, redacted[guardrail], exact=True)
+
+
+EXITS_ON_IMPORT: Final = {
+    "sys-exit": "import sys\n\nsys.exit('own plugin settings are not set')\n",
+    "keyboard-interrupt": "raise KeyboardInterrupt('own plugin import interrupted')\n",
+    "own-base-exception": "class OwnPluginAbort(BaseException):\n    pass\n\n\nraise OwnPluginAbort('own plugin import aborted')\n",
+}
+
+
+@pytest.mark.parametrize("exit_kind", tuple(EXITS_ON_IMPORT))
+def test_own_plugin_file_that_exits_on_import_fails_only_its_own_guardrails(tmp_path: Path, exit_kind: str) -> None:
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "exiting.py").write_text(
+        PLUGIN_HEADER + _detector_class("OwnDetector", "Own Token", "owntok") + EXITS_ON_IMPORT[exit_kind]
+    )
+    entries: Final[JsonValue] = {"plugins_used": [{"name": "OwnDetector", "path": f"file://{plugins}/exiting.py"}]}
+    defaults: Final = VARIANTS["defaults"]
+    exiting: Final = Variant("hs-exiting", entries, frozenset(TOKENS))
+    logged: Final = Variant("hs-exiting-logged", entries, frozenset(TOKENS))
+    configure: Final = _configure(
+        (
+            _guardrail(defaults, default_on=True),
+            _guardrail(exiting),
+            _guardrail(logged, default_on=True, mode="logging_only"),
+        )
+    )
+    closed: Final = _calls_carrying(exiting.guardrail, f"own {OWN_TOKEN}")
+    served: Final = _default_on_calls(len(closed))
+    with tool_rig(tmp_path, _peer, configure=configure) as rig:
+        workers: Final = rig.owned.worker_pids()
+        assert len(workers) == 2, workers
+        rig.wire.drain()
+        captured: Final = _assert_failed_closed(rig, closed, served)
+        for call in served:
+            _assert_kept(call.endpoint, _attempts(captured, call.marker)[0], defaults.kept)
+            _assert_masked(_guardrail_runs(_spend_row(rig, call.marker))[defaults.guardrail], defaults.kept)
+        for _ in range(4):
+            applied = rig.proxy.request(
+                "POST", "/guardrails/apply_guardrail", {"guardrail_name": defaults.guardrail, "text": CONTENT}
+            )
+            assert applied.status_code == 200 and SECRET not in applied.text, applied.text
+        eventually(
+            lambda: _log_lines(rig, f"Guardrail {logged.guardrail}: logging_only scan raised"),
+            lambda lines: len(lines) > 0,
+            seconds=30,
+        )
+        assert rig.owned.worker_pids() == workers, (sorted(workers), sorted(rig.owned.worker_pids()))
+
+
+NUL_PATH_ENTRIES: Final = {
+    "own-name": ("OwnDetector", "own\x00.py"),
+    "bundled-name": ("GitHubTokenCustomDetector", "github_token\x00.py"),
+}
+
+
+@pytest.mark.parametrize("entry", tuple(NUL_PATH_ENTRIES))
+def test_plugin_path_holding_a_nul_character_fails_its_guardrail_closed(tmp_path: Path, entry: str) -> None:
+    name, file_name = NUL_PATH_ENTRIES[entry]
+    nul: Final = Variant(
+        "hs-nul-path", {"plugins_used": [{"name": name, "path": f"file://{tmp_path}/{file_name}"}]}, frozenset(TOKENS)
+    )
+    defaults: Final = VARIANTS["defaults"]
+    line: Final = f"github {GITHUB_TOKEN}"
+    closed: Final = _calls_carrying(nul.guardrail, line)
+    served: Final = tuple(Call(call.endpoint, (defaults.guardrail,), call.stream, _marker(), line) for call in closed)
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(defaults), _guardrail(nul)))) as rig:
+        rig.wire.drain()
+        captured: Final = _assert_failed_closed(rig, closed, served)
+        for call in served:
+            sent = _attempts(captured, call.marker)[0]
+            _assert_kept(call.endpoint, sent, defaults.kept)
+            assert GITHUB_TOKEN not in json.dumps(sent), (call, sent)
+            _assert_masked(_guardrail_runs(_spend_row(rig, call.marker))[defaults.guardrail], defaults.kept)
+        applied: Final = rig.proxy.request(
+            "POST", "/guardrails/apply_guardrail", {"guardrail_name": nul.guardrail, "text": line}
+        )
+        assert applied.status_code == 500, (applied.status_code, applied.text)
 
 
 PLAIN_NAME_PLUGINS: Final = {
