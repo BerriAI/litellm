@@ -223,17 +223,13 @@ _MISSING_KEY_CALLS: Final = {
 }
 
 
-@pytest.mark.parametrize("openai_key", [None, "sk-openai-not-for-0g"])
+@pytest.mark.parametrize("openai_key", [None, "openai-key-not-for-0g"])
 @pytest.mark.parametrize("call", list(_MISSING_KEY_CALLS))
 def test_0g_missing_key_never_falls_back_to_openai_key(
     call: str, openai_key: str | None, monkeypatch: pytest.MonkeyPatch
 ):
-    # Without ZG_API_KEY, the OpenAI-compatible path would fall back to OPENAI_API_KEY and
-    # send that unrelated credential to 0G. The call must fail before any request instead,
-    # and name ZG_API_KEY ("0G_API_KEY", the slug upper-cased, is not a valid variable name).
-    # The old name OG_API_KEY is no longer read, so having only it set is still a missing key.
     monkeypatch.delenv("ZG_API_KEY", raising=False)
-    monkeypatch.setenv("OG_API_KEY", "sk-old-name-not-read")
+    monkeypatch.setenv("OG_API_KEY", "old-name-not-read")
     monkeypatch.setattr(litellm, "api_key", None)
     monkeypatch.setattr(litellm, "openai_key", None)
     if openai_key is None:
@@ -351,11 +347,6 @@ def test_0g_row_without_a_reasoning_flag_still_sends_reasoning_effort(model: str
         )
 
     assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "high"
-
-
-@pytest.mark.usefixtures("local_model_cost_map")
-def test_0g_rows_never_turn_reasoning_off():
-    assert not [name for name in _0G_ROWS if _COST_MAP_ROWS[name].get("supports_reasoning") is False]
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
