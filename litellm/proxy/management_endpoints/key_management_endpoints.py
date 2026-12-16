@@ -6701,6 +6701,34 @@ async def can_modify_verification_token(
     return False
 
 
+async def _can_delete_verification_token(
+    key_info: LiteLLM_VerificationToken,
+    user_api_key_cache: UserApiKeyCache,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+) -> bool:
+    if await can_modify_verification_token(
+        key_info=key_info,
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    ):
+        return True
+    if key_info.team_id is None:
+        return False
+    team_table: Final = await get_team_object(
+        team_id=key_info.team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        check_db_only=True,
+    )
+    return get_caller_team_role(
+        team_table=team_table, user_api_key_dict=user_api_key_dict
+    ) is not None and TeamMemberPermissionChecks.is_route_granted_to_team_members(
+        team_table=team_table, route=KeyManagementRoutes.KEY_DELETE.value
+    )
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def delete_verification_tokens(
     tokens: list,
@@ -6751,7 +6779,7 @@ async def delete_verification_tokens(
             else:
                 authorized_keys = []
                 for key in _keys_being_deleted:
-                    if await can_modify_verification_token(
+                    if await _can_delete_verification_token(
                         key_info=key,
                         user_api_key_cache=user_api_key_cache,
                         user_api_key_dict=user_api_key_dict,
