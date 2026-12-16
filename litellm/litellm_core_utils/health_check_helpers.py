@@ -63,7 +63,7 @@ def _cost_map_list(model: str, custom_llm_provider: str, field: str) -> Sequence
 
 def interactions_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
     defaults: Final = {"store": False, "input": INTERACTIONS_HEALTH_CHECK_PROMPT}
-    return {k: v for k, v in {**defaults, **model_params}.items() if k != "messages"}
+    return {k: v for k, v in {**defaults, **model_params}.items() if k not in ("messages", "stream")}
 
 
 def interactions_health_check_mode(model: str, custom_llm_provider: str) -> Literal["interactions"] | None:
