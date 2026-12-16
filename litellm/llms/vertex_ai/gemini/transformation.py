@@ -435,12 +435,14 @@ def openai_messages_may_need_sync_media_fetch(
     return False
 
 
-def _tool_results_inline_only(custom_llm_provider: str, model: str | None) -> bool:
+def _tool_media_nests(custom_llm_provider: str, model: str | None) -> bool:
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    return custom_llm_provider == "gemini" and (
-        model is None or VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
-    )
+    return model is None or VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
+
+
+def _tool_results_inline_only(custom_llm_provider: str, model: str | None) -> bool:
+    return custom_llm_provider == "gemini" and _tool_media_nests(custom_llm_provider, model)
 
 
 def _downloads_web_media(source: GeminiMediaSource, role: object, nested_inline_only: bool) -> bool:
@@ -481,14 +483,21 @@ def _media_sources(messages: Sequence[object]) -> Iterator[tuple[object, GeminiM
     return chain.from_iterable(_message_media_sources(msg) for msg in fields if msg is not None)
 
 
+def _fetched_inside_a_function_response(source: GeminiMediaSource, role: object, tool_media_nests: bool) -> bool:
+    return tool_media_nests and role in ("tool", "function") and gemini_fetches_url_itself(source.url)
+
+
 def web_media_gemini_fetches(
     messages: Sequence[object], custom_llm_provider: str, model: str | None
 ) -> tuple[str, ...]:
-    nested_inline_only: Final = _tool_results_inline_only(custom_llm_provider, model)
+    tool_media_nests: Final = _tool_media_nests(custom_llm_provider, model)
+    nested_inline_only: Final = custom_llm_provider == "gemini" and tool_media_nests
     return tuple(
         source.url
         for role, source in _media_sources(messages)
-        if source.url.startswith(("http://", "https://")) and not _downloads_web_media(source, role, nested_inline_only)
+        if source.url.startswith(("http://", "https://"))
+        and not _downloads_web_media(source, role, nested_inline_only)
+        and not _fetched_inside_a_function_response(source, role, tool_media_nests)
     )
 
 
