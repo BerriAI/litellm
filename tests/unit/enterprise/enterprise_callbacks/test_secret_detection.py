@@ -996,6 +996,48 @@ def test_guardrails_listing_the_same_plugin_files_in_another_order_get_their_own
     assert aws_last.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
 
 
+SLACK_TOKEN: Final = "-".join(("xoxp", "1234", "5678", "abcdef"))
+
+
+def _custom_plugin_guardrail(
+    name: str, plugin_file: Path, base: str, secret_type: str | None = None
+) -> _ENTERPRISE_SecretDetection:
+    body: Final = f'    secret_type = "{secret_type}"' if secret_type else "    pass"
+    plugin_file.write_text(f"from detect_secrets.plugins import aws, slack\n\n\nclass {name}({base}):\n{body}\n")
+    return _ENTERPRISE_SecretDetection(
+        guardrail_name=plugin_file.stem,
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": name, "path": f"file://{plugin_file}"}]},
+    )
+
+
+def test_default_guardrail_keeps_its_slack_detector_after_a_custom_slack_plugin_scans(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    custom: Final = _custom_plugin_guardrail("CustomSlackDetector", tmp_path / "custom_slack.py", "slack.SlackDetector")
+    text: Final = f"see {SLACK_TOKEN} here"
+
+    assert SLACK_TOKEN not in _guardrail().redact_text(text)
+    assert SLACK_TOKEN not in custom.redact_text(text)
+    assert SLACK_TOKEN not in _guardrail().redact_text(text)
+
+
+def test_guardrails_whose_plugin_files_define_the_same_class_name_each_scan_with_their_own(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    aws_team: Final = _custom_plugin_guardrail(
+        "CustomDetector", tmp_path / "aws_team.py", "aws.AWSKeyDetector", secret_type="AWS team key"
+    )
+    slack_team: Final = _custom_plugin_guardrail(
+        "CustomDetector", tmp_path / "slack_team.py", "slack.SlackDetector", secret_type="Slack team token"
+    )
+    aws_text: Final = f"AWS_ACCESS_KEY_ID={AWS_KEY}"
+    slack_text: Final = f"see {SLACK_TOKEN} here"
+
+    for _ in range(2):
+        assert SLACK_TOKEN not in slack_team.redact_text(slack_text)
+        assert aws_team.redact_text(aws_text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])
 def test_credential_keyword_detector_rejects_an_unusable_minimum_length(minimum_length):
     guardrail = _ENTERPRISE_SecretDetection(

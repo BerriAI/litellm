@@ -545,8 +545,8 @@ def _temp_file(text: str) -> Generator[str, None, None]:
 
 
 def _register_plugin_classes() -> None:
-    """Merge the plugin classes the current settings use into detect-secrets' process-wide
-    plugin class lookup, which another guardrail's settings may have built or changed."""
+    """Make detect-secrets' process-wide plugin class lookup the one it builds for the
+    current settings, since another guardrail's settings may have built or changed it."""
     from detect_secrets.core.plugins.util import (
         get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
@@ -555,11 +555,11 @@ def _register_plugin_classes() -> None:
     )
 
     lookup: Final = get_mapping_from_secret_type_to_class()  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    plugins: Final = get_settings().plugins  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    registered: Final = {plugin.__name__ for plugin in lookup.values()}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    if not registered.issuperset(plugins):  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-        paths: Final = tuple(plugin["path"] for plugin in plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-        lookup.update(_plugin_classes(paths))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    paths: Final = tuple(plugin["path"] for plugin in get_settings().plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    classes: Final = _plugin_classes(paths)  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+    if lookup != classes:
+        lookup.clear()  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
+        lookup.update(classes)  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
 
 
 @cache
