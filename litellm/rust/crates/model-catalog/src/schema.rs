@@ -50,6 +50,7 @@ struct ScheduledPriceChange {
     source: Option<String>,
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     tiered_pricing: Option<Vec<TieredRate>>,
+    off_peak_pricing: Option<OffPeakPricing>,
 }
 
 /// Rates that replace the same-named base fields inside the stated UTC windows.
@@ -199,7 +200,11 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
-    for block in ["tiered_pricing", "search_context_cost_per_query"] {
+    for block in [
+        "tiered_pricing",
+        "search_context_cost_per_query",
+        "off_peak_pricing",
+    ] {
         let written = definitions["ScheduledPriceChange"]["properties"][block].take();
         definitions["ScheduledPriceChange"]["properties"][block] =
             json!({"anyOf": [written, {"type": "null"}]});
@@ -256,6 +261,17 @@ mod tests {
     #[case::a_removed_tier_block(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": null}), true)]
     #[case::a_removed_search_block(
         serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "search_context_cost_per_query": null}),
+        true
+    )]
+    #[case::an_off_peak_block(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "off_peak_pricing": {"hours_utc": "16:00-00:00", "input_cost_per_token": 1e-6}
+        }),
+        true
+    )]
+    #[case::a_removed_off_peak_block(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": null}),
         true
     )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
