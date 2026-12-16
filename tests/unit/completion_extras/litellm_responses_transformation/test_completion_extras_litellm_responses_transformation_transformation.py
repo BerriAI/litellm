@@ -5,8 +5,9 @@ import datetime
 import itertools
 import json
 import os
+import threading
 import unittest
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
 from unittest.mock import ANY, MagicMock, Mock, patch
@@ -31,7 +32,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.stored_system_prompt import awithout_stored_instructions
-from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
+from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage
 
 if TYPE_CHECKING:
     from openai.types.responses import ResponseOutputItem
@@ -290,19 +292,6 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_imag
 
 
 def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text():
-    """
-    Test that tool messages with text content are correctly transformed to Responses API format.
-
-    This is a regression test for the issue where tool results were being transformed
-    with type='output_text' instead of type='input_text', which caused OpenAI's Responses API
-    to reject the request with "Invalid value: 'output_text'".
-
-    Chat Completion format:
-        {"role": "tool", "tool_call_id": "call_abc123", "content": "15 degrees"}
-
-    Responses API format should use input_text, not output_text:
-        {"type": "function_call_output", "call_id": "call_abc123", "output": [{"type": "input_text", "text": "15 degrees"}]}
-    """
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,
     )
@@ -338,29 +327,8 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found in response"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # Check that the output is correctly transformed to use input_text, not output_text
-    output = function_call_output["output"]
-    assert isinstance(output, list), "output should be a list"
-    assert len(output) == 1, "output should have one item"
-
-    text_item = output[0]
-    # Should be transformed to use input_text for tool results in Responses API format
-    assert text_item["type"] == "input_text", (
-        f"Expected type 'input_text' for tool result, got '{text_item.get('type')}'"
-    )
-    assert text_item["text"] == "15 degrees", f"Expected text '15 degrees', got '{text_item.get('text')}'"
-
-    print("✓ Tool result with text correctly transformed to use input_text for Responses API format")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output == {"type": "function_call_output", "call_id": "call_abc123", "output": "15 degrees"}
 
 
 def test_openai_responses_chunk_parser_reasoning_summary():
@@ -593,7 +561,7 @@ def test_shared_converter_leaves_tool_search_items_and_namespace_out_by_default(
     assert input_items == [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather in Paris"}]},
         {"type": "function_call", "call_id": "call-ns", "name": "get_weather", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "call-ns", "output": [{"type": "input_text", "text": "sunny"}]},
+        {"type": "function_call_output", "call_id": "call-ns", "output": "sunny"},
     ]
 
 
@@ -1577,6 +1545,200 @@ def test_response_completed_emits_is_finished():
     assert result.choices[0].finish_reason == "stop", "response.completed should emit finish_reason='stop'"
 
 
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(
+    usage: Mapping[str, object],
+    early_usage: Mapping[str, object] | None = None,
+    terminal_type: str = "response.completed",
+) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    in_progress: Final = {
+        **response,
+        "status": "in_progress",
+        **({} if early_usage is None else {"usage": early_usage}),
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": in_progress},
+        {"type": "response.in_progress", "sequence_number": 1, "response": in_progress},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": terminal_type,
+            "sequence_number": 3,
+            "response": {**response, "status": terminal_type.removeprefix("response."), "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+class _ThreadRecordingEstimator:
+    def __init__(self) -> None:
+        self.threads: tuple[int, ...] = ()
+
+    def __call__(
+        self, model: str, request_input: object, request: Mapping[str, object], generated_text: str
+    ) -> ResponseAPIUsage | None:
+        self.threads = (*self.threads, threading.get_ident())
+        return _estimate_usage_safely(model, request_input, request, generated_text)
+
+
+class _FallsBackTo(litellm.Router):
+    def __init__(self, fallback_response: object) -> None:
+        super().__init__(model_list=[], fallbacks=[{"primary": ["fallback"]}])
+        self._fallback_response: Final = fallback_response
+
+    async def async_function_with_fallbacks_common_utils(
+        self,
+        e: Exception,
+        disable_fallbacks: bool | None,
+        fallbacks: list | None,
+        context_window_fallbacks: list | None,
+        content_policy_fallbacks: list | None,
+        model_group: str | None,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+        include_fallback_errors: bool = False,
+    ) -> object:
+        return self._fallback_response
+
+
+async def _served_by(
+    router: Literal["primary", "fallback"] | None,
+    responses_stream: BaseResponsesAPIStreamingIterator,
+    failed_primary: BaseResponsesAPIStreamingIterator,
+) -> object:
+    match router:
+        case None:
+            return responses_stream
+        case "primary":
+            return await litellm.Router(
+                model_list=[{"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}}]
+            )._aresponses_streaming_iterator(response=responses_stream, initial_kwargs={})
+        case "fallback":
+            return await _FallsBackTo(responses_stream)._aresponses_streaming_iterator(
+                response=failed_primary, initial_kwargs={"model": "primary"}
+            )
+
+
+@pytest.mark.parametrize(
+    "router", [None, "primary", "fallback"], ids=["direct", "router_served_primary", "router_served_fallback"]
+)
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize(
+    "early_usage",
+    [None, {"input_tokens": None, "output_tokens": None, "total_tokens": None}],
+    ids=["early_events_without_usage", "early_events_with_null_counts"],
+)
+@pytest.mark.parametrize(
+    ("usage", "served", "estimates"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18, 30), 0),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6, 30), 0),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 5},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+        (
+            {
+                "input_tokens": 12,
+                "output_tokens": None,
+                "total_tokens": None,
+                "output_tokens_details": {"reasoning_tokens": 500},
+            },
+            lambda estimated_output: (12, estimated_output + 500, 12 + estimated_output + 500),
+            1,
+        ),
+    ],
+    ids=[
+        "null_output_with_total",
+        "unparseable_input_with_total",
+        "fractional_output_without_total",
+        "null_output_with_total_below_the_input",
+        "null_output_with_reasoning_tokens",
+    ],
+)
+async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object],
+    served: Callable[[int], tuple[int, int, int]],
+    estimates: int,
+    early_usage: Mapping[str, object] | None,
+    terminal_type: str,
+    router: Literal["primary", "fallback"] | None,
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    estimator: Final = _ThreadRecordingEstimator()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-chat-usage",
+        function_id="bridged-chat-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage, early_usage, terminal_type)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+        usage_estimator=estimator,
+    )
+    failed_primary: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, content=b'data: {"type": "error", "code": "server_error", "message": "overloaded"}\n\n'
+        ),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=await _served_by(router, responses_stream, failed_primary), sync_stream=False
+    )
+
+    served_usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]
+
+    assert estimated_output > 0
+    assert [(chunk.prompt_tokens, chunk.completion_tokens, chunk.total_tokens) for chunk in served_usages] == [
+        served(estimated_output)
+    ]
+    assert len(estimator.threads) == estimates
+    assert threading.get_ident() not in estimator.threads
+
+
 def test_response_completed_with_function_calls_emits_tool_calls_finish_reason():
     """
     Test that response.completed with function_call items in output emits finish_reason='tool_calls'.
@@ -1979,23 +2141,23 @@ def test_developer_message_content_uses_input_text():
     ]
 
 
-def test_tool_message_output_uses_input_text_not_output_text():
-    """
-    Test that tool message content uses input_text type, not output_text.
-
-    This is a regression test for a bug where tool results were transformed to:
-        {"type": "function_call_output", "output": [{"type": "output_text", "text": "..."}]}
-
-    But the Responses API expects input_text for tool results:
-        {"type": "function_call_output", "output": [{"type": "input_text", "text": "..."}]}
-
-    The incorrect format caused OpenAI to reject with:
-        "Invalid value: 'output_text'. Supported values are: 'input_text', 'input_image', and 'input_file'."
-    """
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        LiteLLMResponsesTransformationHandler,
-    )
-
+@pytest.mark.parametrize(
+    ("tool_content", "expected_output"),
+    [
+        pytest.param('{"temperature": 15}', '{"temperature": 15}', id="string"),
+        pytest.param("", "", id="empty-string"),
+        pytest.param(None, "", id="none"),
+        pytest.param(15, "15", id="non-string-scalar"),
+        pytest.param(
+            [{"type": "text", "text": "15 degrees"}],
+            [{"type": "input_text", "text": "15 degrees"}],
+            id="content-parts",
+        ),
+    ],
+)
+def test_tool_message_output_stays_a_string_unless_it_is_content_parts(
+    tool_content: str | int | list[dict[str, str]] | None, expected_output: str | list[dict[str, str]]
+) -> None:
     handler = LiteLLMResponsesTransformationHandler()
 
     messages = [
@@ -2007,40 +2169,17 @@ def test_tool_message_output_uses_input_text_not_output_text():
                 {
                     "id": "call_abc123",
                     "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": '{"location": "Paris"}',
-                    },
+                    "function": {"name": "get_weather", "arguments": '{"location": "Paris"}'},
                 }
             ],
         },
-        {
-            "role": "tool",
-            "tool_call_id": "call_abc123",
-            "content": '{"temperature": 15, "condition": "sunny"}',
-        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": tool_content},
     ]
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # The output should be a list with input_text type
-    output = function_call_output["output"]
-    assert isinstance(output, list), f"output should be a list, got {type(output)}"
-    assert len(output) == 1
-    assert output[0]["type"] == "input_text", f"Expected input_text, got {output[0].get('type')}"
-    assert output[0]["text"] == '{"temperature": 15, "condition": "sunny"}'
-
-    print("✓ Tool message output correctly uses input_text type")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output["output"] == expected_output
 
 
 def test_multiple_tool_calls_in_single_choice():
@@ -4565,7 +4704,7 @@ def test_convert_chat_completion_messages_maps_custom_tool_call_history():
     assert {
         "type": "function_call_output",
         "call_id": "call_f",
-        "output": [{"type": "input_text", "text": "a.py"}],
+        "output": "a.py",
     } in input_items
 
 
@@ -6828,7 +6967,7 @@ def test_claude_code_shaped_history_keeps_a_stable_input_prefix_across_requests(
     assert json.dumps(second_input[: len(first_input)]) == json.dumps(first_input)
     assert second_input[len(first_input) :] == [
         {"type": "function_call", "call_id": "call_1", "name": "Read", "arguments": '{"file_path": "inventory.py"}'},
-        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "ITEMS = []"}]},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ITEMS = []"},
         _system_input_item(second_reminder),
     ]
 

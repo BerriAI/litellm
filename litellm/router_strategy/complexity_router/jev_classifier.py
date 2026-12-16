@@ -322,6 +322,9 @@ def jev_classifier_cost(
     usage: Final = response.usage
     if usage is None:
         return None
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     model: Final = response.model or configured_model
     model_key: Final = f"{provider}/{model}"
     if model_key not in litellm.model_cost:  # pyright: ignore[reportUnknownMemberType]  # registry is dynamically typed

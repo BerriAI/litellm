@@ -1303,7 +1303,11 @@ def _definitions_shadowed_by_defs(json_schema: Mapping[str, object]) -> Mapping[
     )
 
 
-def defs_unpacked(json_schema: Mapping[str, object], keep_ref_siblings: bool = False) -> Mapping[str, object]:
+def defs_unpacked(
+    json_schema: Mapping[str, object],
+    keep_ref_siblings: bool = False,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+) -> Mapping[str, object]:
     import copy
 
     unpacked: Final = copy.deepcopy(dict(json_schema))
@@ -1315,7 +1319,13 @@ def defs_unpacked(json_schema: Mapping[str, object], keep_ref_siblings: bool = F
         **_definitions_shadowed_by_defs(json_schema),
     }
     if defs:
-        unpack_defs(unpacked, defs, max_inlined_bytes=DEFS_MAX_INLINED_BYTES, keep_ref_siblings=keep_ref_siblings)
+        unpack_defs(
+            unpacked,
+            defs,
+            max_inlined_bytes=DEFS_MAX_INLINED_BYTES,
+            keep_ref_siblings=keep_ref_siblings,
+            keeps_ref=keeps_ref,
+        )
     return unpacked
 
 

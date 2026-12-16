@@ -425,6 +425,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_token_above_512k_tokens: float | None  # MiniMax-M3: prompts >512K priced at 2x output
     output_cost_per_character_above_128k_tokens: float | None  # only for vertex ai models
     output_cost_per_image: float | None
+    output_cost_per_billable_unit: ReadOnly[float | None]
     output_cost_per_pixel: ReadOnly[float | None]
     output_cost_per_image_token: float | None
     output_cost_per_image_token_batches: ReadOnly[float | None]
@@ -2288,7 +2289,25 @@ class _UnsetSystemFingerprint:
 _UNSET_SYSTEM_FINGERPRINT: Final = _UnsetSystemFingerprint()
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduledSdkPricing:
+    model: str
+    prices: ModelInfo
+    data_residency: str | None
+    vertex_location: str | None
+
+
 class ModelResponse(ModelResponseBase):
+    _scheduled_sdk_pricing: ScheduledSdkPricing | None = PrivateAttr(default=None)
+
+    @property
+    def scheduled_sdk_pricing(self) -> ScheduledSdkPricing | None:
+        return self._scheduled_sdk_pricing
+
+    @scheduled_sdk_pricing.setter
+    def scheduled_sdk_pricing(self, pricing: ScheduledSdkPricing) -> None:
+        self._scheduled_sdk_pricing = pricing
+
     choices: list[Choices]
     """The list of completion choices the model generated for the input prompt."""
 
@@ -3987,6 +4006,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_image_1536: float | None = None
     output_cost_per_image_1K: float | None = None
     output_cost_per_image_2K: float | None = None
+    output_cost_per_billable_unit: float | None = None
     input_cost_per_pixel: float | None = None
     output_cost_per_pixel: float | None = None
 

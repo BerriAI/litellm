@@ -148,6 +148,21 @@ def test_response_cost_calculator_preserves_dynamic_call_details(logging_obj, mo
     assert logging_obj.response_cost_calculator(result=result) == 0.0
 
 
+def test_vertex_cost_logging_keeps_cached_cost_when_region_metadata_is_invalid(logging_obj, monkeypatch):
+    model: Final = "vertex_ai/invalid-region-metadata"
+    monkeypatch.setitem(litellm.model_cost, model, {"supported_regions": 42})
+    logging_obj.model_call_details["custom_llm_provider"] = "vertex_ai"
+    logging_obj.optional_params = {}
+    fresh_response: Final = ModelResponse(model=model)
+    cached_response: Final = ModelResponse(model=model)
+    cached_response.hidden_params["response_cost"] = 5.0
+
+    assert (
+        logging_obj.response_cost_calculator(result=fresh_response, litellm_model_name=model),
+        logging_obj.response_cost_calculator(result=cached_response, litellm_model_name=model),
+    ) == (None, 5.0)
+
+
 @pytest.mark.asyncio
 async def test_async_post_mcp_tool_call_hook_chains_every_callback(logging_obj):
     from litellm.types.mcp import MCPPostCallResponseObject
@@ -12910,3 +12925,101 @@ async def test_a_round_logged_after_a_later_round_failed_keeps_its_own_usage_on_
     assert (succeeded["status"], succeeded["prompt_tokens"], succeeded["completion_tokens"]) == ("success", 71, 19)
     assert (failed["status"], failed["prompt_tokens"], failed["completion_tokens"]) == ("failure", 149, 5)
     assert failed["response_cost"] == pytest.approx(0.159)
+
+
+def test_standard_logging_and_spend_logs_record_fireworks_served_model():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-auto-1",
+        model="auto",
+        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+    )
+    response.hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-firerouter-served-model": "glm-5p3-flash",
+        }
+    }
+    logging_obj: Final = LitellmLogging(
+        model="accounts/fireworks/routers/auto",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    kwargs: Final = {
+        "model": "accounts/fireworks/routers/auto",
+        "custom_llm_provider": "fireworks_ai",
+        "call_type": "completion",
+        "response_cost": 0.0042,
+        "litellm_call_id": "call-1",
+        "litellm_params": {
+            "metadata": {
+                "model_group": "auto",
+                "user_api_key_hash": "key-hash-1",
+                "user_api_key_user_id": "dev-1",
+                "user_api_key_team_id": "team-1",
+            }
+        },
+    }
+
+    slp: Final = get_standard_logging_object_payload(
+        kwargs=kwargs,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "glm-5p3-flash"
+    assert slp["model_group"] == "auto"
+    assert slp["response_cost"] == 0.0042
+
+    spend_payload: Final = get_logging_payload(
+        kwargs={**kwargs, "standard_logging_object": slp},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+    assert spend_payload["model"] == "glm-5p3-flash"
+    assert spend_payload["model_group"] == "auto"
+    assert spend_payload["spend"] == 0.0042
+
+
+def test_non_fireworks_provider_ignores_firerouter_served_model_header():
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-openai-1",
+        model="gpt-4o",
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    response.hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-2",
+        function_id="fn-2",
+    )
+    slp: Final = get_standard_logging_object_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+            "call_type": "completion",
+            "litellm_call_id": "call-2",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o"}},
+        },
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "gpt-4o"

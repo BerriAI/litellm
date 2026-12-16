@@ -418,6 +418,22 @@ def provider_for_generic_call(litellm_params: Mapping[str, object]) -> str | Non
     return inferred
 
 
+def passthrough_route_model_id(
+    model_name: str, deployment_provider: str | None, custom_llm_provider: str | None, api_base: str | None
+) -> str:
+    if deployment_provider == LlmProviders.BEDROCK.value:
+        from litellm.llms.bedrock.passthrough.transformation import bedrock_passthrough_model_id
+
+        return bedrock_passthrough_model_id(model_name)
+    try:
+        stripped_model_name, _, _, _ = get_llm_provider(
+            model=model_name, custom_llm_provider=custom_llm_provider, api_base=api_base
+        )
+    except Exception:  # noqa: BLE001  # an unresolvable model is sent upstream as written
+        return model_name
+    return stripped_model_name
+
+
 PROVIDER_SPECIFIC_CAPABILITY_FIELDS: Final = frozenset(ProviderSpecificModelInfo.__annotations__)
 
 

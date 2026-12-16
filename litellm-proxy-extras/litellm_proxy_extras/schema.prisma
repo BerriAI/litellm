@@ -2059,3 +2059,18 @@ model LiteLLM_TelemetryReport {
   @@index([window_end])
   @@index([created_at])
 }
+
+model LiteLLM_BackgroundResponseSettlement {
+  response_id String   @id
+  settled_at  DateTime @default(now())
+}
+
+model LiteLLM_BackgroundResponseCreator {
+  response_id           String    @id
+  upstream_url          String
+  create_context        Json
+  created_at            DateTime  @default(now())
+  poll_lease_expires_at DateTime?
+
+  @@index([created_at], map: "idx_background_response_creator_created_at")
+}

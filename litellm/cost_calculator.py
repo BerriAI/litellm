@@ -83,6 +83,7 @@ from litellm.llms.databricks.cost_calculator import (
 from litellm.llms.deepseek.cost_calculator import (
     cost_per_token as deepseek_cost_per_token,
 )
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_reported_cost, get_fireworks_served_model
 from litellm.llms.fireworks_ai.cost_calculator import (
     cost_per_token as fireworks_ai_cost_per_token,
 )
@@ -168,6 +169,7 @@ from litellm.utils import (
     declared_pricing_fields,
     lookup_catalog_model_info,
     pricing_with_overrides,
+    refresh_scheduled_pricing,
     runtime_model_cost_registrations,
     token_counter,
     unmapped_model_generalization,
@@ -543,6 +545,8 @@ def cost_per_token(
     request_model: str | None = None,  # original request model for router detection
     custom_model_info: OCRPricing | None = None,
     bedrock_model_info: ModelInfo | None = None,
+    *,
+    apply_regional_uplift_to_override: bool = False,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -566,6 +570,7 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
+    refresh_scheduled_pricing()
     ## RECONSTRUCT USAGE BLOCK ##
     if usage_object is not None:
         usage_block = usage_object
@@ -658,6 +663,8 @@ def cost_per_token(
             usage=usage_block,
             custom_llm_provider=custom_llm_provider or "",
             service_tier=service_tier,
+            data_residency=data_residency if apply_regional_uplift_to_override else None,
+            vertex_location=vertex_location if apply_regional_uplift_to_override else None,
             model_info=requested_model_info_override,
         )
 
@@ -1145,6 +1152,7 @@ def select_model_name_for_cost_calc(
     4. Check if model is passed in return that
     """
 
+    refresh_scheduled_pricing()
     return_model: str | None = None
     custom_llm_provider = _get_provider_for_cost_calc(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -1931,7 +1939,40 @@ def completion_cost(
             and call_type not in _CALL_TYPES_WITH_DEDICATED_PRICING
             else None
         )
-        model_info_override: Final = requested_model_info_override or deployment_model_info
+        sdk_pricing: Final = (
+            completion_response.scheduled_sdk_pricing
+            if isinstance(completion_response, ModelResponse)
+            and requested_model_info_override is None
+            and deployment_model_info is None
+            and base_model is None
+            and custom_cost_per_token is None
+            and custom_cost_per_second is None
+            and router_model_id is None
+            else None
+        )
+        matching_sdk_pricing: Final = (
+            sdk_pricing
+            if sdk_pricing is not None
+            and custom_llm_provider in (None, sdk_pricing.prices.get("litellm_provider"))
+            and model
+            in (
+                None,
+                sdk_pricing.model,
+                f"{sdk_pricing.prices.get('litellm_provider')}/{sdk_pricing.model}",
+                _get_response_model(completion_response),
+            )
+            else None
+        )
+        model_info_override: Final = (
+            matching_sdk_pricing.prices
+            if matching_sdk_pricing is not None
+            else requested_model_info_override or deployment_model_info
+        )
+        scheduled_sdk_override: Final = matching_sdk_pricing is not None or (
+            model_info_override is not None
+            and litellm_logging_obj is not None
+            and model_info_override is litellm_logging_obj.scheduled_sdk_price_entry
+        )
         raw_candidates: Final = (
             (
                 selected_model,
@@ -2297,6 +2338,7 @@ def completion_cost(
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
                     requested_model_info_override=model_info_override,
+                    apply_regional_uplift_to_override=scheduled_sdk_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -2306,8 +2348,10 @@ def completion_cost(
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
                     service_tier=service_tier,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
+                    data_residency=data_residency
+                    or (matching_sdk_pricing.data_residency if matching_sdk_pricing is not None else None),
+                    vertex_location=vertex_location
+                    or (matching_sdk_pricing.vertex_location if matching_sdk_pricing is not None else None),
                     response=completion_response,
                     custom_model_info=_ocr_model_info(litellm_logging_obj, custom_pricing, router_model_id),
                     bedrock_model_info=bedrock_model_info,
@@ -2459,6 +2503,60 @@ def get_response_cost_from_hidden_params(
     return None
 
 
+def _cost_map_input_share(model: str, usage: object, call_type: CallTypesLiteral) -> float | None:
+    chat_usage: Final = (
+        ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        if isinstance(usage, ResponseAPIUsage)
+        else usage
+    )
+    if not isinstance(chat_usage, Usage):
+        return None
+    try:
+        priced_input, priced_output = cost_per_token(
+            model=model, custom_llm_provider="fireworks_ai", usage_object=chat_usage, call_type=call_type
+        )
+    except Exception as pricing_error:  # noqa: BLE001  # cost_per_token raises plain Exception for an unmapped model
+        verbose_logger.debug("No cost map price for reported-cost split of %s: %s", model, pricing_error)
+        return None
+    priced_total: Final = priced_input + priced_output
+    return priced_input / priced_total if priced_total > 0 else None
+
+
+def _fireworks_reported_cost(
+    response_object: object,
+    model: str,
+    call_type: CallTypesLiteral,
+    litellm_logging_obj: LitellmLoggingObject | None,
+) -> float | None:
+    """The charge Fireworks reports in ``usage.cost``, billed as is and split between input and output
+    in the ratio the cost map would price the same usage."""
+    usage: Final[object] = getattr(response_object, "usage", None)
+    reported_cost: Final = get_fireworks_reported_cost(usage)
+    if reported_cost is None:
+        return None
+    priced_models: Final = tuple(
+        name
+        for name in (
+            get_fireworks_served_model(getattr(response_object, HIDDEN_PARAMS_ATTR, None)),
+            getattr(response_object, "model", None),
+            model,
+        )
+        if isinstance(name, str)
+    )
+    shares: Final = (_cost_map_input_share(name, usage, call_type) for name in priced_models)
+    input_share: Final = next((share for share in shares if share is not None), 0.0)
+    input_cost: Final = reported_cost * input_share
+    _store_cost_breakdown_in_logging_obj(
+        litellm_logging_obj=litellm_logging_obj,
+        prompt_tokens_cost_usd_dollar=input_cost,
+        completion_tokens_cost_usd_dollar=reported_cost - input_cost,
+        cost_for_built_in_tools_cost_usd_dollar=0.0,
+        total_cost_usd_dollar=reported_cost,
+        original_cost=reported_cost,
+    )
+    return reported_cost
+
+
 def response_cost_calculator(
     response_object: ModelResponse
     | EmbeddingResponse
@@ -2538,6 +2636,14 @@ def response_cost_calculator(
                     provider_response_cost: Final = get_response_cost_from_hidden_params(hidden_params)
                     if provider_response_cost is not None and not custom_pricing:
                         return provider_response_cost
+
+            fireworks_reported_cost: Final = (
+                _fireworks_reported_cost(response_object, model, call_type, litellm_logging_obj)
+                if custom_llm_provider == "fireworks_ai" and not custom_pricing
+                else None
+            )
+            if fireworks_reported_cost is not None:
+                return fireworks_reported_cost
 
             response_cost = completion_cost(
                 completion_response=response_object,
@@ -2682,6 +2788,7 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 
 
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
+    refresh_scheduled_pricing()
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
 
@@ -3018,6 +3125,7 @@ def default_image_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Standardize size format to use "-x-"
     size_str: str = size or "1024-x-1024"
     size_str = size_str.replace("x", "-x-") if "x" in size_str and "-x-" not in size_str else size_str
@@ -3109,6 +3217,7 @@ def default_video_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Use custom model_info pricing if provided (deployment-specific pricing)
     cost_info: dict | None = None
     if model_info is not None:
