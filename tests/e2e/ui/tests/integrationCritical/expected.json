@@ -3,6 +3,7 @@
   "tests/e2e/ui/tests/integrationCritical/mcpConnect.spec.ts::a desktop code from Finish does not create a session when exchange is rejected",
   "tests/e2e/ui/tests/integrationCritical/mcpConnect.spec.ts::Cancel after provider consent denies the original desktop request without issuing a code",
   "tests/e2e/ui/tests/integrationCritical/mcpConnect.spec.ts::reconnecting the same member requires a new Finish without another provider exchange",
+  "tests/e2e/ui/tests/integrationCritical/mcpConnect.spec.ts::aggregate Connect narrows the session to the selected server and disables Finish when all are off",
   "tests/e2e/ui/tests/integrationCritical/projectDetachment.spec.ts::project creation and explicit detachment preserve saved scope and restore serving",
   "tests/e2e/ui/tests/integrationCritical/teamGlobalGuardrailKillSwitch.spec.ts::proxy admin can enable the global guardrail kill switch from the models page team drill-in",
   "tests/e2e/ui/tests/integrationCritical/mcpUserEnvVars.spec.ts::per-user MCP env var stays updatable and clearable from the card after it is set",

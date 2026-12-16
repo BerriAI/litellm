@@ -21,6 +21,7 @@ from integration._support.mcp_connect import (
     call_add,
     create_member,
     desktop,
+    invoke_add,
     protected_server,
 )
 from integration._support.wire import Request
@@ -45,47 +46,65 @@ class BrowserConnect:
     gateway: Gateway
     cleanups: ExitStack
     member: Member
-    server: ProtectedServer
+    servers: tuple[ProtectedServer, ...]
+    aggregate: bool = False
     attempts: list[Attempt] = field(default_factory=list)
-    vendor: Counter[tuple[str, str]] = field(default_factory=Counter)
+    vendors: list[Counter[tuple[str, str]]] = field(default_factory=list)
     exchange_attempts: int = 0
     exchanges: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.vendors:
+            self.vendors = [Counter() for _ in self.servers]
 
     @property
     def base(self) -> str:
         return str(self.gateway.client.base_url).rstrip("/")
 
     def start(self) -> dict[str, JsonValue]:
-        client: Final = self.cleanups.enter_context(desktop(self.base, alias=self.server.alias))
+        alias: Final = None if self.aggregate else self.servers[0].alias
+        resource: Final = f"{self.base}/mcp" if self.aggregate else f"{self.base}/mcp/{self.servers[0].alias}"
+        client: Final = self.cleanups.enter_context(desktop(self.base, alias=alias))
         fresh_state: Final = all(
             client.authorization.state != item.desktop.authorization.state for item in self.attempts
         )
         self.attempts.append(Attempt(client))
         return {
-            "authorizationUrl": str(
-                client.authorization.url(client.authorize_url, resource=f"{self.base}/mcp/{self.server.alias}")
-            ),
+            "authorizationUrl": str(client.authorization.url(client.authorize_url, resource=resource)),
             "callbackOrigin": client.listener.url,
             "freshState": fresh_state,
         }
 
-    def observe(self) -> dict[str, JsonValue]:
-        issuer: Final = self.server.issuer
-        self.vendor.update((item.method, urlsplit(item.target).path) for item in issuer.drain())
+    def _observe_server(self, index: int) -> tuple[bool, list[JsonValue]]:
+        server: Final = self.servers[index]
+        issuer: Final = server.issuer
+        self.vendors[index].update((item.method, urlsplit(item.target).path) for item in issuer.drain())
         credentials: Final = self.gateway.rows(
             'SELECT 1 FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s AND server_id = %s',
-            (self.member.identity, self.server.identity),
+            (self.member.identity, server.identity),
         )
         with issuer.lock:
+            expected_client_id: Final = (
+                server.consent.client_id
+                if server.consent.client_id is not None
+                else next(iter(issuer.clients))
+                if len(issuer.clients) == 1
+                else None
+            )
             expected_grant: Final = {
-                "client_id": self.server.consent.client_id,
+                "client_id": expected_client_id,
                 "subject": self.member.identity,
                 "scope": "tools.call",
                 "grant": "authorization_code",
             }
             live_grants: Final = [grant for token, grant in issuer.access_tokens.items() if token not in issuer.revoked]
-            grant_ready: Final = len(credentials) == 1 and live_grants == [expected_grant]
+            grant_ready: Final = (
+                expected_client_id is not None and len(credentials) == 1 and live_grants == [expected_grant]
+            )
             grant_auth: Final[list[JsonValue]] = [*issuer.auth_methods]
+        return grant_ready, grant_auth
+
+    def _observe_callbacks(self) -> list[JsonValue]:
         callbacks: Final[list[JsonValue]] = []
         for attempt in self.attempts:
             for query in attempt.observe():
@@ -97,18 +116,38 @@ class BrowserConnect:
                         "stateMatches": query.get("state") == [attempt.desktop.authorization.state],
                     }
                 )
+        return callbacks
+
+    def observe(self) -> dict[str, JsonValue]:
+        observed: Final = [self._observe_server(index) for index in range(len(self.servers))]
+        callbacks: Final = self._observe_callbacks()
+        if not self.aggregate:
+            grant_ready, grant_auth = observed[0]
+            vendor: Final = self.vendors[0]
+            return {
+                "grantReady": grant_ready,
+                "grantAuthMethods": grant_auth,
+                "vendorRegistrations": vendor["POST", "/register"],
+                "vendorAuthorizations": vendor["GET", "/authorize"],
+                "vendorApprovals": vendor["POST", "/authorize"],
+                "vendorExchanges": vendor["POST", "/token"],
+                "clientRegistrations": len(self.attempts),
+                "callbacks": callbacks,
+                "sessionExchangeAttempts": self.exchange_attempts,
+                "sessionExchanges": self.exchanges,
+                "executions": self.servers[0].executions.qsize(),
+            }
         return {
-            "grantReady": grant_ready,
-            "grantAuthMethods": grant_auth,
-            "vendorRegistrations": self.vendor["POST", "/register"],
-            "vendorAuthorizations": self.vendor["GET", "/authorize"],
-            "vendorApprovals": self.vendor["POST", "/authorize"],
-            "vendorExchanges": self.vendor["POST", "/token"],
+            "grantsReady": [item[0] for item in observed],
+            "vendorRegistrations": [vendor["POST", "/register"] for vendor in self.vendors],
+            "vendorAuthorizations": [vendor["GET", "/authorize"] for vendor in self.vendors],
+            "vendorApprovals": [vendor["POST", "/authorize"] for vendor in self.vendors],
+            "vendorExchanges": [vendor["POST", "/token"] for vendor in self.vendors],
             "clientRegistrations": len(self.attempts),
             "callbacks": callbacks,
             "sessionExchangeAttempts": self.exchange_attempts,
             "sessionExchanges": self.exchanges,
-            "executions": self.server.executions.qsize(),
+            "executions": [server.executions.qsize() for server in self.servers],
         }
 
     def exchange(self, *, reject: bool) -> dict[str, JsonValue]:
@@ -127,7 +166,7 @@ class BrowserConnect:
         body: Final = JSON_OBJECT.validate_json(response.content)
         if response.status_code == 200:
             session: Final = string_value(body["access_token"])
-            assert not self.server.issuer.is_live(session)
+            assert all(not server.issuer.is_live(session) for server in self.servers)
             attempt.session = session
             self.exchanges += 1
         return {
@@ -137,13 +176,28 @@ class BrowserConnect:
             "hasTokenFields": "access_token" in body or "refresh_token" in body,
         }
 
-    def call(self) -> dict[str, JsonValue]:
+    def _session_with_ordinal(self) -> tuple[str, int]:
         session: Final = self.attempts[-1].session
         assert session is not None
         ordinal: Final = next(
             index for index, attempt in enumerate(self.attempts, start=1) if attempt.session == session
         )
-        return {"result": asyncio.run(call_add(self.base, session, self.server.tool)), "sessionOrdinal": ordinal}
+        return session, ordinal
+
+    def call(self) -> dict[str, JsonValue]:
+        session, ordinal = self._session_with_ordinal()
+        return {"result": asyncio.run(call_add(self.base, session, self.servers[0].tool)), "sessionOrdinal": ordinal}
+
+    def call_server(self, index: int) -> dict[str, JsonValue]:
+        session, ordinal = self._session_with_ordinal()
+        outcome: Final = asyncio.run(invoke_add(self.base, session, self.servers[index].tool))
+        tools: Final[list[JsonValue]] = [*outcome.tools]
+        return {
+            "tools": tools,
+            "isError": outcome.is_error,
+            "result": outcome.text,
+            "sessionOrdinal": ordinal,
+        }
 
 
 def send(pipe: TextIO, message: Mapping[str, JsonValue]) -> None:
@@ -161,7 +215,7 @@ def failure_chain(error: BaseException) -> list[JsonValue]:
     return [failure, *failure_chain(error.__context__)]
 
 
-def run(pipe: TextIO) -> None:
+def run(pipe: TextIO, *, aggregate: bool) -> None:
     environment: Final = {
         **os.environ,
         "INTEGRATION_PROXY_URL": os.environ["E2E_UI_BASE_URL"],
@@ -169,19 +223,29 @@ def run(pipe: TextIO) -> None:
     }
     with gateway_from_environment(environment=environment) as gateway, gateway.scenario() as scenario:
         member: Final = create_member(scenario)
-        server: Final = protected_server(scenario, member.identity)
-        team: Final = scenario.team(object_permission={"mcp_servers": [server.identity]})
-        gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": member.identity}})
-        connect: Final = BrowserConnect(gateway, scenario.cleanups, member, server)
-        send(
-            pipe,
-            {
-                "email": member.email,
-                "password": member.password,
-                "server": server.alias,
-                "issuer": server.issuer.issuer,
-            },
+        servers: Final = (
+            (protected_server(scenario, member.identity), protected_server(scenario, member.identity))
+            if aggregate
+            else (protected_server(scenario, member.identity),)
         )
+        team: Final = scenario.team(object_permission={"mcp_servers": [server.identity for server in servers]})
+        gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": member.identity}})
+        connect: Final = BrowserConnect(gateway, scenario.cleanups, member, servers, aggregate=aggregate)
+        if aggregate:
+            ready_servers: Final[list[JsonValue]] = [
+                {"alias": server.alias, "id": server.identity, "issuer": server.issuer.issuer} for server in servers
+            ]
+            send(pipe, {"email": member.email, "password": member.password, "servers": ready_servers})
+        else:
+            send(
+                pipe,
+                {
+                    "email": member.email,
+                    "password": member.password,
+                    "server": servers[0].alias,
+                    "issuer": servers[0].issuer.issuer,
+                },
+            )
         for command in sys.stdin:
             match command.rstrip("\n"):
                 case "start":
@@ -194,6 +258,10 @@ def run(pipe: TextIO) -> None:
                     send(pipe, connect.exchange(reject=True))
                 case "call":
                     send(pipe, connect.call())
+                case "call:0":
+                    send(pipe, connect.call_server(0))
+                case "call:1":
+                    send(pipe, connect.call_server(1))
                 case "stop":
                     break
                 case _:
@@ -202,9 +270,12 @@ def run(pipe: TextIO) -> None:
 
 
 def main() -> int:
+    mode: Final = sys.argv[1] if len(sys.argv) > 1 else "scoped"
+    if mode not in ("scoped", "aggregate"):
+        raise ValueError("Unknown Connect helper mode")
     with os.fdopen(os.dup(sys.stdout.fileno()), "w") as pipe, redirect_stdout(sys.stderr):
         try:
-            run(pipe)
+            run(pipe, aggregate=mode == "aggregate")
         except Exception as error:
             failures: Final = failure_chain(error)
             send(pipe, {"failure": failures})

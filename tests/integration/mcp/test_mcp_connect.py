@@ -55,7 +55,7 @@ class Connect:
         assert isinstance(connected, bool)
         return connected
 
-    def consent(self, decision: Literal["approve", "deny"]) -> None:
+    def consent(self, decision: Literal["approve", "deny"]) -> int:
         server: Final = self.selected
         with (
             wire_server(lambda _: Reply(), port=None) as listener,
@@ -66,9 +66,10 @@ class Connect:
                 f"/{server.alias}/register", json={"client_name": "integration", "redirect_uris": [redirect]}
             )
             assert registered.status_code in (200, 201)
-            upstream: Final = Authorization(
-                string_value(JSON_OBJECT.validate_json(registered.content)["client_id"]), redirect
-            )
+            registered_body: Final = JSON_OBJECT.validate_json(registered.content)
+            raw_secret: Final = registered_body.get("client_secret")
+            secret: Final = raw_secret if isinstance(raw_secret, str) and raw_secret != "dummy" else None
+            upstream: Final = Authorization(string_value(registered_body["client_id"]), redirect, client_secret=secret)
             started: Final = upstream.start(member, f"/{server.alias}/authorize", scope="tools.call")
             assert started.status_code in (302, 307)
             location: Final = started.headers["location"]
@@ -83,7 +84,7 @@ class Connect:
                     assert denial.status_code == 303
                     assert parse_qs(urlsplit(denial.headers["location"]).query)["error"] == ["access_denied"]
                     assert not server.issuer.codes and not server.issuer.access_tokens
-                    return
+                    return 0
                 approval: Final = vendor.post(location, data={"decision": "approve"})
                 assert approval.status_code == 302
             callback: Final = approval.headers["location"]
@@ -97,11 +98,29 @@ class Connect:
             token: Final = upstream.exchange(member, f"/{server.alias}/token", listener.url + received.target)
             assert server.issuer.is_live(token)
             assert len(server.issuer.access_tokens) == 1
-            (exchange,) = server.issuer.token_requests()
+            requests: Final = server.issuer.drain()
+            vendor_registrations: Final = sum(
+                1 for item in requests if item.method == "POST" and urlsplit(item.target).path == "/register"
+            )
+            exchanges: Final = tuple(
+                {name: values[0] for name, values in parse_qs(item.body.decode()).items()}
+                for item in requests
+                if item.target.startswith("/token")
+            )
+            (exchange,) = exchanges
             assert exchange["grant_type"] == "authorization_code"
             assert server.issuer.auth_methods == [server.consent.auth_method]
-            assert not server.issuer.clients
+            if server.consent.client_id is None:
+                assert vendor_registrations == 1
+                (issued_client_id,) = tuple(server.issuer.clients)
+                assert issued_client_id.startswith("dcr-") and issued_client_id != server.alias
+                assert exchange["client_id"] == issued_client_id
+            else:
+                assert vendor_registrations == 0
+                assert not server.issuer.clients
+                assert exchange["client_id"] == server.consent.client_id
             assert not server.issuer.codes
+            return vendor_registrations
 
     def finish(self, flow: str, decision: Literal["approve", "deny"]) -> None:
         completed: Final = self.browser.post("/authorize/complete", data={"flow": flow, "decision": decision})
@@ -112,13 +131,18 @@ class Connect:
 
 
 @contextmanager
-def connect(gateway: Gateway, index: int) -> Generator[Connect]:
+def connect(
+    gateway: Gateway,
+    index: int,
+    *,
+    registration: Literal["preconfigured", "dynamic"] = "preconfigured",
+) -> Generator[Connect]:
     base: Final = str(gateway.client.base_url).rstrip("/")
     with gateway.scenario() as scenario, httpx.Client(base_url=base, trust_env=False) as browser:
         user: Final = login_member(scenario, browser)
         stack: Final = scenario.cleanups
-        first: Final = protected_server(scenario, user)
-        second: Final = protected_server(scenario, user)
+        first: Final = protected_server(scenario, user, registration=registration)
+        second: Final = protected_server(scenario, user, registration=registration)
         client: Final = stack.enter_context(desktop(base))
         team: Final = scenario.team(object_permission={"mcp_servers": [first.identity, second.identity]})
         gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user}})
@@ -218,6 +242,7 @@ def test_vendor_exchange_rejects_wrong_redirect_and_replay(gateway: Gateway, wro
     with connect(gateway, 0) as case:
         server: Final = case.selected
         issuer: Final = server.issuer
+        assert server.consent.client_id is not None
         auth: Final = Authorization(server.consent.client_id, server.consent.redirect_uri)
         with httpx.Client(trust_env=False) as vendor:
             pending: Final = auth.start(vendor, issuer.issuer + "/authorize", scope="tools.call")
@@ -299,3 +324,34 @@ def test_cleanup(gateway: Gateway, stage: str) -> None:
         assert port is not None
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+
+@pytest.mark.parametrize("registration", ["preconfigured", "dynamic"])
+def test_registration_mode_controls_vendor_client_registration(
+    gateway: Gateway, registration: Literal["preconfigured", "dynamic"]
+) -> None:
+    with connect(gateway, 0, registration=registration) as case:
+        flow: Final = case.start()
+        assert case.connected(flow) is False
+        assert case.desktop.authorization.client_id != case.selected.alias
+        if registration == "dynamic":
+            fallback: Final = Authorization(case.selected.alias, case.selected.consent.redirect_uri)
+            with httpx.Client(trust_env=False) as vendor:
+                rejected: Final = fallback.start(vendor, case.selected.issuer.issuer + "/authorize", scope="tools.call")
+                assert rejected.status_code == 400
+            case.selected.issuer.drain()
+        vendor_registrations: Final = case.consent("approve")
+        if registration == "dynamic":
+            assert vendor_registrations == 1
+            assert len(case.selected.issuer.clients) == 1
+        else:
+            assert vendor_registrations == 0
+            assert not case.selected.issuer.clients
+        assert case.connected(flow) is True
+        case.finish(flow, "approve")
+        session: Final = case.desktop.exchange()
+        assert not case.selected.issuer.is_live(session)
+        assert asyncio.run(call_add(case.base, session, case.selected.tool)) == f"{case.selected.alias}: 42"
+        assert case.selected.executions.qsize() == 1 and case.other.executions.empty()
+        assert case.desktop.authorization.client_id not in case.selected.issuer.clients
+        assert not case.other.issuer.clients and not case.other.issuer.access_tokens

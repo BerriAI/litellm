@@ -21,10 +21,10 @@ TOKEN_EXCHANGE: Final = "urn:ietf:params:oauth:grant-type:token-exchange"
 
 @dataclass(frozen=True, slots=True)
 class Consent:
-    client_id: str
+    client_id: str | None
     redirect_uri: str
     subject: str
-    secret: str = field(default="test-client-secret", repr=False)
+    secret: str | None = field(default="test-client-secret", repr=False)
     auth_method: str = "client_secret_post"
 
 
@@ -181,7 +181,7 @@ def oauth_server(
                     "client_id_issued_at": 0,
                     "redirect_uris": metadata.get("redirect_uris", []),
                     "grant_types": metadata.get("grant_types", ["authorization_code"]),
-                    "token_endpoint_auth_method": metadata.get("token_endpoint_auth_method", "client_secret_post"),
+                    "token_endpoint_auth_method": metadata.get("token_endpoint_auth_method") or "client_secret_post",
                 },
             )
         if path == "/authorize" and (request.method == "GET" or (consent and request.method == "POST")):
@@ -191,7 +191,13 @@ def oauth_server(
             if missing or query.get("code_challenge_method", "S256") != "S256" or query.get("response_type") != "code":
                 return _json(400, {"error": "invalid_request", "missing": list(missing), "received": query})
             if consent:
-                if query["client_id"] != consent.client_id or query["redirect_uri"] != consent.redirect_uri:
+                with server.lock:
+                    valid_client: Final = (
+                        query["client_id"] in server.clients
+                        if consent.client_id is None
+                        else query["client_id"] == consent.client_id
+                    )
+                if not valid_client or query["redirect_uri"] != consent.redirect_uri:
                     return _json(400, {"error": "invalid_request"})
                 if request.method == "GET":
                     return Reply(
@@ -235,11 +241,23 @@ def oauth_server(
                     return _json(400, {"error": "invalid_grant", "error_description": "pkce verifier mismatch"})
                 if consent:
                     method: Final = (
-                        "client_secret_basic" if "authorization" in request.headers else "client_secret_post"
+                        "client_secret_basic"
+                        if "authorization" in request.headers
+                        else "client_secret_post"
+                        if client_secret
+                        else "none"
                     )
+                    with server.lock:
+                        valid_token_client: Final = (
+                            client_id in server.clients if consent.client_id is None else client_id == consent.client_id
+                        )
+                        expected_secret: Final = (
+                            server.clients.get(client_id) if consent.client_id is None else consent.secret
+                        )
+                    secret_matches: Final = method == "none" or client_secret == expected_secret
                     if (
-                        client_id != consent.client_id
-                        or client_secret != consent.secret
+                        not valid_token_client
+                        or not secret_matches
                         or method != consent.auth_method
                         or form.get("redirect_uri") != consent.redirect_uri
                     ):
