@@ -233,24 +233,38 @@ def canonical_callback_type(name: str) -> str:
     return normalized if normalized in KNOWN_CALLBACK_TYPES else "custom"
 
 
-_KNOWN_MODELS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_KNOWN_MODELS_ADAPTER: Final = TypeAdapter(dict[str, dict[str, object]])
+_EXTRA_KNOWN_PROVIDERS: Final = frozenset(
+    {"hosted_vllm", "vllm", "sglang", "lm_studio", "ollama_chat", "openai_compatible"}
+)
+
+
+@functools.cache
+def _load_builtin_catalog() -> Mapping[str, Mapping[str, object]]:
+    try:
+        raw: Final = files("litellm").joinpath("model_prices_and_context_window_backup.json").read_bytes()
+        return _KNOWN_MODELS_ADAPTER.validate_json(raw)
+    except (OSError, ValidationError):
+        return {}
 
 
 @functools.cache
 def builtin_known_models() -> frozenset[str]:
-    try:
-        raw: Final = files("litellm").joinpath("model_prices_and_context_window_backup.json").read_bytes()
-        parsed: Final = _KNOWN_MODELS_ADAPTER.validate_json(raw)
-    except (OSError, ValidationError):
-        return frozenset()
-    return frozenset(key for key in parsed if key != "sample_spec")
+    return frozenset(key for key in _load_builtin_catalog() if key != "sample_spec")
 
 
 @functools.cache
 def builtin_known_providers() -> frozenset[str]:
-    from litellm.types.utils import LlmProviders
-
-    return frozenset(provider.value.lower() for provider in LlmProviders)
+    catalog: Final = _load_builtin_catalog()
+    from_field: Final = frozenset(
+        provider.strip().lower()
+        for key, entry in catalog.items()
+        if key != "sample_spec" and isinstance(provider := entry.get("litellm_provider"), str) and provider.strip()
+    )
+    from_prefix: Final = frozenset(
+        key.split("/", 1)[0].strip().lower() for key in catalog if key != "sample_spec" and "/" in key
+    )
+    return from_field | from_prefix | _EXTRA_KNOWN_PROVIDERS
 
 
 def canonical_provider_name(provider: str, known_providers: frozenset[str] | None = None) -> str:
