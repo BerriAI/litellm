@@ -700,6 +700,33 @@ def test_bundled_name_without_a_path_beside_an_own_file_defining_that_class_uses
             assert _masked_types(runs, own.guardrail) == {SHARED_CLASS_TYPES[shared], "Own Token"}, (call, runs)
 
 
+def test_bundled_detector_named_without_a_path_redacts_once_the_own_plugin_file_is_removed(tmp_path: Path) -> None:
+    plugin: Final = tmp_path / "own.py"
+    plugin.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
+        "    denylist = (re.compile(r'owntok_[0-9a-f]{20}'),)\n"
+    )
+    github: Final = Variant(
+        "hs-github-own-removed",
+        {
+            "plugins_used": [
+                {"name": "OwnDetector", "path": f"file://{plugin}"},
+                {"name": "GitHubTokenCustomDetector"},
+            ],
+            "plugins_removed": [{"name": "OwnDetector"}],
+        },
+        frozenset(TOKENS),
+    )
+    calls: Final = _calls_carrying(github.guardrail, f"github {GITHUB_TOKEN}\nown {OWN_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(github),))) as rig:
+        rig.wire.drain()
+        _assert_withheld(rig, calls, github.kept, GITHUB_TOKEN)
+        for call in calls:
+            runs = _guardrail_runs(_spend_row(rig, call.marker))
+            assert _masked_types(runs, github.guardrail) == {GITHUB_DETECTED_AS}, (call, runs)
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(
