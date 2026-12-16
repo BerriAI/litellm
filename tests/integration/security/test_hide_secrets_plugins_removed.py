@@ -106,8 +106,20 @@ VARIANTS: Final = {
     "unknown-name": Variant(
         "hs-unknown-name", {"plugins_removed": [{"name": "Base64HighEntropyStrings"}]}, frozenset()
     ),
+    "malformed-plain-names": Variant("hs-malformed", {"plugins_removed": ["Base64HighEntropyString"]}, frozenset()),
+    "malformed-string-beside-plugins-used": Variant(
+        "hs-malformed-string",
+        {"plugins_used": [{"name": "AWSKeyDetector"}], "plugins_removed": "AWSKeyDetector"},
+        frozenset({"opaque", "beamer", "bittrex"}),
+    ),
+    "malformed-null-beside-plugins-used": Variant(
+        "hs-malformed-null",
+        {"plugins_used": [{"name": "AWSKeyDetector"}], "plugins_removed": None},
+        frozenset({"opaque", "beamer", "bittrex"}),
+    ),
 }
-MALFORMED: Final = Variant("hs-malformed", {"plugins_removed": ["Base64HighEntropyString"]}, frozenset(TOKENS))
+MALFORMED: Final = tuple(name for name in VARIANTS if name.startswith("malformed-"))
+MALFORMED_WARNING: Final = "plugins_removed is not a list of {name: <detector>} entries, so it is ignored"
 AWS_ONLY: Final = Variant(
     "hs-aws-only", {"plugins_used": [{"name": "AWSKeyDetector"}]}, frozenset({"opaque", "beamer", "bittrex"})
 )
@@ -305,7 +317,7 @@ def _log_lines(rig: Rig, needle: str) -> tuple[str, ...]:
 
 @pytest.fixture(scope="module")
 def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
-    guardrails: Final = (*(_guardrail(variant) for variant in VARIANTS.values()), _guardrail(MALFORMED))
+    guardrails: Final = tuple(_guardrail(variant) for variant in VARIANTS.values())
     with tool_rig(
         tmp_path_factory.mktemp("hide-secrets-plugins-matrix"), _peer, configure=_configure(guardrails)
     ) as rig:
@@ -350,23 +362,18 @@ def test_unknown_detector_name_warns_once_per_worker_at_load(matrix: Rig) -> Non
     assert _log_lines(matrix, "plugins_removed names no detector") == at_load
 
 
-def test_malformed_plugins_removed_skips_only_that_guardrail_at_load(matrix: Rig) -> None:
-    skipped: Final = eventually(
-        lambda: _log_lines(matrix, "Skipping guardrail"),
-        lambda lines: len(lines) == len(matrix.owned.worker_pids()),
+def test_malformed_plugins_removed_is_ignored_with_a_warning_at_load(matrix: Rig) -> None:
+    at_load: Final = eventually(
+        lambda: _log_lines(matrix, MALFORMED_WARNING),
+        lambda lines: len(lines) == len(MALFORMED) * len(matrix.owned.worker_pids()),
         seconds=30,
     )
-    assert all(f"'{MALFORMED.guardrail}'" in line for line in skipped), skipped
-    call: Final = Call("chat", (MALFORMED.guardrail, VARIANTS["plugins-removed"].guardrail), marker=_marker())
-    matrix.wire.drain()
-    response: Final = _send(matrix.proxy, call)
-    assert response.status_code == 200, response.text
-    attempts: Final = _attempts(matrix.wire.drain(), call.marker)
-    assert len(attempts) == 1, attempts
-    _assert_kept("chat", attempts[0], VARIANTS["plugins-removed"].kept)
-    runs: Final = _guardrail_runs(_spend_row(matrix, call.marker))
-    assert MALFORMED.guardrail not in runs, runs
-    _assert_masked(runs[VARIANTS["plugins-removed"].guardrail], VARIANTS["plugins-removed"].kept)
+    skipped: Final = _log_lines(matrix, "Skipping guardrail")
+    assert not skipped, skipped
+    for name in MALFORMED:
+        response = _send(matrix.proxy, Call("chat", (VARIANTS[name].guardrail,), marker=_marker()))
+        assert response.status_code == 200, (name, response.text)
+    assert _log_lines(matrix, MALFORMED_WARNING) == at_load
 
 
 @pytest.mark.parametrize("opening", ("aws-only-then-defaults", "no-beamer"))
@@ -754,35 +761,51 @@ def _kept_on_every_call(rig: Rig, guardrail: str) -> tuple[tuple[int, frozenset[
     )
 
 
-def test_stored_guardrail_rejects_malformed_plugins_removed_and_keeps_the_live_config(tmp_path: Path) -> None:
+def _stored_config(rig: Rig, name: str) -> JsonValue:
+    params: Final = _stored_params(rig, name)
+    assert len(params) == 1 and isinstance(params[0], dict), params
+    return params[0]["detect_secrets_config"]
+
+
+def test_stored_guardrail_with_malformed_plugins_removed_loads_and_scans_with_plugins_used(tmp_path: Path) -> None:
     general: Final[Mapping[str, JsonValue]] = {"store_model_in_db": True, "proxy_config_reload_interval_seconds": 5}
-    stored: Final = Variant(f"hs-stored-{uuid.uuid4().hex[:8]}", NO_BASE64, frozenset({"opaque"}))
-    malformed: Final = {"plugins_removed": ["Base64HighEntropyString"]}
+    stored: Final = Variant(
+        f"hs-stored-{uuid.uuid4().hex[:8]}",
+        {"plugins_used": [{"name": "AWSKeyDetector"}, {"name": "Base64HighEntropyString", "limit": 4.5}]},
+        frozenset({"beamer", "bittrex"}),
+    )
+    malformed: Final[JsonValue] = {"plugins_used": [{"name": "AWSKeyDetector"}], "plugins_removed": ["AWSKeyDetector"]}
+    aws_only: Final = (200, AWS_ONLY.kept)
     with tool_rig(tmp_path, _peer, configure=_configure((), general)) as rig:
-        rejected: Final = rig.proxy.request(
+        accepted: Final = rig.proxy.request(
             "POST", "/guardrails", {"guardrail": _guardrail(Variant("hs-stored-malformed", malformed, frozenset()))}
         )
-        assert rejected.status_code == 400 and "Guardrail configuration error" in rejected.text, rejected.text
-        assert _stored_params(rig, "hs-stored-malformed") == ()
+        assert accepted.status_code == 200, accepted.text
+        assert _stored_config(rig, "hs-stored-malformed") == malformed
+        eventually(
+            lambda: _kept_on_every_call(rig, "hs-stored-malformed"),
+            lambda observed: all(value == aws_only for value in observed),
+            seconds=90,
+        )
 
         created: Final = rig.proxy.post("/guardrails", {"guardrail": _guardrail(stored)})
         identity: Final = created["guardrail_id"]
         assert isinstance(identity, str), created
-        enforced: Final = (200, stored.kept)
         eventually(
             lambda: _kept_on_every_call(rig, stored.guardrail),
-            lambda observed: all(value == enforced for value in observed),
+            lambda observed: all(value == (200, stored.kept) for value in observed),
             seconds=90,
         )
 
         update: Final = _guardrail(Variant(stored.guardrail, malformed, frozenset()))
-        refused: Final = rig.proxy.request("PUT", f"/guardrails/{identity}", {"guardrail": update})
-        assert refused.status_code == 422 and "update rejected" in refused.text, refused.text
-        params: Final = _stored_params(rig, stored.guardrail)
-        assert len(params) == 1 and isinstance(params[0], dict), params
-        assert params[0]["detect_secrets_config"] == NO_BASE64, params
-        after_refusal: Final = _kept_on_every_call(rig, stored.guardrail)
-        assert all(value == enforced for value in after_refusal), after_refusal
+        updated: Final = rig.proxy.request("PUT", f"/guardrails/{identity}", {"guardrail": update})
+        assert updated.status_code == 200, updated.text
+        assert _stored_config(rig, stored.guardrail) == malformed
+        eventually(
+            lambda: _kept_on_every_call(rig, stored.guardrail),
+            lambda observed: all(value == aws_only for value in observed),
+            seconds=90,
+        )
 
         legacy: Final = f"hs-legacy-{uuid.uuid4().hex[:8]}"
         write_rows(
@@ -796,9 +819,9 @@ def test_stored_guardrail_rejects_malformed_plugins_removed_and_keeps_the_live_c
             database_url=rig.database_url,
         )
         eventually(
-            lambda: _log_lines(rig, f"skipping guardrail '{legacy}'"),
-            lambda lines: len(lines) >= len(rig.owned.worker_pids()),
-            seconds=60,
+            lambda: _kept_on_every_call(rig, legacy),
+            lambda observed: all(value == aws_only for value in observed),
+            seconds=90,
         )
-        after_legacy_row: Final = _kept_on_every_call(rig, stored.guardrail)
-        assert all(value == enforced for value in after_legacy_row), after_legacy_row
+        skipped: Final = _log_lines(rig, f"skipping guardrail '{legacy}'")
+        assert not skipped, skipped
