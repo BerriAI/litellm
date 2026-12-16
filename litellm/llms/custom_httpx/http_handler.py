@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import inspect
+import math
 import os
 import re
 import socket
@@ -158,6 +159,72 @@ _AIOHTTP_EQUIVALENT_LIMITS: Final = httpx.Limits(
     max_keepalive_connections=None,
     keepalive_expiry=AIOHTTP_KEEPALIVE_TIMEOUT,
 )
+
+
+def normalize_keepalive_timeout(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed: Final[float] = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _shared_session_keepalive_timeout(shared_session: Optional["ClientSession"]) -> float | None:
+    if shared_session is None:
+        return None
+    connector: Final = getattr(shared_session, "connector", None)
+    return normalize_keepalive_timeout(getattr(connector, "_keepalive_timeout", None))
+
+
+def resolve_keepalive_timeout(
+    keepalive_timeout: float | None = None,
+    shared_session: Optional["ClientSession"] = None,
+) -> float:
+    _ = shared_session
+    normalized: Final = normalize_keepalive_timeout(keepalive_timeout)
+    if normalized is not None:
+        return normalized
+    return float(AIOHTTP_KEEPALIVE_TIMEOUT)
+
+
+def _select_matching_shared_session(
+    shared_session: Optional["ClientSession"],
+    expected_keepalive_timeout: float,
+) -> Optional["ClientSession"]:
+    if shared_session is None:
+        return None
+    session_timeout: Final = _shared_session_keepalive_timeout(shared_session)
+    if not shared_session.closed and (session_timeout is None or session_timeout == expected_keepalive_timeout):
+        return shared_session
+
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy import proxy_server
+
+    candidate: Final = proxy_server.shared_aiohttp_sessions.get(expected_keepalive_timeout)
+    if candidate is not None and not candidate.closed:
+        return candidate
+    if expected_keepalive_timeout == float(AIOHTTP_KEEPALIVE_TIMEOUT):
+        default_session: Final = proxy_server.shared_aiohttp_session
+        if default_session is not None and not default_session.closed:
+            return default_session
+    return None
+
+
+def build_httpx_limits(
+    replaces_aiohttp: bool,
+    keepalive_timeout: float | None = None,
+) -> httpx.Limits:
+    base_limits: Final = _AIOHTTP_EQUIVALENT_LIMITS if replaces_aiohttp else DEFAULT_LIMITS
+    normalized: Final = normalize_keepalive_timeout(keepalive_timeout)
+    if normalized is None:
+        return base_limits
+    return httpx.Limits(
+        max_connections=base_limits.max_connections,
+        max_keepalive_connections=base_limits.max_keepalive_connections,
+        keepalive_expiry=normalized,
+    )
 
 
 def _environment_proxy_mounts(
@@ -679,6 +746,25 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     return error_message
 
 
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\s*(?:[,:}\]]|$))(?:(?!(?P=quote))(?:\\[\s\S]|[^"\\])){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?!\s*(?:[,:}\]]|$))[ \t]*)?[^&\s"'\\<>]+)"""
+)
+
+
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
+
+
+def decode_streamed_error_body(body: bytes) -> str:
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
+
+
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
@@ -721,7 +807,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -773,7 +859,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 await _safe_aread_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -889,11 +975,13 @@ class AsyncHTTPHandler:
         http2: bool = False,
         token_exchange_engine: JwtBearerTokenExchangeEngine = default_token_exchange_engine,
         client: httpx.AsyncClient | None = None,
+        keepalive_timeout: float | None = None,
     ):
         self.timeout = timeout
         self.event_hooks = event_hooks
         self.ssl_verify = ssl_verify
         self.shared_session = shared_session
+        self.keepalive_timeout = normalize_keepalive_timeout(keepalive_timeout)
         self.transport = transport
         self.token_exchange_engine = token_exchange_engine
         self.follow_redirects = follow_redirects
@@ -947,7 +1035,8 @@ class AsyncHTTPHandler:
             )
         use_http2: Final = _resolve_http2(self.http2, ssl_verify)
         replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
-        limits: Final = _AIOHTTP_EQUIVALENT_LIMITS if replaces_aiohttp else DEFAULT_LIMITS
+        resolved_keepalive: Final = self.keepalive_timeout
+        limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=resolved_keepalive)
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration(ssl_verify, http2=use_http2)
 
@@ -966,6 +1055,7 @@ class AsyncHTTPHandler:
             http2=use_http2,
             cert=cert,
             limits=limits,
+            keepalive_timeout=resolved_keepalive,
         )
 
         # Get default headers (User-Agent, overridable via LITELLM_USER_AGENT)
@@ -1512,6 +1602,7 @@ class AsyncHTTPHandler:
         http2: bool = False,
         cert: CertTypes | None = None,
         limits: httpx.Limits = DEFAULT_LIMITS,
+        keepalive_timeout: float | None = None,
     ) -> LiteLLMAiohttpTransport | AsyncHTTPTransport | AsyncHTTP2ConnectionSpread | None:
         """
         - Creates a transport for httpx.AsyncClient
@@ -1535,16 +1626,27 @@ class AsyncHTTPHandler:
                 ssl_context=ssl_context,
                 ssl_verify=ssl_verify,
                 shared_session=shared_session,
+                keepalive_timeout=keepalive_timeout,
             )
 
         #########################################################
         # HTTPX TRANSPORT is used when aiohttp is not installed
         #########################################################
+        effective_limits: Final = (
+            httpx.Limits(
+                max_connections=limits.max_connections,
+                max_keepalive_connections=limits.max_keepalive_connections,
+                keepalive_expiry=normalized_timeout,
+            )
+            if (normalized_timeout := normalize_keepalive_timeout(keepalive_timeout)) is not None
+            and limits.keepalive_expiry != normalized_timeout
+            else limits
+        )
         return AsyncHTTPHandler._create_httpx_transport(
             http2=http2,
             verify=ssl_context if ssl_context is not None else ssl_verify is not False,
             cert=cert,
-            limits=limits,
+            limits=effective_limits,
         )
 
     _create_async_transport = create_async_transport
@@ -1616,6 +1718,7 @@ class AsyncHTTPHandler:
         ssl_verify: bool | None = None,
         ssl_context: ssl.SSLContext | None = None,
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> LiteLLMAiohttpTransport:
         """
         Creates an AiohttpTransport with RequestNotRead error handling
@@ -1648,8 +1751,13 @@ class AsyncHTTPHandler:
 
         verbose_logger.debug("Creating AiohttpTransport...")
 
+        explicit_keepalive_timeout: Final = normalize_keepalive_timeout(keepalive_timeout)
+        effective_keepalive_timeout: Final[float] = resolve_keepalive_timeout(
+            keepalive_timeout=explicit_keepalive_timeout,
+            shared_session=shared_session,
+        )
         transport_connector_kwargs: Final[_TCPConnectorKwargs] = {
-            "keepalive_timeout": AIOHTTP_KEEPALIVE_TIMEOUT,
+            "keepalive_timeout": effective_keepalive_timeout,
             "ttl_dns_cache": AIOHTTP_TTL_DNS_CACHE,
             **connector_kwargs,
         }
@@ -1673,11 +1781,14 @@ class AsyncHTTPHandler:
                 trace_configs=[build_pool_wait_trace_config()],
             )
 
-        # Use shared session if provided and valid
-        if shared_session is not None and not shared_session.closed:
-            verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(shared_session))
+        matched_session: Final = _select_matching_shared_session(
+            shared_session=shared_session,
+            expected_keepalive_timeout=effective_keepalive_timeout,
+        )
+        if matched_session is not None:
+            verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(matched_session))
             return LiteLLMAiohttpTransport(
-                client=shared_session,
+                client=matched_session,
                 ssl_verify=ssl_for_transport,
                 owns_session=False,
                 session_factory=session_factory,
@@ -2212,6 +2323,7 @@ def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
     params: Mapping[str, Any] | None = None,
     shared_session: Optional["ClientSession"] = None,
+    keepalive_timeout: float | None = None,
 ) -> AsyncHTTPHandler:
     """
     Retrieves the async HTTP client from the cache
@@ -2219,15 +2331,32 @@ def get_async_httpx_client(
 
     Caches the new client and returns it.
     """
+    explicit_keepalive_timeout: Final = normalize_keepalive_timeout(
+        keepalive_timeout
+        if keepalive_timeout is not None
+        else (params.get("keepalive_timeout") if params is not None else None)
+    )
+    effective_keepalive_timeout: Final[float] = resolve_keepalive_timeout(
+        keepalive_timeout=explicit_keepalive_timeout,
+        shared_session=shared_session,
+    )
+
     _params_key_name = ""
     if params is not None:
         for key, value in params.items():
+            if key == "keepalive_timeout":
+                continue
             try:
                 _params_key_name += f"{key}_{value}"
             except Exception:
                 pass
 
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + llm_provider
+    _keepalive_key_part: Final = (
+        f"keepalive_timeout_{effective_keepalive_timeout}"
+        if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
+        else ""
+    )
+    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
@@ -2244,13 +2373,18 @@ def get_async_httpx_client(
 
     if params is not None:
         # Filter out params that are only used for cache key, not for AsyncHTTPHandler.__init__
-        handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
+        handler_params: Final = {
+            k: v for k, v in params.items() if k not in ("disable_aiohttp_transport", "keepalive_timeout")
+        }
         handler_params["shared_session"] = shared_session
+        if explicit_keepalive_timeout is not None:
+            handler_params["keepalive_timeout"] = explicit_keepalive_timeout
         _new_client = AsyncHTTPHandler(**handler_params)
     else:
         _new_client = AsyncHTTPHandler(
             timeout=default_cached_client_timeout(),
             shared_session=shared_session,
+            keepalive_timeout=explicit_keepalive_timeout,
         )
 
     cache.set_cache(

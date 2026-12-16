@@ -10,7 +10,15 @@ from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_netw
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
-from typing import Any, Final, Literal, NoReturn, Protocol, TypeAlias
+from typing import (
+    Any,
+    Final,
+    Literal,
+    NoReturn,
+    Protocol,
+    TypeAlias,
+    cast,  # noqa: TID251  # request_data is a legacy bare dict
+)
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
@@ -47,12 +55,18 @@ from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
+    ResolvedModelTarget,
+    dispatched_url_model,
     extract_nested_form_metadata,
     read_request_path_params,
     resolve_inference_model,
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.secret_managers.main import (
+    async_get_secret_str_with_env_fallback,
+    get_secret_str_with_env_fallback,
+)
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -2096,6 +2110,28 @@ def enforce_batch_limits_are_admin_only(
     )
 
 
+def _key_config_model_list(config: object) -> object:
+    return (config.get("model_list") if isinstance(config, Mapping) else None) or None
+
+
+def key_config_model_list_denial(
+    requested_config: object,
+    existing_config: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> str | None:
+    """Return why the caller may not set ``model_list`` in a key's ``config``, or None when allowed.
+
+    A key-scoped deployment list is a proxy admin setting. Every other ``config`` entry stays
+    writable by whoever can edit the key, and a request resending the stored list is allowed.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    requested_model_list: Final = _key_config_model_list(requested_config)
+    if requested_model_list is None or requested_model_list == _key_config_model_list(existing_config):
+        return None
+    return "Only proxy admins can set config.model_list on a key."
+
+
 class BudgetThrottleRequest(BatchLimitRequest, Protocol):
     @property
     def throttle_on_budget_exceeded(self) -> bool | None: ...
@@ -2381,12 +2417,18 @@ def _is_google_ready() -> bool:
     return bool(os.getenv("GOOGLE_CLIENT_ID")) and bool(os.getenv("GOOGLE_CLIENT_SECRET"))
 
 
-def _is_microsoft_ready() -> bool:
-    return (
-        bool(os.getenv("MICROSOFT_CLIENT_ID"))
-        and bool(os.getenv("MICROSOFT_CLIENT_SECRET"))
-        and bool(os.getenv("MICROSOFT_TENANT"))
-    )
+def _is_microsoft_ready(*, allow_secret_manager: bool) -> bool:
+    if not (os.getenv("MICROSOFT_CLIENT_ID") and os.getenv("MICROSOFT_TENANT")):
+        return False
+    if not allow_secret_manager:
+        return bool(os.getenv("MICROSOFT_CLIENT_SECRET"))
+    return bool(get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+
+
+async def _async_is_microsoft_ready() -> bool:
+    if not (bool(os.getenv("MICROSOFT_CLIENT_ID")) and bool(os.getenv("MICROSOFT_TENANT"))):
+        return False
+    return bool(await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
 
 
 def _is_generic_oauth_ready() -> bool:
@@ -2416,7 +2458,7 @@ def _is_saml_ready() -> bool:
         return False
 
 
-def is_sso_provider_fully_configured() -> bool:
+def is_sso_provider_fully_configured(*, allow_secret_manager: bool = True) -> bool:
     """Whether ANY configured SSO provider has every companion setting it
     needs to actually authenticate a user, not merely a client id.
 
@@ -2431,7 +2473,17 @@ def is_sso_provider_fully_configured() -> bool:
     client id for an unused provider can never mask a different, fully
     configured provider that would otherwise satisfy this gate.
     """
-    return _is_google_ready() or _is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
+    return (
+        _is_google_ready()
+        or _is_microsoft_ready(allow_secret_manager=allow_secret_manager)
+        or _is_generic_oauth_ready()
+        or _is_saml_ready()
+    )
+
+
+async def async_is_sso_provider_fully_configured() -> bool:
+    """Async counterpart to ``is_sso_provider_fully_configured`` for request handlers."""
+    return _is_google_ready() or await _async_is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
 
 
 def get_customer_user_header_from_mapping(user_id_mapping: object) -> list | None:
@@ -2658,6 +2710,18 @@ _MODEL_ROUTING_ID_FIELDS: Final = (
 )
 
 
+def _split_model_value(item: str) -> tuple[str, ...]:
+    wrap: Final = ResolvedModelTarget if isinstance(item, ResolvedModelTarget) else str
+    return tuple(wrap(stripped) for part in item.split(",") if (stripped := part.strip()))
+
+
+def _model_candidates(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    values: Final[tuple[str, ...]] = (value,) if isinstance(value, str) else tuple(value)
+    return tuple(chain.from_iterable(_split_model_value(item) for item in values))
+
+
 def _append_model_candidates(candidates: list[str], value: object) -> None:
     if value is None:
         return
@@ -2678,6 +2742,10 @@ def _dedupe_model_candidates(candidates: Collection[str]) -> list[str]:
     for model in candidates:
         if model not in deduped:
             deduped.append(model)
+        elif isinstance(model, ResolvedModelTarget):
+            idx = deduped.index(model)
+            if not isinstance(deduped[idx], ResolvedModelTarget):
+                deduped[idx] = model
     return deduped
 
 
@@ -3004,8 +3072,19 @@ def get_model_from_request(
     handler_request_data: Final = _MODEL_REQUEST_DATA.validate_python(request_data)
     handler_path_params: Final = read_request_path_params(request) if request is not None else path_params
     handler_model: Final = _handler_selected_model(route, handler_request_data, handler_path_params)
+    url_model: Final = (
+        dispatched_url_model(request, cast(object, request_data.get("model")))  # cast-ok: request_data is a bare dict
+        if request is not None
+        else None
+    )
     if handler_model is not None:
-        return handler_model
+        if url_model is None:
+            return handler_model
+        if handler_model == url_model.name:
+            return url_model.target
+        return _format_model_candidates(
+            _dedupe_model_candidates((*_model_candidates(handler_model), *_model_candidates(url_model.target)))
+        )
 
     candidates: Final = _extract_model_candidates_from_request(
         request_data=request_data,
@@ -3016,7 +3095,11 @@ def get_model_from_request(
         team_id=team_id,
     )
     model = _format_model_candidates(candidates)
-    if model is None:
+    if request is not None and url_model is not None:
+        model = _format_model_candidates(  # rebind-ok: adds the URL model
+            _dedupe_model_candidates((*_model_candidates(model), *_model_candidates(url_model.target)))
+        )
+    elif model is None:
         model = _model_from_route_path(route)
 
     if route.lower().startswith("/bedrock"):

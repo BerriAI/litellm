@@ -100,10 +100,12 @@ import type {
   SkillHubRegisterRequest,
   SkillMutationResponse,
   SkillImport,
+  SkillRefreshRequest,
   SkillUpdate,
   SkillUploadMetadata,
 } from "./claude_code_plugins/types";
 import type { ModelBudgetUsage, ModelMaxBudget } from "./key_team_helpers/ModelMaxBudgetEditor";
+import type { BudgetLimitUsage, StoredBudgetLimit } from "./key_team_helpers/budgetLimitsPayload";
 import type { StoredModelMaxBudget } from "./key_team_helpers/modelMaxBudgetPayload";
 import type { ObjectPermission } from "./object_permission_types";
 import type { components } from "@/lib/http/schema";
@@ -136,6 +138,7 @@ import type {
   SubscriptionUsageResponse,
 } from "@/app/(dashboard)/usage/_components/components/SubscriptionCost/types";
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
+import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
   createApiClient,
   deriveErrorMessage,
@@ -229,6 +232,8 @@ const updateServerRootPath = (receivedServerRootPath: string) => {
 };
 
 export const getProxyBaseUrl = (): string => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) return controlPlaneOrigin;
   if (proxyBaseUrl) {
     return proxyBaseUrl;
   }
@@ -250,6 +255,8 @@ const normalizeHttpUrl = (url: string | null | undefined): string | null => {
 };
 
 export const getGatewayBaseUrl = (): string => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) return controlPlaneOrigin;
   if (typeof window !== "undefined" && window.localStorage.getItem(WORKER_URL_KEY)) {
     return getProxyBaseUrl();
   }
@@ -568,6 +575,14 @@ export const makeModelGroupPublic = async (accessToken: string, modelGroups: str
 };
 
 export const getUiConfig = async () => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) {
+    const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
+      credentials: "omit",
+      redirect: "error",
+    });
+    return (await response.json()) as LiteLLMWellKnownUiConfig;
+  }
   /**Special route to get the proxy base url and server root path */
   const runtimeBackendUrl = defaultProxyBaseUrl
     ? null
@@ -605,6 +620,14 @@ export const getUiConfig = async () => {
   gatewayBaseUrl = normalizeHttpUrl(jsonData.gateway_base_url);
   return jsonData;
 };
+
+export function registerSameOriginProxyBase() {
+  const previous = proxyBaseUrl;
+  proxyBaseUrl = window.location.origin;
+  return () => {
+    proxyBaseUrl = previous;
+  };
+}
 
 export const getPublicModelHubInfo = async () => {
   const url = proxyBaseUrl ? `${proxyBaseUrl}/public/model_hub/info` : `/public/model_hub/info`;
@@ -1174,9 +1197,12 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
+  budget_limits?: StoredBudgetLimit[] | null;
+  budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
   metadata: Record<string, any> | null;
   created_at: string | null;
   updated_at: string | null;
@@ -1679,7 +1705,7 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean } = {},
+  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1687,7 +1713,7 @@ export const modelInfoCall = async (
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/v2/model/info` : `/v2/model/info`;
     const params = new URLSearchParams();
-    params.append("include_team_models", "true");
+    params.append("include_team_models", options.includeTeamModels === false ? "false" : "true");
     params.append("page", page.toString());
     params.append("size", size.toString());
     if (search && search.trim()) {
@@ -1738,7 +1764,7 @@ export const modelInfoCall = async (
     if (!response.ok) {
       let errorData = await response.text();
       errorData += `error shown=${ModelListerrorShown}`;
-      if (!ModelListerrorShown) {
+      if (!options.suppressToast && !ModelListerrorShown) {
         if (errorData.includes("No model list passed")) {
           errorData = i18n.t("networking.noModelsExist");
         }
@@ -1900,7 +1926,17 @@ export const modelAvailableCall = async (
    * Get all the models user has access to
    */
   try {
-    return await gatewayApiClient.get(`/models`, {
+    if (controlPlaneProxyOrigin()) {
+      const { data } = await gatewayApiClient.get<{
+        data: { model_name: string; model_info?: { access_groups?: string[] } }[];
+      }>("/model/info", { accessToken, query: { teamId: teamID || undefined } });
+      const names = data.flatMap(({ model_name, model_info }) => [
+        ...(!only_model_access_groups && (return_wildcard_routes || !model_name.includes("*")) ? [model_name] : []),
+        ...(model_info?.access_groups ?? []),
+      ]);
+      return { object: "list", data: [...new Set(names)].map((id) => ({ id, object: "model" })) };
+    }
+    return await gatewayApiClient.get("/models", {
       accessToken,
       query: {
         include_model_access_groups: "True",
@@ -2680,7 +2716,7 @@ export const teamMemberAddCall = async (accessToken: string, teamId: string, for
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to add team member";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to add team member";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;
@@ -2738,7 +2774,7 @@ export const teamBulkMemberAddCall = async (
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to bulk add team members";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to bulk add team members";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;
@@ -6961,6 +6997,12 @@ export const getSkillHubSkill = (accessToken: string, name: string) =>
 
 export const importSkillHubSkill = (accessToken: string, body: SkillImport | SkillHubRegisterRequest) =>
   apiClient.post<SkillMutationResponse>("/skill-hub/skills/import", { accessToken, body });
+
+export const refreshSkillHubSkill = (accessToken: string, name: string, body: SkillRefreshRequest = {}) =>
+  apiClient.post<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}/refresh`, {
+    accessToken,
+    body,
+  });
 
 export const updateSkillHubSkill = (accessToken: string, name: string, body: SkillUpdate) =>
   apiClient.put<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}`, { accessToken, body });

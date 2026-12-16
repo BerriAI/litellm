@@ -524,7 +524,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.inception.completion.transformation",
                     "InceptionTextCompletionConfig",
                 ),
-                "AzureOpenAIAssistantsAPIConfig": (".llms.azure.azure", "AzureOpenAIAssistantsAPIConfig"),
                 "HerokuChatConfig": (".llms.heroku.chat.transformation", "HerokuChatConfig"),
                 "CometAPIConfig": (".llms.cometapi.chat.transformation", "CometAPIConfig"),
                 "AzureOpenAIConfig": (".llms.azure.chat.gpt_transformation", "AzureOpenAIConfig"),

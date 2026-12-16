@@ -96,7 +96,8 @@ mod _rust {
     use crate::diagnostics::_panic_for_test;
     #[pymodule_export]
     use crate::diagnostics::{
-        gil_stats, process_state_started, reserve_process_for_forking, rust_log_lines_delivered,
+        fips_build, gil_stats, process_state_started, reserve_process_for_forking,
+        rust_log_lines_delivered,
     };
     #[pymodule_export]
     use crate::errors::{
@@ -145,6 +146,8 @@ mod _rust {
     use crate::redis::store::sensitive_route_pins::PySensitiveRoutePins;
     #[pymodule_export]
     use crate::redis::store::spend_counters::{PySpendCounters, PySpendRead};
+    #[pymodule_export]
+    use crate::redis::store::transaction_buffer::PyTransactionBuffer;
     #[pymodule_export]
     use crate::redis::store::{
         RedisStoreError, RustPending, router_cooldowns::RustRouterCooldowns,
@@ -280,6 +283,7 @@ mod tests {
                 "RedisStoreError",
                 "SpendCounters",
                 "SpendRead",
+                "TransactionBuffer",
                 "LocalSizes",
                 "redis_breaker_states",
                 "ClickHouseSpendConfig",
@@ -336,6 +340,7 @@ mod tests {
                 "AttemptShape",
                 "SelectorKey",
                 "NameServing",
+                "fips_build",
                 "gil_stats",
                 "rust_log_lines_delivered",
                 "process_state_started",

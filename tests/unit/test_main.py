@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 import urllib.parse
@@ -14,6 +15,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -57,6 +59,7 @@ from litellm.llms.custom_llm import CustomLLM
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.router import ForwardedClientHeaders
 from litellm.types.utils import (
     ChoiceLogprobs,
     Delta,
@@ -8781,6 +8784,60 @@ def test_speech_openai_compatible_sends_the_provider_scoped_key(
 
 
 @pytest.mark.parametrize(
+    ("env", "global_api_key", "global_openai_key", "sent_authorization"),
+    [
+        ({"ARK_API_KEY": "ark-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "OPENAI_API_KEY": "openai-env-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "VOLCENGINE_API_KEY": "volcengine-value"}, None, None, "Bearer volcengine-value"),
+        ({"ARK_API_KEY": "ark-value"}, "global-value", None, "Bearer global-value"),
+        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer global-openai-value"),
+    ],
+    ids=[
+        "ark-key-alone",
+        "ark-key-beats-openai-env-key",
+        "volcengine-key-beats-ark-key",
+        "global-api-key-beats-ark-key",
+        "global-openai-key-beats-ark-key",
+    ],
+)
+def test_volcengine_chat_sends_the_ark_key_validate_environment_accepts(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    global_api_key: str | None,
+    global_openai_key: str | None,
+    sent_authorization: str,
+):
+    _set_or_clear_env(monkeypatch, {"VOLCENGINE_API_KEY": None, "ARK_API_KEY": None, "OPENAI_API_KEY": None} | env)
+    monkeypatch.setattr(litellm, "api_key", global_api_key)
+    monkeypatch.setattr(litellm, "openai_key", global_openai_key)
+    model: Final = "volcengine/doubao-seed-1-6-250615"
+    route: Final = respx_mock.post("https://ark.internal/api/v3/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ark",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "doubao-seed-1-6-250615",
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=model, messages=[{"role": "user", "content": "ping"}], api_base="https://ark.internal/api/v3"
+    )
+
+    assert litellm.validate_environment(model=model)["keys_in_environment"] is True
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+@pytest.mark.parametrize(
     ("generic_azure_key", "sent_api_key"),
     [(None, "azure-ai-scoped-key"), ("generic-azure-key", "azure-ai-scoped-key")],
     ids=["provider-key-alone", "provider-key-beats-generic"],
@@ -12938,6 +12995,66 @@ async def test_speech_openai_returns_binary_audio(
     assert response.content == b"ID3-fake-mp3"
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_sends_only_the_client_headers_the_proxy_forwarded_to_an_openai_compatible_backend(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+    forwarded: Final = {"X-Request-Id": "test-rid", "x-changed": "from-client", "Authorization": "from-client"}
+
+    speech_kwargs: Final = {
+        "model": "openai/my-tts",
+        "input": SPEECH_INPUT,
+        "voice": "alloy",
+        "api_key": "fake-key",
+        "api_base": "https://tts.example.internal/v1",
+        "headers": {**forwarded, "x-changed": "set-later", "x-not-forwarded": "set-later"},
+        "proxy_server_request": {
+            "forwarded_client_headers": ForwardedClientHeaders.of(forwarded, model_group_scoped=True).model_dump()
+        },
+    }
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    sent: Final = route.calls[0].request.headers
+    assert {
+        name: sent.get_list(name) for name in ("x-request-id", "x-changed", "x-not-forwarded", "authorization")
+    } == {
+        "x-request-id": ["test-rid"],
+        "x-changed": [],
+        "x-not-forwarded": [],
+        "authorization": [f"Bearer {speech_kwargs['api_key']}"],
+    }
+    assert json.loads(route.calls[0].request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
+    assert response.content == b"ID3-fake-mp3"
+
+
+@pytest.mark.parametrize("headers", [{"x-request-id": "set-by-caller"}, "not-a-mapping"])
+async def test_speech_sends_no_headers_the_proxy_did_not_forward(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, headers: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "headers", {"x-global": "set-globally"})
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+
+    response: Final = await litellm.aspeech(
+        model="openai/my-tts",
+        input=SPEECH_INPUT,
+        voice="alloy",
+        api_key="fake-key",
+        api_base="https://tts.example.internal/v1",
+        headers=headers,
+    )
+
+    sent: Final = route.calls[0].request.headers
+    assert {name: sent.get_list(name) for name in ("x-request-id", "x-global")} == {"x-request-id": [], "x-global": []}
+    assert response.content == b"ID3-fake-mp3"
+
+
 class _SignallingCache(Cache):
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         super().__init__()
@@ -13090,6 +13207,81 @@ async def test_mantle_responses_missing_dependency_is_not_retried(monkeypatch, m
         with pytest.raises(ModuleNotFoundError, match="pip install boto3"):
             litellm.responses(model="bedrock_mantle/openai.gpt-oss-120b", input="ping", num_retries=1)
     assert attempts == ["botocore"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        partial(litellm.completion, messages=[{"role": "user", "content": "ping"}]),
+        partial(litellm.responses, input="ping"),
+    ],
+    ids=["completion", "responses"],
+)
+def test_sync_retries_without_tenacity_raise_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, call: Callable[..., object]
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    arguments: Final = dict(
+        model="openai/test-model",
+        api_key="test-key",
+        api_base="https://openai-test.invalid/v1",
+        num_retries=1,
+        max_retries=0,
+    )
+    with respx.mock as upstream:
+        upstream.post(url__regex=r"https://openai-test\.invalid/v1/.*").respond(
+            500, json={"error": {"message": "provider is down", "type": "server_error"}}
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="LiteLLM"),
+            pytest.raises(litellm.InternalServerError, match="provider is down") as caught,
+        ):
+            call(**arguments)
+    assert caught.value.status_code == 500
+    assert [r.getMessage() for r in caplog.records if "pip install tenacity" in r.getMessage()] == [
+        "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
+        "Run `pip install tenacity` to enable them."
+    ]
+
+
+def test_sync_retries_without_tenacity_still_use_the_context_window_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    with respx.mock as upstream:
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="small-model").respond(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 10 tokens.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="big-model").respond(
+            200,
+            json={
+                "id": "chatcmpl-fallback",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "big-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        response: Final = litellm.completion(
+            model="openai/small-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="test-key",
+            api_base="https://openai-test.invalid/v1",
+            context_window_fallback_dict={"openai/small-model": "openai/big-model"},
+            num_retries=1,
+            max_retries=0,
+        )
+    assert response.choices[0].message.content == "pong"
 
 
 @pytest.mark.asyncio

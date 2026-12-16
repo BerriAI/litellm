@@ -234,6 +234,14 @@ async fn credentials_become_exactly_one_auth_header(
     &[],
     &[("x-api-key", "sk-call")],
 )]
+#[case::deployment_entra_outranks_module_api_key(
+    None,
+    &[],
+    json!({"azure_ad_token": "entra-token"}),
+    Some("sk-global-module"),
+    &[],
+    &[("authorization", "Bearer entra-token")],
+)]
 #[case::no_credential_is_sent_unauthenticated(None, &[], json!({}), None, &[], &[])]
 #[tokio::test]
 async fn azure_credentials_resolve_in_pythons_order(
