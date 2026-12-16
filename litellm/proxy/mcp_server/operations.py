@@ -2436,6 +2436,22 @@ async def _execute_mcp_tool(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
+    if (
+        first_call_target is not None
+        and (requested_server is None or requested_server.server_id == first_call_target.server_id)
+        and isinstance(first_call_outcome, ServerListFault)
+        and first_call_outcome.tag == "auth_required"
+        and first_call_target.reauthorizes_in_client
+    ):
+        is_managed: Final = first_call_target.is_gateway_managed_oauth2 and first_call_target.needs_user_oauth_token
+        raise MCPUpstreamAuthError(
+            status_code=401,
+            www_authenticate=None,
+            server_name=first_call_target.alias or first_call_target.name,
+            server_id=first_call_target.server_id,
+            managed_reauth=is_managed,
+            client_reauth=first_call_target.is_client_forwarded_token,
+        )
 
     if requested_server is not None and not name_is_prefixed:
         # REST callers may pass server_id with the upstream tool name (no
@@ -3889,7 +3905,15 @@ async def _handle_local_mcp_tool(
             result = await tool.handler(**arguments)
         else:
             result = tool.handler(**arguments)
-    except MCPUpstreamAuthError:
+    except MCPUpstreamAuthError as e:
+        if server is not None and server.is_dcr_bridge and e.www_authenticate is not None:
+            raise MCPUpstreamAuthError(
+                status_code=e.status_code,
+                www_authenticate=None,
+                server_name=server.alias or e.server_name,
+                server_id=server.server_id,
+                client_reauth=e.client_reauth,
+            ) from e
         raise
     except Exception as e:
         verbose_logger.exception("Error executing local tool %s: %s", name, e)
