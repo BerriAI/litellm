@@ -259,6 +259,8 @@ _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
+_GZIP_MAGIC: Final = b"\x1f\x8b"
+_MAX_GZIP_MEMBERS: Final = 1024
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 _DECODE_CPU_GRACE_SECONDS: Final = 0.25
 _MIN_DECODED_BYTES_PER_CPU_SECOND: Final = 50 * 1024 * 1024
@@ -296,6 +298,9 @@ class _Decompressor(Protocol):
     @property
     def eof(self) -> bool: ...
 
+    @property
+    def unused_data(self) -> bytes: ...
+
     def decompress(self, data: bytes, max_length: int, /) -> bytes: ...
 
 
@@ -323,8 +328,37 @@ def _inflater(window_bits: int) -> Callable[[bytes, int], _Decoded]:
     return partial(_inflated_within, zlib.decompressobj(window_bits))
 
 
+@dataclass(slots=True)
+class _GzipMembers:
+    member: _Decompressor
+    members: int = 1
+    held: bytes = b""
+
+    def _start_next_member(self) -> None:
+        if self.members >= _MAX_GZIP_MEMBERS:
+            raise litellm.ImageFetchError(f"Error: The gzip media body has more than {_MAX_GZIP_MEMBERS} members")
+        self.members += 1
+        self.member = zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS)
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        decoded: Final = bytearray()
+        pending = self.held + chunk  # rebind-ok: the bytes after one member ends start the next member
+        self.held = b""
+        while pending and len(decoded) < limit:
+            if self.member.eof and len(pending) < len(_GZIP_MAGIC):
+                self.held = pending
+                break
+            if self.member.eof and not pending.startswith(_GZIP_MAGIC):
+                return _Decoded(bytes(decoded), finished=True)
+            if self.member.eof:
+                self._start_next_member()
+            decoded.extend(_decompress_within(self.member, zlib.error, pending, limit - len(decoded)))
+            pending = self.member.unused_data if self.member.eof else b""
+        return _Decoded(bytes(decoded), finished=False)
+
+
 def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
-    return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
+    return _GzipMembers(zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS))
 
 
 def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:

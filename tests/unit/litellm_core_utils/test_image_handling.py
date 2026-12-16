@@ -1002,6 +1002,42 @@ async def test_a_download_with_a_byte_limit_reads_a_zstd_body_that_fills_its_lim
     assert time.monotonic() - started < 1
 
 
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("encoding", ("gzip", "x-gzip"))
+async def test_a_download_with_a_byte_limit_decodes_every_member_of_a_gzip_body(monkeypatch, mode, encoding):
+    first_member: Final = gzip.compress(PNG_BODY[:20])
+    body: Final = first_member + gzip.compress(PNG_BODY[20:40]) + gzip.compress(PNG_BODY[40:])
+    url, _ = _serve_streamed_png(
+        monkeypatch, mode, encoding, lambda: (body[: len(first_member) + 1], body[len(first_member) + 1 :])
+    )
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("trailer", (b"\x00", b"\x00" * 512, b"\x1f"))
+async def test_a_download_with_a_byte_limit_ignores_bytes_after_a_gzip_member_that_start_no_member(
+    monkeypatch, mode, trailer
+):
+    body: Final = gzip.compress(PNG_BODY) + trailer
+    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (body,))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_gzip_body_of_more_than_1024_members(monkeypatch, mode):
+    body: Final = gzip.compress(b"") * 1024 + gzip.compress(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (body,))
+
+    with pytest.raises(litellm.ImageFetchError, match="gzip media body has more than 1024 members"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+
+
 @dataclass(frozen=True)
 class _BrotliDecompressorWithoutOutputLimit:
     process: Callable[[bytes], bytes]
