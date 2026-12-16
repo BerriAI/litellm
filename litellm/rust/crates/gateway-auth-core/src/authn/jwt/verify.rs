@@ -2486,9 +2486,13 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::an_older_refresh_wrote_the_shared_copy_last(NOW - 100.0, NOW - 300.0)]
+    #[case::the_own_copy_predates_the_refusal(NOW - 300.0, NOW - 100.0)]
     #[tokio::test]
-    async fn a_refusal_newer_than_the_shared_copy_time_ends_the_grace_of_a_newer_copy_kept_here(
+    async fn a_refusal_newer_than_either_copy_time_ends_the_grace(
         settings: JwtSettings,
+        #[case] own_written_at: f64,
+        #[case] shared_written_at: f64,
     ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
         let stale_key = format!("litellm_stale_{keys_key}");
@@ -2496,7 +2500,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         let host = ScriptedHost {
             shared_cache: HashMap::from([
                 (stale_key.clone(), json!([rsa_jwk("k", RSA_A_N)])),
-                (written_at_key.clone(), json!(NOW - 300.0)),
+                (written_at_key.clone(), json!(shared_written_at)),
                 (
                     format!("litellm_jwks_refused_{keys_key}"),
                     json!(NOW - 200.0),
@@ -2506,7 +2510,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 host(&[]),
                 &[
                     (stale_key, json!([rsa_jwk("k", RSA_A_N)])),
-                    (written_at_key, json!(NOW - 100.0)),
+                    (written_at_key, json!(own_written_at)),
                     (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
                 ],
             )
@@ -2521,54 +2525,69 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
-    #[case::signed_with_the_key_the_shared_copy_replaced(
-        token(Algorithm::RS256, Signer::RsaA, Some("k"), json!({})),
-        Err(Some("k"))
+    #[case::the_shared_copy_is_newer(
+        json!([rsa_jwk("k", RSA_A_N)]),
+        NOW - 700.0,
+        json!([rsa_jwk("k2", RSA_B_N)]),
+        NOW - 100.0
     )]
-    #[case::signed_with_the_key_of_the_shared_copy(
-        token(Algorithm::RS256, Signer::RsaB, Some("k2"), json!({})),
-        Ok(())
+    #[case::the_own_copy_is_newer(
+        json!([rsa_jwk("k2", RSA_B_N)]),
+        NOW - 100.0,
+        json!([rsa_jwk("k", RSA_A_N)]),
+        NOW - 700.0
     )]
     #[tokio::test]
-    async fn a_running_refresh_serves_the_shared_copy_over_an_older_one_kept_here(
+    async fn a_running_refresh_serves_the_newer_of_the_own_and_the_shared_copy(
         settings: JwtSettings,
-        #[case] jwt: String,
-        #[case] expected: Result<(), Option<&str>>,
+        #[case] own_keys: Value,
+        #[case] own_written_at: f64,
+        #[case] shared_keys: Value,
+        #[case] shared_written_at: f64,
     ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let stale_key = format!("litellm_stale_{keys_key}");
+        let written_at_key = format!("litellm_stale_written_at_{keys_key}");
         let host = ScriptedHost {
             shared_cache: HashMap::from([
-                (
-                    format!("litellm_stale_{keys_key}"),
-                    json!([rsa_jwk("k2", RSA_B_N)]),
-                ),
-                (
-                    format!("litellm_stale_written_at_{keys_key}"),
-                    json!(NOW - 100.0),
-                ),
+                (stale_key.clone(), shared_keys),
+                (written_at_key.clone(), json!(shared_written_at)),
             ]),
             ..with_cache(
                 host(&[]),
                 &[
-                    usable_copy(&keys_key).to_vec(),
-                    vec![(format!("litellm_jwks_refreshing_{keys_key}"), json!(true))],
-                ]
-                .concat(),
+                    (stale_key, own_keys),
+                    (written_at_key, json!(own_written_at)),
+                    (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
+                ],
             )
         };
 
-        let during_refresh = verify(&host, &jwt, &settings, AT).await;
+        let replaced = verify(
+            &host,
+            &token(Algorithm::RS256, Signer::RsaA, Some("k"), json!({})),
+            &settings,
+            AT,
+        )
+        .await
+        .map(|_| ());
+        let newest = verify(
+            &host,
+            &token(Algorithm::RS256, Signer::RsaB, Some("k2"), json!({})),
+            &settings,
+            AT,
+        )
+        .await
+        .map(|_| ());
 
-        let expected = expected.map_err(|kid| {
-            VerifyDenial::Key(KeyFailure::NoMatch {
-                keys: Searched::Urls(vec![JWKS.to_owned()]),
-                kid: kid.map(str::to_owned),
-            })
-            .into()
-        });
+        let no_match: Result<(), Error> = Err(VerifyDenial::Key(KeyFailure::NoMatch {
+            keys: Searched::Urls(vec![JWKS.to_owned()]),
+            kid: Some("k".to_owned()),
+        })
+        .into());
         assert_eq!(
-            (during_refresh.map(|_| ()), fetches(&host)),
-            (expected, Vec::new())
+            (replaced, newest, fetches(&host)),
+            (no_match, Ok(()), Vec::new())
         );
     }
 
