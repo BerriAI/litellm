@@ -478,20 +478,24 @@ _BUNDLED_PLUGIN_PATHS: Final = MappingProxyType(
 
 
 def _with_plugin_path(
-    plugin: Mapping[str, JsonValue], own_classes: Mapping[str, frozenset[str]]
+    plugin: Mapping[str, JsonValue], own_classes: Mapping[str, frozenset[str] | None]
 ) -> Mapping[str, JsonValue]:
-    """``plugin`` as given when its path loads the class it names, or else with the path of the first of the
-    guardrail's own plugin files (``own_classes``) that defines that class, or else of the bundled detector it
-    names, since detect-secrets loads a file detector only from its path."""
+    """``plugin`` as given when its path loads the class it names or is one of the guardrail's own plugin files
+    (``own_classes``) that cannot be imported, whose scan then reports that, or else with the path of the first of
+    those files that defines that class, or else of the bundled detector it names, since detect-secrets loads a
+    file detector only from its path."""
     name: Final = plugin.get("name")
     given: Final = plugin.get("path")
+    given_classes: Final = own_classes.get(given, frozenset()) if isinstance(given, str) else frozenset()
     if (
         isinstance(name, str)
         and isinstance(given, str)
-        and (given == _BUNDLED_PLUGIN_PATHS.get(name) or name in own_classes.get(given, frozenset()))
+        and (given == _BUNDLED_PLUGIN_PATHS.get(name) or given_classes is None or name in given_classes)
     ):
         return plugin
-    own_path: Final = next((path for path, names in own_classes.items() if name in names), None)
+    own_path: Final = next(
+        (path for path, names in own_classes.items() if names is not None and name in names), None
+    )
     if own_path is not None:
         return {**plugin, "path": own_path}
     if not isinstance(name, str) or name not in _BUNDLED_PLUGIN_PATHS:
@@ -516,18 +520,21 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
     return dict(zip(names, plugins, strict=True))
 
 
-def _plugin_class_names(path: str) -> frozenset[str]:
+def _plugin_class_names(path: str) -> frozenset[str] | None:
     """``__name__`` of each plugin class the file at a detect-secrets plugin ``path`` binds, by which detect-secrets
-    finds a plugin, read from the file's module imported once per worker; none when the file cannot be imported,
-    which its first scan then reports as before."""
+    finds a plugin, read from the file's module imported once per worker; none when there is no file there, and
+    None when importing it raises."""
     from detect_secrets.core.plugins.util import (
         get_plugins_from_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
-    try:
-        module: Final = _plugin_module(os.path.realpath(path[len("file://") :]))
-    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything
+    file: Final = os.path.realpath(path[len("file://") :])
+    if not os.path.isfile(file):
         return frozenset()
+    try:
+        module: Final = _plugin_module(file)
+    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything
+        return None
     return frozenset(plugin.__name__ for plugin in get_plugins_from_module(module))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
 
 

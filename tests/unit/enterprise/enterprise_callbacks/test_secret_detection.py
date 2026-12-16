@@ -1347,6 +1347,29 @@ def test_guardrail_keeps_its_own_plugin_file_whose_detector_class_is_built_by_a_
     assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
 
 
+def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "raising_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own GitHub'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n\n\n"
+        "raise RuntimeError('plugin settings are not set')\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="raising-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="plugin settings are not set"):
+        guardrail.redact_text("oaix_12345678")
+
+
 def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     imports: Final = tmp_path / "imports.log"
