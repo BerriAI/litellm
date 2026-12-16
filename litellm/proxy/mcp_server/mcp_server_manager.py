@@ -6514,22 +6514,28 @@ class MCPServerManager:
         )
 
     async def _listed_tool_for_call(
-        self, server: MCPServer, name: str, caller: ListedToolsCaller, context: OperationContext
+        self,
+        server: MCPServer,
+        name: str,
+        caller: ListedToolsCaller,
+        context: OperationContext,
+        served: MCPTool | None | EllipsisType,
+        client_auth_header: str | Mapping[str, str] | None,
     ) -> MCPTool | None:
         """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
         upstream as a plain client, so a tool only the caller's MCP Apps sessions were listed is refused."""
-        listed: Final = self.get_listed_tool(server, name, caller)
+        listed: Final = self.get_listed_tool(server, name, caller) if served is ... else served
         if (
             listed is not None
             or get_client_ui_extension() is not None
             or not self._was_listed_to_an_mcp_apps_session(server, name, caller)
         ):
             return listed
-        await self._list_tools_for_call(server, context, record_listing=True)
+        await self._list_tools_for_call(server, context, record_listing=True, listed_under=client_auth_header)
         listed_to_plain_client: Final = self.get_listed_tool(server, name, caller)
         if listed_to_plain_client is None:
             raise ValueError(f"Tool {name} not found")
-        return listed_to_plain_client
+        return listed_to_plain_client if served is ... else served
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
@@ -6753,7 +6759,12 @@ class MCPServerManager:
             )
 
     async def _list_tools_for_call(
-        self, server: MCPServer, context: OperationContext, *, record_listing: bool
+        self,
+        server: MCPServer,
+        context: OperationContext,
+        *,
+        record_listing: bool,
+        listed_under: str | Mapping[str, str] | None | EllipsisType = ...,
     ) -> Sequence[MCPTool]:
         from litellm.proxy.mcp_server.catalog import prepare_tool_listing_headers
 
@@ -6770,7 +6781,9 @@ class MCPServerManager:
             oauth2_headers=dict(context.oauth2_headers) if context.oauth2_headers is not None else None,
             client_ip=context.client_ip,
             catalog_auth_header=(
-                dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header
+                (dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header)
+                if listed_under is ...
+                else (dict(listed_under) if isinstance(listed_under, Mapping) else listed_under)
             ),
             record_listing=record_listing,
             use_tool_list_cache=record_listing,
@@ -7884,22 +7897,20 @@ class MCPServerManager:
             mcp_server, user_api_key_auth, client_auth_header, mcp_server_auth_headers, raw_headers, oauth2_headers
         )
 
-        tool_as_listed: Final = (
-            await self._listed_tool_for_call(
-                mcp_server,
-                name,
-                listed_caller,
-                OperationContext(
-                    _caller=user_api_key_auth,
-                    mcp_auth_header=mcp_auth_header,
-                    mcp_server_auth_headers=mcp_server_auth_headers,
-                    oauth2_headers=oauth2_headers,
-                    raw_headers=raw_headers,
-                    client_ip=client_ip,
-                ),
-            )
-            if listed_tool is ...
-            else listed_tool
+        tool_as_listed: Final = await self._listed_tool_for_call(
+            mcp_server,
+            name,
+            listed_caller,
+            OperationContext(
+                _caller=user_api_key_auth,
+                mcp_auth_header=mcp_auth_header,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                oauth2_headers=oauth2_headers,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+            ),
+            listed_tool,
+            client_auth_header,
         )
 
         #########################################################

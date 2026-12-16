@@ -3,7 +3,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from types import SimpleNamespace
+from types import EllipsisType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1373,16 +1373,30 @@ async def test_tools_listing_forwards_the_client_ui_extension_upstream_and_cache
     assert all(extensions in (None, _UI_EXTENSION) for extensions in advertised_extensions)
 
 
+_BYOK: Final = MCPServer(
+    server_id="docs-id",
+    name="docs",
+    alias="docs",
+    url="https://upstream.example/mcp",
+    transport=MCPTransport.http,
+    auth_type=MCPAuth.api_key,
+    is_byok=True,
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("server", [pytest.param(_STATIC, id="static-api-key"), pytest.param(_BYOK, id="stored-byok")])
+@pytest.mark.parametrize("served_to_the_model", [pytest.param(..., id="rest"), pytest.param(None, id="chat")])
 async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_without_the_ui_capability(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, server: MCPServer, served_to_the_model: EllipsisType | None
 ) -> None:
     called_tools: Final[list[str]] = []
     manager: Final = MCPServerManager(
         upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients([], called_tools))
     )
     monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
-    manager.registry[_STATIC.server_id] = _STATIC
+    monkeypatch.setattr(mcp_operations, "_get_byok_credential", AsyncMock(return_value="stored"))
+    manager.registry[server.server_id] = server
     context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
     gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
     token: Final = active_mcp_request_ctx_var.set(
@@ -1390,13 +1404,15 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_wi
     )
     try:
         await catalog.get_filtered_server_tools(
-            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}, record_listing=True
+            server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}, record_listing=True
         )
     finally:
         active_mcp_request_ctx_var.reset(token)
 
     async def called_outside_an_mcp_session(name: str) -> CallToolResult:
-        result: Final = await manager.call_tool("docs", name, {}, user_api_key_auth=context.user_api_key_auth)
+        result: Final = await manager.call_tool(
+            "docs", name, {}, user_api_key_auth=context.user_api_key_auth, listed_tool=served_to_the_model
+        )
         assert isinstance(result, CallToolResult)
         return result
 
