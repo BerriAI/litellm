@@ -443,9 +443,15 @@ async def test_gemini_async_edit_downloads_json_image_url_references_off_the_eve
     ]
 
 
-def test_gemini_edit_rejects_json_images_without_an_image_url_unless_dropping_params() -> None:
-    images: Final = [{"file_id": "file-abc"}]
-
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": "data:image/png,not-base64"}],
+        [{"image_url": "gs://qa-bucket/subject.png"}],
+    ),
+)
+def test_gemini_edit_rejects_json_images_it_cannot_send_unless_dropping_params(images: object) -> None:
     with pytest.raises(litellm.UnsupportedParamsError, match="`images` takes only a list of"):
         _sent_gemini_edit_generation_config(images=images)
 

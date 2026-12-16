@@ -18,9 +18,9 @@ from litellm.llms.gemini.common_utils import (
 )
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_edit_references import (
+    async_transform_with_image_references,
     image_reference_parts,
     image_reference_urls,
-    with_downloaded_image_references,
 )
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
@@ -70,7 +70,7 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         params: Final[Mapping[str, object]] = image_edit_optional_params
-        references: Final = image_reference_urls(params, drop_params)
+        references: Final = image_reference_urls(params, drop_params, accepts_gcs=False)
         if isinstance(references, UnsupportedImageParam):
             raise_unsupported_image_param(references, model, llm_provider="gemini")
         return {
@@ -125,7 +125,7 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         image_edit_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, object],
-    ) -> tuple[dict[str, object], RequestFiles | None]:
+    ) -> tuple[dict[str, object], RequestFiles]:
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
         reference_parts: Final = image_reference_parts(
             image_edit_optional_request_params, model=model, custom_llm_provider="gemini"
@@ -165,15 +165,17 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, object],
     ) -> tuple[dict[str, object], RequestFiles]:
-        return await super().async_transform_image_edit_request(
-            model=model,
-            prompt=prompt,
-            image=image,
-            image_edit_optional_request_params=await with_downloaded_image_references(
-                image_edit_optional_request_params, "gemini"
+        return await async_transform_with_image_references(
+            image_edit_optional_request_params,
+            "gemini",
+            lambda params: self.transform_image_edit_request(
+                model=model,
+                prompt=prompt,
+                image=image,
+                image_edit_optional_request_params=params,
+                litellm_params=litellm_params,
+                headers=headers,
             ),
-            litellm_params=litellm_params,
-            headers=headers,
         )
 
     def transform_image_edit_response(

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -606,8 +607,12 @@ def test_vertex_gemini_edit_sends_json_image_url_references() -> None:
     ]
 
 
-def test_vertex_gemini_edit_sends_uploaded_images_before_json_references() -> None:
-    body: Final = _sent_gemini_edit_request(images=[{"image_url": _REFERENCE_DATA_URL}])
+@pytest.mark.parametrize(
+    "images",
+    ([{"image_url": _REFERENCE_DATA_URL}], json.dumps([{"image_url": _REFERENCE_DATA_URL}])),
+)
+def test_vertex_gemini_edit_sends_uploaded_images_before_json_references(images: object) -> None:
+    body: Final = _sent_gemini_edit_request(images=images)
 
     assert _sent_parts(body) == [
         {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"\x89PNG\r\n\x1a\nimage").decode()}},
@@ -617,6 +622,10 @@ def test_vertex_gemini_edit_sends_uploaded_images_before_json_references() -> No
 
 
 @pytest.mark.parametrize(
+    ("credentials_setting", "project_setting"),
+    (("vertex_credentials", "vertex_project"), ("vertex_ai_credentials", "vertex_ai_project")),
+)
+@pytest.mark.parametrize(
     "credentials",
     (
         {"type": "external_account", "credential_source": {"file": "/var/run/qa-token"}},
@@ -624,14 +633,15 @@ def test_vertex_gemini_edit_sends_uploaded_images_before_json_references() -> No
     ),
 )
 def test_vertex_gemini_edit_types_extensionless_gcs_references_with_the_deployments_credentials(
-    monkeypatch: pytest.MonkeyPatch, credentials: object
+    monkeypatch: pytest.MonkeyPatch, credentials: object, credentials_setting: str, project_setting: str
 ) -> None:
-    lookups: Final[list[tuple[str, object]]] = []  # mutable-ok: the fake metadata lookup records each call
+    lookups: Final[list[tuple[str, str | None, object]]] = []  # mutable-ok: the fake metadata lookup records each call
 
     def content_type(image_url: str, vertex_project: str | None = None, vertex_credentials: object = None) -> str:
         lookups.append(
             (
                 image_url,
+                vertex_project,
                 json.loads(vertex_credentials)
                 if isinstance(vertex_credentials, str) and isinstance(credentials, dict)
                 else vertex_credentials,
@@ -641,13 +651,57 @@ def test_vertex_gemini_edit_types_extensionless_gcs_references_with_the_deployme
 
     monkeypatch.setattr(vertex_gemini_media, "_get_gcs_object_content_type", content_type)
 
-    body: Final = _sent_gemini_json_edit(images=[{"image_url": "gs://qa-bucket/subject"}], vertex_credentials=credentials)
+    body: Final = _sent_gemini_json_edit(
+        images=[{"image_url": "gs://qa-bucket/subject"}],
+        **{credentials_setting: credentials, project_setting: "qa-project"},
+    )
 
     assert _sent_parts(body) == [
         {"file_data": {"mime_type": "image/png", "file_uri": "gs://qa-bucket/subject"}},
         {"text": "add a red hat"},
     ]
-    assert lookups == [("gs://qa-bucket/subject", credentials)]
+    assert lookups == [("gs://qa-bucket/subject", "qa-project", credentials)]
+
+
+def _running_on_an_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_vertex_gemini_async_edit_types_extensionless_gcs_references_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookups_on_the_loop: Final[list[bool]] = []  # mutable-ok: the fake metadata lookup records where it ran
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def content_type(image_url: str, vertex_project: str | None = None, vertex_credentials: object = None) -> str:
+        lookups_on_the_loop.append(_running_on_an_event_loop())
+        return "image/png"
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    monkeypatch.setattr(vertex_gemini_media, "_get_gcs_object_content_type", content_type)
+
+    await litellm.aimage_edit(
+        image=None,
+        model="vertex_ai/gemini-3-pro-image",
+        prompt="add a red hat",
+        images=[{"image_url": "gs://qa-bucket/subject"}],
+        api_base="https://vertex.test/edit",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+
+    assert lookups_on_the_loop == [False]
+    assert _sent_parts(_SENT_BODY.validate_json(sent[0].content)) == [
+        {"file_data": {"mime_type": "image/png", "file_uri": "gs://qa-bucket/subject"}},
+        {"text": "add a red hat"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -709,7 +763,9 @@ async def test_vertex_gemini_async_edit_links_extension_references_without_downl
     (
         [{"file_id": "file-abc"}],
         [{"image_url": "ftp://images.example/subject.png"}],
+        [{"image_url": "data:image/png,not-base64"}],
         ["https://images.example/subject.png"],
+        "not json",
         {"image_url": "https://images.example/subject.png"},
     ),
 )

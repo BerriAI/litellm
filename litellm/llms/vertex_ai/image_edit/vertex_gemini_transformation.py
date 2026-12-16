@@ -15,9 +15,9 @@ from litellm.images.utils import ImageEditRequestUtils
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
 from litellm.llms.gemini.image_edit_references import (
+    async_transform_with_image_references,
     image_reference_parts,
     image_reference_urls,
-    with_downloaded_image_references,
 )
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import (
@@ -66,8 +66,13 @@ def _generate_content_payload(response: _GenerateContentSource) -> GenerateConte
     return response.json()
 
 
+def _explicit_vertex_project(litellm_params: GenericLiteLLMParams) -> str | None:
+    project: Final = litellm_params.get("vertex_project") or litellm_params.get("vertex_ai_project")
+    return project if isinstance(project, str) else None
+
+
 def _explicit_vertex_credentials(litellm_params: GenericLiteLLMParams) -> str | None:
-    credentials: Final = litellm_params.get("vertex_credentials")
+    credentials: Final = litellm_params.get("vertex_credentials") or litellm_params.get("vertex_ai_credentials")
     if isinstance(credentials, str):
         return credentials
     return json.dumps(credentials) if isinstance(credentials, dict) else None
@@ -111,7 +116,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model)
-        references: Final = image_reference_urls(params, drop_params)
+        references: Final = image_reference_urls(params, drop_params, accepts_gcs=True)
         if isinstance(references, UnsupportedImageParam):
             raise_unsupported_image_param(references, model)
         return {
@@ -216,8 +221,8 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image: FileTypes | Sequence[FileTypes | None] | None,
         image_edit_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict[str, str],
-    ) -> tuple[dict[str, object], RequestFiles | None]:
+        headers: dict[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
         for name in caller_labels_header_names(headers):
             del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
@@ -225,7 +230,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
             image_edit_optional_request_params,
             model=model,
             custom_llm_provider="vertex_ai",
-            vertex_project=litellm_params.vertex_project,
+            vertex_project=_explicit_vertex_project(litellm_params),
             vertex_credentials=_explicit_vertex_credentials(litellm_params),
         )
         if not inline_parts and not reference_parts:
@@ -263,7 +268,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
         payload: Final = json.dumps(request_body)
         empty_files: Final = cast(RequestFiles, [])
-        return cast(tuple[dict[str, object], RequestFiles | None], (payload, empty_files))
+        return cast(tuple[dict[str, object], RequestFiles], (payload, empty_files))
 
     async def async_transform_image_edit_request(
         self,
@@ -274,15 +279,17 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, object],
     ) -> tuple[dict[str, object], RequestFiles]:
-        return await super().async_transform_image_edit_request(
-            model=model,
-            prompt=prompt,
-            image=image,
-            image_edit_optional_request_params=await with_downloaded_image_references(
-                image_edit_optional_request_params, "vertex_ai"
+        return await async_transform_with_image_references(
+            image_edit_optional_request_params,
+            "vertex_ai",
+            lambda params: self.transform_image_edit_request(
+                model=model,
+                prompt=prompt,
+                image=image,
+                image_edit_optional_request_params=dict(params),
+                litellm_params=litellm_params,
+                headers=dict(headers),
             ),
-            litellm_params=litellm_params,
-            headers=headers,
         )
 
     def transform_image_edit_response(

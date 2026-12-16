@@ -345,7 +345,7 @@ def _is_valid_gcs_bucket_name(bucket: str) -> bool:
     return True
 
 
-def _gs_uri_requires_content_type_metadata(url: str) -> bool:
+def gs_uri_requires_content_type_metadata(url: str) -> bool:
     """
     True when _process_gemini_media would call _get_gcs_object_content_type
     (extension-less gs:// and no explicit format passed into that helper).
@@ -377,7 +377,7 @@ def _image_url_payload_may_need_sync_gcs_metadata_fetch(
         return False
     if "gs://" not in url or fmt:
         return False
-    return _gs_uri_requires_content_type_metadata(url)
+    return gs_uri_requires_content_type_metadata(url)
 
 
 class _SupportsModelDump(Protocol):
@@ -432,7 +432,7 @@ def openai_messages_may_need_sync_media_fetch(
                 continue
             if (source := gemini_media_source(fields, prefer_file_id=msg.get("role") in ("user", "system"))) is None:
                 continue
-            if not source.format and _gs_uri_requires_content_type_metadata(source.url):
+            if not source.format and gs_uri_requires_content_type_metadata(source.url):
                 return True
             if msg.get("role") in ("tool", "function") and gemini_tool_media_needs_download(source):
                 return True
