@@ -80,7 +80,9 @@ class BoxQuestion(LiteLLMPydanticObjectBase):
         Field(
             description=(
                 "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in "
-                "`images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear"
+                "`images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear. "
+                "From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image "
+                "keeps the name of its first position"
             )
         ),
     ]
