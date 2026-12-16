@@ -2443,7 +2443,7 @@ def stamp_responses_usage_cost(
     reported: Final = (
         header_cost if bills_reported_cost else provider_reported_usage_cost(usage_obj, custom_llm_provider)
     )
-    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
+    if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and not bills_reported_cost and reported is not None:
         priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
     else:
         priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}

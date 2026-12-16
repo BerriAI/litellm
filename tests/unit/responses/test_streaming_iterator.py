@@ -1358,6 +1358,33 @@ def test_streamed_usage_cost_prices_an_unpriced_azure_deployment_from_the_served
     )
 
 
+@pytest.mark.parametrize("provider", ("openai", "empiriolabs"))
+def test_an_opted_in_stream_stamps_the_response_cost_header_as_reported_whatever_the_provider(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
+    from litellm.responses.streaming_iterator import stamp_responses_usage_cost
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {provider: {"percentage": 0.5}})
+    response: Final = _responses_api_response_with_usage()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=f"{provider}/reported-cost-model",
+        messages=[],
+        stream=True,
+        call_type="responses",
+        start_time=1.0,
+        litellm_call_id="opted-in-header",
+        function_id="test",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {"bill_provider_reported_cost": True}
+    logging_obj.model_call_details["custom_llm_provider"] = provider
+
+    stamp_responses_usage_cost(response, logging_obj, stream_headers={RESPONSE_COST_HEADER: "0.25"})
+
+    assert getattr(response.usage, "cost", None) == pytest.approx(0.25)
+
+
 def test_stamp_responses_usage_cost_stamps_computed_cost():
     from litellm.responses.streaming_iterator import stamp_responses_usage_cost
 
