@@ -19,6 +19,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.utils import ModelInfoBase
 from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
+    bedrock_native_output_default,
     native_structured_output_support,
     supports_native_structured_output,
 )
@@ -70,6 +71,44 @@ def test_native_structured_output_support_prefers_the_bedrock_default_flag() -> 
     )
     assert native_structured_output_support({"supports_native_structured_output": True}) is True
     assert native_structured_output_support({"supports_bedrock_native_structured_output": True}) is None
+
+
+@pytest.mark.parametrize(
+    ("row", "native"),
+    [
+        ({"supports_bedrock_native_structured_output_by_default_v2": True}, True),
+        (
+            {
+                "supports_bedrock_native_structured_output_by_default": False,
+                "supports_bedrock_native_structured_output_by_default_v2": True,
+            },
+            False,
+        ),
+        (
+            {
+                "supports_bedrock_native_structured_output_by_default": True,
+                "supports_bedrock_native_structured_output_by_default_v2": False,
+            },
+            True,
+        ),
+        (
+            {
+                "supports_bedrock_native_structured_output_by_default_v2": True,
+                "supports_bedrock_native_structured_output": False,
+            },
+            False,
+        ),
+    ],
+    ids=["v2-only", "legacy-off-beats-v2", "legacy-on-beats-v2", "v2-with-bedrock-opt-out"],
+)
+def test_native_output_default_reads_the_legacy_key_before_v2(local_model_cost_map, row, native) -> None:
+    model: Final = "anthropic.claude-native-v2-test"
+    litellm.register_model(
+        {model: {"litellm_provider": "bedrock", "mode": "chat", "supports_native_structured_output": False, **row}},
+        persist_across_reloads=False,
+    )
+
+    assert get_model_info(model, custom_llm_provider="bedrock")["supports_native_structured_output"] is native
 
 
 def test_gpt_62_sol_reports_its_minimum_reasoning_effort(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -322,6 +361,19 @@ def _govcloud_native_opt_in_is_default(model_info: Mapping[str, object], capabil
     )
 
 
+BEDROCK_NATIVE_OUTPUT_DEFAULT: Final = "supports_bedrock_native_structured_output_by_default"
+
+
+def _capabilities(row: Mapping[str, object]) -> dict[str, object]:
+    capabilities: Final = {
+        key: value
+        for key, value in row.items()
+        if key.startswith("supports_") and key != "supports_bedrock_native_structured_output_by_default_v2"
+    }
+    default: Final = bedrock_native_output_default(row)
+    return capabilities if default is None else {**capabilities, BEDROCK_NATIVE_OUTPUT_DEFAULT: default}
+
+
 def test_get_model_info_bedrock_models():
     """
     Check for drift in base model info for bedrock models and regional model info for bedrock models.
@@ -348,20 +400,22 @@ def test_get_model_info_bedrock_models():
             base_model_key = base_model if base_model in litellm.model_cost else f"bedrock/{base_model}"
             if base_model_key not in litellm.model_cost:
                 continue
-            base_model_info = litellm.model_cost[base_model_key]
+            base_model_info = _capabilities(litellm.model_cost[base_model_key])
+            row_capabilities = _capabilities(v)
             for base_model_key, base_model_value in base_model_info.items():
                 if "invoke/" in k or "mantle/" in k:
                     continue
-                if base_model_key.startswith("supports_"):
-                    assert base_model_key in v, f"{base_model_key} is not in model cost map for {k}"
-                    if _govcloud_may_lag(k, base_model_key):
-                        if _govcloud_native_opt_in_is_default(v, base_model_key):
-                            continue
-                        assert base_model_value or not v[base_model_key], f"{base_model_key} is on {k} but not its base"
+                assert base_model_key in row_capabilities, f"{base_model_key} is not in model cost map for {k}"
+                if _govcloud_may_lag(k, base_model_key):
+                    if _govcloud_native_opt_in_is_default(row_capabilities, base_model_key):
                         continue
-                    assert v[base_model_key] == base_model_value, (
-                        f"{base_model_key} is not equal to {base_model_value} for model {k}"
+                    assert base_model_value or not row_capabilities[base_model_key], (
+                        f"{base_model_key} is on {k} but not its base"
                     )
+                    continue
+                assert row_capabilities[base_model_key] == base_model_value, (
+                    f"{base_model_key} is not equal to {base_model_value} for model {k}"
+                )
 
 
 def _cross_region_base_model_key(
@@ -423,23 +477,23 @@ def test_get_model_info_bedrock_cross_region_capability_parity():
         if base_model_key is None or base_model_key not in litellm.model_cost:
             continue
         checked += 1
-        for cap, base_value in litellm.model_cost[base_model_key].items():
-            if not cap.startswith("supports_"):
-                continue
-            assert cap in v, f"{cap} is on {base_model_key} but missing from {k}"
+        row_capabilities = _capabilities(v)
+        for cap, base_value in _capabilities(litellm.model_cost[base_model_key]).items():
+            assert cap in row_capabilities, f"{cap} is on {base_model_key} but missing from {k}"
+            row_value = row_capabilities[cap]
             if _govcloud_may_lag(k, cap):
-                if _govcloud_native_opt_in_is_default(v, cap):
+                if _govcloud_native_opt_in_is_default(row_capabilities, cap):
                     continue
-                assert base_value or not v[cap], f"{cap} is on {k} but not on {base_model_key}"
+                assert base_value or not row_value, f"{cap} is on {k} but not on {base_model_key}"
                 continue
             if (
                 cap == "supports_native_structured_output"
                 and base_model_key in _BEDROCK_PROFILE_ONLY_NATIVE_OUTPUT_MODELS
-                and v[cap] is True
+                and row_value is True
             ):
                 assert base_value is False, f"{cap} is already enabled on bare model {base_model_key}"
                 continue
-            assert v[cap] == base_value, f"{cap} is {v[cap]} on {k} but {base_value} on {base_model_key}"
+            assert row_value == base_value, f"{cap} is {row_value} on {k} but {base_value} on {base_model_key}"
 
     assert checked > 0, "no cross-region bedrock profiles found - the filter is inert"
 
@@ -448,7 +502,7 @@ def test_bedrock_native_output_default_reaches_get_model_info(local_model_cost_m
     flagged: Final = tuple(
         key
         for key, row in litellm.model_cost.items()
-        if row.get("supports_bedrock_native_structured_output_by_default")
+        if bedrock_native_output_default(row)
     )
 
     assert flagged

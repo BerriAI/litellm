@@ -1158,22 +1158,29 @@ def test_should_not_pollute_shared_key_with_custom_nonzero_pricing():
 
 
 @pytest.mark.parametrize(
-    "flag",
+    ("flag", "reported_flag"),
     [
-        "supports_regex_lookaround",
-        "supports_assistant_prefill",
-        "supports_sampling_params",
-        "supports_continuation",
-        "supports_bedrock_native_structured_output_by_default",
+        ("supports_regex_lookaround", "supports_regex_lookaround"),
+        ("supports_assistant_prefill", "supports_assistant_prefill"),
+        ("supports_sampling_params", "supports_sampling_params"),
+        ("supports_continuation", "supports_continuation"),
+        (
+            "supports_bedrock_native_structured_output_by_default",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
+        (
+            "supports_bedrock_native_structured_output_by_default_v2",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
     ],
 )
-def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
+def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str, reported_flag: str) -> None:
     """A deployment's capability override must not land on the shared
     ``{provider}/{model}`` key, or every sibling deployment of that model would inherit it."""
     backend_model = "bedrock/us.xai.grok-4.6"
     deploy_id = "grok-deploy-keep-regex"
 
-    builtin_flag = litellm.get_model_info(model=backend_model).get(flag)
+    builtin_flag = litellm.get_model_info(model=backend_model).get(reported_flag)
     model_keys = {
         deploy_id: litellm.model_cost.get(deploy_id),
         backend_model: copy.deepcopy(litellm.model_cost.get(backend_model)),
@@ -1190,7 +1197,7 @@ def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
         )
 
         assert litellm.model_cost[deploy_id][flag] is (not builtin_flag)
-        assert litellm.get_model_info(model=backend_model).get(flag) is builtin_flag
+        assert litellm.get_model_info(model=backend_model).get(reported_flag) is builtin_flag
     finally:
         _restore_model_cost_entries(model_keys)
 

@@ -4891,8 +4891,16 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
             )
 
 
+def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | None:
+    legacy: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
+    if isinstance(legacy, bool):
+        return legacy
+    current: Final = model_info.get("supports_bedrock_native_structured_output_by_default_v2")
+    return current if isinstance(current, bool) else None
+
+
 def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
-    by_default: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
+    by_default: Final = bedrock_native_output_default(model_info)
     if isinstance(by_default, bool):
         return by_default and model_info.get("supports_bedrock_native_structured_output") is not False
     declared: Final = model_info.get("supports_native_structured_output")
@@ -8442,9 +8450,7 @@ def _look_up_model_info(
                 supports_bedrock_native_structured_output=_model_info.get(
                     "supports_bedrock_native_structured_output", None
                 ),
-                supports_bedrock_native_structured_output_by_default=_model_info.get(
-                    "supports_bedrock_native_structured_output_by_default", None
-                ),
+                supports_bedrock_native_structured_output_by_default=bedrock_native_output_default(_model_info),
                 supports_web_search=_model_info.get("supports_web_search", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),

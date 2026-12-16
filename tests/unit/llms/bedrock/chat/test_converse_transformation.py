@@ -14718,8 +14718,7 @@ def test_opus_47_uses_native_output() -> None:
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_govcloud_fable_51_uses_native_output(model: str) -> None:
     model_cost_key: Final = model if model.startswith("bedrock/") else f"bedrock/{model}"
-    model_info: Final = litellm.model_cost[model_cost_key]
-    assert model_info["supports_bedrock_native_structured_output_by_default"] is True
+    assert litellm.get_model_info(model_cost_key)["supports_bedrock_native_structured_output_by_default"] is True
     assert bedrock_common_utils.bedrock_chat_uses_native_structured_output(model, "bedrock") is True
 
     _, request = _converse_request_for_json_schema(model, False)

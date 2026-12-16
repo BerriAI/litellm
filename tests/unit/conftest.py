@@ -569,6 +569,7 @@ def set_native_structured_output(
         monkeypatch.setitem(entry, "supports_native_structured_output", native_key == "legacy")
         if native_key == "legacy":
             monkeypatch.delitem(entry, "supports_bedrock_native_structured_output_by_default", raising=False)
+            monkeypatch.delitem(entry, "supports_bedrock_native_structured_output_by_default_v2", raising=False)
         else:
             monkeypatch.setitem(
                 entry, "supports_bedrock_native_structured_output_by_default", native_key in ("bedrock", "default")

@@ -11,6 +11,7 @@ import pytest
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.utils import bedrock_native_output_default
 
 
 ONE_PIXEL_PNG = base64.b64decode(
@@ -331,7 +332,7 @@ def test_every_mantle_claude_row_routes_structured_output_the_way_the_row_says(
     request_shape: dict[str, object],
 ) -> None:
     flags: Final = {
-        key: row.get("supports_bedrock_native_structured_output_by_default")
+        key: bedrock_native_output_default(row)
         for key, row in litellm.model_cost.items()
         if key.startswith(("bedrock/mantle/", "bedrock_mantle/")) and "anthropic.claude" in key
     }

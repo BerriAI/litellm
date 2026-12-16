@@ -32,6 +32,7 @@ from litellm.llms.bedrock.common_utils import (
 from collections.abc import Iterator
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+from litellm.utils import bedrock_native_output_default
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from unittest.mock import Mock, patch
 
@@ -2798,11 +2799,12 @@ def test_bedrock_claude_model_maps_preserve_legacy_flags_and_match(local_model_c
             "supports_native_structured_output",
             "supports_bedrock_native_structured_output",
             "supports_bedrock_native_structured_output_by_default",
+            "supports_bedrock_native_structured_output_by_default_v2",
         ):
             assert row.get(flag) == backup_row.get(flag), key
         legacy_flag: Final = row.get("supports_bedrock_native_structured_output")
         if isinstance(legacy_flag, bool):
-            assert row.get("supports_bedrock_native_structured_output_by_default") is legacy_flag, key
+            assert bedrock_native_output_default(row) is legacy_flag, key
 
 
 def test_bedrock_response_stream_shape_is_unavailable_when_botocore_describes_the_service_as_a_list():

@@ -385,10 +385,12 @@ def _bedrock_native_output_flag(
 
 
 def _map_native_output_flag(map_keys: tuple[str, ...]) -> bool | None:
+    from litellm.utils import bedrock_native_output_default
+
     for entry in (_model_cost_entry(key) for key in map_keys):
         if entry is None:
             continue
-        default_flag = entry.get("supports_bedrock_native_structured_output_by_default")
+        default_flag = bedrock_native_output_default(entry)
         if isinstance(default_flag, bool):
             return default_flag
         if entry.get("supports_native_structured_output") is True:
