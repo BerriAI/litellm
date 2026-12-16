@@ -971,7 +971,7 @@ def _with_sent_reasoning_checked(
             checked.get("reasoning")
         )
         if translated_persistent:
-            return with_hosted_clock(checked), _with_clock_in_sent_tools(extra_body)
+            return _with_clock_in_sent_tools(checked, extra_body)
         return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
     checked_extra_body: Final = check(extra_body)
     if "reasoning" in checked_extra_body:
@@ -991,8 +991,44 @@ def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: 
     )
 
 
-def _with_clock_in_sent_tools(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
-    return with_hosted_clock(extra_body) if extra_body is not None and "tools" in extra_body else extra_body
+def _with_clock_in_sent_tools(
+    params: Mapping[str, object], extra_body: Mapping[str, object] | None
+) -> tuple[Mapping[str, object], Mapping[str, object] | None]:
+    if extra_body is None or "tools" not in extra_body:
+        return with_hosted_clock(params), extra_body
+    sent: Final = with_hosted_clock({**params, **extra_body})
+    return params, {**extra_body, **{field: sent[field] for field in ("tools", "tool_choice") if field in sent}}
+
+
+def _backend_drops_persistent_effort(
+    reasoning_effort: object,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    use_chat_completions_api: bool,
+    deployment_model_info: object,
+) -> bool:
+    persistent: Final = as_str_mapping(reasoning_effort)
+    if (
+        persistent is None
+        or custom_llm_provider is None
+        or _bridges_to_chat_completions(responses_config, use_chat_completions_api)
+    ):
+        return False
+    sent: Final = _with_reasoning_the_backend_accepts(
+        {"reasoning": persistent},
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        request_kwargs=request_kwargs,
+        api_base=api_base,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
+        sent_as="reasoning_effort",
+    )
+    return not requests_persistent_reasoning(sent.get("reasoning"))
 
 
 def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:
@@ -2063,7 +2099,18 @@ def responses(
         )
         reasoning_effort: Final[object] = local_vars.get("reasoning_effort")
         effort_param_wins: Final = current_reasoning is None or (
-            requests_persistent_reasoning(reasoning_effort) and not requests_persistent_reasoning(current_reasoning)
+            requests_persistent_reasoning(reasoning_effort)
+            and not requests_persistent_reasoning(current_reasoning)
+            and not _backend_drops_persistent_effort(
+                reasoning_effort,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                request_kwargs=request_kwargs,
+                api_base=litellm_params.api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=use_chat_completions_api,
+                deployment_model_info=deployment_model_info,
+            )
         )
         reasoning_sent_as: Final = (
             "reasoning_effort" if effort_param_wins and reasoning_effort is not None else "reasoning"

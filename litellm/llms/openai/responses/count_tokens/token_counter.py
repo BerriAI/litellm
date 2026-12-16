@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    is_hosted_clock_tool,
     persistent_reasoning_setting,
     requests_persistent_reasoning,
     with_deployment_persistent_reasoning,
@@ -114,20 +115,19 @@ def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, 
     }
 
 
-def _persistent_reasoning_inference_sends(
-    params: Mapping[str, object], model: str, drop_params: bool
+def _reasoning_inference_keeps(
+    requested: Mapping[str, object], params: Mapping[str, object], model: str, drop_params: bool
 ) -> Mapping[str, object] | None:
     from litellm.responses.bridge_check import is_openai_compatible_backend
     from litellm.responses.utils import RefusedReasoningFields, native_reasoning
     from litellm.utils import ProviderConfigManager
 
-    persistent: Final = persistent_reasoning_setting(params)
     api_base: Final = str_param(params, "api_base")
-    if persistent is None or is_openai_compatible_backend(LlmProviders.OPENAI.value, api_base):
-        return persistent
+    if is_openai_compatible_backend(LlmProviders.OPENAI.value, api_base):
+        return requested
     model_info: Final = as_str_mapping(params.get("model_info"))
     checked: Final = native_reasoning(
-        persistent,
+        requested,
         model=model,
         base_model=str_param(params, "base_model") or str_param(model_info or {}, "base_model"),
         custom_llm_provider=LlmProviders.OPENAI.value,
@@ -137,9 +137,32 @@ def _persistent_reasoning_inference_sends(
         deployment_model_info=model_info,
         drop_params=drop_params,
     )
-    if isinstance(checked, RefusedReasoningFields) or not requests_persistent_reasoning(checked):
+    return None if isinstance(checked, RefusedReasoningFields) else checked
+
+
+def _persistent_reasoning_inference_sends(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object] | None:
+    persistent: Final = persistent_reasoning_setting(params)
+    kept: Final = None if persistent is None else _reasoning_inference_keeps(persistent, params, model, drop_params)
+    if kept is None or not requests_persistent_reasoning(kept):
         return None
-    return checked
+    return kept
+
+
+def _native_body_inference_sends(
+    body: Mapping[str, object], params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(body.get("reasoning"))
+    kept: Final = None if requested is None else _reasoning_inference_keeps(requested, params, model, drop_params)
+    if kept is None or kept is requested:
+        return body
+    rest: Final = {field: value for field, value in body.items() if field != "reasoning"}
+    sent: Final = {**rest, "reasoning": kept} if kept else rest
+    tools: Final = as_object_list(sent.get("tools"))
+    if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
+        return sent
+    return {**sent, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
 
 
 def _with_sent_persistent_reasoning(
@@ -496,10 +519,11 @@ class OpenAITokenCounter(BaseTokenCounter):
         resolved: Final = _count_credential(deployment, request_model or model_to_use)
         if isinstance(resolved, OpenAIError):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
-        native_body: Final = native_count_request(request, model_to_use, policy)
-        persistent: Final = _persistent_reasoning_inference_sends(
-            _generation_kwargs(deployment), model_to_use, policy.drop_params
+        generation_kwargs: Final = _generation_kwargs(deployment)
+        native_body: Final = _native_body_inference_sends(
+            native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy.drop_params
         )
+        persistent: Final = _persistent_reasoning_inference_sends(generation_kwargs, model_to_use, policy.drop_params)
         body: Final = (
             native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)
         )

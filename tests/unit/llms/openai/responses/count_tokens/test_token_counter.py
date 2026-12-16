@@ -1461,6 +1461,17 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
             {"model": "astra", "input": [FIRST_QUESTION]},
             id="persistent-dropped-for-a-model-without-it",
         ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-astra", "drop_params": True},
+            DropPolicy(drop_params=True, additional_drop_params=frozenset()),
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION],
+                "reasoning": PERSISTENT_REASONING,
+                "tools": [{"type": "clock"}],
+            },
+            id="request-persistent-dropped-for-a-model-without-it",
+        ),
     ],
 )
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(

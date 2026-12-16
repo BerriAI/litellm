@@ -393,6 +393,12 @@ def _persistent_reasoning_router(
             [_LOOKUP_TOOL, {"type": "clock"}],
             None,
         ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"extra_body": {"tools": [_LOOKUP_TOOL]}, "tool_choice": "required"},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
     ],
     ids=[
         "deployment-with-tool-choice",
@@ -401,6 +407,7 @@ def _persistent_reasoning_router(
         "deployment-over-client-effort",
         "client-reasoning-as-sent",
         "deployment-with-tools-in-extra-body",
+        "deployment-with-tools-in-extra-body-and-tool-choice",
     ],
 )
 async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(
@@ -419,6 +426,44 @@ async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_t
     assert request_body["reasoning"] == _PERSISTENT_REASONING
     assert request_body["tools"] == expected_tools
     assert request_body.get("tool_choice") == expected_tool_choice
+
+
+@pytest.mark.asyncio
+async def test_aresponses_keeps_the_client_effort_when_a_model_lacks_the_deployments_persistent_reasoning(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-transient",
+        {"litellm_provider": "openai", "mode": "responses", "supports_reasoning": True},
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-transient"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_effort", "gpt-6.3-transient"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "transient",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-transient",
+                    "reasoning_effort": _PERSISTENT_REASONING,
+                    "drop_params": True,
+                },
+            }
+        ]
+    )
+
+    await router.aresponses(model="transient", input="hi", reasoning={"effort": "low"})
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == {"effort": "low"}
+    assert request_body.get("tools") in (None, [])
 
 
 _TOOL_TURN_HISTORY: Final = (
