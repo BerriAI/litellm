@@ -64,14 +64,14 @@ export PATH=$T/.venv/bin:$PATH
 
 echo "--- containers $(date -u +%H:%M:%S)"
 docker rm -f "$PG" "$JG" >/dev/null 2>&1
-docker run -d --name "$PG" -e POSTGRES_USER=llmproxy -e POSTGRES_PASSWORD=dbpassword9090 -e POSTGRES_DB=litellm \
+docker run -d --name "$PG" -e POSTGRES_USER=llmproxy -e POSTGRES_PASSWORD="${LPR_PG_PASSWORD}" -e POSTGRES_DB=litellm \
   -p 127.0.0.1:15901:5432 public.ecr.aws/docker/library/postgres:16 >/dev/null || exit 1
 docker run -d --name "$JG" -e COLLECTOR_OTLP_ENABLED=true -p 127.0.0.1:15902:4318 -p 127.0.0.1:15903:16686 \
   quay.io/jaegertracing/all-in-one:1.62.0 >/dev/null || exit 1
 for i in $(seq 1 60); do docker exec "$PG" pg_isready -U llmproxy -d litellm >/dev/null 2>&1 && break; sleep 1; done
 sleep 3
 timeout 300 prisma generate --schema litellm/proxy/schema.prisma > "$R/prisma-generate.log" 2>&1 || { tail -20 "$R/prisma-generate.log"; exit 1; }
-DATABASE_URL=postgresql://llmproxy:dbpassword9090@127.0.0.1:15901/litellm timeout 300 \
+DATABASE_URL=postgresql://llmproxy:${LPR_PG_PASSWORD}@127.0.0.1:15901/litellm timeout 300 \
   prisma db push --schema litellm/proxy/schema.prisma --skip-generate --accept-data-loss > "$R/prisma.log" 2>&1 \
   || { tail -20 "$R/prisma.log"; exit 1; }
 tail -2 "$R/prisma.log"

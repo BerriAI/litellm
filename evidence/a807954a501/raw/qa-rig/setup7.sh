@@ -3,7 +3,7 @@
 set -u
 export PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH
 RIG=$HOME/rigs/lit11969-qa7
-docker inspect lit11969-qa7-pg >/dev/null 2>&1 || docker run -d --name lit11969-qa7-pg -e POSTGRES_USER=qa -e POSTGRES_PASSWORD=qa -p 127.0.0.1:16580:5432 public.ecr.aws/docker/library/postgres:16 >/dev/null
+docker inspect lit11969-qa7-pg >/dev/null 2>&1 || docker run -d --name lit11969-qa7-pg -e POSTGRES_USER=qa -e POSTGRES_PASSWORD="${QA_PG_PASSWORD}" -p 127.0.0.1:16580:5432 public.ecr.aws/docker/library/postgres:16 >/dev/null
 docker inspect lit11969-qa7-jaeger >/dev/null 2>&1 || docker run -d --name lit11969-qa7-jaeger -e COLLECTOR_OTLP_ENABLED=true -e MEMORY_MAX_TRACES=20000 -p 127.0.0.1:16581:4318 -p 127.0.0.1:16582:16686 quay.io/jaegertracing/all-in-one:1.62.0 >/dev/null
 for i in $(seq 1 60); do docker exec lit11969-qa7-pg pg_isready -U qa >/dev/null 2>&1 && break; sleep 1; done
 for leg in b-env b-cfg b-unset a-env a-cfg a-unset; do

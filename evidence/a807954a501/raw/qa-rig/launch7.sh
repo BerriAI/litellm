@@ -105,11 +105,11 @@ mcp_servers:
     extra_headers: ["traceparent", "baggage"]
 EOF
 export LITELLM_MASTER_KEY="$QA_MASTER"
-export DATABASE_URL="postgresql://qa:qa@127.0.0.1:16580/$DB"
+export DATABASE_URL="postgresql://qa:${QA_PG_PASSWORD}@127.0.0.1:16580/$DB"
 export OPENAI_API_BASE="http://127.0.0.1:$REC/o/"
 export OTEL_EXPORTER=otlp_http OTEL_ENDPOINT="http://127.0.0.1:16581" OTEL_SERVICE_NAME="qa7-$LEG"
 export LITELLM_OTEL_V2=true
-export ANTHROPIC_API_BASE="http://127.0.0.1:$REC/a" ANTHROPIC_API_KEY=<redacted>
+export ANTHROPIC_API_BASE="http://127.0.0.1:$REC/a" ANTHROPIC_API_KEY="${QA_ANTHROPIC_PLACEHOLDER}"
 if [ "$FLAG" = UNSET ] || [ "$FLAG" = CONFIG ]; then unset OTEL_IGNORE_CONTEXT_PROPAGATION; else export OTEL_IGNORE_CONTEXT_PROPAGATION="$FLAG"; fi
 unset LITELLM_UI_PATH TIMEOUT_WORKER_HEALTHCHECK
 export PATH="$TREE/.venv/bin:$PATH"

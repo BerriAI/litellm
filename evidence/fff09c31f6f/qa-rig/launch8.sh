@@ -2,7 +2,7 @@
 # launch8.sh <leg> <vm tree> <proxy port> <flag value|UNSET|CONFIG>   (runs on the VM)
 # Ports: proxy P, recorder P+1 (also the qa-plugin backend at /p), MCP extra_headers upstream P+2. Admin MCP on. Postgres 16580, Jaeger OTLP 16581.
 # CONFIG: OTEL_IGNORE_CONTEXT_PROPAGATION unset in the environment and "true" only in config.yaml environment_variables.
-# Needs QA_MASTER, OPENAI_API_KEY and LITELLM_LICENSE in the environment (never written to disk here).
+# Needs QA_MASTER, OPENAI_API_KEY, LITELLM_LICENSE, QA_PG_PASSWORD (the rig Postgres container's) and QA_ANTHROPIC_PLACEHOLDER in the environment (never written to disk here).
 set -u
 LEG=$1; TREE=$2; PORT=$3; FLAG=$4
 REC=$((PORT + 1)); MCPX=$((PORT + 2))
@@ -82,11 +82,11 @@ mcp_servers:
     extra_headers: ["traceparent", "baggage"]
 EOF
 export LITELLM_MASTER_KEY="$QA_MASTER"
-export DATABASE_URL="postgresql://qa:qa@127.0.0.1:16580/$DB"
+export DATABASE_URL="postgresql://qa:${QA_PG_PASSWORD:?set QA_PG_PASSWORD}@127.0.0.1:16580/$DB"
 export OPENAI_API_BASE="http://127.0.0.1:$REC/o/"
 export OTEL_EXPORTER=otlp_http OTEL_ENDPOINT="http://127.0.0.1:16581" OTEL_SERVICE_NAME="qa8-$LEG"
 export LITELLM_OTEL_V2=true LITELLM_ENABLE_ADMIN_MCP=true
-export ANTHROPIC_API_BASE="http://127.0.0.1:$REC/a" ANTHROPIC_API_KEY=<redacted>
+export ANTHROPIC_API_BASE="http://127.0.0.1:$REC/a" ANTHROPIC_API_KEY="${QA_ANTHROPIC_PLACEHOLDER:?any non-empty placeholder}"  # the upstream answers 401; only the headers matter
 if [ "$FLAG" = UNSET ] || [ "$FLAG" = CONFIG ]; then unset OTEL_IGNORE_CONTEXT_PROPAGATION; else export OTEL_IGNORE_CONTEXT_PROPAGATION="$FLAG"; fi
 unset LITELLM_UI_PATH TIMEOUT_WORKER_HEALTHCHECK
 export PATH="$TREE/.venv/bin:$PATH"
