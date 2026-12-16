@@ -279,7 +279,8 @@ _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
 _RFC_9659_ZSTD_WINDOW_LOG_MAX: Final = 23
-_MAX_ZSTD_FRAMES: Final = 1024
+_GZIP_MAGIC: Final = b"\x1f\x8b"
+_MAX_FRAMES: Final = 1024
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 _DECODE_CPU_GRACE_SECONDS: Final = 0.25
 _MIN_DECODED_BYTES_PER_CPU_SECOND: Final = 50 * 1024 * 1024
@@ -306,13 +307,26 @@ def is_unformatted_pdf_link_image(media: RemoteMedia) -> bool:
     )
 
 
+def _named_media_type(response: Response) -> str | None:
+    served_type: Final = _bare_media_type(_header_value(response, "Content-Type") or "")
+    return served_type if served_type and served_type not in _GENERIC_MEDIA_TYPES else None
+
+
 def _serves_pdf(response: Response) -> bool:
     if response.status_code not in _PDF_PROBE_STATUSES:
         return False
-    served_type: Final = _bare_media_type(_header_value(response, "Content-Type") or "")
-    if served_type and served_type not in _GENERIC_MEDIA_TYPES:
-        return served_type in _PDF_MEDIA_TYPES
+    named_type: Final = _named_media_type(response)
+    if named_type is not None:
+        return named_type in _PDF_MEDIA_TYPES
     return _PDF_SIGNATURE in response.content[:_PDF_SIGNATURE_WINDOW]
+
+
+def _pdf_probe_reads_body(response: Response) -> bool:
+    return response.status_code in _PDF_PROBE_STATUSES and _named_media_type(response) is None
+
+
+def _reads_every_body(_response: Response) -> bool:
+    return True
 
 
 def _signature_window_chunks(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
@@ -407,7 +421,8 @@ def _inflater(window_bits: int) -> Callable[[bytes, int], _Decoded]:
 
 
 def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
-    return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
+    start: Final = partial(zlib.decompressobj, _GZIP_OR_ZLIB_WINDOW_BITS)
+    return _Frames("gzip", "members", start, zlib.error, _GZIP_MAGIC, start())
 
 
 def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
@@ -463,22 +478,34 @@ def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | 
 
 
 @dataclass(slots=True)
-class _ZstdFrames:
+class _Frames:
+    coding: str
+    unit: str
     start: Callable[[], _Decompressor]
     invalid: type[Exception]
+    magic: bytes
     frame: _Decompressor
     frames: int = 1
+    held: bytes = b""
 
     def _start_next_frame(self) -> None:
-        if self.frames >= _MAX_ZSTD_FRAMES:
-            raise litellm.ImageFetchError(f"Error: The zstd media body has more than {_MAX_ZSTD_FRAMES} frames")
+        if self.frames >= _MAX_FRAMES:
+            raise litellm.ImageFetchError(
+                f"Error: The {self.coding} media body has more than {_MAX_FRAMES} {self.unit}"
+            )
         self.frames += 1
         self.frame = self.start()
 
     def __call__(self, chunk: bytes, limit: int) -> _Decoded:
         decoded: Final = bytearray()
-        pending = chunk  # rebind-ok: the bytes after one frame ends start the next frame
+        pending = self.held + chunk  # rebind-ok: the bytes after one frame ends start the next frame
+        self.held = b""
         while pending and len(decoded) < limit:
+            if self.frame.eof and len(pending) < len(self.magic):
+                self.held = pending
+                break
+            if self.frame.eof and not pending.startswith(self.magic):
+                return _Decoded(bytes(decoded), finished=True)
             if self.frame.eof:
                 self._start_next_frame()
             decoded.extend(_decompress_within(self.frame, self.invalid, pending, limit - len(decoded)))
@@ -489,7 +516,7 @@ class _ZstdFrames:
 def _zstd_layer(
     start: Callable[[], _Decompressor], invalid: type[Exception]
 ) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
-    return lambda _first_chunk: _ZstdFrames(start, invalid, start())
+    return lambda _first_chunk: _Frames("zstd", "frames", start, invalid, b"", start())
 
 
 def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
@@ -719,6 +746,7 @@ class _AsyncBodyPrefixReader:
     client: httpx.AsyncClient
     max_bytes: int
     max_wire_bytes: int
+    reads_body: Callable[[Response], bool] = _reads_every_body
 
     async def get(
         self,
@@ -736,6 +764,8 @@ class _AsyncBodyPrefixReader:
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
+            if not self.reads_body(response):
+                return _with_body_prefix(response, b"")
             prefix: Final = (
                 response.content[: self.max_bytes]
                 if response.is_stream_consumed
@@ -795,6 +825,7 @@ async def async_serves_pdf(url: str, timeout: float = NON_LLM_CONNECTION_TIMEOUT
                     litellm.module_level_aclient.client,
                     _PDF_SIGNATURE_WINDOW,
                     _wire_cap(int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)),
+                    _pdf_probe_reads_body,
                 ),
                 url,
                 headers=dict(_PDF_PROBE_HEADERS),

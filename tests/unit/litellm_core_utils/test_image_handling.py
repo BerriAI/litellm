@@ -1325,6 +1325,54 @@ async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_more_than_102
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("encoding", ("gzip", "x-gzip"))
+async def test_a_download_with_a_byte_limit_decodes_every_member_of_a_gzip_body(monkeypatch, mode, encoding):
+    first_member: Final = gzip.compress(PNG_BODY[:20])
+    body: Final = first_member + gzip.compress(PNG_BODY[20:40]) + gzip.compress(PNG_BODY[40:])
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": encoding},
+        body[: len(first_member) + 1],
+        body[len(first_member) + 1 :],
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("trailer", (b"\x00", b"\x00" * 512, b"\x1f"))
+async def test_a_download_with_a_byte_limit_ignores_bytes_after_a_gzip_member_that_start_no_member(
+    monkeypatch, mode, trailer
+):
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip"},
+        gzip.compress(PNG_BODY) + trailer,
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_gzip_body_of_more_than_1024_members(monkeypatch, mode):
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip"},
+        gzip.compress(b"") * 1024 + gzip.compress(PNG_BODY),
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match="gzip media body has more than 1024 members"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(("encoding", "decoder"), (("gzip", "zlib"), ("br", "brotli"), ("zstd", _ZSTD_MODULE)))
 async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode, encoding, decoder):
     pytest.importorskip(decoder)
@@ -1543,6 +1591,7 @@ async def test_serves_pdf_makes_no_request_when_url_downloads_are_disabled(probe
         ("application/pdf", "br", lambda body: pytest.importorskip("brotli").compress(body)),
         ("application/pdf", "zstd", lambda body: pytest.importorskip("zstandard").ZstdCompressor().compress(body)),
         ("application/pdf", "UTF-8", _unencoded),
+        ("application/pdf", "compress", lambda body: b"\x1f\x9d\x90" + body),
         ("application/octet-stream", "UTF-8", _unencoded),
         ("application/octet-stream", "deflate", _raw_deflate),
         ("application/octet-stream", "br", _brotli),
