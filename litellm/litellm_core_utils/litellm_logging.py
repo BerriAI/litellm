@@ -94,7 +94,7 @@ from litellm.cost.shared.model_resolution import (
     select_model_name_for_cost_calc,
 )
 from litellm.cost.shared.response_costs import billed_flat_cost
-from litellm.cost.shared.response_usage import get_usage_object, served_service_tier
+from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -1650,6 +1650,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
         # Passthrough endpoint guardrails config for field targeting
         self.passthrough_guardrails_config: dict[str, object] | None = None
+        self.passthrough_forwarded_client_params: Mapping[str, object] = {}
+        self.passthrough_client_params_before_hooks: Mapping[str, object] = {}
 
         self.model_info_api_key: str | None = None
 
@@ -3948,7 +3950,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if isinstance(recorded_usage, Usage)
             else response_usage
             if isinstance(response_usage, Usage)
-            else None
+            else _systemone_usage(prepared[2])
         )
         usage: Final = StandardLoggingPayloadSetup.get_usage_from_response_obj(
             _extract_response_obj_and_hidden_params(prepared[2], None)[0],
@@ -7430,12 +7432,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             return result.response
         elif isinstance(result, InteractionsAPIStreamingResponse):
-            return self._assemble_completed_interaction_response(result)
+            return self.assemble_completed_interaction_response(result)
         else:
             return None
 
     @staticmethod
-    def _assemble_completed_interaction_response(
+    def assemble_completed_interaction_response(
         result: InteractionsAPIStreamingResponse,
     ) -> InteractionsAPIResponse | None:
         """
@@ -7445,10 +7447,10 @@ class Logging(LiteLLMLoggingBaseClass):
         and usage on the chunk itself. Build the equivalent non-streaming
         response so cost calculation and spend tracking see one shape.
         """
-        if result.event_type == "interaction.completed" and result.interaction is not None:
-            return InteractionsAPIResponse.model_validate(result.interaction)
-        if result.status == "completed":
-            return InteractionsAPIResponse.model_validate(
+        completed: Final = (
+            InteractionsAPIResponse.model_validate(result.interaction)
+            if result.event_type == "interaction.completed" and result.interaction is not None
+            else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
                         "event_type",
@@ -7460,7 +7462,15 @@ class Logging(LiteLLMLoggingBaseClass):
                     }
                 )
             )
-        return None
+            if result.status == "completed"
+            else None
+        )
+        if completed is not None and "generated_audio_outputs" in result.hidden_params:
+            completed.hidden_params = {
+                **completed.hidden_params,
+                "generated_audio_outputs": result.hidden_params["generated_audio_outputs"],
+            }
+        return completed
 
     def record_streamed_anthropic_message_id(self, message_id: str) -> None:
         self.streamed_anthropic_message_id = message_id
@@ -9389,10 +9399,12 @@ class StandardLoggingPayloadSetup:
 
         # Generate cold storage object key if cold storage is configured
         if start_time is not None and response_id is not None:
+            aliases: Final = as_str_mapping(clean_metadata) or {}
             cold_storage_object_key: Final = StandardLoggingPayloadSetup._generate_cold_storage_object_key(
                 start_time=start_time,
                 response_id=response_id,
-                team_alias=clean_metadata.get("user_api_key_team_alias"),
+                team_alias=aliases.get("user_api_key_team_alias"),
+                key_alias=aliases.get("user_api_key_alias"),
             )
             if cold_storage_object_key:
                 clean_metadata["cold_storage_object_key"] = cold_storage_object_key
@@ -9610,7 +9622,8 @@ class StandardLoggingPayloadSetup:
     def _generate_cold_storage_object_key(
         start_time: dt_object,
         response_id: str,
-        team_alias: str | None = None,
+        team_alias: object = None,
+        key_alias: object = None,
     ) -> str | None:
         """
         Generate cold storage object key in the same format as S3Logger.
@@ -9618,7 +9631,8 @@ class StandardLoggingPayloadSetup:
         Args:
             start_time: The start time of the request
             response_id: The response ID
-            team_alias: Optional team alias for team-based prefixing
+            team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
+            key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
@@ -9638,6 +9652,7 @@ class StandardLoggingPayloadSetup:
             # Get the actual s3_path from the configured cold storage logger instance
             s3_path = ""  # default value
             partition_granularity: S3PartitionGranularity = "day"
+            folder_prefix = ""  # rebind-ok: set from the Azure Data Lake logger when it is the cold storage logger
 
             # Try to get the actual logger instance from the logger name
             try:
@@ -9654,13 +9669,17 @@ class StandardLoggingPayloadSetup:
 
                 if isinstance(custom_logger, S3V2Logger):
                     partition_granularity = custom_logger.resolve_partition_granularity()
+                if isinstance(custom_logger, AzureBlobStorageLogger):
+                    folder_prefix = custom_logger.log_folder_prefix(  # rebind-ok: the file the logger writes
+                        team_alias=team_alias, key_alias=key_alias
+                    )
             except Exception:
                 # If any error occurs in getting the logger instance, use default empty s3_path
                 pass
 
             s3_object_key: Final = get_s3_object_key(
                 s3_path=s3_path,  # Use actual s3_path from logger configuration
-                prefix="",  # Don't split by team alias for cold storage
+                prefix=folder_prefix,
                 start_time=start_time,
                 s3_file_name=s3_file_name,
                 partition_granularity=partition_granularity,
@@ -10115,6 +10134,12 @@ def _image_usage(usage: object) -> Usage | None:
     return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(fields)
 
 
+def _systemone_usage(result: object) -> Usage | None:
+    if not isinstance(result, DecisionsResponse) or result.usage is None:
+        return None
+    return decisions_usage(result.usage).model_copy(update=result.usage.model_extra)
+
+
 def _billed_usage(result: object) -> Usage | None:
     image_usage: Final = _image_usage(result.usage) if isinstance(result, ImageResponse) else None
     return image_usage or get_usage_object(completion_response=result)
@@ -10170,7 +10195,8 @@ def get_standard_logging_object_payload(
         raw_usage_dict: Final = StandardLoggingPayloadSetup.get_usage_as_dict(
             response_obj=None if is_unbilled_non_inference_call(call_type, metadata, response_obj) else response_obj,
             combined_usage_object=cast(Usage | None, kwargs.get("combined_usage_object"))
-            or (batch_chat_usage(init_response_obj) if isinstance(init_response_obj, LiteLLMBatch) else None),
+            or (batch_chat_usage(init_response_obj) if isinstance(init_response_obj, LiteLLMBatch) else None)
+            or _systemone_usage(init_response_obj),
         )
         usage_dict: Final = (
             {**raw_usage_dict, "output_image_count": len(init_response_obj.data)}

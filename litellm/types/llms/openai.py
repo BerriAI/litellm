@@ -4,7 +4,7 @@ from collections.abc import ItemsView, Iterable, Mapping, Sequence
 from enum import Enum
 from os import PathLike
 from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
+from typing import IO, TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
 
 import httpx
 from openai import Omit
@@ -28,18 +28,6 @@ from openai.types.responses.response import (
     ResponseOutputItem,
     Tool,
 )
-
-# Handle OpenAI SDK version compatibility for Text type
-try:
-    from openai.types.responses.response_create_params import Text as ResponseText  # fmt: skip # isort: skip
-except (ImportError, AttributeError):
-    # Fall back to the concrete config type available in all SDK versions
-    from openai.types.responses.response_text_config_param import (
-        ResponseTextConfigParam as ResponseText,
-    )
-
-from typing import Annotated
-
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import (
     Reasoning,
@@ -50,6 +38,7 @@ from openai.types.responses.response_create_params import (
 )
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_text_config_param import ResponseTextConfigParam as ResponseText
 from pydantic import (
     ConfigDict,
     Discriminator,
@@ -88,28 +77,7 @@ from litellm.types.responses.main import (
 from .base import CachedTokensDetails
 
 if TYPE_CHECKING:
-    from openai.lib.streaming._assistants import (
-        AssistantEventHandler,
-        AssistantStreamManager,
-        AsyncAssistantEventHandler,
-        AsyncAssistantStreamManager,
-    )
-    from openai.types.beta.assistant import Assistant
-    from openai.types.beta.assistant_tool_param import AssistantToolParam
-    from openai.types.beta.thread_create_params import (
-        Message as OpenAICreateThreadParamsMessage,
-    )
-    from openai.types.beta.threads.message import Message as OpenAIMessage
-    from openai.types.beta.threads.message_content import MessageContent
-    from openai.types.beta.threads.run import Run
-
     from litellm.types.utils import Usage
-
-
-def __getattr__(name: str) -> builtins.object:
-    from litellm._lazy_imports import resolve_lazy_attribute
-
-    return resolve_lazy_attribute(__name__, name)
 
 
 FileContent = IO[bytes] | bytes | PathLike[str]
@@ -245,82 +213,6 @@ class NotGiven:
 NOT_GIVEN: Final = NotGiven()
 
 
-class ToolResourcesCodeInterpreter(TypedDict, total=False):
-    file_ids: list[str]
-    """
-    A list of [file](https://platform.openai.com/docs/api-reference/files) IDs made
-    available to the `code_interpreter` tool. There can be a maximum of 20 files
-    associated with the tool.
-    """
-
-
-class ToolResourcesFileSearchVectorStore(TypedDict, total=False):
-    file_ids: list[str]
-    """
-    A list of [file](https://platform.openai.com/docs/api-reference/files) IDs to
-    add to the vector store. There can be a maximum of 10000 files in a vector
-    store.
-    """
-
-    metadata: object
-    """Set of 16 key-value pairs that can be attached to a vector store.
-
-    This can be useful for storing additional information about the vector store in
-    a structured format. Keys can be a maximum of 64 characters long and values can
-    be a maxium of 512 characters long.
-    """
-
-
-class ToolResourcesFileSearch(TypedDict, total=False):
-    vector_store_ids: list[str]
-    """
-    The
-    [vector store](https://platform.openai.com/docs/api-reference/vector-stores/object)
-    attached to this thread. There can be a maximum of 1 vector store attached to
-    the thread.
-    """
-
-    vector_stores: Iterable[ToolResourcesFileSearchVectorStore]
-    """
-    A helper to create a
-    [vector store](https://platform.openai.com/docs/api-reference/vector-stores/object)
-    with file_ids and attach it to this thread. There can be a maximum of 1 vector
-    store attached to the thread.
-    """
-
-
-class OpenAICreateThreadParamsToolResources(TypedDict, total=False):
-    code_interpreter: ToolResourcesCodeInterpreter
-
-    file_search: ToolResourcesFileSearch
-
-
-class FileSearchToolParam(TypedDict, total=False):
-    type: Required[Literal["file_search"]]
-    """The type of tool being defined: `file_search`"""
-
-
-class CodeInterpreterToolParam(TypedDict, total=False):
-    type: Required[Literal["code_interpreter"]]
-    """The type of tool being defined: `code_interpreter`"""
-
-
-AttachmentTool = CodeInterpreterToolParam | FileSearchToolParam
-
-
-class Attachment(TypedDict, total=False):
-    file_id: str
-    """The ID of the file to attach to the message."""
-
-    tools: Iterable[AttachmentTool]
-    """The tools to add this file to."""
-
-
-class ImageFileObject(TypedDict):
-    file_id: Required[str]
-    detail: str | None
-
-
 class ImageURLObject(TypedDict, total=False):
     url: Required[str]
     detail: str | None
@@ -330,47 +222,6 @@ class ImageURLListItem(TypedDict):
     image_url: ImageURLObject
     index: int
     type: Literal["image_url"]
-
-
-class MessageContentTextObject(TypedDict):
-    type: Required[Literal["text"]]
-    text: str
-
-
-class MessageContentImageFileObject(TypedDict):
-    type: Literal["image_file"]
-    image_file: ImageFileObject
-
-
-class MessageContentImageURLObject(TypedDict):
-    type: Required[str]
-    image_url: ImageURLObject
-
-
-class MessageData(TypedDict):
-    role: Literal["user", "assistant"]
-    content: str | list[MessageContentTextObject | MessageContentImageFileObject | MessageContentImageURLObject]
-    attachments: list[Attachment] | None
-    metadata: dict | None
-
-
-class Thread(LiteLLMBaseModel):
-    id: str
-    """The identifier, which can be referenced in API endpoints."""
-
-    created_at: int
-    """The Unix timestamp (in seconds) for when the thread was created."""
-
-    metadata: object | None = None
-    """Set of 16 key-value pairs that can be attached to an object.
-
-    This can be useful for storing additional information about the object in a
-    structured format. Keys can be a maximum of 64 characters long and values can be
-    a maxium of 512 characters long.
-    """
-
-    object: Literal["thread"]
-    """The object type, which is always `thread`."""
 
 
 OpenAICreateFileRequestOptionalParams = Literal["purpose"]

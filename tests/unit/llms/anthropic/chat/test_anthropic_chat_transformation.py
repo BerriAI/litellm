@@ -2588,6 +2588,65 @@ def test_translate_system_message_skips_empty_list_content():
     assert result[0]["text"] == "Valid content"
 
 
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "   ",
+        "\n\t",
+        [{"type": "text", "text": "   "}],
+        [{"type": "text", "text": " \n"}, {"type": "text", "text": "\t"}],
+    ],
+)
+def test_transform_request_drops_whitespace_only_system_message(system_content: str | list[dict[str, str]]) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "system", "content": system_content}, {"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "system" not in request
+    assert request["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+
+
+def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": "  "},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": " \n "},
+                    {"type": "text", "text": "  Reply in French.  "},
+                ],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": "  Reply in French.  "}]
+
+
+def test_transform_request_keeps_non_string_system_text_for_provider_validation() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": 123}]},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": 123}]
+
+
 def test_translate_system_message_preserves_valid_content():
     """
     Test that translate_system_message preserves valid system message content.
@@ -6351,6 +6410,26 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
         model_response=model_response,
     )
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
+
+
+@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
+def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
+    usage_fields: dict[str, object],
+) -> None:
+    out = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hello"}],
+            **usage_fields,
+        },
+        raw_response=httpx.Response(status_code=200),
+        model_response=ModelResponse(),
+    )
+
+    assert out.choices[0].message.content == "hello"
+    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
 
 
 def test_streaming_iterator_reverse_maps_tool_use_name():
