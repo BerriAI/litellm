@@ -3863,8 +3863,9 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
 # A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
-# Past this many characters of them, a connection forgets its oldest.
+# Past either limit a connection forgets its oldest, and refuses a turn continuing from one it forgot.
 _MAX_RETAINED_WARMUP_FRAME_CHARS: Final = 8_000_000
+_MAX_RETAINED_WARMUPS: Final = 1_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -3959,6 +3960,7 @@ class ManagedResponsesWebSocketHandler:
             OrderedDict()
         )
         self._retained_warmup_frame_chars: int = 0
+        self._forgot_a_warmup: bool = False
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4122,18 +4124,26 @@ class ManagedResponsesWebSocketHandler:
     def _warmup_chain(self, response_id: str | None) -> _WarmupTurn:
         """Everything the warmups ending at *response_id* carried, oldest first, and the response the first of them
         continued from."""
-        newest_first: Final = tuple(self._warmups_ending_at(response_id))
+        newest_first: Final = tuple(
+            self._warmup_turns.get(warmup_id, _WarmupTurn()) for warmup_id in self._warmup_ids_ending_at(response_id)
+        )
         return _WarmupTurn(
             input=tuple(chain.from_iterable(warmup.input for warmup in reversed(newest_first))),
             previous_response_id=newest_first[-1].previous_response_id if newest_first else response_id,
         )
 
-    def _warmups_ending_at(self, response_id: str | None) -> Iterator[_WarmupTurn]:
+    def _warmup_ids_ending_at(self, response_id: str | None) -> Iterator[str]:
         link: str | None = response_id  # rebind-ok: walks back one warmup per pass
         while link is not None and self._is_warmup_response_id(link):
-            warmup = self._warmup_turns.get(_original_response_id(link), _WarmupTurn())
-            yield warmup
-            link = warmup.previous_response_id
+            warmup_id = _original_response_id(link)
+            yield warmup_id
+            link = self._warmup_turns.get(warmup_id, _WarmupTurn()).previous_response_id
+
+    def _continues_a_forgotten_warmup(self, msg_obj: _MutableJsonObject) -> bool:
+        previous_response_id: Final = _optional_str(self._warmup_source_params(msg_obj).get("previous_response_id"))
+        return self._forgot_a_warmup and any(
+            warmup_id not in self._warmup_turns for warmup_id in self._warmup_ids_ending_at(previous_response_id)
+        )
 
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
         """Swap a ``previous_response_id`` naming a warmup for what that warmup carried: its input, ahead of this
@@ -4197,11 +4207,17 @@ class ManagedResponsesWebSocketHandler:
             previous_response_id=_optional_str(source.get("previous_response_id")),
             frame_chars=frame_chars,
         )
-        if warmup.input or warmup.previous_response_id:
+        if frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS:
+            self._forgot_a_warmup = True
+        else:
             self._warmup_turns[str(response["id"])] = warmup
             self._retained_warmup_frame_chars += frame_chars
-        while self._retained_warmup_frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS:
+        while (
+            self._retained_warmup_frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS
+            or len(self._warmup_turns) > _MAX_RETAINED_WARMUPS
+        ):
             self._retained_warmup_frame_chars -= self._warmup_turns.popitem(last=False)[1].frame_chars
+            self._forgot_a_warmup = True
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
@@ -4460,6 +4476,15 @@ class ManagedResponsesWebSocketHandler:
                 await self._send_warmup_ack(parsed, len(raw_message))
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
+            return
+
+        if self._continues_a_forgotten_warmup(parsed):
+            await self._send_error(
+                400,
+                "This connection no longer holds the generate=false input this turn continues from. "
+                "Send that input again with this turn.",
+                "invalid_request_error",
+            )
             return
 
         msg_obj: Final = self._without_warmup_link(parsed)

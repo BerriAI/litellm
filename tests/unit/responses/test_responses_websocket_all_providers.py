@@ -1233,25 +1233,37 @@ class TestManagedWebSocketHandlerIntegration:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "continued_warmup, expected_input",
-        [(0, [_USER_TURN]), (2, [_BASE_INSTRUCTIONS, _USER_TURN])],
-        ids=["oldest-warmup-forgotten", "newest-warmup-kept"],
+        "chained, continued_warmup, provider_input",
+        [
+            (False, 2, [_BASE_INSTRUCTIONS, _USER_TURN]),
+            (False, 0, None),
+            (True, 2, None),
+        ],
+        ids=["newest-warmup-kept", "oldest-warmup-forgotten", "chain-reaches-a-forgotten-warmup"],
     )
-    async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_forgets_the_oldest(
-        self, monkeypatch: pytest.MonkeyPatch, continued_warmup: int, expected_input: list[dict[str, object]]
+    async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_refuses_turns_missing_input(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        chained: bool,
+        continued_warmup: int,
+        provider_input: list[dict[str, object]] | None,
     ) -> None:
         import litellm
         from litellm.responses import streaming_iterator
 
-        warmup: Final = json.dumps({"type": "response.create", "generate": False, "input": [_BASE_INSTRUCTIONS]})
-        monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUP_FRAME_CHARS", 2 * len(warmup))
+        warmup: Final[dict[str, object]] = {"generate": False, "input": [_BASE_INSTRUCTIONS]}
+        monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUPS", 2)
         aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
         monkeypatch.setattr(litellm, "aresponses", aresponses)
         websocket: Final = MagicMock(send_text=AsyncMock())
         handler: Final = _managed_handler_on(websocket)
 
         for _ in range(3):
-            await handler._process_response_create(warmup)
+            await handler._process_response_create(
+                _frame_chained_to_last_ack(websocket, warmup)
+                if chained
+                else json.dumps({"type": "response.create", **warmup})
+            )
         acks: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
         await handler._process_response_create(
             json.dumps(
@@ -1264,7 +1276,42 @@ class TestManagedWebSocketHandlerIntegration:
         )
 
         assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 3
-        assert aresponses.call_args.kwargs.get("input") == expected_input
+        after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
+        assert [(event["type"], event.get("status")) for event in after_warmups if event["type"] == "error"] == (
+            [("error", 400)] if provider_input is None else []
+        )
+        assert (aresponses.call_args.kwargs.get("input") if aresponses.called else None) == provider_input
+
+
+    @pytest.mark.asyncio
+    async def test_warmup_too_large_to_keep_is_acknowledged_and_leaves_the_warmups_already_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.responses import streaming_iterator
+
+        kept: Final = json.dumps({"type": "response.create", "generate": False, "input": [_BASE_INSTRUCTIONS]})
+        too_large: Final = json.dumps({"type": "response.create", "generate": False, "input": [_SKILLS, _SKILLS]})
+        monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUP_FRAME_CHARS", len(too_large) - 1)
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for warmup in (kept, too_large):
+            await handler._process_response_create(warmup)
+        acks: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
+        for ack in (acks[3], acks[1]):
+            await handler._process_response_create(
+                json.dumps(
+                    {"type": "response.create", "previous_response_id": ack["response"]["id"], "input": [_USER_TURN]}
+                )
+            )
+
+        assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 2
+        after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
+        assert [(event["type"], event.get("status")) for event in after_warmups] == [("error", 400)]
+        assert [call.kwargs.get("input") for call in aresponses.call_args_list] == [[_BASE_INSTRUCTIONS, _USER_TURN]]
 
 
 class TestChunkTransformation:
