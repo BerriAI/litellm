@@ -22,6 +22,8 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
 )
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.anthropic.count_tokens.transformation import max_output_tokens
+from litellm.types.llms.anthropic import ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     CountContextManagement,
@@ -624,6 +626,29 @@ async def test_runtime_rejection_of_an_edit_stands_when_mantle_does_not_serve_th
     assert result.error is True
     assert result.status_code == 400
     assert result.tokenizer_type == "bedrock_api"
+    assert rejection in (result.error_message or "")
+    assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
+
+
+@pytest.mark.asyncio
+async def test_runtime_rejection_of_a_counted_thinking_field_stands_when_mantle_does_not_serve_the_model() -> None:
+    rejection: Final = "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
+    bedrock: Final = _Bedrock(
+        runtime=(400, {"message": rejection}),
+        mantle=(404, {"type": "error", "error": {"type": "not_found_error", "message": "does not exist"}}),
+    )
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_SONNET_4_6,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_SONNET_4_6}"}},
+        request_model=_SONNET_4_6,
+        count_options={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code) == (True, 400)
     assert rejection in (result.error_message or "")
     assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
 
@@ -2005,18 +2030,48 @@ async def test_claude_converse_messages_count_sends_the_effort_and_context_manag
 
 
 @pytest.mark.asyncio
-async def test_claude_converse_messages_count_leaves_room_above_the_thinking_budget() -> None:
+@pytest.mark.parametrize(
+    ("model", "budget"),
+    ((_OPUS_4_1, 4096), (_SONNET_4_6, max_output_tokens(_SONNET_4_6, "bedrock"))),
+    ids=("below_the_listed_output_cap", "at_the_listed_output_cap"),
+)
+async def test_claude_converse_messages_count_leaves_room_above_the_thinking_budget(model: str, budget: int) -> None:
     _, counted_body = await _messages_inference_and_count_bodies(
-        f"bedrock/converse/{_OPUS_4_1}",
-        _OPUS_4_1,
+        f"bedrock/converse/{model}",
+        model,
         (200, {"inputTokens": 27}),
         None,
-        {"thinking": {"type": "enabled", "budget_tokens": 4096}},
+        {"thinking": {"type": "enabled", "budget_tokens": budget}},
     )
 
     max_tokens: Final = counted_body.get("max_tokens")
     assert isinstance(max_tokens, int)
-    assert max_tokens > 4096
+    assert max_tokens > budget
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thinking",
+    ({"type": "enabled", "budget_tokens": 1024, "display": "updates"}, {"type": "adaptive", "display": "updates"}),
+    ids=("enabled", "adaptive"),
+)
+async def test_claude_converse_messages_count_leaves_the_thinking_display_off_the_runtime_count(
+    thinking: dict[str, JsonValue],
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_4_6}", _SONNET_4_6, (200, {"inputTokens": 27}), None, {"thinking": thinking}
+    )
+
+    inference_thinking, _, inference_betas = _thinking_and_effort_sent(inference_body)
+    counted_thinking, _, counted_betas = _thinking_and_effort_sent(counted_body)
+    assert isinstance(inference_thinking, dict) and isinstance(inference_betas, list)
+    assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER in inference_betas
+    assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER not in (counted_betas if isinstance(counted_betas, list) else [])
+    assert counted_thinking == (
+        None
+        if inference_thinking.get("type") == "adaptive"
+        else {key: value for key, value in inference_thinking.items() if key != "display"}
+    )
 
 
 def _unexpected_error(request: httpx.Request) -> httpx.Response:
@@ -2069,27 +2124,42 @@ async def test_claude_converse_messages_count_answers_without_a_structured_outpu
     ]
 
 
+def _dropped(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection reset by peer", request=request)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", (_unavailable, _timed_out), ids=("unavailable", "timed_out"))
+@pytest.mark.parametrize(
+    ("model_to_use", "deployment_model", "failure"),
+    (
+        (_SONNET_4_6, _SONNET_4_6, _unavailable),
+        (_SONNET_4_6, _SONNET_4_6, _timed_out),
+        (_SONNET_4_6, _SONNET_4_6, _dropped),
+        ("bedrock_mantle/anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5", _dropped),
+    ),
+    ids=("unavailable", "timed_out", "dropped", "dropped_on_mantle"),
+)
 async def test_claude_converse_messages_count_reports_a_failure_that_is_not_bedrock_failing_to_count_the_format(
-    failure: Callable[[httpx.Request], httpx.Response],
+    model_to_use: str, deployment_model: str, failure: Callable[[httpx.Request], httpx.Response]
 ) -> None:
     bedrock: Final = _FailsToCountStructuredOutput(failure)
 
     result: Final = await BedrockTokenCounter(
         client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
     ).count_tokens(
-        model_to_use=_SONNET_4_6,
+        model_to_use=model_to_use,
         messages=[{"role": "user", "content": "Weather in SF?"}],
         contents=None,
-        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_SONNET_4_6}"}},
-        request_model=_SONNET_4_6,
+        deployment={
+            "litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{deployment_model}"}
+        },
+        request_model=model_to_use,
         output_format={"type": "json_schema", "schema": _CITY_SCHEMA},
     )
 
     assert result is not None
     assert result.error
-    assert len(bedrock.requests) == 1
+    assert [_structured_output_sent(_count_body(request)) for request in bedrock.requests].count(([], None, None)) == 0
 
 
 @pytest.mark.asyncio

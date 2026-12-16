@@ -48,7 +48,7 @@ from litellm.llms.bedrock.count_tokens.handler import (
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
 from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER
+from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -132,6 +132,7 @@ class _ConverseSends:
 class _CountRequests:
     runtime: Mapping[str, object]
     mantle: Mapping[str, object]
+    carries_fields: bool
 
 
 def _deployment_route(litellm_params: Mapping[str, object]) -> tuple[str, LlmProviders] | None:
@@ -362,31 +363,53 @@ def _with_merged_betas(*field_sets: Mapping[str, JsonValue]) -> Mapping[str, Jso
     return MappingProxyType({**merged, "anthropic_beta": list(betas)} if betas else merged)
 
 
+def _thinking_budget(thinking: JsonValue) -> int:
+    match thinking:
+        case {"budget_tokens": int(budget)}:
+            return budget
+        case _:
+            return 0
+
+
 def _runtime_max_tokens(fields: Mapping[str, JsonValue], capability_model: str) -> Mapping[str, JsonValue]:
-    return (
-        MappingProxyType({"max_tokens": max_output_tokens(capability_model, LlmProviders.BEDROCK.value)})
-        if "thinking" in fields
-        else _NO_OPTIONS
+    if "thinking" not in fields:
+        return _NO_OPTIONS
+    return MappingProxyType(
+        {
+            "max_tokens": max(
+                max_output_tokens(capability_model, LlmProviders.BEDROCK.value),
+                _thinking_budget(fields["thinking"]) + 1,
+            )
+        }
     )
 
 
-def _is_adaptive(thinking: JsonValue) -> bool:
-    return isinstance(thinking, dict) and thinking.get("type") == "adaptive"
+def _runtime_thinking(thinking: JsonValue) -> JsonValue:
+    match thinking:
+        case {"type": "adaptive"}:
+            return None
+        case dict():
+            return {key: value for key, value in thinking.items() if key != "display"}
+        case _:
+            return thinking
 
 
 def _runtime_counted_fields(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    betas: Final = tuple(beta for beta in _betas(fields) if beta != ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER)
+    thinking: Final = _runtime_thinking(fields.get("thinking"))
     output_config: Final = fields.get("output_config")
     kept_config: Final = (
         {key: value for key, value in output_config.items() if key != "effort"}
-        if isinstance(output_config, dict) and ANTHROPIC_EFFORT_BETA_HEADER not in _betas(fields)
+        if isinstance(output_config, dict) and ANTHROPIC_EFFORT_BETA_HEADER not in betas
         else output_config
     )
-    other_fields: Final = {
-        name: value
-        for name, value in fields.items()
-        if name != "output_config" and not (name == "thinking" and _is_adaptive(value))
-    }
-    return MappingProxyType({**other_fields, **({"output_config": kept_config} if kept_config else {})})
+    return MappingProxyType(
+        {
+            **({"thinking": thinking} if thinking is not None else {}),
+            **({"output_config": kept_config} if kept_config else {}),
+            **({"anthropic_beta": list(betas)} if betas else {}),
+        }
+    )
 
 
 def _provider_failed_to_count(outcome: CountTokensOutcome) -> bool:
@@ -403,10 +426,10 @@ def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: 
 
 
 def _mantle_retry_outcome(
-    runtime: CountTokensOutcome, mantle: CountTokensOutcome, carried_edits: bool
+    runtime: CountTokensOutcome, mantle: CountTokensOutcome, carried_fields: bool
 ) -> CountTokensOutcome:
     match runtime, mantle:
-        case CountTokensFailure(status_code=400), CountTokensFailure(status_code=404) if carried_edits:
+        case CountTokensFailure(status_code=400), CountTokensFailure(status_code=404) if carried_fields:
             return runtime
         case _:
             return mantle
@@ -669,6 +692,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             return _CountRequests(
                 runtime=runtime_request,
                 mantle={**runtime_request, **_with_structured_output({**options, **converse_fields}, sent_output)},
+                carries_fields=bool(invoke_fields),
             )
 
         requests: Final = count_requests(structured_output)
@@ -690,7 +714,7 @@ class BedrockTokenCounter(BaseTokenCounter):
                 await self._count_with(
                     self._mantle_handler, MANTLE_TOKENIZER_TYPE, sent.mantle, litellm_params, resolved_model
                 ),
-                carried_edits=bool(native_context_management),
+                carried_fields=sent.carries_fields,
             )
             if not use_mantle and _runtime_rejected_claude_model(primary, resolved_model)
             else primary
