@@ -474,6 +474,7 @@ async def chat_completion_pass_through_endpoint(
 
         # Await the llm_response task
         response: Final = await llm_response
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the adapter route's request dict is untyped
 
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
         model_id: Final = hidden_params.get("model_id", None) or ""

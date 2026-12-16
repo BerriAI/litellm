@@ -12795,6 +12795,47 @@ async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_af
 
 
 @pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_stamps_the_server_span_once_the_model_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.update_request_status = AsyncMock()
+    stamp: Final = MagicMock()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return {**cast(dict[str, object], kwargs["data"]), "metadata": {"spend_logs_metadata": {"decision": "allow"}}}
+
+    async def answers(**kwargs: object) -> object:
+        stamp.assert_not_called()
+        return SimpleNamespace(_hidden_params={})
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", "claude-model")
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr(litellm, "aadapter_completion", answers)
+    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.stamp_server_span_metadata", stamp)
+
+    request: Final = MagicMock(spec=Request)
+    request.headers = Headers({})
+    request.body = AsyncMock(
+        return_value=json.dumps({"model": "claude-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    )
+
+    await chat_completion_pass_through_endpoint(
+        fastapi_response=Response(),
+        request=request,
+        adapter_id="anthropic",
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+    )
+
+    stamp.assert_called_once()
+    assert stamp.call_args.args[0]["metadata"] == {"spend_logs_metadata": {"decision": "allow"}}
+
+
+@pytest.mark.asyncio
 async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_proxys_headers() -> None:
     mock_request: Final = MagicMock(spec=Request)
     mock_request.method = "POST"
