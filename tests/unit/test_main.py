@@ -16522,11 +16522,11 @@ def test_cohere_calls_do_not_go_out_on_the_callers_client(monkeypatch: pytest.Mo
         on_callers_client.append(request)
         return httpx.Response(500, json={"error": "stop here"})
 
-    def answer_default(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+    def answer_default(request: httpx.Request) -> httpx.Response:
         on_default_client.append(request)
         return httpx.Response(500, json={"error": "stop here"})
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer_default)
+    monkeypatch.setattr(litellm, "sync_transport", httpx.MockTransport(answer_default), raising=False)
 
     with pytest.raises(litellm.InternalServerError):
         litellm.completion(
