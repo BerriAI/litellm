@@ -3418,3 +3418,30 @@ def test_get_complete_model_list_matches_key_wildcard_against_team_alias_and_pub
         team_model_aliases={"openai/fast": internal_name},
     )
     assert result == ["openai/custom-gpt", "openai/fast"]
+
+
+def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_expansion() -> None:
+    from litellm import Router
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.openai_files_endpoints.common_utils import _accessible_provider_credentials
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
+            }
+        ]
+    )
+
+    for key_models, team_models in (
+        (["openai/*"], ["openai/gpt-*"]),
+        (["openai/gpt-*"], ["openai/*"]),
+        (["openai/gpt-*"], ["*/gpt-4*"]),
+    ):
+        auth = UserAPIKeyAuth(models=key_models, team_models=team_models, team_id="team-1")
+        creds = _accessible_provider_credentials(router, auth, "openai")
+        assert creds is not None and creds.get("custom_llm_provider") == "openai"
+
+    disjoint_auth: Final = UserAPIKeyAuth(models=["openai/*"], team_models=["anthropic/*"], team_id="team-1")
+    assert _accessible_provider_credentials(router, disjoint_auth, "openai") is None

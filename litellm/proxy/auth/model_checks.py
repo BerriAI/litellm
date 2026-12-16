@@ -406,6 +406,7 @@ def _intersect_key_and_team_models(
         )
 
     keep_wildcards: Final = bool(return_wildcard_routes)
+    keep_unexpanded_wildcards: Final = keep_wildcards and not expand_wildcard_routes
     from_key: Final = tuple(
         model for model in expanded_key_models if ("*" not in model or keep_wildcards) and _allowed_by_team(model)
     )
@@ -413,16 +414,35 @@ def _intersect_key_and_team_models(
         tuple(
             model
             for model in (*expanded_team_models, *team_public_names, *team_alias_names)
-            if "*" not in model
+            if ("*" not in model or keep_unexpanded_wildcards)
             and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
         )
         if key_wildcard_patterns
         else ()
     )
+    proxy_candidates: Final = (
+        _expand_wildcard_models(
+            proxy_model_list,
+            return_wildcard_routes=False,
+            llm_router=llm_router,
+            team_id=team_id,
+            expand_wildcard_routes=True,
+        )
+        if (
+            keep_unexpanded_wildcards
+            and key_wildcard_patterns
+            and team_wildcard_patterns
+            and not from_key
+            and not from_team
+            and llm_router is not None
+            and any("*" in model for model in proxy_model_list)
+        )
+        else expanded_proxy_models
+    )
     from_proxy: Final = (
         tuple(
             model
-            for model in expanded_proxy_models
+            for model in proxy_candidates
             if "*" not in model
             and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
             and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_wildcard_patterns)
