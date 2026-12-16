@@ -19,7 +19,6 @@ from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
-from litellm.types.utils import all_litellm_params
 from litellm.utils import ProviderConfigManager, client, exception_type
 
 _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
@@ -28,7 +27,7 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
     litellm.LlmProviders.QWEN_AI_PLATFORM,
 )
 
-_LOGGED_AS_PASSED: Final = frozenset((*all_litellm_params, *GenericLiteLLMParams.model_fields, "query", "documents"))
+_RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _CREDENTIAL_NAMES: Final = SensitiveDataMasker(
     extra_sensitive_patterns=frozenset(
@@ -42,7 +41,7 @@ _CREDENTIAL_NAMES: Final = SensitiveDataMasker(
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: value if name in _LOGGED_AS_PASSED else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+        name: value if name in _RERANK_INPUT else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
         for name, value in optional_rerank_params.items()
         if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }

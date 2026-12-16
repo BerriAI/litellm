@@ -856,7 +856,8 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
     credential: Final = _runtime_built_credential("nvidia_nim")
     masked: Final = "*" * len(credential)
     documents: Final = [{"text": "hello", "key": "doc-1"}, {"text": "world", "key": "doc-2"}]
-    metadata: Final = {"session_id": "thread-1", "display_name": "rerank"}
+    metadata: Final = {"session_id": "thread-1", "display_name": "rerank", "headers": {"authorization": credential}}
+    proxy_server_request: Final = {"method": "POST", "body": {"model": "rerank", "pwd": credential}}
 
     litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
@@ -865,6 +866,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         api_key=credential,
         api_base="https://nim.example",
         metadata=metadata,
+        proxy_server_request=proxy_server_request,
         extra_headers={"x-gateway-auth": credential},
         extra_body={"priority": "high", "apiKey": credential, "upstreams": [{"name": "a", "access_token": credential}]},
         routing_hints={"jwt": credential, "region": "us"},
@@ -876,7 +878,8 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "query": "hello",
         "documents": documents,
         "api_base": "https://nim.example",
-        "metadata": metadata,
+        "metadata": {"session_id": "thread-1", "display_name": "rerank", "headers": {"authorization": masked}},
+        "proxy_server_request": {"method": "POST", "body": {"model": "rerank", "pwd": masked}},
         "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},
         "routing_hints": {"jwt": masked, "region": "us"},
         "return_documents": True,
