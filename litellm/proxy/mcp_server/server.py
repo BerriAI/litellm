@@ -1660,12 +1660,14 @@ if MCP_AVAILABLE:
         }
 
     def _wrap_send_with_client_session_id(send: Send, client_session_id: str) -> Send:
+        """Answers with the id the client sent, and leaves the id of a session this request started untouched."""
+        bare_session_id: Final = client_session_id.partition(_SESSION_UI_EXTENSION_SEPARATOR)[0].encode()
+
         async def wrapped_send(message: Message) -> None:
-            await send(
-                _with_session_id(message, client_session_id)
-                if message.get("type") == "http.response.start"
-                else message
+            answers_the_same_session: Final = message.get("type") == "http.response.start" and any(
+                _is_session_id_header(name) and value == bare_session_id for name, value in _raw_header_pairs(message)
             )
+            await send(_with_session_id(message, client_session_id) if answers_the_same_session else message)
 
         return wrapped_send
 

@@ -1940,7 +1940,9 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
     client_session_id: Final = session_id_header(client_send.await_args.args[0])
     assert client_session_id is not None and client_session_id != issued_session_id
 
-    async def handled_by_a_worker(sent_session_id: str, held_sessions: Mapping[str, object]):
+    async def handled_by_a_worker(
+        sent_session_id: str, held_sessions: Mapping[str, object], started_session_id: str | None = None
+    ):
         forwarded: Final[dict[str, object]] = {}
         worker_send: Final = AsyncMock()
 
@@ -1950,7 +1952,9 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
                 {
                     "type": "http.response.start",
                     "status": 200,
-                    "headers": [(name, value) for name, value in scope["headers"] if name == b"mcp-session-id"],
+                    "headers": [(b"mcp-session-id", started_session_id.encode())]
+                    if started_session_id is not None
+                    else [(name, value) for name, value in scope["headers"] if name == b"mcp-session-id"],
                 }
             )
 
@@ -2007,3 +2011,4 @@ async def test_session_ui_extension_follows_the_session_to_another_worker():
         client_session_id,
     )
     assert (await handled_by_a_worker(issued_session_id, {}))[0] is None
+    assert (await handled_by_a_worker(client_session_id, {}, started_session_id="a-new-session"))[2] == "a-new-session"
