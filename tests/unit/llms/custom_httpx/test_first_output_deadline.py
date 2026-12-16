@@ -42,7 +42,7 @@ class _Missed(Exception):
 
 
 def _due(at: float) -> FirstOutputDue:
-    return FirstOutputDue(at=at, missed=_Missed)
+    return FirstOutputDue(seconds=at - time.monotonic(), missed=_Missed)
 
 
 def _timeouts_of(request: httpx.Request) -> _Timeouts:
@@ -524,24 +524,43 @@ def test_a_request_whose_http2_headers_go_out_after_its_first_output_deadline_re
     assert isinstance(outcome, httpx.TransportError), outcome
 
 
-@pytest.mark.parametrize("ended_by", ("settle", "waive"), ids=("first-output-arrived", "waived-for-a-device-login"))
 def test_a_request_whose_http2_headers_go_out_after_its_first_output_deadline_streams_whole_once_its_call_ended(
-    socket_dir: Path, ended_by: str
+    socket_dir: Path,
 ) -> None:
     path: Final = socket_dir / "provider.sock"
     due: Final = _due(time.monotonic() + 0.5)
     wait_past_the_deadline: Final = _past_the_deadline_of(due)
 
-    def end_then_wait_past_the_deadline() -> None:
-        match ended_by:
-            case "settle":
-                due.settle()
-            case _:
-                due.waive()
+    def settle_then_wait_past_the_deadline() -> None:
+        due.settle()
         wait_past_the_deadline()
 
-    late_write: Final = _headers_written_after(end_then_wait_past_the_deadline)
+    late_write: Final = _headers_written_after(settle_then_wait_past_the_deadline)
     with _listening(path) as listener, _client_at(path, http2=True, later_request_hooks=(late_write,)) as client:
+        peer: Final = _Http2Peer(listener, lambda: None, answering_at_once=b"whole answer")
+        answer: Final = call_due_by(due, lambda: client.post(_PROVIDER_URL, content=b"the prompt").content)
+        reset: Final = _reset_within(peer, 0)
+
+    assert answer == b"whole answer"
+    assert b"".join(chunk for _, chunk in _drained(peer.bodies)) == b"the prompt"
+    assert reset is None
+
+
+def test_a_request_whose_first_output_deadline_restarted_after_it_passed_sends_its_http2_headers_and_streams_whole(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    due: Final = _due(time.monotonic() + 0.5)
+    wait_past_the_deadline: Final = _past_the_deadline_of(due)
+
+    def restart_once_past_the_deadline(_: httpx.Request) -> None:
+        wait_past_the_deadline()
+        due.restart()
+
+    with (
+        _listening(path) as listener,
+        _client_at(path, http2=True, later_request_hooks=(restart_once_past_the_deadline,)) as client,
+    ):
         peer: Final = _Http2Peer(listener, lambda: None, answering_at_once=b"whole answer")
         answer: Final = call_due_by(due, lambda: client.post(_PROVIDER_URL, content=b"the prompt").content)
         reset: Final = _reset_within(peer, 0)

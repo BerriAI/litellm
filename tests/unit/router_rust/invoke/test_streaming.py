@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -1391,6 +1391,40 @@ def test_a_sync_chat_stream_missing_its_first_output_deadline_raises_a_marked_ti
     assert held.closed.wait(timeout=5)
 
 
+def _generator_over(chunks: _HeldChunks) -> Generator[ModelResponseStream]:
+    try:
+        yield from chunks
+    finally:
+        chunks.close()
+
+
+def test_a_sync_completion_stream_handed_back_as_a_plain_generator_misses_its_first_output_deadline_then_closes_it(
+    stream_attempt: StreamAttempt,
+) -> None:
+    release: Final = threading.Event()
+    held: Final = _HeldChunks((_chat_chunk(role="assistant"),), release)
+
+    with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as raised:
+        open_attempt_stream_sync(_chat_attempt(stream_attempt), _generator_over(held), _deadline_in(stream_attempt, 0.5))
+
+    assert is_stream_ttft_expiry(raised.value)
+    assert not held.closed.is_set()
+    release.set()
+    assert held.closed.wait(timeout=5)
+
+
+def test_a_sync_completion_stream_handed_back_as_a_plain_generator_in_time_keeps_every_chunk(
+    stream_attempt: StreamAttempt,
+) -> None:
+    chunks: Final = (_chat_chunk(role="assistant"), _chat_chunk(content="hi"), _chat_chunk(content=" there"))
+    stream: Final = open_attempt_stream_sync(
+        _chat_attempt(stream_attempt), (chunk for chunk in chunks), _deadline_in(stream_attempt, 5)
+    )
+
+    assert isinstance(stream, Iterator)
+    assert tuple(stream) == chunks
+
+
 class _ConnectionBody(httpx.SyncByteStream):
     def __init__(self, connection: socket.socket) -> None:
         self._connection: Final = connection
@@ -1598,6 +1632,34 @@ def test_a_sync_call_whose_human_step_fails_after_its_deadline_raises_that_failu
 
     with pytest.raises(_LoginFailed):
         _ = answered_before_sync(call, _deadline_in(stream_attempt, 0.2), stream_attempt)
+
+
+def test_a_sync_call_held_after_a_human_step_that_ended_past_its_deadline_is_cut_one_full_deadline_after_that_step(
+    stream_attempt: StreamAttempt,
+) -> None:
+    seconds: Final = 0.3
+    logged_in_at: Final = queue.SimpleQueue[float]()
+    released: Final = threading.Event()
+
+    def log_in() -> None:
+        time.sleep(seconds * 2)
+        logged_in_at.put(time.monotonic())
+
+    def call() -> str:
+        if not can_block_current_thread():
+            raise _NeedsAHuman
+        wait_for_a_human(log_in)
+        _ = released.wait(timeout=5)
+        return "answered after the hold"
+
+    try:
+        answered: Final = answered_before_sync(call, _deadline_in(stream_attempt, seconds), stream_attempt)
+        cut_after: Final = time.monotonic() - logged_in_at.get_nowait()
+    finally:
+        released.set()
+
+    assert isinstance(answered, FirstOutputMissed), answered
+    assert seconds - 0.05 <= cut_after < seconds + 1, f"cut {cut_after:.2f}s after the human step, not {seconds}s"
 
 
 def test_a_sync_call_on_a_worker_thread_still_cannot_stop_for_a_human(stream_attempt: StreamAttempt) -> None:

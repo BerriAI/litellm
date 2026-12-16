@@ -25,8 +25,6 @@ class FirstOutputDeadlinePassed(httpx.TimeoutException):
 
 
 def shut_down_connection(response: httpx.Response) -> None:
-    if not response.http_version.startswith("HTTP/1."):
-        return
     network_stream: Final[object] = response.extensions.get("network_stream")
     if not isinstance(network_stream, httpcore.NetworkStream):
         return
@@ -52,19 +50,23 @@ class _ReleasedAfter(httpx.SyncByteStream):
 
 
 class _OpenedResponses:
-    __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled", "_waived")
+    __slots__ = ("_cancels", "_cut", "_guard", "_open", "_settled", "_started")
 
     def __init__(self) -> None:
         self._guard: Final = threading.Lock()
+        self._started: float = time.monotonic()
         self._open: tuple[httpx.Response, ...] = ()
         self._cancels: tuple[Callable[[], None], ...] = ()
         self._settled: bool = False
         self._cut: bool = False
-        self._waived: bool = False
 
     @property
-    def waived(self) -> bool:
-        return self._waived
+    def started(self) -> float:
+        return self._started
+
+    def restart(self) -> None:
+        with self._guard:
+            self._started = time.monotonic()
 
     def record(self, response: httpx.Response) -> None:
         stream: Final = response.stream
@@ -81,11 +83,11 @@ class _OpenedResponses:
         with self._guard:
             self._open = tuple(opened for opened in self._open if opened is not response)
 
-    def record_stream(self, cancel: Callable[[], None], due_at: float) -> bool:
+    def record_stream(self, cancel: Callable[[], None], seconds: float) -> bool:
         with self._guard:
             if self._settled:
                 return self._cut
-            if time.monotonic() >= due_at:
+            if time.monotonic() >= self._started + seconds:
                 return True
             self._cancels = (*self._cancels, cancel)
             return False
@@ -95,13 +97,6 @@ class _OpenedResponses:
             self._open = ()
             self._cancels = ()
             self._settled = True
-
-    def waive(self) -> None:
-        with self._guard:
-            self._open = ()
-            self._cancels = ()
-            self._settled = True
-            self._waived = True
 
     def cut(self) -> tuple[Callable[[], None], ...]:
         with self._guard:
@@ -117,26 +112,26 @@ class _OpenedResponses:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class FirstOutputDue:
-    at: float
+    seconds: float
     missed: Callable[[], Exception]
     _opened: _OpenedResponses = dataclasses.field(default_factory=_OpenedResponses, init=False, repr=False)
+
+    @property
+    def at(self) -> float:
+        return self._opened.started + self.seconds
 
     def record(self, response: httpx.Response) -> None:
         self._opened.record(response)
 
     def record_stream(self, cancel: Callable[[], None]) -> None:
-        if self._opened.record_stream(cancel, self.at):
+        if self._opened.record_stream(cancel, self.seconds):
             cancel()
 
     def settle(self) -> None:
         self._opened.settle()
 
-    def waive(self) -> None:
-        self._opened.waive()
-
-    @property
-    def waived(self) -> bool:
-        return self._opened.waived
+    def restart(self) -> None:
+        self._opened.restart()
 
     def cut(self) -> None:
         for cancel in self._opened.cut():
@@ -154,11 +149,6 @@ def call_due_by(due: FirstOutputDue, call: Callable[[], _T]) -> _T:
         _DUE.reset(token)
 
 
-def _applying_due() -> FirstOutputDue | None:
-    due: Final = _DUE.get()
-    return None if due is None or due.waived else due
-
-
 @contextlib.contextmanager
 def outside_first_output_deadline() -> Generator[None]:
     token: Final = _DUE.set(None)
@@ -169,7 +159,7 @@ def outside_first_output_deadline() -> Generator[None]:
 
 
 def first_output_miss_or(error: Exception) -> Exception:
-    due: Final = _applying_due()
+    due: Final = _DUE.get()
     return error if due is None or time.monotonic() < due.at else due.missed()
 
 
@@ -183,17 +173,17 @@ def _uncap(request: httpx.Request | httpcore.Request) -> None:
         extensions["timeout"] = extensions.pop(_UNCAPPED_TIMEOUT)
 
 
-def _on_shared_connection_event(due_at: float, event: str, info: Mapping[str, object]) -> None:
+def _on_shared_connection_event(due: FirstOutputDue, event: str, info: Mapping[str, object]) -> None:
     request: Final = info.get("request")
     if not event.startswith("http2.") or not isinstance(request, httpcore.Request):
         return
     _uncap(request)
-    if event == "http2.send_request_headers.started" and time.monotonic() >= due_at:
+    if event == "http2.send_request_headers.started" and time.monotonic() >= due.at:
         raise FirstOutputDeadlinePassed("The first output deadline passed while waiting for an HTTP/2 stream")
 
 
 def _cap_at_first_output_deadline(request: httpx.Request) -> None:
-    due: Final = _applying_due()
+    due: Final = _DUE.get()
     if due is None:
         return
     remaining: Final = due.at - time.monotonic()
@@ -203,7 +193,7 @@ def _cap_at_first_output_deadline(request: httpx.Request) -> None:
     capped: Final = {kind: _capped(timeouts.get(kind), remaining) for kind in _TIMEOUT_KINDS}
     request.extensions[_UNCAPPED_TIMEOUT] = timeouts  # rebind-ok: an httpx request hook works by editing its request
     request.extensions["timeout"] = capped  # rebind-ok: an httpx request hook works by editing its request
-    request.extensions["trace"] = functools.partial(_on_shared_connection_event, due.at)  # rebind-ok: a request hook
+    request.extensions["trace"] = functools.partial(_on_shared_connection_event, due)  # rebind-ok: a request hook
     request.extensions[HTTP2_STREAM_OPENED] = due.record_stream  # rebind-ok: an httpx request hook edits its request
 
 

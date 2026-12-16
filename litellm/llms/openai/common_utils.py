@@ -347,6 +347,7 @@ class OpenAIHTTPClient(httpx.Client):
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     def __del__(self) -> None:

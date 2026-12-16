@@ -447,6 +447,11 @@ def _upstream_silent(silent_requests: int, *, before_headers: bool = False) -> G
         serving.join()
 
 
+_PRIMARY_PATHS: Final[Mapping[str, str]] = {
+    "azure-cloudflare": "/gateway.ai.cloudflare.com/v1/ttft-account/ttft-gateway/azure-openai/ttft-resource"
+}
+
+
 def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
     params: Final[Mapping[str, Mapping[str, object]]] = {
         "openai": {"model": "openai/ttft-primary", "api_key": "fake"},
@@ -466,10 +471,16 @@ def _silent_primary(provider: str, api_base: str) -> Mapping[str, object]:
         },
         "cohere": {"model": "cohere_chat/command-r", "api_key": "fake"},
         "openai-text": {"model": "text-completion-openai/ttft-primary", "api_key": "fake"},
+        "azure-cloudflare": {"model": "azure/ttft-primary", "api_key": "fake", "api_version": "2024-10-21"},
+        "github_copilot": {"model": "github_copilot/gpt-4o"},
     }
     return {
         "model_name": "primary",
-        "litellm_params": {**params[provider], "api_base": api_base, "stream_ttft_timeout": _DEADLINE},
+        "litellm_params": {
+            **params[provider],
+            "api_base": f"{api_base}{_PRIMARY_PATHS.get(provider, '')}",
+            "stream_ttft_timeout": _DEADLINE,
+        },
         "model_info": {"id": "ttft-primary"},
     }
 
@@ -520,7 +531,7 @@ async def _served_async(router: Router, call: str, **request: object) -> str:
     return "".join([_chunk_text(chunk) async for chunk in chat_stream])
 
 
-@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock", "gemini"))
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock", "gemini", "openai-text", "azure-cloudflare"))
 def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadline_closes_its_connection_then(
     provider: str,
 ) -> None:
@@ -530,8 +541,91 @@ def test_a_sync_chat_stream_whose_headers_are_held_past_its_first_output_deadlin
         served: Final = _served(router)
         held: Final = upstream.silent_requests(len(upstream.stalled_arrival_times()))
     assert served == "ttft-fallback"
+    assert held, "the primary never reached the upstream"
     for request in held:
         _assert_closed_at_the_deadline(request, started)
+
+
+@dataclass(frozen=True, slots=True)
+class _DeviceLogin:
+    finished_at: "queue.SimpleQueue[float]"
+
+
+@contextmanager
+def _github_device_login(lasts: float, monkeypatch: pytest.MonkeyPatch, token_dir: Path) -> Generator[_DeviceLogin]:
+    finished_at: Final = queue.SimpleQueue[float]()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            issues_the_token: Final = self.path.endswith("/access_token")
+            if issues_the_token:
+                time.sleep(lasts)
+            body: Final = (
+                {"access_token": "ttft-token", "token_type": "bearer"}
+                if issues_the_token
+                else {"device_code": "ttft", "user_code": "TTFT-0000", "verification_uri": "https://github.com/login/device"}
+            )
+            payload: Final = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            _ = self.wfile.write(payload)
+            self.wfile.flush()
+            if issues_the_token:
+                finished_at.put(time.monotonic())
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    serving: Final = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    serving.start()
+    login_url: Final = f"http://127.0.0.1:{server.server_address[1]}/login"
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(token_dir))
+    monkeypatch.setenv("GITHUB_COPILOT_DEVICE_CODE_URL", f"{login_url}/device/code")
+    monkeypatch.setenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", f"{login_url}/oauth/access_token")
+    try:
+        yield _DeviceLogin(finished_at)
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join()
+
+
+def test_a_sync_chat_stream_whose_device_login_ends_past_its_first_output_deadline_is_answered_by_its_primary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with (
+        _github_device_login(_DEADLINE * 1.5, monkeypatch, tmp_path) as login,
+        _upstream_silent(silent_requests=0) as upstream,
+    ):
+        router: Final = _router_over_silent_primary("github_copilot", upstream)
+        stored_login: Final = tmp_path / "access-token"
+        _ = stored_login.write_text("ttft-token")
+        warmed: Final = _served(router)
+        stored_login.unlink()
+        served: Final = _served(router)
+        logged_in: Final = login.finished_at.qsize()
+    assert (warmed, served, logged_in) == ("ttft-primary", "ttft-primary", 1)
+
+
+@pytest.mark.parametrize("before_headers", (True, False), ids=("headers-held", "silent-after-headers"))
+def test_a_sync_chat_stream_held_after_a_device_login_past_its_first_output_deadline_is_cut_a_deadline_after_it(
+    before_headers: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with (
+        _github_device_login(_DEADLINE * 1.5, monkeypatch, tmp_path) as login,
+        _upstream_silent(silent_requests=1, before_headers=before_headers) as upstream,
+    ):
+        served: Final = _served(_router_over_silent_primary("github_copilot", upstream))
+        (held,) = upstream.silent_requests(1)
+        logged_in_at: Final = login.finished_at.get(timeout=_SILENCE)
+    assert served == "ttft-fallback"
+    _assert_closed_at_the_deadline(held, logged_in_at)
 
 
 def test_sync_chat_streams_queued_behind_held_headers_send_nothing_once_their_first_output_deadline_passes(

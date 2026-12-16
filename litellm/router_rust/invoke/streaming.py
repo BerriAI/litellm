@@ -705,32 +705,25 @@ def _settle(done: concurrent.futures.Future[_ItemT], step: Callable[[], _ItemT])
     done.set_result(value)
 
 
-def _run_human_steps(wakes: "queue.SimpleQueue[Callable[[], None] | None]") -> None:
-    for wake in iter(wakes.get, None):
-        wake()
-
-
-def _waited_for_a_human(
-    answer: concurrent.futures.Future[_ItemT], wakes: "queue.SimpleQueue[Callable[[], None] | None]", deadline: float
-) -> bool:
-    if answer.done():
-        return False
+def _restarting_the_deadline_after(step: Callable[[], _StepT], due: FirstOutputDue) -> _StepT:
     try:
-        wake: Final = wakes.get(timeout=max(0.0, deadline - time.monotonic()))
+        return step()
+    finally:
+        due.restart()
+
+
+def _next_wake_before(
+    wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
+) -> Callable[[], None] | None:
+    try:
+        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
     except queue.Empty:
-        return False
-    if wake is None:
-        return False
-    wake()
-    _run_human_steps(wakes)
-    return True
+        return None
 
 
 def _call_before(
     call: Callable[[], _ItemT], due: FirstOutputDue, close_late: Callable[[_ItemT | None], None]
 ) -> _ItemT:
-    if due.waived:
-        return call()
     if due.at - time.monotonic() <= 0:
         due.cut()
         close_late(None)
@@ -743,12 +736,11 @@ def _call_before(
     def on_the_callers_thread(step: Callable[[], _StepT]) -> _StepT:
         done: Final[concurrent.futures.Future[_StepT]] = concurrent.futures.Future()
         abandoned.add_done_callback(lambda _abandoned: done.cancel())
-        wakes.put(functools.partial(_settle, done, step))
+        wakes.put(functools.partial(_settle, done, functools.partial(_restarting_the_deadline_after, step, due)))
         try:
             _ = done.exception()
         except concurrent.futures.CancelledError:
             raise FirstOutputDeadlinePassed("The first output deadline passed before a human could be asked") from None
-        due.waive()
         return done.result()
 
     def answer_the_caller() -> None:
@@ -774,8 +766,8 @@ def _call_before(
             wakes.put(None)
 
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
-    if _waited_for_a_human(answer, wakes, due.at):
-        return answer.result()
+    for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
+        wake()
     if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
         abandoned.set_result(None)
         due.cut()
@@ -848,6 +840,21 @@ def _read_first_output_sync(
         ) from None
     except MidStreamFallbackError as e:
         raise _mid_stream_retry_trigger(e) from e
+
+
+def _generator_read_from_first_output_sync(
+    attempt: StreamAttempt, chunks: Generator[object, None, None], first_output: "SyncFirstOutputDeadline"
+) -> Iterator[object]:
+    due: Final = first_output.due
+    try:
+        taken: Final = _call_before(
+            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_is_output)),
+            due,
+            lambda _late: chunks.close(),
+        )
+    except _FirstOutputReadAbandoned:
+        raise first_output_expiry_sync(attempt, FirstOutputMissed(first_output)) from None
+    return _chunks_with_first(chunks, taken)
 
 
 def _chunks_with_first(model_response: Iterable[object], taken: _FirstChunk[Iterator[object]]) -> Iterator[object]:
@@ -3166,7 +3173,7 @@ def first_output_deadline(
 def _sync_first_output_deadline_in(attempt: StreamAttempt, seconds: float) -> SyncFirstOutputDeadline:
     return SyncFirstOutputDeadline(
         seconds=seconds,
-        due=FirstOutputDue(at=time.monotonic() + seconds, missed=lambda: _first_output_timeout(attempt, seconds)),
+        due=FirstOutputDue(seconds=seconds, missed=lambda: _first_output_timeout(attempt, seconds)),
     )
 
 
@@ -3621,6 +3628,9 @@ def _open_attempt_stream_sync(
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if attempt.op == "completion" and first_output is not None and isinstance(response, Generator):
+        chunks: Final = cast("Generator[object, None, None]", response)  # cast-ok: a provider's chunks
+        return _hold_sync_stream_lease(attempt, _generator_read_from_first_output_sync(attempt, chunks, first_output))
     if isinstance(response, ImageStream):
         response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
