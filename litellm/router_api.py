@@ -37,12 +37,13 @@ import hashlib
 import inspect
 import json
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
+from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.router_config import detached
 
 if TYPE_CHECKING:
@@ -1794,6 +1795,11 @@ class RegistryReader(Protocol):
     def registry(self) -> "RouterRegistry": ...
 
 
+class _FallbackWalkHost(Protocol):
+    @property
+    def async_function_with_fallbacks(self) -> Callable[..., Awaitable[object]]: ...
+
+
 class RoutingContext:
     """
     What a routing plugin (strategy, pre-call check, sub-router) may use of the router. Plugins get
@@ -1862,7 +1868,8 @@ class RoutingContext:
         **kwargs: object,  # kwargs-ok: the router's fallback loop takes the request's own keyword payload
     ) -> object:
         """Run a call through the router's retry and fallback loop (was ``async_function_with_fallbacks``)."""
-        return await self._router.async_function_with_fallbacks(*args, **kwargs)
+        walk_host: Final = require_attributes(self._router, _FallbackWalkHost, "async_function_with_fallbacks")
+        return await walk_host.async_function_with_fallbacks(*args, **kwargs)
 
     async def acompletion(
         self,

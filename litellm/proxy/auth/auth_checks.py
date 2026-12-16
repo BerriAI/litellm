@@ -108,6 +108,7 @@ from litellm.proxy.auth.model_access_denied import (
     model_access_denied_client_message,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.budget_alerts import MAX_BUDGET_ALERT_EMAILS, parse_threshold_emails
 from litellm.proxy.common_utils.budget_alerts import parse_budget_alert_recipients as _parse_email_list
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -211,6 +212,7 @@ from .auth_utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
     from litellm.proxy.spend_tracking.native_budgets import BudgetDecision
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -813,7 +815,7 @@ def model_has_no_cost_mapping(model: str | None, llm_router: Router | None) -> b
     if not model or llm_router is None:
         return False
 
-    if llm_router.registry().group(model) is None:
+    if llm_router.registry().group(model, field="cached_info") is None:
         return False
 
     if _model_group_has_pricing(model=model, llm_router=llm_router):
@@ -3147,6 +3149,23 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
+async def find_sso_user_read_only(
+    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+) -> LiteLLM_UserTable | None:
+    return await bounded_db_lookup(
+        UserRepository(prisma_client).resolve_for_auth(
+            user_id,
+            sso_user_id=user_id,
+            user_email=user_email,
+            email_verified=email_verified,
+            links_any_user=_email_fallback_links_any_user(),
+            use_writer=True,
+            read_only=True,
+        ),
+        name="user",
+    )
+
+
 async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
     if _email_fallback_links_any_user():
         return False
@@ -4033,7 +4052,7 @@ async def delete_cache_access_object(
 ) -> None:
     key: Final = AuthObject.access_group(access_group_id).key
 
-    user_api_key_cache.delete_cache(key=key)
+    await evict_and_broadcast(cache_keys=(key,), user_api_key_cache=user_api_key_cache)
 
     ## UPDATE REDIS CACHE ##
     if proxy_logging_obj is not None:
@@ -5215,25 +5234,35 @@ def _can_object_call_model(
             )
         return True
 
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
-    compaction_parent: Final = native_compaction_parent(model)
+    resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_or_router_alias_target: Final = (
         litellm.model_alias_map[model]
-        if model in litellm.model_alias_map
+        if not resolved_target and model in litellm.model_alias_map
         else (
             llm_router.registry().resolve(model, kind="alias")
             if llm_router is not None and model in llm_router.registry().aliases()
             else None
         )
     )
-    after_team_alias: Final = team_model_aliases.get(model, model) if team_model_aliases else model
-    after_key_alias: Final = (
-        key_model_aliases.get(after_team_alias, after_team_alias) if key_model_aliases else after_team_alias
+    after_team_alias: Final = (
+        model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
     )
-    after_global_alias: Final = litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    after_key_alias: Final = (
+        after_team_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_team_alias, after_team_alias)
+    )
+    after_global_alias: Final = (
+        after_key_alias if resolved_target else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+    )
     dispatched_model: Final = (
-        key_model_aliases.get(after_global_alias, after_global_alias) if key_model_aliases else after_global_alias
+        after_global_alias
+        if resolved_target or not key_model_aliases
+        else key_model_aliases.get(after_global_alias, after_global_alias)
     )
     key_alias_applied: Final = after_key_alias != after_team_alias or dispatched_model != after_global_alias
     potential_models: Final = (
@@ -5244,11 +5273,12 @@ def _can_object_call_model(
             *((global_or_router_alias_target,) if global_or_router_alias_target else ()),
         )
     )
+    effective_team_aliases: Final = None if resolved_target else team_model_aliases
     owning_team_names: Final = (
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=team_model_aliases
+            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=effective_team_aliases
         )
     )
 
@@ -5258,7 +5288,7 @@ def _can_object_call_model(
             model=m,
             llm_router=llm_router,
             models=models,
-            team_model_aliases=team_model_aliases,
+            team_model_aliases=effective_team_aliases,
             team_id=team_id,
         ):
             return True
@@ -5775,7 +5805,7 @@ async def can_key_call_model(
                 return can_object_call_model(
                     model=model,
                     llm_router=llm_router,
-                    models=models_from_groups,
+                    models=[*key_models, *models_from_groups],
                     team_model_aliases=valid_token.team_model_aliases,
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
@@ -5837,7 +5867,7 @@ async def _can_key_call_resolved_model(
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -6185,35 +6215,161 @@ def check_customer_model_access(
         _can_customer_scope_call_model(model, scope, llm_router, valid_token)
 
 
+def user_grant_allows_model(
+    *,
+    model: str,
+    grant: "UserModelGrant",
+    llm_router: RegistryReader | None,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+    )
+
+    match grant:
+        case UnreadableModelGrant():
+            return False
+        case UnrestrictedModelGrant():
+            return True
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                return False
+            try:
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=list(models),
+                    key_model_aliases=key_model_aliases,
+                    object_type="user",
+                )
+            except ProxyException:
+                return False
+
+
 async def can_user_call_model(
     model: str | list[str],
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
 ) -> Literal[True]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
     if user_object is None:
         return True
 
-    if SpecialModelNames.no_default_models.value in user_object.models:
-        internal_message: Final = (
-            f"User not allowed to access model. No default model access, only team models allowed. "
-            f"Tried to access {model}"
-        )
-        raise ModelAccessDeniedProxyException(
-            message=model_access_denied_client_message(model=model),
-            internal_message=internal_message,
-            type=ProxyErrorTypes.key_model_access_denied,
-            param="model",
-            code=status.HTTP_403_FORBIDDEN,
-        )
+    match read_user_model_grant(user_object):
+        case UnrestrictedModelGrant():
+            return True
+        case UnreadableModelGrant():
+            raise ModelAccessDeniedProxyException(
+                message=model_access_denied_client_message(model=model),
+                internal_message=f"User model grants are unreadable. Tried to access {model}",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                internal_message: Final = (
+                    f"User not allowed to access model. No default model access, only team models allowed. "
+                    f"Tried to access {model}"
+                )
+                raise ModelAccessDeniedProxyException(
+                    message=model_access_denied_client_message(model=model),
+                    internal_message=internal_message,
+                    type=ProxyErrorTypes.key_model_access_denied,
+                    param="model",
+                    code=status.HTTP_403_FORBIDDEN,
+                )
 
-    return can_object_call_model(
-        model=model,
-        llm_router=llm_router,
-        models=user_object.models,
-        key_model_aliases=key_model_aliases,
-        object_type="user",
+            return can_object_call_model(
+                model=model,
+                llm_router=llm_router,
+                models=list(models),
+                key_model_aliases=key_model_aliases,
+                object_type="user",
+            )
+
+
+def personal_key_owner_model_access_applies(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    requested_team_object: LiteLLM_TeamTableCachedObj | None,
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+) -> bool:
+    return (
+        user_api_key_dict.via_virtual_key
+        and user_api_key_dict.team_id is None
+        and requested_team_object is None
+        and user_api_key_dict.user_id is not None
+        and user_api_key_dict.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+        and user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        and not key_models
+        and not team_models
+        and not (_is_dashboard_session(user_api_key_dict) and personal_key_team_model_access_applies(user_api_key_dict))
     )
+
+
+async def personal_key_owner_visible_models(
+    *,
+    models: Sequence[str],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> tuple[str, ...]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
+    if user_api_key_cache is None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # fail closed if user lookup raises any cache/DB error
+        verbose_proxy_logger.debug(
+            "Failed to load owner models while listing models for a personal virtual key",
+            exc_info=True,
+        )
+        return ()
+
+    grant: Final = read_user_model_grant(owner)
+    match grant:
+        case UnreadableModelGrant():
+            return ()
+        case UnrestrictedModelGrant():
+            return tuple(models)
+        case RestrictedModelGrant():
+            aliases: Final = key_model_aliases_for_auth_check(user_api_key_dict)
+            return tuple(
+                model
+                for model in models
+                if user_grant_allows_model(
+                    model=model,
+                    grant=grant,
+                    llm_router=llm_router,
+                    key_model_aliases=aliases,
+                )
+            )
 
 
 def personal_key_team_model_access_applies(valid_token: UserAPIKeyAuth | None) -> bool:
@@ -6240,34 +6396,22 @@ def personal_key_inherits_team_grants(valid_token: UserAPIKeyAuth | None) -> boo
     )
 
 
-_DASHBOARD_USER_MODELS_ADAPTER: Final[TypeAdapter[Mapping[str, tuple[str, ...]]]] = TypeAdapter(
-    Mapping[str, tuple[str, ...]]
-)
-
-
 def _dashboard_user_grants_model(
     model: str,
     valid_token: UserAPIKeyAuth,
     user_object: LiteLLM_UserTable | None,
     llm_router: RegistryReader | None,
 ) -> bool:
+    from litellm.proxy.auth.resolvers.grants import read_user_model_grant
+
     if not _is_dashboard_session(valid_token) or user_object is None:
         return False
-    try:
-        own_models: Final = _DASHBOARD_USER_MODELS_ADAPTER.validate_python(user_object.model_dump(include={"models"}))[
-            "models"
-        ]
-        if SpecialModelNames.no_default_models.value in own_models:
-            return False
-        return can_object_call_model(
-            model=model,
-            models=list(own_models),
-            llm_router=llm_router,
-            key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-            object_type="user",
-        )
-    except (ProxyException, ValidationError):
-        return False
+    return user_grant_allows_model(
+        model=model,
+        grant=read_user_model_grant(user_object),
+        llm_router=llm_router,
+        key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -7462,39 +7606,19 @@ def team_member_max_budget_alert_check(
     return asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
 
 
-TEAM_MAX_BUDGET_ALERT_EMAILS_KEY: Final = "max_budget_alert_emails"
-_TEAM_ALERT_CONFIG_WRITE_ADAPTER: Final[TypeAdapter[Mapping[str, str | Sequence[str]]]] = TypeAdapter(
-    Mapping[str, str | Sequence[str]]
-)
-
-
-def _team_alert_threshold_error(pct: str, recipients: str | Sequence[str]) -> str | None:
-    if not (_is_valid_alert_threshold_pct(pct) and str(int(pct)) == pct):
-        return f"{TEAM_MAX_BUDGET_ALERT_EMAILS_KEY} threshold {pct!r} must be a whole number from 1 to 100"
-    emails: Final = _parse_email_list(recipients)
-    if not emails:
-        return f"{TEAM_MAX_BUDGET_ALERT_EMAILS_KEY} threshold {pct} needs at least one recipient email"
-    return None
+TEAM_MAX_BUDGET_ALERT_EMAILS_KEY: Final = MAX_BUDGET_ALERT_EMAILS
 
 
 def team_max_budget_alert_emails_error(raw_config: object, max_budget: float | None) -> str | None:
-    if raw_config is None:
-        return None
     try:
-        config: Final = _TEAM_ALERT_CONFIG_WRITE_ADAPTER.validate_python(raw_config)
-    except ValidationError:
-        return (
-            f"{TEAM_MAX_BUDGET_ALERT_EMAILS_KEY} must map a whole-number percentage (1 to 100) "
-            "to a list of recipient emails"
-        )
+        config: Final = parse_threshold_emails(raw_config)
+    except ValueError as exc:
+        return str(exc)
     if not config:
         return None
     if max_budget is None or not math.isfinite(max_budget) or max_budget <= 0:
         return f"{TEAM_MAX_BUDGET_ALERT_EMAILS_KEY} requires the team max_budget to be a positive number"
-    return next(
-        (error for pct, recipients in config.items() if (error := _team_alert_threshold_error(pct, recipients))),
-        None,
-    )
+    return None
 
 
 def team_max_budget_alert_check(

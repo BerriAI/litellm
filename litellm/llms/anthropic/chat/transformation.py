@@ -27,6 +27,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     DROP_UNSUPPORTED_PARAMS_HINT,
+    JSON_MODE_PREAMBLE_TEXT_KEY,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
@@ -2581,8 +2582,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 system_prompt_indices.append(idx)
                 system_message_block = ChatCompletionSystemMessage(**message)
                 if isinstance(system_message_block["content"], str):
-                    # Skip empty text blocks - Anthropic API raises errors for empty text
-                    if not system_message_block["content"]:
+                    if not system_message_block["content"].strip():
                         continue
                     if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
                         ANTHROPIC_BILLING_METADATA_PREFIX
@@ -2597,9 +2597,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     anthropic_system_message_list.append(anthropic_system_message_content)
                 elif isinstance(message["content"], list):
                     for _content in message["content"]:
-                        # Skip empty text blocks - Anthropic API raises errors for empty text
                         text_value = _content.get("text")
-                        if _content.get("type") == "text" and not text_value:
+                        is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
+                        if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
                             self.should_strip_billing_metadata()
@@ -3659,6 +3659,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(_name, str) and _name in tool_name_reverse_map:
                     fn["name"] = tool_name_reverse_map[_name]
 
+        model_text_content: Final = text_content
         if (
             prefix_prompt is not None
             and not text_content.startswith(prefix_prompt)
@@ -3708,6 +3709,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             json_mode_fields: Final = {
                 **stop_reason_fields,
                 **({} if input_transformations is None else {"input_transformations": input_transformations}),
+                **(
+                    {JSON_MODE_PREAMBLE_TEXT_KEY: model_text_content}
+                    if model_text_content and model_text_content.strip()
+                    else {}
+                ),
             }
             if json_mode_fields:
                 json_mode_message.provider_specific_fields = json_mode_fields
@@ -3722,13 +3728,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.hidden_params["original_response"] = completion_response["content"]
         model_response.choices[0].finish_reason = map_finish_reason(completion_response["stop_reason"])
 
-        usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
-            reasoning_content=reasoning_content,
-            completion_response=completion_response,
-            speed=speed,
-        )
-        setattr(model_response, "usage", usage)
+        if "usage" in completion_response and completion_response["usage"] is not None:
+            usage: Final = self.calculate_usage(
+                usage_object=completion_response["usage"],
+                reasoning_content=reasoning_content,
+                completion_response=completion_response,
+                speed=speed,
+            )
+            setattr(model_response, "usage", usage)
+        elif hasattr(model_response, "usage"):
+            delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]

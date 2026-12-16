@@ -7,6 +7,7 @@ const CONFIGURED_SETTINGS = {
   user_role: "internal_user",
   max_budget: 100.5,
   budget_duration: "30d",
+  max_parallel_requests: 5,
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: 25, user_role: "admin" }],
 };
@@ -15,6 +16,7 @@ const UNCONFIGURED_SETTINGS = {
   user_role: "internal_user_viewer",
   max_budget: null,
   budget_duration: null,
+  max_parallel_requests: null,
   models: null,
   teams: null,
 };
@@ -23,6 +25,7 @@ const CONFIGURED_FORM = {
   user_role: "internal_user",
   max_budget: "100.5",
   budget_duration: "30d",
+  max_parallel_requests: "5",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: "25", user_role: "admin" }],
 };
@@ -31,6 +34,7 @@ const UNCONFIGURED_FORM = {
   user_role: "internal_user_viewer",
   max_budget: "",
   budget_duration: "",
+  max_parallel_requests: "",
   models: [],
   teams: [],
 };
@@ -69,6 +73,7 @@ const formValues = (overrides: Partial<DefaultUserSettingsSubmitValues> = {}): D
   user_role: "internal_user",
   max_budget: "100",
   budget_duration: "30d",
+  max_parallel_requests: "0",
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: "25", user_role: "admin" }],
   ...overrides,
@@ -78,16 +83,18 @@ const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
   budget_duration: "30d",
+  max_parallel_requests: 0,
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-1", max_budget_in_team: 25, user_role: "admin" }],
 };
 
-const CLEARED_FORM = { user_role: "", max_budget: "", budget_duration: "", models: [], teams: [] };
+const CLEARED_FORM = { ...UNCONFIGURED_FORM, user_role: "" };
 
 const CLEARED_BODY = {
   user_role: null,
   max_budget: null,
   budget_duration: null,
+  max_parallel_requests: null,
   models: null,
   teams: null,
 };
