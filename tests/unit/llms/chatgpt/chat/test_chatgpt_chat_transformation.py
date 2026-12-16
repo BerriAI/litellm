@@ -71,6 +71,7 @@ import respx
 import litellm
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
 from litellm.llms.chatgpt.chat.transformation import ChatGPTConfig
 from litellm.types.router import GenericLiteLLMParams
 
@@ -509,10 +510,12 @@ async def test_usage_limit_cools_the_subscription_down_until_its_reported_reset(
             headers=reset_headers,
             json={"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", **reset_body}},
         )
-        with pytest.raises(litellm.RateLimitError):
+        with pytest.raises(litellm.RateLimitError) as raised:
             await router.aresponses(model="pool", input="Hello")
         await asyncio.sleep(0)
 
+    client_headers: Final = _get_response_headers(raised.value) or {}
+    assert client_headers.get("retry-after") == reset_headers.get("retry-after")
     cooldowns: Final = await router.health().cooldowns.async_get_active_cooldowns(["account-a", "account-b"], None)
     assert [cooldown["cooldown_time"] for _, cooldown in cooldowns] == [expected_cooldown]
 

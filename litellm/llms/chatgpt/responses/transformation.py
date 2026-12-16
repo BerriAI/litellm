@@ -39,7 +39,7 @@ from ..common_utils import (
     get_chatgpt_default_headers,
     get_chatgpt_default_instructions,
     strip_chatgpt_client_credential_headers,
-    with_usage_limit_retry_after,
+    with_usage_limit_cooldown,
 )
 
 if TYPE_CHECKING:
@@ -329,9 +329,10 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         status_code: int,
         headers: dict[str, object] | httpx.Headers,  # mutable-ok: inherited contract
     ) -> BaseLLMException:
-        return super().get_error_class(
-            error_message, status_code, dict(with_usage_limit_retry_after(error_message, status_code, headers))
-        )
+        try:
+            return super().get_error_class(error_message, status_code, headers)
+        except BaseLLMException as error:
+            raise with_usage_limit_cooldown(error, error_message, status_code, headers)
 
     def supports_native_websocket(self) -> bool:
         """ChatGPT does not support native WebSocket for Responses API"""

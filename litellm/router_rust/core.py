@@ -628,13 +628,18 @@ def _dynamic_queue(value: object, default_priority: object) -> DynamicQueueSetti
 
 
 def retry_after_seconds(error: BaseException) -> float | None:
-    """The header cooldown of ``deployment_callback_on_failure``: ``retry-after`` alone, as a whole
-    number or a date, with a negative or unreadable one read as none."""
+    """The provider's cooldown of ``deployment_callback_on_failure``: the one it reported outside its
+    headers, else ``retry-after`` alone, as a whole number or a date, with a negative or unreadable one
+    read as none."""
     from litellm.litellm_core_utils.exception_mapping_utils import (
         _get_response_headers,  # pyright: ignore[reportPrivateUsage]  # the failure callback's own read
+        provider_cooldown_seconds,
     )
     from litellm.utils import _get_retry_after_from_exception_header  # pyright: ignore[reportPrivateUsage]  # see above
 
+    reported: Final = provider_cooldown_seconds(error)
+    if reported is not None:
+        return float(reported)
     headers: Final = _get_response_headers(original_exception=error)  # pyright: ignore[reportArgumentType]  # every attempt error is an Exception
     if headers is None:
         return None

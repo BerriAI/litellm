@@ -19,6 +19,7 @@ from uuid import uuid4
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.exception_mapping_utils import PROVIDER_COOLDOWN_SECONDS_ATTRIBUTE
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.provider_affinity import get_caller_litellm_session_id, get_requested_session_id
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -133,7 +134,7 @@ _USAGE_WINDOWS: Final = ("primary", "secondary")
 _RETRY_AFTER_HEADER: Final = "retry-after"
 # The longest usage window is a week, with a day of room for clock skew and rounding.
 _LONGEST_RESET_SECONDS: Final = 8 * 24 * 60 * 60
-# A retry sleeps through a Retry-After of up to this long, which would hold the caller's request open.
+# A retry sleeps through a provider wait of up to this long, which would hold the caller's request open.
 _LONGEST_RETRY_SLEEP_SECONDS: Final = 60
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
@@ -189,17 +190,17 @@ def usage_limit_reset_seconds(error_message: str, headers: Mapping[str, object])
     )
 
 
-def with_usage_limit_retry_after(
-    error_message: str, status_code: int, headers: Mapping[str, object]
-) -> Mapping[str, object]:
-    """``headers`` of a 429 with the usage limit's reset as ``Retry-After``, so retries and
-    deployment cooldowns wait for the reset the backend reported."""
+def with_usage_limit_cooldown(
+    error: BaseLLMException, error_message: str, status_code: int, headers: Mapping[str, object]
+) -> BaseLLMException:
+    """``error`` of a 429 carrying the usage limit's reset, so the deployment cools down until the
+    reset the backend reported. A ``Retry-After`` the backend sent already says so."""
     if status_code != 429 or any(name.lower() == _RETRY_AFTER_HEADER for name in headers):
-        return headers
+        return error
     seconds: Final = usage_limit_reset_seconds(error_message, headers)
-    if seconds is None or seconds <= _LONGEST_RETRY_SLEEP_SECONDS:
-        return headers
-    return {**headers, _RETRY_AFTER_HEADER: str(seconds)}
+    if seconds is not None and seconds > _LONGEST_RETRY_SLEEP_SECONDS:
+        setattr(error, PROVIDER_COOLDOWN_SECONDS_ATTRIBUTE, seconds)
+    return error
 
 
 class ChatGPTAuthError(BaseLLMException):
