@@ -1706,3 +1706,101 @@ async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps()
     await reject_clearing_app_grants("perm-id", True, _stored_apps_prisma(("chat",)))
     await reject_clearing_app_grants("perm-id", False, _stored_apps_prisma(()))
     await reject_clearing_app_grants(None, False, _stored_apps_prisma(("chat",)))
+
+
+@pytest.mark.asyncio
+async def test_upsert_object_permission_in_tx_locks_before_reading_and_preserves_unsupplied_fields() -> None:
+    from litellm.proxy.management_helpers.object_permission_utils import upsert_object_permission_in_tx
+
+    events: Final[list[str]] = []
+    stored_row: Final = MagicMock()
+    stored_row.model_dump.return_value = {
+        "object_permission_id": "perm-1",
+        "agents": ["agent-1", "agent-2"],
+        "vector_stores": ["vs-old"],
+    }
+
+    tx: Final = MagicMock()
+
+    async def query_raw(sql: str, *args: object) -> list[dict[str, object]]:
+        events.append(f"lock:{args[0]}" if "FOR UPDATE" in sql else "other")
+        return [{"object_permission_id": "perm-1"}]
+
+    async def find_unique(*, where: dict[str, object]) -> object:
+        events.append(f"read:{where['object_permission_id']}")
+        return stored_row
+
+    async def upsert(*, where: dict[str, object], data: dict[str, object]) -> object:
+        events.append(f"upsert:{where['object_permission_id']}")
+        return MagicMock(object_permission_id=where["object_permission_id"])
+
+    tx.query_raw = AsyncMock(side_effect=query_raw)
+    tx.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=find_unique)
+    tx.litellm_objectpermissiontable.upsert = AsyncMock(side_effect=upsert)
+    tx.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+
+    returned_id: Final = await upsert_object_permission_in_tx(
+        tx=tx,
+        new_object_permission={"vector_stores": ["vs-new"]},
+        existing_object_permission_id="perm-1",
+        can_grant_apps=True,
+        enforce_all_proxy_mcp_admin_only=True,
+        is_proxy_admin=True,
+    )
+
+    assert returned_id == "perm-1"
+    assert events == ["lock:perm-1", "read:perm-1", "upsert:perm-1"]
+    written: Final = tx.litellm_objectpermissiontable.upsert.call_args.kwargs["data"]["update"]
+    assert written["agents"] == ["agent-1", "agent-2"]
+    assert written["vector_stores"] == ["vs-new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_mcp_servers", "is_proxy_admin", "expected_status"),
+    [
+        ([], False, 403),
+        (["all-proxy-mcpservers"], False, None),
+        ([], True, None),
+    ],
+    ids=["non-admin-new-sentinel-denied", "non-admin-existing-sentinel-allowed", "admin-new-sentinel-allowed"],
+)
+async def test_upsert_object_permission_in_tx_enforces_all_proxy_mcp_grant_under_lock(
+    existing_mcp_servers: list[str],
+    is_proxy_admin: bool,
+    expected_status: int | None,
+) -> None:
+    from litellm.proxy.management_helpers.object_permission_utils import upsert_object_permission_in_tx
+
+    stored_row: Final = MagicMock()
+    stored_row.model_dump.return_value = {
+        "object_permission_id": "perm-mcp",
+        "mcp_servers": existing_mcp_servers,
+    }
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(return_value=[{"object_permission_id": "perm-mcp"}])
+    tx.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=stored_row)
+    tx.litellm_objectpermissiontable.upsert = AsyncMock(return_value=MagicMock(object_permission_id="perm-mcp"))
+    tx.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+
+    if expected_status is not None:
+        with pytest.raises(HTTPException) as denied:
+            await upsert_object_permission_in_tx(
+                tx=tx,
+                new_object_permission={"mcp_servers": ["all-proxy-mcpservers"]},
+                existing_object_permission_id="perm-mcp",
+                enforce_all_proxy_mcp_admin_only=True,
+                is_proxy_admin=is_proxy_admin,
+            )
+        assert denied.value.status_code == expected_status
+        tx.litellm_objectpermissiontable.upsert.assert_not_called()
+    else:
+        result_id: Final = await upsert_object_permission_in_tx(
+            tx=tx,
+            new_object_permission={"mcp_servers": ["all-proxy-mcpservers"]},
+            existing_object_permission_id="perm-mcp",
+            enforce_all_proxy_mcp_admin_only=True,
+            is_proxy_admin=is_proxy_admin,
+        )
+        assert result_id == "perm-mcp"
+        tx.litellm_objectpermissiontable.upsert.assert_called_once()
