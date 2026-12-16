@@ -1238,14 +1238,20 @@ class TestManagedWebSocketHandlerIntegration:
             (False, 2, [_BASE_INSTRUCTIONS, _USER_TURN]),
             (False, 0, None),
             (True, 2, None),
+            (False, None, [_USER_TURN]),
         ],
-        ids=["newest-warmup-kept", "oldest-warmup-forgotten", "chain-reaches-a-forgotten-warmup"],
+        ids=[
+            "newest-warmup-kept",
+            "oldest-warmup-forgotten",
+            "chain-reaches-a-forgotten-warmup",
+            "warmup-of-another-connection-still-ignored",
+        ],
     )
     async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_refuses_turns_missing_input(
         self,
         monkeypatch: pytest.MonkeyPatch,
         chained: bool,
-        continued_warmup: int,
+        continued_warmup: int | None,
         provider_input: list[dict[str, object]] | None,
     ) -> None:
         import litellm
@@ -1269,7 +1275,9 @@ class TestManagedWebSocketHandlerIntegration:
             json.dumps(
                 {
                     "type": "response.create",
-                    "previous_response_id": acks[2 * continued_warmup + 1]["response"]["id"],
+                    "previous_response_id": "resp_warmup_issued_on_another_connection"
+                    if continued_warmup is None
+                    else acks[2 * continued_warmup + 1]["response"]["id"],
                     "input": [_USER_TURN],
                 }
             )

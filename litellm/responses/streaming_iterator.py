@@ -3960,7 +3960,7 @@ class ManagedResponsesWebSocketHandler:
             OrderedDict()
         )
         self._retained_warmup_frame_chars: int = 0
-        self._forgot_a_warmup: bool = False
+        self._own_warmup_id_prefix: Final = f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4141,8 +4141,9 @@ class ManagedResponsesWebSocketHandler:
 
     def _continues_a_forgotten_warmup(self, msg_obj: _MutableJsonObject) -> bool:
         previous_response_id: Final = _optional_str(self._warmup_source_params(msg_obj).get("previous_response_id"))
-        return self._forgot_a_warmup and any(
-            warmup_id not in self._warmup_turns for warmup_id in self._warmup_ids_ending_at(previous_response_id)
+        return any(
+            warmup_id.startswith(self._own_warmup_id_prefix) and warmup_id not in self._warmup_turns
+            for warmup_id in self._warmup_ids_ending_at(previous_response_id)
         )
 
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
@@ -4178,7 +4179,7 @@ class ManagedResponsesWebSocketHandler:
         source: Final = self._warmup_source_params(msg_obj)
         wire_model: Final = source.get("model") or self.model_group or self.model
         return {
-            "id": f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}",
+            "id": f"{self._own_warmup_id_prefix}{uuid.uuid4().hex}",
             "object": "response",
             "created_at": int(time.time()),
             "status": "completed",
@@ -4207,9 +4208,7 @@ class ManagedResponsesWebSocketHandler:
             previous_response_id=_optional_str(source.get("previous_response_id")),
             frame_chars=frame_chars,
         )
-        if frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS:
-            self._forgot_a_warmup = True
-        else:
+        if frame_chars <= _MAX_RETAINED_WARMUP_FRAME_CHARS:
             self._warmup_turns[str(response["id"])] = warmup
             self._retained_warmup_frame_chars += frame_chars
         while (
@@ -4217,7 +4216,6 @@ class ManagedResponsesWebSocketHandler:
             or len(self._warmup_turns) > _MAX_RETAINED_WARMUPS
         ):
             self._retained_warmup_frame_chars -= self._warmup_turns.popitem(last=False)[1].frame_chars
-            self._forgot_a_warmup = True
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
