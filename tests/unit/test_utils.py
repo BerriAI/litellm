@@ -512,6 +512,69 @@ def test_router_deployment_under_a_routed_name_reports_the_plain_model_context_w
     )
 
 
+def _routed_deployment(model_name: str, model: str) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": model,
+            "api_key": "placeholder",
+            "api_base": "https://example.invalid",
+            "api_version": "2024-10-21",
+        },
+    }
+
+
+@pytest.mark.parametrize("routed_model", ["openai/responses/gpt-4o", "azure/chat_completions/gpt-4o"])
+def test_price_registered_on_the_plain_model_after_a_router_loads_its_routed_name_reaches_the_routed_name(
+    local_model_cost_map: None, routed_model: str
+) -> None:
+    router: Final = litellm.Router(model_list=[_routed_deployment("routed", routed_model)])
+    plain_model: Final = routed_model.replace("responses/", "").replace("chat_completions/", "")
+
+    litellm.register_model({plain_model: {"input_cost_per_token": 0.5}})
+
+    deployment_info: Final = router.get_deployment_model_info(
+        model_id=router.model_list[0]["model_info"]["id"], model_name=routed_model
+    )
+    assert deployment_info is not None
+    assert (
+        litellm.get_model_info(model=plain_model)["input_cost_per_token"],
+        litellm.get_model_info(model=routed_model)["input_cost_per_token"],
+        deployment_info["input_cost_per_token"],
+    ) == (0.5, 0.5, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o"),
+        ("openai/chat_completions/gpt-4o", "openai/gpt-4o"),
+        ("azure/responses/gpt-4o", "azure/gpt-4o"),
+    ],
+)
+def test_get_max_tokens_of_a_routed_name_is_the_plain_model_output_limit(
+    local_model_cost_map: None, routed_model: str, plain_model: str
+) -> None:
+    assert litellm.get_max_tokens(plain_model) is not None
+    assert litellm.get_max_tokens(routed_model) == litellm.get_max_tokens(plain_model)
+
+
+@pytest.mark.parametrize("model", ["openai/responses/gpt-3.5-turbo", "openai/gpt-3.5-turbo"])
+def test_router_pre_call_check_rejects_a_prompt_over_the_context_window_for_routed_and_plain_names_alike(
+    local_model_cost_map: None, model: str
+) -> None:
+    router: Final = litellm.Router(model_list=[_routed_deployment("turbo", model)], enable_pre_call_checks=True)
+    context_window: Final = litellm.get_model_info(model="openai/gpt-3.5-turbo")["max_input_tokens"]
+    assert context_window is not None
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.completion(
+            model="turbo",
+            messages=[{"role": "user", "content": "hello " * (context_window + 1)}],
+            mock_response="ok",
+        )
+
+
 def _priced_row_or_error(model: str) -> tuple[object, ...]:
     try:
         model_info: Final = litellm.get_model_info(model=model)

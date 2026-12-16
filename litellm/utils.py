@@ -4867,7 +4867,11 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
                 if _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
                 else builtin_model_info["key"]
             ),
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
+            base=(
+                {}
+                if _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
+                else dict(_without_synthesized_costs(builtin_model_info, key=key, value=value))
+            ),
             matched_builtin=True,
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
@@ -7534,9 +7538,10 @@ def get_max_tokens(model: str) -> int | None:
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
-        if model in litellm.model_cost:  # check if extracted model is in model_list
-            if "max_output_tokens" in litellm.model_cost[model]:
-                return litellm.model_cost[model]["max_output_tokens"]
+        plain_model: Final = _strip_api_routing_prefix(model, custom_llm_provider)
+        if plain_model in litellm.model_cost:  # check if extracted model is in model_list
+            if "max_output_tokens" in litellm.model_cost[plain_model]:
+                return litellm.model_cost[plain_model]["max_output_tokens"]
         else:
             raise Exception()
         return None
@@ -7781,6 +7786,17 @@ def _plain_model_lookup_order_and_provider(
         return (), None
     plain_model_names: Final = get_potential_model_names(plain_model, requested_provider)
     return _exact_model_cost_lookup_order(plain_model, plain_model_names), plain_model_names["custom_llm_provider"]
+
+
+def cost_entry_over_its_plain_model_row(
+    key: str, model_cost: Mapping[str, Mapping[str, object]]
+) -> Mapping[str, object]:
+    if _strip_api_routing_prefix(key, None) == key:
+        return model_cost[key]
+    plain_key: Final = _first_registered_match(
+        *_plain_model_lookup_order_and_provider(key, get_potential_model_names(key, None), None)
+    )[0]
+    return {**model_cost.get(plain_key or key, {}), **model_cost[key]}
 
 
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
@@ -8148,15 +8164,13 @@ def _look_up_model_info(
             routed_lookup: Final = _first_registered_match(
                 _exact_model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
             )
-            lookup: Final = (
-                routed_lookup
-                if routed_lookup[1] is not None
-                else _first_registered_match(
-                    *_plain_model_lookup_order_and_provider(model, potential_model_names, requested_provider)
-                )
+            plain_lookup: Final = _first_registered_match(
+                *_plain_model_lookup_order_and_provider(model, potential_model_names, requested_provider)
             )
-            key: str | None = lookup[0]
-            _model_info: dict[str, Any] | None = lookup[1]
+            key: str | None = routed_lookup[0] or plain_lookup[0]
+            _model_info: dict[str, Any] | None = (
+                {**(plain_lookup[1] or {}), **routed_lookup[1]} if routed_lookup[1] is not None else plain_lookup[1]
+            )
 
             if _model_info is not None and key is not None:
                 fill_missing: Final = mapped_model_fill_missing(key, _model_info)
