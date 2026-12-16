@@ -423,7 +423,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
     GuardedTranscriptionReplay,
     guarded_transcription_events,
 )
-from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
+from litellm.litellm_core_utils.audio_utils.utils import SENT_SPEECH_RESPONSE_FORMAT, resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -14117,7 +14117,8 @@ async def audio_speech(
             if callback_headers:
                 custom_headers.update(callback_headers)
 
-            requested_format: Final = data.get("response_format")
+            sent_format: Final = hidden_params.get(SENT_SPEECH_RESPONSE_FORMAT)
+            requested_format: Final = sent_format if isinstance(sent_format, str) else data.get("response_format")
             upstream_content_type: Final = (
                 response.content_type if isinstance(response, HttpxBinaryResponseContent) else None
             )

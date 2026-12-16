@@ -10,7 +10,6 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.audio_utils.utils import speech_media_type_for_response_format
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
@@ -414,44 +413,13 @@ def _audio_headers(headers: httpx.Headers, response_format: object) -> httpx.Hea
     return httpx.Headers((*kept, ("content-type", media_type)))
 
 
-def _relabelled(raw_response: httpx.Response, media_type: str) -> httpx.Response:
-    buffered: Final = raw_response.is_stream_consumed
-    replaced: Final = ("content-type", "content-length", "content-encoding") if buffered else ("content-type",)
-    headers: Final = httpx.Headers(
-        (
-            *((name, value) for name, value in raw_response.headers.multi_items() if name.lower() not in replaced),
-            ("content-type", media_type),
-        )
-    )
-    if buffered:
-        return httpx.Response(
-            status_code=raw_response.status_code,
-            headers=headers,
-            content=raw_response.content,
-            request=raw_response.request,
-        )
-    return httpx.Response(
-        status_code=raw_response.status_code, headers=headers, stream=raw_response.stream, request=raw_response.request
-    )
-
-
-def _labelled_as_sent_audio(raw_response: httpx.Response, response_format: object) -> HttpxBinaryResponseContent:
-    unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
-    sent_media_type: Final = (
-        speech_media_type_for_response_format(response_format) if isinstance(response_format, str) else None
-    )
-    if sent_media_type is None or (unchanged.content_type or "").lower().startswith("audio/"):
-        return unchanged
-    return HttpxBinaryResponseContent(response=_relabelled(raw_response, sent_media_type))
-
-
 def speech_response_with_usage(
     raw_response: httpx.Response, model: str, optional_params: Mapping[str, object]
 ) -> HttpxBinaryResponseContent:
     """The speech response the caller gets. The SSE answer we asked for is decoded back to audio with its usage."""
     unchanged: Final = HttpxBinaryResponseContent(response=raw_response)
     if not wants_usage_stream(model, optional_params) or not (unchanged.content_type or "").startswith(_SSE_MEDIA_TYPE):
-        return _labelled_as_sent_audio(raw_response, optional_params.get("response_format"))
+        return unchanged
     response_format: Final = optional_params.get("response_format")
     headers: Final = _audio_headers(raw_response.headers, response_format)
     decoder: Final = SpeechUsageDecoder(response_format, optional_params.get("speed"))

@@ -2,7 +2,6 @@ import asyncio
 import base64
 import contextlib
 import copy
-import gzip
 import io
 import json
 import logging
@@ -50,6 +49,7 @@ from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
 from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils.audio_utils.utils import SENT_SPEECH_RESPONSE_FORMAT
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -8899,7 +8899,7 @@ def test_speech_openai_compatible_keeps_stream_format_from_the_provider(
     ],
     ids=["nested", "nested-over-top-level", "top-level"],
 )
-def test_speech_openai_compatible_labels_unlabelled_audio_with_the_format_it_sent(
+def test_speech_openai_compatible_records_the_format_it_sent_next_to_the_upstream_label(
     respx_mock: respx.MockRouter, format_fields: dict[str, object]
 ):
     raw_pcm: Final = bytes(480)
@@ -8918,34 +8918,8 @@ def test_speech_openai_compatible_labels_unlabelled_audio_with_the_format_it_sen
 
     assert json.loads(route.calls.last.request.content)["response_format"] == "pcm"
     assert response.content == raw_pcm
-    assert response.content_type == "audio/pcm"
-    assert response.hidden_params["additional_headers"]["llm_provider-content-type"] == "application/octet-stream"
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
-def test_speech_openai_compatible_labels_compressed_unlabelled_audio(respx_mock: respx.MockRouter, stream: bool):
-    raw_pcm: Final = bytes(range(256)) * 4
-    respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
-        return_value=httpx.Response(
-            200,
-            content=gzip.compress(raw_pcm),
-            headers={"content-type": "application/octet-stream", "content-encoding": "gzip"},
-        )
-    )
-
-    response: Final = litellm.speech(
-        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
-        input="Salom.",
-        voice="Vivian",
-        api_base="https://vllm.internal/v1",
-        api_key="vllm-key",
-        response_format="pcm",
-        stream=stream,
-    )
-
-    assert b"".join(response.iter_bytes()) == raw_pcm
-    assert response.content_type == "audio/pcm"
-    assert response.hidden_params["additional_headers"]["llm_provider-content-type"] == "application/octet-stream"
+    assert response.content_type == "application/octet-stream"
+    assert response.hidden_params[SENT_SPEECH_RESPONSE_FORMAT] == "pcm"
 
 
 @pytest.mark.parametrize(
@@ -8973,7 +8947,7 @@ def test_speech_openai_compatible_keeps_the_upstream_content_type(
 
 
 @pytest.mark.parametrize(
-    "deployment_setting",
+    "litellm_setting",
     [
         {"aws_secret_access_key": "aws-secret"},
         {"aws_region_name": "us-west-2"},
@@ -8981,10 +8955,13 @@ def test_speech_openai_compatible_keeps_the_upstream_content_type(
         {"vertex_credentials": "{}"},
         {"azure_ad_token": "azure-token"},
         {"valkey_password": "valkey-secret"},
+        {"priority": 1},
+        {"total_timeout": 30},
+        {"include_fallback_errors": True},
     ],
 )
-def test_speech_openai_compatible_keeps_deployment_settings_out_of_the_body(
-    respx_mock: respx.MockRouter, deployment_setting: dict[str, object]
+def test_speech_openai_compatible_keeps_litellm_settings_out_of_the_body(
+    respx_mock: respx.MockRouter, litellm_setting: dict[str, object]
 ):
     route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
         return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
@@ -8997,7 +8974,7 @@ def test_speech_openai_compatible_keeps_deployment_settings_out_of_the_body(
         api_base="https://vllm.internal/v1",
         api_key="vllm-key",
         language="Chinese",
-        **deployment_setting,
+        **litellm_setting,
     )
 
     assert json.loads(route.calls.last.request.content) == {
@@ -9026,32 +9003,7 @@ def test_speech_openai_compatible_rejects_an_extra_body_that_is_not_an_object(re
     assert not route.called
 
 
-@pytest.mark.parametrize(
-    "nested_field",
-    [{"input": "Other text."}, {"voice": "Ryan"}, {"instructions": "Whisper."}],
-    ids=["input", "voice", "instructions"],
-)
-def test_speech_openai_compatible_rejects_speech_fields_nested_in_extra_body(
-    respx_mock: respx.MockRouter, nested_field: dict[str, object]
-):
-    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
-        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
-    )
-
-    with pytest.raises(litellm.BadRequestError, match=f"'{next(iter(nested_field))}' must be sent top-level"):
-        litellm.speech(
-            model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
-            input="Salom.",
-            voice="Vivian",
-            api_base="https://vllm.internal/v1",
-            api_key="vllm-key",
-            extra_body={"language": "Chinese", **nested_field},
-        )
-
-    assert not route.called
-
-
-def test_speech_openai_compatible_sends_only_top_level_speech_fields_under_drop_params(respx_mock: respx.MockRouter):
+def test_speech_openai_compatible_sends_only_top_level_speech_fields(respx_mock: respx.MockRouter):
     route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
         return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
     )
@@ -9064,7 +9016,6 @@ def test_speech_openai_compatible_sends_only_top_level_speech_fields_under_drop_
         api_base="https://vllm.internal/v1",
         api_key="vllm-key",
         extra_body={"language": "Chinese", "input": "Other text.", "voice": "Ryan", "instructions": "Whisper."},
-        drop_params=True,
     )
 
     assert json.loads(route.calls.last.request.content) == {

@@ -54,6 +54,7 @@ from litellm.images.streaming import (
     openai_image_generation_stream,
 )
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
+from litellm.litellm_core_utils.audio_utils.utils import SENT_SPEECH_RESPONSE_FORMAT
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     run_chat_completion_agentic_hooks,
@@ -2044,6 +2045,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         )
         speech_response: Final = speech_response_with_usage(raw_response, model, optional_params)
         set_provider_response_headers_in_hidden_params(speech_response, raw_response.headers)
+        speech_response.hidden_params[SENT_SPEECH_RESPONSE_FORMAT] = optional_params.get("response_format")
         return speech_response
 
     async def async_audio_speech(
@@ -2095,6 +2097,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         )
         speech_response: Final = speech_response_with_usage(raw_response, model, optional_params)
         set_provider_response_headers_in_hidden_params(speech_response, raw_response.headers)
+        speech_response.hidden_params[SENT_SPEECH_RESPONSE_FORMAT] = optional_params.get("response_format")
         return speech_response
 
 

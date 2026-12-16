@@ -147,6 +147,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -154,6 +155,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.litellm_core_utils.total_deadline import TOTAL_TIMEOUT_FIELD
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -12970,21 +12972,18 @@ SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(
     ("user", "extra_headers", "drop_params", "additional_drop_params", *SPEECH_FIELDS_KEPT_FROM_PROVIDER)
 )
 DEPLOYMENT_PARAMS: Final = frozenset(GenericLiteLLMParams.model_fields)
+LITELLM_REQUEST_OPTIONS: Final = frozenset((*ROUTER_ONLY_CALL_KWARGS, TOTAL_TIMEOUT_FIELD, "priority"))
 _SPEECH_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 
 def speech_extra_body_error(extra_body: object) -> str | None:
-    if not extra_body:
-        return None
-    if not isinstance(extra_body, Mapping):
-        return "'extra_body' must be a JSON object"
-    nested: Final = tuple(f"'{field}'" for field in SPEECH_REQUEST_FIELDS if field in extra_body)
-    return f"{' and '.join(nested)} must be sent top-level, not inside 'extra_body'" if nested else None
+    return None if not extra_body or isinstance(extra_body, Mapping) else "'extra_body' must be a JSON object"
 
 
 def _is_sent_in_speech_body(key: str, value: object, custom_llm_provider: str) -> bool:
     return (
         key not in DEPLOYMENT_PARAMS
+        and key not in LITELLM_REQUEST_OPTIONS
         and not is_kept_out_of_request_body(key, custom_llm_provider)
         and (key != "extra_body" or isinstance(value, Mapping))
     )

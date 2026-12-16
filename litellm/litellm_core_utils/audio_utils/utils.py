@@ -452,9 +452,10 @@ def audio_seconds_tokens(seconds: float, rate: int) -> int:
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"
+SENT_SPEECH_RESPONSE_FORMAT: Final = "sent_speech_response_format"
 
 
-def speech_media_type_for_response_format(response_format: str) -> str | None:
+def _speech_media_type_for_response_format(response_format: str) -> str | None:
     file_type: Final = next(
         (candidate for candidate, extensions in FILE_EXTENSIONS.items() if response_format.lower() in extensions),
         None,
@@ -469,7 +470,7 @@ def resolve_speech_media_type(upstream_content_type: str | None, response_format
     if upstream_media_type.startswith("audio/"):
         return upstream_media_type
     requested_media_type: Final = (
-        None if response_format is None else speech_media_type_for_response_format(response_format)
+        None if response_format is None else _speech_media_type_for_response_format(response_format)
     )
     return requested_media_type or DEFAULT_SPEECH_MEDIA_TYPE
 
