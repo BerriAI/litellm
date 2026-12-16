@@ -61,7 +61,6 @@ STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
 BEDROCK_MODEL: Final = "anthropic.claude-3-haiku-20240307-v1:0"
 PASS_THROUGH_ROUTE: Final = "/integration-span-metadata-pass-through"
-_STALLED_STREAMS: Final[dict[str, threading.Event]] = {}
 _REALTIME_SECRET: Final[dict[str, JsonValue]] = {
     "value": "ek_integration",
     "expires_at": 4102444800,
@@ -237,13 +236,6 @@ def _provider(request: Request) -> Reply:
         return openai_error(500)
     if BAD_JSON.encode() in request.body:
         return Reply(body=b"not json")
-    for marker, gate in tuple(_STALLED_STREAMS.items()):
-        if marker.encode() in request.body:
-            return Reply(
-                content_type="text/event-stream",
-                chunks=chat_stream("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", "ok"),
-                gate_after_first=gate,
-            )
     path: Final = request.target.split("?", 1)[0]
     file_read: Final = _file_read_reply(request, path)
     if file_read is not None:
@@ -758,32 +750,43 @@ def test_a_value_a_guardrail_writes_at_the_end_of_the_stream_is_on_the_server_sp
 def test_a_stream_the_client_leaves_after_its_first_chunk_carries_the_values_it_started_with(rig: Rig) -> None:
     tag: Final = STALL + uuid.uuid4().hex
     gate: Final = threading.Event()
-    _STALLED_STREAMS[tag] = gate
-    try:
-        with rig.proxy.scenario() as scenario:
-            model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
-            key: Final = scenario.key()
-            trace_id: Final = uuid.uuid4().hex
-            since: Final = recorded_spans(rig.sink)[0]
-            with rig.proxy.client.stream(
-                "POST",
-                "/v1/chat/completions",
-                json={
-                    **_request_body("/v1/chat/completions", model, tag, True),
-                    "metadata": {"spend_logs_metadata": {"caller_tag": tag}},
-                },
-                headers={"Authorization": f"Bearer {key}", "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
-            ) as response:
-                assert response.status_code == 200
-                assert next(response.iter_raw())
-            spans: Final = rig.spans(since, trace_id, with_model_call=False)
-    finally:
-        gate.set()
-        _STALLED_STREAMS.pop(tag, None)
+
+    def stalls_after_the_first_chunk(request: Request) -> Reply:
+        return Reply(
+            content_type="text/event-stream",
+            chunks=chat_stream("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", "ok"),
+            gate_after_first=gate,
+        )
+
+    with wire_server(answering_model_discovery(stalls_after_the_first_chunk)) as stalling:
+        try:
+            spans: Final = _leave_a_stream_after_its_first_chunk(rig, stalling.url, tag)
+        finally:
+            gate.set()
 
     assert [_stamped(span) for span in _server_spans(spans)] == [
         {CALLER_TAG: tag, DECISION: "allow:" + tag, RULE: "pii"}
     ], [(span["name"], sorted(span["attributes"])) for span in spans]
+
+
+def _leave_a_stream_after_its_first_chunk(rig: Rig, upstream: str, tag: str) -> tuple[Span, ...]:
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=upstream + "/v1")
+        key: Final = scenario.key()
+        trace_id: Final = uuid.uuid4().hex
+        since: Final = recorded_spans(rig.sink)[0]
+        with rig.proxy.client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                **_request_body("/v1/chat/completions", model, tag, True),
+                "metadata": {"spend_logs_metadata": {"caller_tag": tag}},
+            },
+            headers={"Authorization": f"Bearer {key}", "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+        ) as response:
+            assert response.status_code == 200
+            assert next(response.iter_raw())
+        return rig.spans(since, trace_id, with_model_call=False)
 
 
 def _route_model(scenario: Scenario, route: Route, upstream: str) -> str:
