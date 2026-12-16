@@ -2679,6 +2679,7 @@ class _Calls:
         self.headers: Final[list[Headers]] = []  # mutable-ok: the headers each session saw
         self.left: Final[list[str]] = []  # mutable-ok: calls a sideband left before they were hung up
         self.stopped: Final[list[str]] = []  # mutable-ok: calls whose sideband was stopped before it joined
+        self.stalled: Final = asyncio.Event()
         self._answers: Final = iter(answers)
         self._runs: Final = runs
         self._hung_up: Final = asyncio.Event()
@@ -2727,6 +2728,7 @@ class _Calls:
         return {"type": "session.updated", "session": {**session, "model": self._runs}}
 
     async def _stalled(self, call: MeteredCall) -> None:
+        self.stalled.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -3574,6 +3576,17 @@ async def test_a_worker_whose_claim_lapsed_leaves_the_call_to_the_new_holder(
     assert (late_left, tuple(calls.left)) == (("rtc_abc",), ())
 
 
+_STUCK_AFTER_SECONDS: Final = 30
+
+
+async def _cancelled_once(attaching: Awaitable[httpx.Response], reached: asyncio.Event) -> None:
+    task: Final = asyncio.ensure_future(attaching)
+    async with asyncio.timeout(_STUCK_AFTER_SECONDS):
+        _ = await reached.wait()
+    _ = task.cancel()
+    _ = await asyncio.wait({task})
+
+
 @pytest.mark.parametrize("later_on", ["same-worker", "another-worker"])
 @pytest.mark.parametrize(
     "first_answer", [_STALLS, _JOINS_AND_GOES_QUIET], ids=["before-it-joined", "before-the-call-named-its-model"]
@@ -3585,8 +3598,7 @@ async def test_an_attach_its_caller_stopped_waiting_for_stops_its_sideband_befor
     async with _running_calls(first_answer) as calls:
         first: Final = _worker(calls, store)
         later_worker: Final = first if later_on == "same-worker" else _worker(calls, store)
-        with contextlib.suppress(asyncio.TimeoutError):
-            _ = await asyncio.wait_for(_attach(monkeypatch, attach_proxy, first), 0.1)
+        await _cancelled_once(_attach(monkeypatch, attach_proxy, first), calls.stalled)
         stopped_once_freed: Final = tuple(calls.stopped)
         later: Final = await _attach(monkeypatch, attach_proxy, later_worker)
 
@@ -3599,13 +3611,13 @@ class _AnswerLost:
 
     def __init__(self, store: _SharedStore) -> None:
         self._store: Final = store
-        self._lost = False
+        self.lost: Final = asyncio.Event()
 
     async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder:
         held: Final = await self._store.hold(key, claimant, ttl_seconds, joined)
-        if self._lost:
+        if self.lost.is_set():
             return held
-        self._lost = True
+        self.lost.set()
         await asyncio.Event().wait()
         return held
 
@@ -3619,11 +3631,11 @@ async def test_an_attach_its_caller_stopped_waiting_for_while_it_claims_the_call
 ) -> None:
     store: Final = _SharedStore(_Clock())
     async with _running_calls() as calls:
-        first: Final = _worker(calls, _AnswerLost(store))
+        answer_lost: Final = _AnswerLost(store)
+        first: Final = _worker(calls, answer_lost)
         later_worker: Final = first if later_on == "same-worker" else _worker(calls, store)
-        with contextlib.suppress(asyncio.TimeoutError):
-            _ = await asyncio.wait_for(_attach(monkeypatch, attach_proxy, first), 0.1)
-        async with asyncio.timeout(1):
+        await _cancelled_once(_attach(monkeypatch, attach_proxy, first), answer_lost.lost)
+        async with asyncio.timeout(_STUCK_AFTER_SECONDS):
             later: Final = await _attach(monkeypatch, attach_proxy, later_worker)
 
     assert later.status_code == 200, later.text
@@ -3647,7 +3659,7 @@ async def test_a_renewal_the_shared_store_takes_only_after_the_call_ended_leaves
         await calls.hang_up()
         renewal_reaches_the_store.set()
         await _settle()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(_STUCK_AFTER_SECONDS):
             later: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
 
     assert (attached.status_code, later.status_code) == (200, 200), later.text
@@ -3663,7 +3675,7 @@ async def test_a_claim_the_shared_store_takes_only_after_its_attach_gave_up_leav
         refused: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, claim_wait=0.01))
         hold_reaches_the_store.set()
         await _settle()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(_STUCK_AFTER_SECONDS):
             retried: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
 
     assert (refused.status_code, retried.status_code) == (503, 200), retried.text
@@ -3692,13 +3704,13 @@ async def test_an_attach_its_caller_stopped_waiting_for_after_its_sideband_joine
         attaching: Final = asyncio.create_task(
             _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=_slow_to_stop_renewing(stopping, stops)))
         )
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(_STUCK_AFTER_SECONDS):
             _ = await stopping.wait()
         _ = attaching.cancel()
         _ = await asyncio.wait({attaching})
         stops.set()
         await _settle()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(_STUCK_AFTER_SECONDS):
             again: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
 
     assert attaching.cancelled()
@@ -3788,3 +3800,28 @@ def test_a_rejected_realtime_call_logs_the_realtime_call_type(
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize("path", ["/v1/realtime/calls/rtc_first/attach", "/realtime/calls/rtc_second/attach"])
+def test_an_attach_its_key_is_refused_for_logs_the_realtime_call_type_whatever_call_id_it_names(
+    failed_spend_row: Callable[[], tuple[str, str]], proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    async def refused(request: Request) -> UserAPIKeyAuth:
+        return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            HTTPException(status_code=401, detail="Invalid API key"),
+            request,
+            {"model": "tts-1"},
+            get_request_route(request=request),
+            None,
+            "<API_KEY>",
+        )
+
+    monkeypatch.setitem(proxy_app.dependency_overrides, user_api_key_auth, refused)
+
+    response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(path, json={"model": "tts-1"})
+
+    assert response.status_code == 401, response.text
+    assert failed_spend_row() == ("failure", "arealtime_calls")
