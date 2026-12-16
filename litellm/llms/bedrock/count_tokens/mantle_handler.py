@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import Final
 
+import aiohttp
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -40,8 +41,10 @@ class BedrockMantleUnreachableError(BedrockError):
 
 
 def _could_not_connect(error: Exception) -> bool:
-    return isinstance(error, httpx.ConnectError) or (
-        isinstance(error, litellm.Timeout) and isinstance(error.__context__, httpx.ConnectTimeout)
+    return (
+        isinstance(error, httpx.ConnectError)
+        or (isinstance(error, httpx.ProtocolError) and isinstance(error.__cause__, aiohttp.ClientSSLError))
+        or (isinstance(error, litellm.Timeout) and isinstance(error.__context__, httpx.ConnectTimeout))
     )
 
 

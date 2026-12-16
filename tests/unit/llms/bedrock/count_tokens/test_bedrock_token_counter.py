@@ -3,6 +3,7 @@ import copy
 import logging
 import os
 import shlex
+import ssl
 import sys
 from collections.abc import Mapping
 from itertools import chain
@@ -10,8 +11,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Final
 
+import aiohttp
 import httpx
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
@@ -20,6 +23,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+from litellm.llms.custom_httpx.aiohttp_transport import map_aiohttp_exceptions
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -385,6 +389,33 @@ MANTLE_UNAVAILABLE: Final = _mantle_error(503, "overloaded_error", "Service unav
 MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in this region")
 MANTLE_FIREWALLED: Final = httpx.ConnectTimeout("a firewall dropped the connection to bedrock-mantle")
 MANTLE_SILENT: Final = httpx.ReadTimeout("bedrock-mantle accepted the connection and never answered")
+MANTLE_DROPPED_MID_ANSWER: Final = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+
+def _as_aiohttp_transport_raises(error: Exception) -> httpx.TransportError:
+    try:
+        with map_aiohttp_exceptions():
+            raise error
+    except httpx.TransportError as mapped:
+        return mapped
+    raise AssertionError(f"the aiohttp transport did not map {error!r}")
+
+
+MANTLE_UNTRUSTED_CERTIFICATE: Final = _as_aiohttp_transport_raises(
+    aiohttp.ClientConnectorCertificateError(
+        ConnectionKey(
+            host="bedrock-mantle.us-east-1.api.aws",
+            port=443,
+            is_ssl=True,
+            ssl=True,
+            proxy=None,
+            proxy_auth=None,
+            proxy_headers_hash=None,
+            server_hostname=None,
+        ),
+        ssl.SSLCertVerificationError("certificate verify failed: self-signed certificate in certificate chain"),
+    )
+)
 
 
 @pytest.mark.asyncio
@@ -407,6 +438,7 @@ MANTLE_SILENT: Final = httpx.ReadTimeout("bedrock-mantle accepted the connection
         ((404, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
         ((400, UNSUPPORTED), MANTLE_UNREACHABLE, "runtime"),
         ((400, UNSUPPORTED), MANTLE_FIREWALLED, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_UNTRUSTED_CERTIFICATE, "runtime"),
         ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
         (RUNTIME_MODEL_RETIRED, MANTLE_DENIED, "runtime"),
     ),
@@ -468,7 +500,13 @@ async def test_failed_mantle_retry_reports_the_runtime_error_unless_mantle_answe
             MANTLE_FIREWALLED,
             (("bedrock_mantle_api", 500, "stderr"), ("bedrock_api", 400, "stdout")),
         ),
+        (
+            (400, UNSUPPORTED),
+            MANTLE_UNTRUSTED_CERTIFICATE,
+            (("bedrock_mantle_api", 500, "stderr"), ("bedrock_api", 400, "stdout")),
+        ),
         ((400, UNSUPPORTED), MANTLE_SILENT, (("bedrock_mantle_api", 500, "stderr"),)),
+        ((400, UNSUPPORTED), MANTLE_DROPPED_MID_ANSWER, (("bedrock_mantle_api", 500, "stderr"),)),
     ),
 )
 async def test_mantle_outage_behind_the_reported_runtime_error_is_still_warned_to_the_operator(
