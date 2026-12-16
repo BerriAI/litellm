@@ -8,9 +8,10 @@ runs on the real response path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import ExitStack
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -325,3 +326,102 @@ async def test_proxy_streaming_serves_1_0_envelopes():
     assert message_events[-1]["result"]["message"]["parts"][0]["text"] == "pong"
     assert _UPSTREAM_CALLS, "expected upstream streaming call"
     assert _UPSTREAM_CALLS[0]["method"] == "message/stream"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_from_hook", [True, False])
+@pytest.mark.parametrize("approved, status", [(False, 200), (True, 200), (True, 403), (True, 429), (True, 503)])
+@pytest.mark.parametrize("method, disconnect", [("message/send", False), ("message/stream", False), ("message/stream", True)])
+async def test_agentcore_only_receives_verified_token_for_allowed_runtime(
+    identity_from_hook: bool, approved: bool, status: int, method: str, disconnect: bool, monkeypatch: pytest.MonkeyPatch, httpx_transport: None
+) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import set_agentcore_caller_token
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    agent: Final = _make_agent(protocol_version="0.3")
+    agent.litellm_params = {
+        "custom_llm_provider": "bedrock",
+        "model": "bedrock/agentcore/" + arn,
+        "aws_region_name": "us-west-2",
+        "aws_access_key_id": "test-access",
+        "aws_secret_access_key": "test-material",
+    }
+    request: Final = _make_request(method, _wire_send_params())
+    marker: Final = "synthetic" * 800
+    set_agentcore_caller_token(request, SecretStr(marker))
+    auth: Final = UserAPIKeyAuth(api_key="shared", user_id="test-user")
+    auth.authenticated_by_custom_auth = identity_from_hook
+    import respx
+
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    observed_error: Final[asyncio.Future[Exception]] = asyncio.get_running_loop().create_future()
+
+    class FailureObserver(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            observed_error.set_result(original_exception)
+
+    monkeypatch.setattr(litellm, "callbacks", [FailureObserver()])
+
+    class InterruptedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b": connected\n\n"
+            raise httpx.ReadError("synthetic-upstream-error-detail")
+
+    def record(outbound: httpx.Request) -> httpx.Response:
+        parts: Final = tuple(
+            value
+            for name, value in outbound.headers.items()
+            if name.startswith("x-amzn-bedrock-agentcore-runtime-custom-gateway-token-")
+        )
+        assert parts == ((marker[:4000], marker[4000:]) if approved else ())
+        if status != 200:
+            return httpx.Response(status, text="synthetic-upstream-error-detail")
+        if disconnect and approved:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=InterruptedStream())
+        return httpx.Response(200, json=_message_result("req-1"))
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__regex=r".*/invocations.*").mock(side_effect=record)
+        with ExitStack() as stack:
+            for item in _proxy_patches(agent):
+                stack.enter_context(item)
+            proxy_server.proxy_config.agentcore_caller_token_runtime_arns = frozenset([arn] if approved else [])
+            response: Final = await invoke_agent_a2a("test-agent", request, MagicMock(), auth)
+            payload: Final = (
+                "".join([chunk async for chunk in response.body_iterator])
+                if method == "message/stream"
+                else response.body.decode()
+            )
+            assert payload
+            assert response.status_code == (500 if method == "message/send" and status != 200 else 200)
+            if status != 200:
+                error: Final = observed_error.result()
+                assert isinstance(error, httpx.HTTPStatusError)
+                assert error.response.status_code == status
+                assert error.response.request is error.request
+                assert set(error.request.headers) <= {"host", "content-length"}
+                assert error.response.content == b""
+                assert error.__context__ is None
+                assert "-32603" in payload
+                assert marker[:4000] not in payload and marker[4000:] not in payload
+                assert "synthetic-upstream-error-detail" not in payload
+            elif disconnect and approved:
+                assert isinstance(observed_error.result(), RuntimeError)
+                assert "AgentCore response stream failed" in payload
+                assert marker[:4000] not in payload and marker[4000:] not in payload
+                assert "synthetic-upstream-error-detail" not in payload
+            elif method == "message/send":
+                assert "result" in json.loads(payload)

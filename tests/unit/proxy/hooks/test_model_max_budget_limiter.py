@@ -12,6 +12,7 @@ import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
@@ -33,6 +34,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
 KEY_HASH: Final = "key-hash-batch"
+SECOND_KEY_HASH: Final = "key-hash-second"
 USER_ID: Final = "user-batch"
 TEAM_ID: Final = "team-batch"
 MODEL_GROUP: Final = "batch-qa-primary"
@@ -450,6 +452,55 @@ async def test_polls_of_a_finished_batch_charge_each_per_model_budget_once():
 
     assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
     assert await _spend(limiter, USER_SPEND_KEY) == pytest.approx(BATCH_COST)
+
+
+def _event_of_a_request_holding_a_recorded_batch_cost(
+    call_type: str, response_cost: float, key_hash: str = KEY_HASH
+) -> dict[str, object]:
+    event: Final = _event(call_type, response_cost)
+    logged: Final = event["standard_logging_object"]
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-5.4-mini",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-holding-a-recorded-batch-cost",
+        function_id="function-holding-a-recorded-batch-cost",
+    )
+    logging_obj.recorded_batch_cost = RecordedBatchCost(
+        cost=response_cost, model="openai/gpt-5.4-mini", prompt_tokens=10, completion_tokens=5, total_tokens=15
+    )
+    return {
+        **event,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "user_api_key_hash": key_hash}},
+        "litellm_logging_obj": logging_obj,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_charged_for_it():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    finished: Final = _batch("batch_first", "completed")
+    second_key_event: Final = _event_of_a_request_holding_a_recorded_batch_cost(
+        "aretrieve_batch", BATCH_COST, key_hash=SECOND_KEY_HASH
+    )
+
+    await _poll(limiter, finished, response_cost=BATCH_COST)
+    await _log_success(limiter, second_key_event, response_obj=finished)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
+    assert await _spend(limiter, f"virtual_key_spend:{SECOND_KEY_HASH}:{MODEL_GROUP}:1d") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_chat_request_holding_an_already_recorded_batch_cost_is_still_charged():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    chat_event: Final = _event_of_a_request_holding_a_recorded_batch_cost("acompletion", CHAT_COST)
+
+    await _log_success(limiter, chat_event, response_obj=None)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(CHAT_COST)
 
 
 @pytest.mark.asyncio
@@ -1471,3 +1522,94 @@ async def test_a_delegated_response_is_charged_at_the_regional_price_of_its_sess
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") == pytest.approx(regional_cost), model
+
+
+@pytest.mark.asyncio
+async def test_direct_call_charges_the_called_models_budget_when_a_provider_router_served_another_model() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "hidden_params": {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}},
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_call_without_a_served_model_header_charges_the_logged_models_budget() -> None:
+    logged_model: Final = "openai/gpt-5.4-mini"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": "gpt-5.4-mini",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": logged_model,
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {logged_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{logged_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidden_params_are_excluded() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    response: Final = ModelResponse()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}}
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+        response_obj=response,
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)

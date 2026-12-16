@@ -49,6 +49,7 @@ from litellm.types.utils import (
 
 DEFAULT_GEMINI_TRANSCRIBE_LOCATION: Final = "global"
 AUDIO_MODALITY: Final = "AUDIO"
+VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -165,7 +166,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                     parts=(
                         VertexGeminiTranscriptionPart(
                             inlineData=VertexGeminiTranscriptionInlineData(
-                                mimeType=processed_audio.content_type,
+                                mimeType=_audio_mime_type(processed_audio.content_type),
                                 data=base64.b64encode(processed_audio.file_content).decode("utf-8"),
                             )
                         ),
@@ -223,6 +224,14 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 ),
             )
         return response
+
+
+def _audio_mime_type(content_type: str) -> str:
+    return (
+        f"audio/{content_type.removeprefix(VIDEO_MIME_PREFIX)}"
+        if content_type.startswith(VIDEO_MIME_PREFIX)
+        else content_type
+    )
 
 
 def _audio_transcription_config(
