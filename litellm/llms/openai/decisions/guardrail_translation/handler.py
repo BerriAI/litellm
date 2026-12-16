@@ -186,18 +186,20 @@ class DecisionsHandler(BaseTranslation):
         if not originals and not images:
             return data
         model: Final = data.get("model")
-        inputs: Final = GenericGuardrailAPIInputs(
-            texts=list(originals), model=model if isinstance(model, str) else None
+        model_name: Final = model if isinstance(model, str) else None
+        inputs: Final = (
+            GenericGuardrailAPIInputs(texts=list(originals), model=model_name, images=list(images))
+            if images
+            else GenericGuardrailAPIInputs(texts=list(originals), model=model_name)
         )
-        if images:
-            inputs["images"] = list(images)
         guardrailed: Final = await guardrail_to_apply.apply_guardrail(  # pyright: ignore[reportUnknownMemberType]  # CustomGuardrail.apply_guardrail types request_data as a bare dict
             inputs=inputs,
             request_data=data,
             input_type="request",
             logging_obj=litellm_logging_obj,
         )
-        if tuple(guardrailed.get("images") or images) != images:
+        returned_images: Final = guardrailed.get("images")
+        if returned_images is not None and tuple(returned_images) != images:
             raise _blocked("the configured guardrail rewrote an image, which a decision request cannot carry back")
         masked: Final = guardrailed.get("texts")
         if masked is None:

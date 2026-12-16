@@ -27,13 +27,13 @@ class _RecordingGuardrail(CustomGuardrail):
         blocked: str | None = None,
         masked: str | None = None,
         joins_texts: bool = False,
-        masked_image: str | None = None,
+        returned_images: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(guardrail_name="recording")
         self.blocked = blocked
         self.masked = masked
         self.joins_texts = joins_texts
-        self.masked_image = masked_image
+        self.returned_images = returned_images
         self.seen_texts: tuple[str, ...] | None = None
         self.seen_images: tuple[str, ...] = ()
 
@@ -52,7 +52,7 @@ class _RecordingGuardrail(CustomGuardrail):
         masked: Final = [text.replace(self.masked, "[MASKED]") if self.masked else text for text in texts]
         return GenericGuardrailAPIInputs(
             texts=[" ".join(masked)] if self.joins_texts else masked,
-            **({"images": [self.masked_image]} if self.masked_image else {}),
+            **({"images": list(self.returned_images)} if self.returned_images is not None else {}),
         )
 
 
@@ -263,9 +263,10 @@ async def test_a_guardrail_returning_fewer_texts_than_it_scanned_blocks_the_requ
     assert "cannot be mapped back" in str(blocked.value.detail)
 
 
+@pytest.mark.parametrize("returned_images", (("data:image/png;base64,MASKED",), ()))
 @pytest.mark.asyncio
-async def test_a_guardrail_rewriting_an_image_blocks_the_request() -> None:
-    guardrail: Final = _RecordingGuardrail(masked_image="data:image/png;base64,MASKED")
+async def test_a_guardrail_rewriting_or_dropping_an_image_blocks_the_request(returned_images: tuple[str, ...]) -> None:
+    guardrail: Final = _RecordingGuardrail(returned_images=returned_images)
 
     with pytest.raises(HTTPException) as blocked:
         await DecisionsHandler().process_input_messages(
