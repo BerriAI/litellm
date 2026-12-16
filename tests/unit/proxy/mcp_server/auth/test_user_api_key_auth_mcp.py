@@ -32,10 +32,12 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
     MCPRequestHandler,
+    MCPServerAccess,
     UnloadableEntitlementError,
     _agent_capped_servers,
     is_mcp_admitted_user_subject,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
@@ -3952,7 +3954,6 @@ class TestMCPDelegateAuthToUpstream:
             "prisma_client": None,
             "user_api_key_cache": cache,
             "proxy_logging_obj": logging_obj,
-            "jwt_handler": None,
             "open_telemetry_logger": None,
         }.items():
             monkeypatch.setattr(proxy_server, name, value)
@@ -4016,7 +4017,7 @@ class TestMCPDelegateAuthToUpstream:
         self, monkeypatch: pytest.MonkeyPatch, transport: str, general_settings: Mapping[str, object], expected: bool
     ) -> None:
         from litellm.proxy import proxy_server
-        from litellm.proxy._experimental.mcp_server.mcp_server_manager import has_upstream_auth_boundary
+        from litellm.proxy.mcp_server.mcp_server_manager import has_upstream_auth_boundary
 
         monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
         server: Final = MCPServer(
@@ -4035,9 +4036,7 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
-        monkeypatch.setattr(
-            "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
-        )
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
 
     @pytest.mark.parametrize(
         "general_settings, expected",
@@ -4094,9 +4093,10 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _jwt_caller_without_a_user_id() -> UserAPIKeyAuth:
-        from litellm.proxy.auth.handle_jwt import JWTAuthBuilderResult, JWTAuthManager
+        from litellm.proxy._types import JWTAuthBuilderResult
+        from litellm.proxy.auth.jwt import auth_from_result
 
-        return JWTAuthManager.user_api_key_auth_from_result(
+        return auth_from_result(
             JWTAuthBuilderResult(
                 is_proxy_admin=False,
                 team_object=None,
@@ -11302,7 +11302,6 @@ class TestGetUserObjectPermission:
         return prisma_client
 
     async def test_resolves_through_the_shared_permission_cache(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-1"
@@ -11374,7 +11373,6 @@ class TestGetUserObjectPermission:
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
     async def test_unreadable_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         prisma_client = MagicMock()
         rust_auth_stores.user.error = Exception("db down")
@@ -11733,7 +11731,6 @@ class TestScopedSessionAdmission:
 async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(
     monkeypatch, rust_auth_stores: RustAuthStores, failure
 ):
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 

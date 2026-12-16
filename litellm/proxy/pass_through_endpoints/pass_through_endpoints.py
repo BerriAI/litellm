@@ -13,6 +13,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -97,6 +98,7 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -672,6 +674,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 params=requested_query_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy shared sender accepts untyped query parameters
                 content=raw_body,
             )
+            if validate_redirects and not raw_response:
+                return await _send_with_redirect_check(async_client, raw_request, stream=True, validate_redirects=True)
             return await async_client.send(
                 raw_request,
                 stream=True,
@@ -1725,6 +1729,7 @@ async def pass_through_request(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     raw_response: bool = False,
+    validate_redirects: bool = False,
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
@@ -1753,6 +1758,7 @@ async def pass_through_request(
             litellm_params the request is logged with
         operation: Optional GenAI operation the route reports, unless the upstream names its own
         keep_target_query: Send the target URL's query exactly as given, adding none of the caller's query params
+        validate_redirects: Validate each redirect destination before forwarding the request.
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
@@ -2261,6 +2267,7 @@ async def pass_through_request(
             forward_multipart=is_multipart,
             raw_body=state_raw_body,
             raw_response=raw_response,
+            validate_redirects=validate_redirects,
         )
         fallback_plan: Final[object] = getattr(getattr(request, "state", None), PASSTHROUGH_FALLBACK_STATE, None)
         if isinstance(fallback_plan, VectorStorePassthroughPlan):
@@ -2444,7 +2451,7 @@ async def pass_through_request(
             hook_data["metadata"] = {
                 **existing_metadata,
                 "guardrails": guardrails_to_run,
-                "user_api_key_team_id": user_api_key_dict.team_id or None,
+                "user_api_key_team_id": user_api_key_dict.team_id,
             }
             post_call_guardrail_data = hook_data
             response_body = await proxy_logging_obj.post_call_success_hook(
@@ -2989,6 +2996,7 @@ def create_pass_through_route(
                         upstream_request_filter=upstream_request_filter,
                         operation=operation,
                         keep_target_query=keep_target_query,
+                        validate_redirects=validate_redirects,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                     )
                 finally:
@@ -3873,6 +3881,7 @@ async def websocket_passthrough_request(
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
         MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
     )
+    stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4806,9 +4815,7 @@ class InitPassThroughEndpointHelpers:
         return next(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method), None)
 
     @staticmethod
-    def registered_pass_through_routes(
-        route: str, method: str | None = None
-    ) -> Iterator[dict[str, Any]]:  # mutable-ok: callers share the registry's live rows
+    def registered_pass_through_routes(route: str, method: str | None = None) -> Iterator[_RegisteredPassThroughRoute]:
         """Preserve registration order for callers that take the first match."""
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
         for key in _registered_pass_through_routes:

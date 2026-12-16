@@ -678,11 +678,11 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             check_opted_out_global_guardrails_caller_permission(
                 data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
                 user_api_key_dict,
             )
-            enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
@@ -3006,6 +3006,7 @@ async def delete_user(
                     )
                 )
             )
+
     return deleted_users
 
 

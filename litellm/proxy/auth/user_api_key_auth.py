@@ -1804,6 +1804,10 @@ def get_api_key(
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
         for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            headers = endpoint.get("headers")
+            if isinstance(headers, dict):
+                header_key = headers.get("litellm_user_api_key", "")
+                if isinstance(header_key, str) and request.headers.get(header_key) is not None:
                     api_key = request.headers.get(header_key) or ""
                     passed_in_key = api_key
     return api_key, passed_in_key
@@ -1823,7 +1827,7 @@ def pass_through_auth_off(route: str, pass_through_endpoints: Sequence[object] |
     """A configured pass-through endpoint on ``route`` turns auth off. ``auth`` defaults to on: a raw config
     dict without the key must never become an unauthenticated forwarder."""
     return any(
-        endpoint.get("auth", True) is not True
+        not pass_through_auth_enabled(endpoint, default=True)
         for endpoint in _route_pass_through_endpoints(route, pass_through_endpoints)
     )
 
@@ -1852,7 +1856,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        _route_pass_through_endpoints(route, pass_through_endpoints),
+        pass_through_serving_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -2427,7 +2431,8 @@ async def user_api_key_auth_builder(
             route,
             request,
             request_data,
-            pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
+            pass_through_open=pass_through_endpoints is not None
+            and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=True),
             from_custom_auth=handed_key,
         )
         match RustAuth.plan(auth_request, settings):

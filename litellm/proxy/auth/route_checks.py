@@ -797,7 +797,6 @@ class RouteChecks:
 
         if is_proxy_credential_pass_through_route(route):
             return True
-            return False
         served: Final = list(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method))
         checked: Final = (
             served

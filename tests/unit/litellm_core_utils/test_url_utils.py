@@ -1,8 +1,10 @@
 import asyncio
 import socket
 import threading
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -692,6 +694,8 @@ def test_ensure_api_route_appends_the_route_only_when_the_url_path_lacks_it(
     api_base: str, route: str, expected: str
 ) -> None:
     assert ensure_api_route(api_base, route) == expected
+
+
 def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", True)
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
@@ -706,7 +710,11 @@ def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypa
 _SEND_HOST_ADDRESSES: Final = MappingProxyType(
     {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
 )
+
+
 _A: Final = ("https://a.test/start", None, ())
+
+
 _S: Final = "POST a.test a.test/start k"
 
 
@@ -762,6 +770,12 @@ def _to(status: int, location: str, at: str = "a.test/start") -> Mapping[str, tu
         (_to(308, "/final"), 200, [_S, "POST a.test a.test/final k"], _A),
         (_to(302, "https://a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https://b.test/final"), 200, [_S, "GET b.test b.test/final -"], _A),
+        (
+            _to(302, "https://" + ":".join(("user", "fake")) + "@a.test/final"),
+            200,
+            [_S, "GET a.test a.test/final k"],
+            _A,
+        ),
         (_to(302, "https:///final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (
             _to(302, "/final#section"),
@@ -976,7 +990,9 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
     assert ("authorization" in hop.headers) is caller_headers_kept
 
 
-@pytest.mark.parametrize(("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")])
+@pytest.mark.parametrize(
+    ("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")]
+)
 def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     monkeypatch: pytest.MonkeyPatch, force_ipv4: bool, pinned: str
 ) -> None:
@@ -992,4 +1008,3 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
-

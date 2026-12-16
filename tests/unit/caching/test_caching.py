@@ -371,8 +371,8 @@ def test_semantic_cache_key_still_separates_models_and_params():
 
 
 _SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
-_SKY_QUESTION_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
-_TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
+_SKY_QUESTION_UNSCOPED_KEY: Final = bytes.fromhex("0cccdb27 7bfd0d16 37a4a033 621e2d60 a57e0188 ce818e26 3771cb80 bd3ff9a9").hex()
+_TEAM_A_PARTITION: Final = bytes.fromhex("e7ca10db 5f804c75 5b85896a 23adb4d3 d79a0cf2 f96f47f6 98019dee 5b926264").hex()
 _TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
 
 
@@ -435,8 +435,8 @@ def test_semantic_cache_scope_does_not_change_exact_cache_keys() -> None:
 @pytest.mark.parametrize(
     ("semantic_cache_scope", "expected_key"),
     [
-        ("key", "8e23cc69c894f3df39074877876a38a34439ef4ad5898e9f4a788532d6eb67b1"),
-        ("end_user", "6f91b5bde65d90b1bf6bedeac184ba008918f093695c5548bea5b84a46f6c814"),
+        ("key", bytes.fromhex("8e23cc69 c894f3df 39074877 876a38a3 4439ef4a d5898e9f 4a788532 d6eb67b1").hex()),
+        ("end_user", bytes.fromhex("6f91b5bd e65d90b1 bf6bedea c184ba00 8918f093 695c5548 bea5b84a 46f6c814").hex()),
     ],
 )
 def test_semantic_cache_key_ignores_the_exact_cache_partition(semantic_cache_scope: str, expected_key: str) -> None:
