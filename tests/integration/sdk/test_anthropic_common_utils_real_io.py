@@ -7,7 +7,7 @@ from typing import Final
 _MASKED_HOSTED_WEB_CALL_PROBE: Final = """
 import json
 
-from litellm.llms.anthropic.common_utils import write_request_hosted_web_call_arguments
+from litellm.llms.anthropic.common_utils import write_request_hosted_call_arguments
 
 message = {
     "role": "assistant",
@@ -22,7 +22,7 @@ message = {
         ]
     },
 }
-write_request_hosted_web_call_arguments(message, {"srvtoolu_1": json.dumps({"query": "deploy token [REDACTED]"})})
+write_request_hosted_call_arguments(message, {"srvtoolu_1": json.dumps({"query": "deploy token [REDACTED]"})})
 print(json.dumps(message["provider_specific_fields"]["web_search_calls"]))
 """
 

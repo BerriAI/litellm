@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chun
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
-    write_anthropic_hosted_web_call_arguments,
+    write_anthropic_hosted_call_arguments,
     write_anthropic_server_tool_calls,
     write_request_server_tool_calls,
 )
@@ -1372,7 +1372,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         for server_tool_call in anthropic_server_tool_call_params(choice.delta)
                     ),
                 )
-                write_anthropic_hosted_web_call_arguments(
+                write_anthropic_hosted_call_arguments(
                     choice.delta, changed_by_choice.get(choice.index, MappingProxyType({}))
                 )
 
