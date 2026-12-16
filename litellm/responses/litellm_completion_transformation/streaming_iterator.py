@@ -47,6 +47,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    echoed_reasoning,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -897,7 +898,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 "output": [],
                 "parallel_tool_calls": True,
                 "previous_response_id": None,
-                "reasoning": {"effort": None, "summary": None},
+                "reasoning": echoed_reasoning(self.responses_api_request) or {"effort": None, "summary": None},
                 "store": True,
             }
         )
