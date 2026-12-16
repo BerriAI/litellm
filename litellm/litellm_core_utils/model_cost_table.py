@@ -24,14 +24,23 @@ Info = TypeVar("Info")
 class AliasedCostEntry(dict[str, object]):
     """A ``litellm.model_cost`` row, the one object every alias name of a model is served under."""
 
-    __slots__ = ("names", "registered_fields")
+    __slots__ = ("based_on", "lineage", "names", "registered_fields")
 
     def __init__(
-        self, entry: Mapping[str, object], names: tuple[str, ...], registered_fields: frozenset[str] = frozenset()
+        self,
+        entry: Mapping[str, object],
+        names: tuple[str, ...],
+        registered_fields: frozenset[str] = frozenset(),
+        lineage: object | None = None,
+        based_on: object | None = None,
     ) -> None:
         super().__init__(entry)
         self.names: tuple[str, ...] = names
         self.registered_fields: frozenset[str] = registered_fields
+        # A scheduled price switch keeps the lineage of the row it replaces, a registration starts a new one and
+        # names the lineage it read in ``based_on``, so a write can tell a switched row from a newer registration
+        self.lineage: object = object() if lineage is None else lineage
+        self.based_on: object | None = based_on
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,11 +150,15 @@ def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
     return name in row if value is None else row.get(name) != value
 
 
-def _with_prices(row: Mapping[str, object], prices: Mapping[str, object]) -> dict[str, object]:
+def _with_prices(row: Mapping[str, object], prices: Mapping[str, object]) -> Mapping[str, object]:
     fields: Final = {
         name: value for name, value in {**row, **prices}.items() if name not in prices or prices[name] is not None
     }
-    return AliasedCostEntry(fields, row.names, row.registered_fields) if isinstance(row, AliasedCostEntry) else fields
+    return (
+        AliasedCostEntry(fields, row.names, row.registered_fields, row.lineage, row.based_on)
+        if isinstance(row, AliasedCostEntry)
+        else fields
+    )
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
@@ -211,16 +224,21 @@ def publish(table: dict[str, object]) -> None:
     _WRITES.record()
 
 
-def _under_every_shared_name(rows: Mapping[str, object], written: Mapping[str, object]) -> dict[str, object]:
-    """``written`` rows keyed by every alias that still shares the row object a written key replaces, which a
-    scheduled price switch may have swapped since the registration read it."""
-    return {
-        name: row
-        for key, row in written.items()
-        if isinstance(row, AliasedCostEntry) and (replaced := rows.get(key)) is not None
-        for name in row.names
-        if rows.get(name) is replaced
-    }
+def _sharing(rows: Mapping[str, object], key: str, row: object) -> tuple[str, ...]:
+    """Every alias of ``row`` that shares the row object ``key`` serves, when a scheduled price switch swapped that
+    object in after the registration read the row it replaced."""
+    replaced: Final = rows.get(key)
+    if (
+        not isinstance(row, AliasedCostEntry)
+        or not isinstance(replaced, AliasedCostEntry)
+        or replaced.lineage is not row.based_on
+    ):
+        return ()
+    return tuple(name for name in row.names if rows.get(name) is replaced)
+
+
+def _under_every_shared_name(rows: Mapping[str, object], written: Mapping[str, object]) -> Mapping[str, object]:
+    return dict(chain.from_iterable(((name, row) for name in _sharing(rows, key, row)) for key, row in written.items()))
 
 
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:

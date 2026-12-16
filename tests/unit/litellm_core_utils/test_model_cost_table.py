@@ -8,6 +8,7 @@ import litellm
 from litellm.cost_calculator import cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, changed_in_place, publish, write
+from litellm.utils import model_cost_registration_write
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -289,17 +290,36 @@ def test_a_row_read_before_the_switch_never_shows_a_mix_of_old_and_new_prices() 
     assert (live["input_cost_per_token"], live.get(cached)) == (_REGULAR, None)
 
 
-def test_a_registration_that_read_its_row_before_a_scheduled_switch_still_lands_on_every_alias() -> None:
-    alias: Final = f"{_MODEL}-alias"
+def _aliased_scheduled_table(alias: str) -> AliasedCostEntry:
     shared: Final = AliasedCostEntry(
         _scheduled_row({"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": _REGULAR}), (_MODEL, alias)
     )
     publish({**litellm.model_cost, _MODEL: shared, alias: shared})
+    return shared
+
+
+def test_a_registration_that_read_its_row_before_a_scheduled_switch_still_lands_on_every_alias() -> None:
+    alias: Final = f"{_MODEL}-alias"
+    shared: Final = _aliased_scheduled_table(alias)
+    registered: Final = model_cost_registration_write(shared, shared, {"output_cost_per_token": 7.0})
 
     with time_machine.travel(_SWITCH, tick=False):
         _ = litellm.get_model_info(_MODEL)
-        registered: Final = AliasedCostEntry({**shared, "output_cost_per_token": 7.0}, shared.names)
         write(litellm.model_cost, {_MODEL: registered})
         prices: Final = tuple(litellm.get_model_info(name)["output_cost_per_token"] for name in (_MODEL, alias))
 
     assert prices == (7.0, 7.0)
+
+
+def test_a_registration_that_read_its_row_before_a_newer_registration_leaves_the_aliases_of_the_newer_one() -> None:
+    alias: Final = f"{_MODEL}-alias"
+    shared: Final = _aliased_scheduled_table(alias)
+    stale: Final = model_cost_registration_write(shared, shared, {"output_cost_per_token": 7.0})
+    newer: Final = model_cost_registration_write(shared, shared, {"output_cost_per_token": 9.0})
+
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        write(litellm.model_cost, {_MODEL: newer, alias: newer})
+        write(litellm.model_cost, {_MODEL: stale})
+        prices: Final = tuple(litellm.get_model_info(name)["output_cost_per_token"] for name in (_MODEL, alias))
+
+    assert prices == (7.0, 9.0)

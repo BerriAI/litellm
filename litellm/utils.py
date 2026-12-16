@@ -4565,7 +4565,12 @@ def model_cost_registration_write(
     registered_fields: Final = previous_fields | frozenset(
         name for name, value in registration.items() if value is not None
     )
-    return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
+    return AliasedCostEntry(
+        {**(current or {}), **entry},
+        names,
+        registered_fields,
+        based_on=current.lineage if isinstance(current, AliasedCostEntry) else None,
+    )
 
 
 def _register_on_current_map(
