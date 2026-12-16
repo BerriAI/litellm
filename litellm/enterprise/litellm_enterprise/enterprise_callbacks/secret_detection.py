@@ -518,7 +518,7 @@ def _plugin_entries(plugins_used: object) -> Mapping[str, Mapping[str, JsonValue
 
 
 def _plugin_class_names(path: str) -> frozenset[str]:
-    """Names the file at a detect-secrets plugin ``path`` binds at top level with a class or an import, read
+    """Names of the classes the file at a detect-secrets plugin ``path`` defines or imports anywhere in it, read
     without running it, so the file is still imported only by detect-secrets; none when it cannot be read."""
     file: Final = Path(path[len("file://") :])
     if not file.is_file():
@@ -527,15 +527,15 @@ def _plugin_class_names(path: str) -> frozenset[str]:
         tree: Final = ast.parse(file.read_bytes())
     except (OSError, SyntaxError, ValueError, RecursionError):
         return frozenset()
-    return frozenset(itertools.chain.from_iterable(map(_bound_names, tree.body)))
+    return frozenset(itertools.chain.from_iterable(map(_class_names, ast.walk(tree))))
 
 
-def _bound_names(node: ast.stmt) -> Iterator[str]:
-    """Names a top-level ``node`` binds when it is a class definition or a ``from`` import."""
+def _class_names(node: ast.AST) -> Iterator[str]:
+    """``__name__`` of the classes ``node`` defines or imports, since detect-secrets finds a plugin by it."""
     if isinstance(node, ast.ClassDef):
         yield node.name
     elif isinstance(node, ast.ImportFrom):
-        yield from (alias.asname or alias.name for alias in node.names)
+        yield from (alias.name for alias in node.names)
 
 
 def _with_bundled_paths(plugins: Iterable[Mapping[str, JsonValue]]) -> Sequence[Mapping[str, JsonValue]]:

@@ -1239,6 +1239,44 @@ def test_guardrail_entry_giving_the_bundled_path_keeps_the_bundled_detector_its_
     assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
 
 
+def test_guardrail_keeps_its_own_plugin_file_that_defines_the_named_class_inside_a_block(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "guarded_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        "if True:\n\n"
+        "    class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Own GitHub'\n"
+        "        denylist = [re.compile(r'oaix_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own-class-in-a-block",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
+
+
+def test_guardrail_naming_a_class_its_plugin_file_imports_under_another_name_scans_with_the_bundled_detector(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "aliased_plugins.py"
+    plugin_file.write_text("from detect_secrets.plugins.aws import AWSKeyDetector as OpenAIApiKeyDetector\n")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aliased-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OpenAIApiKeyDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
 def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     imports: Final = tmp_path / "imports.log"
