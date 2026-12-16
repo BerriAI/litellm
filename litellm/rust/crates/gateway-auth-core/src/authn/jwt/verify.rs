@@ -2419,9 +2419,10 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             cache.insert(written_at_key, peer_written_at);
             cache.insert(format!("litellm_jwks_refreshing_{keys_key}"), json!(true));
         }
-        let peer_during_refresh = verify(&host, &token, &settings, AT + SignedDuration::from_secs(10))
-            .await
-            .map(|_| ());
+        let peer_during_refresh =
+            verify(&host, &token, &settings, AT + SignedDuration::from_secs(10))
+                .await
+                .map(|_| ());
 
         assert_eq!(
             (refused, peer_during_refresh, fetches(&host)),

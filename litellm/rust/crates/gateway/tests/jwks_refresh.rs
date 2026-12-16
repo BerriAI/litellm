@@ -68,7 +68,10 @@ async fn idp(later: Later) -> Idp {
             let (holding, dropping) = (holding.clone(), dropping.clone());
             async move {
                 match (fetch, later) {
-                    (0, _) => (StatusCode::OK, Json(json!({"keys": [jwt::public_jwk(jwt::KID)]}))),
+                    (0, _) => (
+                        StatusCode::OK,
+                        Json(json!({"keys": [jwt::public_jwk(jwt::KID)]})),
+                    ),
                     (1, _) => {
                         let _abandoned = NotifyOnDrop(dropping);
                         holding.notify_one();
@@ -78,9 +81,7 @@ async fn idp(later: Later) -> Idp {
                         StatusCode::OK,
                         Json(json!({"keys": [jwt::public_jwk("rotated")]})),
                     ),
-                    (_, Later::NotFound) => {
-                        (StatusCode::NOT_FOUND, Json(json!({"error": "gone"})))
-                    }
+                    (_, Later::NotFound) => (StatusCode::NOT_FOUND, Json(json!({"error": "gone"}))),
                 }
             }
         }),
