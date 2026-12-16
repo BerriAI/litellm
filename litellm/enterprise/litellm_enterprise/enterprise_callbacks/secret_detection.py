@@ -531,7 +531,7 @@ def _plugin_class_names(path: str) -> frozenset[str] | None:
     try:
         file: Final = os.path.realpath(path[len("file://") :])
         module: Final = _plugin_module(file) if os.path.isfile(file) else None
-    except BaseException:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything or exit; its scans import it again and raise it
+    except Exception:  # noqa: BLE001  # importing an admin's plugin file runs their code, which can raise anything; its scans import it again and raise it
         return None
     if module is None:
         return frozenset()
@@ -680,14 +680,17 @@ def _plugin_classes(paths: tuple[str, ...]) -> Mapping[object, object]:
 def _plugin_module(file: str) -> ModuleType:
     """The module of the plugin file at the real path ``file``, imported once per worker however a plugin path
     spells it, as detect-secrets imports it once when it first builds its lookup; ImportError when the file
-    exits on import, so a scan that imports it fails instead of stopping the worker."""
+    exits on import or raises a BaseException that is not an Exception, so a scan that imports it fails instead
+    of stopping the worker or escaping the handlers around it."""
     from detect_secrets.util.importlib import (
         import_file_as_module,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
     )
 
     try:
         module: Final = import_file_as_module(file)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    except (SystemExit, KeyboardInterrupt) as exc:
+    except Exception:
+        raise
+    except BaseException as exc:
         raise ImportError("a hide-secrets plugin file exited on import") from exc  # noqa: TRY003  # the one place this is raised; a failed scan reports this message
     return module  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 

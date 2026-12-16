@@ -1372,8 +1372,12 @@ def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_i
 
 @pytest.mark.parametrize(
     "exit_statement",
-    ["import sys\n\nsys.exit('plugin settings are not set')\n", "raise KeyboardInterrupt\n"],
-    ids=["sys_exit", "keyboard_interrupt"],
+    [
+        "import sys\n\nsys.exit('plugin settings are not set')\n",
+        "raise KeyboardInterrupt\n",
+        "class PluginAbort(BaseException):\n    pass\n\n\nraise PluginAbort('plugin settings are not set')\n",
+    ],
+    ids=["sys_exit", "keyboard_interrupt", "base_exception"],
 )
 def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(
     tmp_path: Path, exit_statement: str
@@ -1391,27 +1395,6 @@ def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(
     )
 
     with pytest.raises(ImportError, match="exited on import"):
-        guardrail.redact_text("nothing sensitive here")
-
-
-def test_guardrail_whose_plugin_file_raises_a_base_exception_on_import_builds_and_fails_its_scan(
-    tmp_path: Path,
-) -> None:
-    get_mapping_from_secret_type_to_class.cache_clear()
-    plugin_file: Final = tmp_path / "aborting_plugins.py"
-    plugin_file.write_text(
-        "class PluginAbort(BaseException):\n    pass\n\n\nraise PluginAbort('plugin settings are not set')\n"
-    )
-    guardrail: Final = _ENTERPRISE_SecretDetection(
-        guardrail_name="aborting-own-file",
-        event_hook="pre_call",
-        default_on=True,
-        detect_secrets_config={
-            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
-        },
-    )
-
-    with pytest.raises(BaseException, match="plugin settings are not set"):
         guardrail.redact_text("nothing sensitive here")
 
 
