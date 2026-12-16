@@ -56,6 +56,7 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 SECRET: Final = "private-redaction-canary"
 SIGNATURE: Final = "opaque-thought-signature"
+_CALL_TIME: Final = datetime(2026, 1, 1)
 
 
 def _provider_fields() -> dict[str, object]:
@@ -1666,7 +1667,7 @@ async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_on_a
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="acompletion",
-        start_time=datetime.now(),
+        start_time=_CALL_TIME,
         litellm_call_id="mid-stream",
         function_id="mid-stream",
         dynamic_async_success_callbacks=[recorder],
@@ -1680,7 +1681,7 @@ async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_on_a
     )
     chunk: Final = ModelResponseStream(choices=[{"index": 0, "delta": {"role": "assistant", "content": "hel"}}])
 
-    await logging_obj.async_success_handler(result=chunk, start_time=datetime.now(), end_time=datetime.now())
+    await logging_obj.async_success_handler(result=chunk, start_time=_CALL_TIME, end_time=_CALL_TIME)
 
     assert recorder.seen == ({"text": REDACTED_BY_LITELLM, "hook_tag": "added-by-hook"},)
 
@@ -1697,7 +1698,7 @@ def _logging_with_callbacks(call_type: str, *, stream: bool, callbacks: list[Cus
         messages=[{"role": "user", "content": "hi"}],
         stream=stream,
         call_type=call_type,
-        start_time=datetime.now(),
+        start_time=_CALL_TIME,
         litellm_call_id=call_type,
         function_id=call_type,
         dynamic_success_callbacks=None if is_async else callbacks,
@@ -1707,9 +1708,9 @@ def _logging_with_callbacks(call_type: str, *, stream: bool, callbacks: list[Cus
 
 async def _log_success(logging_obj: Logging, call_type: str, result: object) -> None:
     if call_type.startswith("a"):
-        await logging_obj.async_success_handler(result=result, start_time=datetime.now(), end_time=datetime.now())
+        await logging_obj.async_success_handler(result=result, start_time=_CALL_TIME, end_time=_CALL_TIME)
         return
-    logging_obj.success_handler(result=result, start_time=datetime.now(), end_time=datetime.now())
+    logging_obj.success_handler(result=result, start_time=_CALL_TIME, end_time=_CALL_TIME)
 
 
 def _metadata_by_location(kwargs: Mapping[str, object]) -> Mapping[str, dict[str, object]]:
@@ -2398,7 +2399,7 @@ async def test_responses_api_reply_without_output_still_reaches_callbacks_when_m
         messages=[{"role": "user", "content": "hi"}],
         stream=False,
         call_type="aresponses",
-        start_time=datetime.now(),
+        start_time=_CALL_TIME,
         litellm_call_id="no-output",
         function_id="no-output",
         dynamic_async_success_callbacks=[recorder],
@@ -2426,7 +2427,7 @@ async def test_responses_api_reply_without_output_still_reaches_callbacks_when_m
         logging_obj=logging_obj,
     )
 
-    await logging_obj.async_success_handler(result=served, start_time=datetime.now(), end_time=datetime.now())
+    await logging_obj.async_success_handler(result=served, start_time=_CALL_TIME, end_time=_CALL_TIME)
 
     assert recorder.response_obj is not None
     assert recorder.response_obj.model_dump(exclude={"usage"}) == served.model_dump(exclude={"usage"})

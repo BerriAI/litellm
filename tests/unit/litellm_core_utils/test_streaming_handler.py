@@ -8639,7 +8639,7 @@ def test_a_stream_that_breaks_bills_its_own_chunks_over_usage_recorded_before_it
         messages=[{"role": "user", "content": "Hey"}],
         stream=True,
         call_type="completion",
-        start_time=time.time(),
+        start_time=datetime.datetime(2026, 1, 1),
         litellm_call_id="partial-usage-after-an-earlier-attempt",
         function_id="partial-usage-after-an-earlier-attempt",
     )

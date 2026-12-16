@@ -9761,7 +9761,7 @@ class TestStreamingClientDisconnectBilling:
         cached_stream: Final = AnthropicMessagesStreamCacheWriter(
             stream=_BridgedResponsesStream(),
             caching_handler=LLMCachingHandler(
-                original_function=litellm.anthropic_messages, request_kwargs={}, start_time=datetime.datetime.now()
+                original_function=litellm.anthropic_messages, request_kwargs={}, start_time=datetime.datetime(2026, 1, 1)
             ),
         )
 
