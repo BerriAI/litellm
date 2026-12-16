@@ -356,7 +356,7 @@ mod tests {
         Ok(())
     }
 
-    /// The stored row of `team_id` as `row_to_json` reads it, less its two times, and whether both are UTC now
+    /// The stored row of `team_id` as `row_to_json` reads it, less its generated timestamps and generation, and whether those are valid
     async fn stored_team(
         tx: &mut Transaction<'_, Postgres>,
         team_id: &str,
@@ -366,9 +366,10 @@ mod tests {
             reason = "Assertion reads are outside the compile-checked query set"
         )]
         let (row, stamped_now): (serde_json::Value, bool) = sqlx::query_as(
-            r#"SELECT to_jsonb(t) - 'created_at' - 'updated_at',
+            r#"SELECT to_jsonb(t) - 'created_at' - 'updated_at' - 'team_generation',
                       abs(extract(epoch FROM t.created_at - (now() AT TIME ZONE 'UTC'))) < 1
                       AND abs(extract(epoch FROM t.updated_at - (now() AT TIME ZONE 'UTC'))) < 1
+                      AND t.team_generation > 0
                FROM "LiteLLM_TeamTable" AS t WHERE t.team_id = $1"#,
         )
         .bind(team_id)
