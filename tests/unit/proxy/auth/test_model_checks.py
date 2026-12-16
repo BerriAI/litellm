@@ -3219,3 +3219,39 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
 
     assert listed == []
     assert not models_route.called
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models", "expected"),
+    [
+        (["model-A"], ["model-B"], []),
+        (["model-A", "model-B"], ["model-B"], ["model-B"]),
+        (["model-A"], ["no-default-models"], []),
+        (["no-default-models"], ["model-B"], []),
+        (["openai/gpt-4o"], ["openai/*"], ["openai/gpt-4o"]),
+        (["openai/*"], ["openai/gpt-4o"], ["openai/gpt-4o"]),
+        (["model-A"], ["all-proxy-models"], ["model-A"]),
+        (["all-proxy-models"], ["model-B"], ["model-B"]),
+        (["all-team-models"], ["model-B"], ["model-B"]),
+        (["model-A"], [], ["model-A"]),
+        ([], ["model-B"], ["model-B"]),
+    ],
+)
+def test_get_complete_model_list_intersects_key_and_team_models(
+    key_models: list[str],
+    team_models: list[str],
+    expected: list[str],
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    result: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=["model-A", "model-B", "openai/gpt-4o"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=None,
+    )
+
+    assert result == expected

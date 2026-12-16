@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRou
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
 from litellm.proxy.common_utils.token_count_settings import cost_map_entry
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -278,6 +279,46 @@ def get_team_models(
     return list(dict.fromkeys(all_models))
 
 
+def _intersect_key_and_team_models(
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+) -> tuple[str, ...]:
+    if (
+        SpecialModelNames.all_proxy_models.value in team_models
+        or SpecialModelNames.all_team_models.value in team_models
+    ):
+        return tuple(key_models)
+
+    effective_key_models: Final = tuple(
+        model for model in key_models if model != SpecialModelNames.no_default_models.value
+    )
+    effective_team_models: Final = tuple(
+        model for model in team_models if model != SpecialModelNames.no_default_models.value
+    )
+    if not effective_key_models or not effective_team_models:
+        return ()
+
+    if (
+        SpecialModelNames.all_proxy_models.value in effective_key_models
+        or SpecialModelNames.all_team_models.value in effective_key_models
+    ):
+        return effective_team_models
+
+    team_model_set: Final = frozenset(effective_team_models)
+    intersected: Final[list[str]] = []
+    for key_model in effective_key_models:
+        if key_model in team_model_set or model_matches_any_wildcard_pattern_in_list(
+            model=key_model, allowed_model_list=effective_team_models
+        ):
+            intersected.append(key_model)
+        elif "*" in key_model:
+            for team_model in effective_team_models:
+                if model_matches_any_wildcard_pattern_in_list(model=team_model, allowed_model_list=(key_model,)):
+                    intersected.append(team_model)
+
+    return tuple(intersected)
+
+
 def get_complete_model_list(
     key_models: Sequence[str],
     team_models: Sequence[str],
@@ -295,6 +336,7 @@ def get_complete_model_list(
     """Logic for returning complete model list for a given key + team pair"""
 
     """
+    - If both key and team lists are non-empty -> intersect them (both are enforced at call time)
     - If key list is empty -> defer to team list
     - If team list is empty -> defer to proxy model list
 
@@ -308,7 +350,9 @@ def get_complete_model_list(
             if model not in unique_models and model != SpecialModelNames.no_default_models.value:
                 unique_models.append(model)
 
-    if key_models:
+    if key_models and team_models:
+        append_unique(_intersect_key_and_team_models(key_models=key_models, team_models=team_models))
+    elif key_models:
         append_unique(key_models)
     elif team_models:
         append_unique(team_models)

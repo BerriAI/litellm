@@ -17790,7 +17790,7 @@ def _paginate_models_response(
     }
 
 
-def _team_models_resolve_to_names(team_models: list[str], access_groups: Mapping[str, Sequence[str]]) -> list[str]:
+def _team_models_resolve_to_names(team_models: Sequence[str], access_groups: Mapping[str, Sequence[str]]) -> list[str]:
     """Expand team model entries (including access group names) to concrete model names."""
     resolved: Final[list[str]] = []
     for name in team_models:
@@ -17826,7 +17826,22 @@ async def _gather_team_accessible_model_ids(
     team_accessible_model_ids: Final[set[str]] = set()
     access_groups: Final = llm_router.registry().access_groups() if llm_router else {}
 
-    if not team_object.models or SpecialModelNames.all_proxy_models.value in team_object.models:
+    unified_access_group_models: Final[list[str]] = []
+    if (
+        team_object.models
+        and SpecialModelNames.all_proxy_models.value not in team_object.models
+        and team_object.access_group_ids
+    ):
+        access_group_rows: Final = await AccessGroupRepository(prisma_client).table.find_many(
+            where={"access_group_id": {"in": tuple(team_object.access_group_ids)}}
+        )
+        for row in access_group_rows:
+            if row.access_model_names:
+                unified_access_group_models.extend(row.access_model_names)
+
+    effective_team_models: Final = (*team_object.models, *unified_access_group_models)
+
+    if not team_object.models or SpecialModelNames.all_proxy_models.value in effective_team_models:
         model_list: Final = llm_router.registry().deployments() if llm_router else []
         if model_list is not None:
             for model in model_list:
@@ -17837,12 +17852,9 @@ async def _gather_team_accessible_model_ids(
                 if team_model_id is None or team_model_id == team_id:
                     team_accessible_model_ids.add(model_id)
     else:
-        resolved_model_names: Final[set[str]] = set()
-        for model_name in team_object.models:
-            if model_name in access_groups:
-                resolved_model_names.update(access_groups[model_name])
-            else:
-                resolved_model_names.add(model_name)
+        resolved_model_names: Final = tuple(
+            dict.fromkeys(_team_models_resolve_to_names(effective_team_models, access_groups))
+        )
 
         for model_name in resolved_model_names:
             _models = llm_router.registry().deployments(model_name=model_name, team_id=team_id) if llm_router else []
@@ -17852,17 +17864,15 @@ async def _gather_team_accessible_model_ids(
                     if model_id is not None:
                         team_accessible_model_ids.add(model_id)
 
-    try:
-        if team_object.models and SpecialModelNames.all_proxy_models.value not in team_object.models:
-            _resolved_names: Final = _team_models_resolve_to_names(team_object.models, access_groups)
+        try:
             db_models: Final[Sequence[_ProxyModelRow]] = await ModelRepository(prisma_client).table.find_many(
-                where={"model_name": {"in": _resolved_names}}
+                where={"model_name": {"in": resolved_model_names}}
             )
             for db_model in db_models:
                 if db_model.model_id:
                     team_accessible_model_ids.add(db_model.model_id)
-    except Exception as e:
-        verbose_proxy_logger.debug("Error querying database models for team %s: %s", team_id, e)
+        except Exception as e:
+            verbose_proxy_logger.debug("Error querying database models for team %s: %s", team_id, e)
 
     return team_accessible_model_ids
 
