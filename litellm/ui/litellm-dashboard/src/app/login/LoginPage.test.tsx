@@ -321,6 +321,9 @@ describe("LoginPage", () => {
     );
 
     const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    fireEvent.error(darkLogo);
+    expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
+
     fireEvent.error(lightLogo);
     fireEvent.error(darkLogo);
 
