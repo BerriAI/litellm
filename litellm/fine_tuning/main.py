@@ -298,7 +298,7 @@ def create_fine_tuning_job(
 
             # Prepare Azure-specific parameters for extra_body
             azure_extra_body: Final = _prepare_azure_extra_body(
-                as_str_mapping(stored_extra_body), kwargs, azure_specific_hyperparams
+                {**(as_str_mapping(stored_extra_body) or {}), **(extra_body or {})}, kwargs, azure_specific_hyperparams
             )
 
             create_fine_tuning_job_data_dict = _build_fine_tuning_job_data(

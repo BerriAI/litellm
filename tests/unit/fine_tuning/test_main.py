@@ -363,9 +363,10 @@ async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
     ("named", "sent"),
     [
         ({"trainingType": "GlobalStandard"}, {"trainingType": "GlobalStandard"}),
+        ({"extra_body": {"trainingType": "GlobalStandard"}}, {"trainingType": "GlobalStandard"}),
         ({}, {}),
     ],
-    ids=["named", "none"],
+    ids=["named", "named-in-extra-body", "none"],
 )
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
 async def test_azure_fine_tuning_create_sends_only_the_training_type_the_caller_named(
