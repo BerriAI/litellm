@@ -53,6 +53,7 @@ _CODEX_OWNED: Final = frozenset(("url", "http_headers", "http_headers_helper"))
 _HELPER_MIN_CODEX: Final = (0, 148, 0)
 _WIDE_NAMES_MIN_CODEX: Final = (0, 152, 0)
 _MISROUTED_NAMES: Final = frozenset((".", "..", "sse"))
+_MISROUTED_CHARACTERS: Final = frozenset(",?#")
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
 
 
@@ -391,7 +392,11 @@ def configure_mcp_servers(
         click.echo(f"{gateway} lists no MCP servers this credential can reach. Nothing was written.")
         return
     unroutable: Final = tuple(name for name in listed if "/" in name)
-    misrouted: Final = tuple(name for name in listed if name in _MISROUTED_NAMES or "," in name)
+    misrouted: Final = tuple(
+        name
+        for name in listed
+        if "/" not in name and (name in _MISROUTED_NAMES or not _MISROUTED_CHARACTERS.isdisjoint(name))
+    )
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
     if misrouted:

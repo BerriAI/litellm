@@ -493,7 +493,10 @@ def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a
 def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports_no_credential(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rows: Final = [{"server_id": "id-1", "server_name": "team/wiki", "alias": None}]
+    rows: Final = [
+        {"server_id": "id-1", "server_name": "team/wiki", "alias": None},
+        {"server_id": "id-2", "server_name": "org/a,b", "alias": None},
+    ]
 
     configure_mcp_servers(
         _context(api_key=VIRTUAL_KEY),
@@ -508,7 +511,7 @@ def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports
     assert "Skipped team/wiki" in output and "Credential" not in output and "beyond that one server" not in output
 
 
-@pytest.mark.parametrize("name", [".", "..", "sse", "docs,wiki"])
+@pytest.mark.parametrize("name", [".", "..", "sse", "docs,wiki", "docs?wiki", "docs#wiki"])
 def test_a_name_whose_url_the_gateway_would_route_beyond_that_server_is_skipped(
     tools: _Tools, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
@@ -544,16 +547,17 @@ def test_a_name_codex_would_not_load_is_written_for_claude_code_only_and_named_i
     assert "Codex: skipped team wiki, since the installed Codex only loads server names" in capsys.readouterr().out
 
 
-# Codex fact, checked live 2026-12-16: 0.151.0 lists `docs.wiki` with 0 tools and 0.152.0 with all of them.
+# Codex fact, checked live 2026-12-16 (https://github.com/openai/codex/releases/tag/rust-v0.152.0): 0.151.0 lists
+# `docs.wiki` with 0 tools and 0.152.0 with all of them.
 @pytest.mark.parametrize(
-    ("codex_version", "codex_names", "skip_note"),
+    ("codex_version", "codex_names", "skip_notes"),
     [
-        ("codex-cli 0.151.0\n", ["docs"], "Codex: skipped docs.wiki, team:wiki, me@wiki, since"),
-        ("codex-cli 0.152.0\n", ["docs", "docs.wiki", "team:wiki", "me@wiki"], ""),
+        ("codex-cli 0.151.0\n", ["docs"], ["Codex: skipped docs.wiki, team:wiki, me@wiki"]),
+        ("codex-cli 0.152.0\n", ["docs", "docs.wiki", "team:wiki", "me@wiki"], []),
     ],
 )
 def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loads_them(
-    tools: _Tools, capsys: pytest.CaptureFixture[str], codex_version: str, codex_names: list[str], skip_note: str
+    tools: _Tools, capsys: pytest.CaptureFixture[str], codex_version: str, codex_names: list[str], skip_notes: list[str]
 ) -> None:
     names: Final = ("docs", "docs.wiki", "team:wiki", "me@wiki")
 
@@ -568,7 +572,7 @@ def test_codex_gets_names_with_dots_colons_or_ats_only_from_the_release_that_loa
     skip_lines: Final = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Codex: skipped")]
     assert list(tools.claude_servers()) == list(names)
     assert list(tools.codex_servers()) == codex_names
-    assert [line[: len(skip_note)] for line in skip_lines] == ([skip_note] if skip_note else [])
+    assert [line.split(", since")[0] for line in skip_lines] == skip_notes
 
 
 @pytest.mark.parametrize(
