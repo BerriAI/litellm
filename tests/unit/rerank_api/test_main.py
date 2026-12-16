@@ -975,6 +975,8 @@ def test_nvidia_nim_rerank_returns_when_a_param_holds_itself_twice(
     )
     routing_hints: Final[dict[str, object]] = {"region": "us"}
     routing_hints.update(first=routing_hints, second=routing_hints)
+    proxy_server_request: Final[dict[str, object]] = {"method": "POST"}
+    proxy_server_request.update(body={"model": "rerank", "proxy_server_request": proxy_server_request})
 
     response: Final = litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
@@ -983,6 +985,7 @@ def test_nvidia_nim_rerank_returns_when_a_param_holds_itself_twice(
         api_key=_runtime_built_credential("nvidia_nim"),
         api_base="https://nim.example",
         routing_hints=routing_hints,
+        proxy_server_request=proxy_server_request,
     )
 
     expected_params: Final = {
@@ -991,6 +994,16 @@ def test_nvidia_nim_rerank_returns_when_a_param_holds_itself_twice(
         "api_base": "https://nim.example",
         "return_documents": True,
         "routing_hints": {"region": "us", "first": REDACTED, "second": REDACTED},
+        "proxy_server_request": {
+            "method": "POST",
+            "body": {
+                "model": "rerank",
+                "proxy_server_request": {
+                    "method": "POST",
+                    "body": {"model": "rerank", "proxy_server_request": REDACTED},
+                },
+            },
+        },
     }
     assert [result["index"] for result in response.results or []] == [0], response
     assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)

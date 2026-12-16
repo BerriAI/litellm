@@ -55,24 +55,37 @@ _CREDENTIAL_NAMES: Final = _RerankCredentialNames(
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: _value_safe_to_log(name, value)
-        for name, value in optional_rerank_params.items()
+        name: _request_snapshot_safe_to_log(value) if name == _REQUEST_SNAPSHOT else value
+        for name, value in _request_fields_safe_to_log(optional_rerank_params).items()
+    }
+
+
+def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: value
+        if name in _RERANK_INPUT or name == _REQUEST_SNAPSHOT
+        else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+        for name, value in request.items()
         if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }
 
 
-def _value_safe_to_log(name: str, value: object) -> object:
-    if name in _RERANK_INPUT:
-        return value
-    snapshot: Final = as_str_mapping(value) if name == _REQUEST_SNAPSHOT else None
-    if snapshot is None:
+def _request_snapshot_safe_to_log(value: object) -> object:
+    snapshot: Final = as_str_mapping(value)
+    body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
+    if snapshot is None or body is None:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
-    return {field: _snapshot_field_safe_to_log(field, item) for field, item in snapshot.items()}
-
-
-def _snapshot_field_safe_to_log(field: str, item: object) -> object:
-    body: Final = as_str_mapping(item) if field == "body" else None
-    return mask_credentials_in_payload(item, _CREDENTIAL_NAMES) if body is None else _params_safe_to_log(body)
+    return {
+        **{
+            name: mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
+            for name, item in snapshot.items()
+            if name != "body"
+        },
+        "body": {
+            name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
+            for name, item in _request_fields_safe_to_log(body).items()
+        },
+    }
 
 
 ####### ENVIRONMENT VARIABLES ###################
