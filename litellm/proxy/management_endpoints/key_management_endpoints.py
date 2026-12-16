@@ -804,7 +804,7 @@ def _is_allowed_to_make_key_request(
     team_id: str | None,
 ) -> bool:
     """
-    Assert user only creates/updates keys for themselves
+    Check that a user only creates/updates keys for themselves
 
     Relevant issue: https://github.com/BerriAI/litellm/issues/7336
     """
@@ -812,8 +812,8 @@ def _is_allowed_to_make_key_request(
     if user_api_key_dict.user_role is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return True
 
-    if user_id is not None:
-        assert user_id == user_api_key_dict.user_id, (
+    if user_id is not None and user_id != user_api_key_dict.user_id:
+        raise AssertionError(
             f"User can only create keys for themselves. Got user_id={user_id}, Your ID={user_api_key_dict.user_id}"
         )
 
@@ -3673,6 +3673,7 @@ async def prepare_key_update_data(
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
+    data_json.pop("send_invite_email", None)
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
     if _resends_stored_permissions(data, existing_key_row):

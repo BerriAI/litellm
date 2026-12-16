@@ -10704,6 +10704,31 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, None, id="no-duration-requested"),
+        pytest.param("7d", datetime(2026, 2, 12, 12, tzinfo=timezone.utc), id="7d-requested"),
+    ],
+)
+@pytest.mark.parametrize("cleared", ["", "  "])
+async def test_cleared_team_member_key_duration_leaves_the_requested_expiry(
+    monkeypatch: pytest.MonkeyPatch, cleared: str, requested: str | None, expected: datetime | None
+) -> None:
+    import time_machine
+
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": cleared})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(datetime(2026, 2, 5, 12, tzinfo=timezone.utc), tick=False):
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration=requested),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expected
+
+
 async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     import time_machine
 
@@ -21113,6 +21138,17 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_invite_email", [True, False])
+async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row(send_invite_email: bool) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
 async def test_block_key_stamps_settings_updated_at(monkeypatch):
     """Blocking a key is a config change, not spend activity."""
     from datetime import datetime, timezone
@@ -21800,7 +21836,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ) as invalidate_cache,
     ):
@@ -21830,10 +21866,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
         ]
     )
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {
-        "ag-drop",
-        "ag-add",
-    }
+    assert sorted(tuple(call.args[0]) for call in invalidate_cache.await_args_list) == [("ag-add",), ("ag-drop",)]
 
     authorized_models = await _authorized_models_for_key(
         access_groups,
@@ -21935,7 +21968,7 @@ async def test_bulk_update_keys_syncs_access_group_assigned_key_ids(monkeypatch)
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
         patch(
@@ -22002,7 +22035,7 @@ async def test_delete_key_withdraws_token_from_its_access_groups(monkeypatch):
     mock_cache.delete_cache = MagicMock()
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await delete_verification_tokens(
@@ -22048,7 +22081,7 @@ async def test_generate_key_records_token_in_its_access_groups(monkeypatch):
     monkeypatch.setattr("litellm.store_audit_logs", False)
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await generate_key_helper_fn(
@@ -22115,7 +22148,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22191,7 +22224,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
             side_effect=lambda **kwargs: order.append("revoke_key_cache"),
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22255,7 +22288,7 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22342,7 +22375,7 @@ async def test_regenerate_key_repoints_live_membership_not_the_key_row_it_read(
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
