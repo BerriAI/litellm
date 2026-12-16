@@ -48,6 +48,7 @@ from litellm.llms.bedrock.count_tokens.handler import (
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
 from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER
 from litellm.types.utils import (
     CountContextManagement,
     LiteLLMPydanticObjectBase,
@@ -369,6 +370,25 @@ def _runtime_max_tokens(fields: Mapping[str, JsonValue], capability_model: str) 
     )
 
 
+def _is_adaptive(thinking: JsonValue) -> bool:
+    return isinstance(thinking, dict) and thinking.get("type") == "adaptive"
+
+
+def _runtime_counted_fields(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    output_config: Final = fields.get("output_config")
+    kept_config: Final = (
+        {key: value for key, value in output_config.items() if key != "effort"}
+        if isinstance(output_config, dict) and ANTHROPIC_EFFORT_BETA_HEADER not in _betas(fields)
+        else output_config
+    )
+    other_fields: Final = {
+        name: value
+        for name, value in fields.items()
+        if name != "output_config" and not (name == "thinking" and _is_adaptive(value))
+    }
+    return MappingProxyType({**other_fields, **({"output_config": kept_config} if kept_config else {})})
+
+
 def _provider_failed_to_count(outcome: CountTokensOutcome) -> bool:
     return isinstance(outcome, CountTokensFailure) and outcome.answered_by_provider and outcome.status_code == 500
 
@@ -629,11 +649,13 @@ class BedrockTokenCounter(BaseTokenCounter):
         counted_tools: Final = tools if translated is None else translated.tools
         counted_system: Final = system if translated is None else translated.system
 
+        runtime_fields: Final = _runtime_counted_fields(converse_fields)
+
         def count_requests(sent_output: _ConverseStructuredOutput) -> _CountRequests:
             invoke_fields: Final = _with_merged_betas(
                 native_context_management,
-                _with_structured_output(converse_fields, sent_output),
-                _runtime_max_tokens(converse_fields, capability_model),
+                _with_structured_output(runtime_fields, sent_output),
+                _runtime_max_tokens(runtime_fields, capability_model),
             )
             runtime_request: Final = {
                 **_request_data(

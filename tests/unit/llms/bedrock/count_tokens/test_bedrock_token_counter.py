@@ -1915,9 +1915,8 @@ def _thinking_and_effort_sent(body: Mapping[str, JsonValue]) -> tuple[JsonValue,
             {"thinking": {"type": "enabled", "budget_tokens": 1024}},
             {},
         ),
-        (_SONNET_4_6, None, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}}, {}),
     ),
-    ids=("effort_behind_its_beta", "deployment_reasoning_effort", "thinking_beside_the_json_tool", "adaptive_thinking"),
+    ids=("effort_behind_its_beta", "deployment_reasoning_effort", "thinking_beside_the_json_tool"),
 )
 async def test_claude_converse_messages_count_sends_the_thinking_and_effort_inference_sends(
     model: str,
@@ -1937,6 +1936,47 @@ async def test_claude_converse_messages_count_sends_the_thinking_and_effort_infe
     sent: Final = _thinking_and_effort_sent(inference_body)
     assert sent[:2] != (None, None)
     assert _thinking_and_effort_sent(counted_body) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_format", "count_options", "deployment_params"),
+    (
+        (None, {"output_config": {"effort": "low"}}, {}),
+        (None, {}, {"reasoning_effort": "low"}),
+        (None, {"thinking": {"type": "adaptive"}}, {}),
+        (None, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}}, {}),
+        (
+            {"type": "json_schema", "schema": _CITY_SCHEMA},
+            {"output_config": {"format": {"type": "json_schema", "schema": _CITY_SCHEMA}, "effort": "high"}},
+            {},
+        ),
+    ),
+    ids=(
+        "effort",
+        "deployment_reasoning_effort",
+        "adaptive_thinking",
+        "adaptive_thinking_and_effort",
+        "effort_beside_schema",
+    ),
+)
+async def test_claude_converse_messages_count_leaves_out_the_adaptive_thinking_and_effort_bedrock_does_not_count(
+    output_format: dict[str, JsonValue] | None,
+    count_options: dict[str, JsonValue],
+    deployment_params: Mapping[str, JsonValue],
+) -> None:
+    inference_body, counted_body = await _messages_inference_and_count_bodies(
+        f"bedrock/converse/{_SONNET_4_6}",
+        _SONNET_4_6,
+        (200, {"inputTokens": 27}),
+        output_format,
+        count_options,
+        deployment_params=deployment_params,
+    )
+
+    assert _thinking_and_effort_sent(inference_body)[:2] != (None, None)
+    assert _thinking_and_effort_sent(counted_body)[:2] == (None, None)
+    assert _output_schema(counted_body) == _output_schema(inference_body)
 
 
 @pytest.mark.asyncio
