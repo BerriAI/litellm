@@ -115,6 +115,7 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
+    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
@@ -199,7 +200,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
+    detail_error_param,
     error_status_code,
+    is_error_kind,
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
@@ -1257,23 +1260,34 @@ def serialize_http_exception_detail(
     streaming and non-streaming proxy surfaces. This helper extracts a clean
     human-readable message while preserving the full payload as structured
     fields, so the dominant guardrail shapes (`{"error": "..."}` flat and
-    `{"error": {"message": "..."}}` nested) both round-trip cleanly.
+    `{"error": {"message": "..."}}` nested) both round-trip cleanly, and an
+    error kind such as `{"error": "invalid_request"}` answers with the
+    `message` beside it.
     """
+    kind_message: Final = _message_beside_kind(detail)
     if isinstance(detail, str):
         return detail, None
     if isinstance(detail, dict):
         err: Final = detail.get("error")
+        msg: Final = detail.get("message")
         if isinstance(err, str):
-            return err, detail
+            return (kind_message or err), detail
         if isinstance(err, dict):
             nested_msg: Final = err.get("message")
             if isinstance(nested_msg, str):
                 return nested_msg, detail
-        msg: Final = detail.get("message")
         if isinstance(msg, str):
             return msg, detail
         return json.dumps(detail, default=str), detail
     return str(detail), None
+
+
+def _message_beside_kind(detail: object) -> str | None:
+    match detail:
+        case {"error": str() as kind, "message": str() as message} if message.strip() and is_error_kind(kind):
+            return message
+        case _:
+            return None
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
@@ -1366,10 +1380,11 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
     return ProxyException(
         message=message,
         type=openai_error_type(exc, error_status),
-        param=openai_error_param(exc),
+        param=openai_error_param(exc) or detail_error_param(raw_detail),
         code=error_status,
         provider_specific_fields=merged_fields,
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
+        keep_status=_message_beside_kind(raw_detail) is not None,
     )
 
 
@@ -1968,7 +1983,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     error_obj: Final = {
         "message": message,
         "type": openai_error_type(exc, error_status),
-        "param": openai_error_param(exc),
+        "param": openai_error_param(exc) or detail_error_param(raw_detail),
         "code": str(error_status),
     }
     if not merged_fields:
@@ -3584,10 +3599,10 @@ class ProxyBaseLLMRequestProcessing:
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
         raw_recovered: Final[object] = (
-            getattr(litellm_logging_obj, "recovered_provider_errors", None)
+            attribute_or_none(litellm_logging_obj, "recovered_provider_errors")
             or (
                 litellm_logging_obj.model_call_details.get("recovered_provider_errors")
-                if isinstance(getattr(litellm_logging_obj, "model_call_details", None), Mapping)
+                if isinstance(attribute_or_none(litellm_logging_obj, "model_call_details"), Mapping)
                 else None
             )
             if litellm_logging_obj is not None
@@ -6069,32 +6084,34 @@ class ProxyBaseLLMRequestProcessing:
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
-                detail={"error": error_text},
+                detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=response_headers,
             )
         error_msg: Final = f"{failure}"
-        # Check for AttributeError in the exception chain.
-        # The AttributeError may be wrapped in multiple layers
-        # (e.g. AttributeError -> OpenAIException -> APIConnectionError),
-        # so walk __cause__, __context__, and original_exception recursively.
-        has_attribute_error: Final = _has_attribute_error_in_chain(failure)
-
-        if has_attribute_error and created is None:
-            raise ProxyException(
-                message=f"Invalid request format: {error_msg}",
-                type="invalid_request_error",
-                param=None,
-                code=status.HTTP_400_BAD_REQUEST,
-                headers=response_headers,
-            )
         # Extract status_code from the exception if it carries one.
         # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
         # VertexAIError, etc.) all have a status_code attribute reflecting
         # the upstream API response. Use it to return the correct HTTP code
         # instead of defaulting to 500.
         _exc_status_code: Final = getattr(failure, "status_code", None)
-        if _exc_status_code is not None and isinstance(_exc_status_code, int) and 400 <= _exc_status_code <= 599:
-            _code = _exc_status_code
+        own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
+        # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
+        # means a malformed request, unless the failure already carries a specific status of its own.
+        if (
+            created is None
+            and own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            and _has_attribute_error_in_chain(failure)
+        ):
+            raise ProxyException(
+                message="Invalid request format: "
+                + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
+                type="invalid_request_error",
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
+                headers=response_headers,
+            )
+        if own_status is not None:
+            _code = own_status
         else:
             _code = status.HTTP_500_INTERNAL_SERVER_ERROR
             if should_report_bug(failure):

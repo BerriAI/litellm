@@ -54,7 +54,7 @@ export const switchyardConfigSchema = z
 
 export type SwitchyardConfig = z.infer<typeof switchyardConfigSchema>;
 export type ClassifierKind = NonNullable<SwitchyardConfig["classifier"]>["kind"];
-export const isDecisionModelMode = (mode: string | undefined): boolean => mode === "decisions" || mode === "evaluation";
+export const isDecisionModelMode = (mode: string | undefined): boolean => mode === "decisions";
 
 interface RoutableModel {
   model_group: string;
