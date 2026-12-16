@@ -15,12 +15,12 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.types.integrations.slack_alerting import (
     HANGING_ALERT_BUFFER_TIME_SECONDS,
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
     HangingRequestData,
 )
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _REQUEST_STATUS_TARGET: Final = "request_status"
 
@@ -53,6 +53,7 @@ class AlertingHangingRequestCheck:
     async def add_request_to_hanging_request_check(
         self,
         request_data: dict | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
     ):
         """
         Add a request to the hanging request cache. This is the list of request_ids that gets periodicall checked for hanging requests
@@ -60,7 +61,6 @@ class AlertingHangingRequestCheck:
         if request_data is None:
             return
 
-        request_metadata: Final = get_litellm_metadata_from_kwargs(kwargs=request_data)
         model: Final = request_data.get("model", "")
         api_base: str | None = None
 
@@ -74,8 +74,8 @@ class AlertingHangingRequestCheck:
             request_id=request_data.get("litellm_call_id", ""),
             model=model,
             api_base=api_base,
-            key_alias=request_metadata.get("user_api_key_alias", ""),
-            team_alias=request_metadata.get("user_api_key_team_alias", ""),
+            key_alias=(user_api_key_dict.key_alias if user_api_key_dict else None) or "",
+            team_alias=(user_api_key_dict.team_alias if user_api_key_dict else None) or "",
         )
 
         await self.hanging_request_cache.async_set_cache(

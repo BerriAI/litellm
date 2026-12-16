@@ -1968,6 +1968,7 @@ def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
         "LITELLM_MASTER_KEY",
         "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY",
         "LITELLM_MIGRATE_FROM_MASTER_KEY",
+        "LITELLM_MIGRATE_FROM_SALT_KEY",
         "LITELLM_SALT_KEY",
         "WORKER_CONFIG",
         "DATABASE_URL",
@@ -2220,6 +2221,57 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     assert len(notices) == 1
     assert "Could not migrate stored values" in notices[0]
     assert prisma.disconnect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
+        pytest.raises(RuntimeError, match="permission denied"),
+    ):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
+    assert prisma.disconnect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can_be_deleted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
 
 @pytest.mark.asyncio
@@ -3981,6 +4033,32 @@ async def test_startup_initializes_string_callbacks_after_all_litellm_settings_l
     assert success_loggers[0].s3_region_name == "us-west-2"
     assert "s3_v2" not in litellm.success_callback
     assert "s3_v2" not in litellm.failure_callback
+
+
+@pytest.mark.parametrize(
+    ("config_text", "expected_warnings"),
+    [
+        ("assistant_settings:\n  custom_llm_provider: openai\n  litellm_params: {}\n", 1),
+        ("litellm_settings: {}\n", 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_load_config_warns_when_the_ignored_assistant_settings_is_configured(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config_text: str, expected_warnings: int
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(config_text)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_server_module.ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "assistant_settings" in record.getMessage()
+    ]
+    assert len(warnings) == expected_warnings, caplog.text
+    assert all("/openai pass-through" in message for message in warnings), caplog.text
 
 
 def test_startup_hands_router_to_every_registered_prompt_injection_detector(monkeypatch):
@@ -11726,6 +11804,17 @@ class TestTransformRequestBannedParams:
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
 
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
+
 
 class TestTransformRequestOffEventLoop:
     @pytest.fixture
@@ -13889,6 +13978,7 @@ def _patched_coordination_redis_module_state(
         ),
         patch.object(proxy_server_module, "user_api_key_cache", UserApiKeyCache()),
         patch.object(proxy_server_module, "cli_sso_session_cache", DualCache()),
+        patch.object(proxy_server_module, "saml_sso_cache", DualCache()),
         patch.object(proxy_server_module, "llm_router", None),
         patch.object(proxy_server_module, "litellm_config_cache", config_cache),
         patch.object(proxy_server_module, "RedisCache", redis_cache_class),
@@ -14019,6 +14109,42 @@ def _run_init_coordination_redis(config, env=None):
         )
 
 
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "true"},
+            {"host": "environment-host", "password": "os.environ/REDIS_PASSWORD"},
+            id="password, refresh on",
+        ),
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "false"},
+            {"host": "environment-host", "password": "read-at-startup"},
+            id="password, refresh off",
+        ),
+        pytest.param(
+            {"REDIS_URL": "redis://environment-host:6379/0", "REDIS_PASSWORD_REFRESH": "true"},
+            {"url": "os.environ/REDIS_URL"},
+            id="url, refresh on",
+        ),
+    ],
+)
+def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(
+    environment: dict[str, str], expected: dict[str, str]
+) -> None:
+    """With REDIS_PASSWORD_REFRESH on, the Redis client re-reads REDIS_PASSWORD, or REDIS_URL when the url holds the
+    password, by name. Handing it the value read here would make that password a fixed one."""
+    with (
+        patch.dict(os.environ, environment),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
+    ):
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
+
+    assert {key: usage_cache.init_kwargs.get(key) for key in expected} == expected
+
+
 def test_init_coordination_redis_explicit_block_builds_standalone_client():
     """general_settings.coordination_redis must build the coordination Redis
     even when no response cache is configured at all, and attach it to the
@@ -14043,6 +14169,363 @@ def test_init_coordination_redis_resolves_os_environ_references():
     )
 
     assert usage_cache.init_kwargs["host"] == "resolved-host"
+
+
+def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference() -> None:
+    """With password_refresh on, the Redis client re-reads the password by name, so the block must hand it the
+    reference and the setting instead of the value read at startup."""
+    usage_cache, _, _ = _run_init_coordination_redis(
+        config={
+            "general_settings": {
+                "coordination_redis": {
+                    "host": "os.environ/COORD_REDIS_HOST",
+                    "password": "os.environ/COORD_REDIS_PASSWORD",
+                    "password_refresh": True,
+                }
+            }
+        },
+        env={"COORD_REDIS_HOST": "resolved-host", "COORD_REDIS_PASSWORD": "read-at-startup"},
+    )
+
+    assert usage_cache.init_kwargs == {
+        "host": "resolved-host",
+        "password": "os.environ/COORD_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_type", "expected_password"),
+    [
+        ("redis", "os.environ/CACHE_REDIS_PASSWORD"),
+        (None, "os.environ/CACHE_REDIS_PASSWORD"),
+        ("redis-semantic", "read-at-startup"),
+    ],
+)
+def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redis_cache(
+    monkeypatch: pytest.MonkeyPatch, cache_type: str, expected_password: str
+) -> None:
+    """Only the Redis cache re-reads its password by name. The semantic cache is handed the value, so its
+    password must still be resolved at startup."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("CACHE_REDIS_HOST", "resolved-host")
+    cache_params: Final = {
+        **({} if cache_type is None else {"type": cache_type}),
+        "host": "os.environ/CACHE_REDIS_HOST",
+        "password": "os.environ/CACHE_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+    resolved: Final = proxy_server_module._resolved_cache_params(cache_params)
+
+    assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_settings", "expected_password"),
+    [
+        pytest.param({"cache": True}, "environment-password", id="no cache_params"),
+        pytest.param({"cache": True, "cache_params": {"password_refresh": True}}, None, id="password_refresh on"),
+        pytest.param(
+            {"cache": True, "cache_params": {"password_refresh": False}},
+            "environment-password",
+            id="password_refresh off",
+        ),
+    ],
+)
+async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    litellm_settings: dict[str, object],
+    expected_password: str | None,
+) -> None:
+    """`cache: true` with no Redis settings of its own builds a Redis cache from REDIS_*. Setting only
+    password_refresh must not turn that into an in-memory cache."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    clear_password_providers: Final = litellm._redis._refreshing_password_provider.cache_clear
+    clear_password_providers()
+    request.addfinalizer(clear_password_providers)
+    monkeypatch.setenv("REDIS_HOST", "redis-host")
+    monkeypatch.setenv("REDIS_PORT", "6379")
+    monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
+
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
+
+        def ping(self) -> bool:
+            return True
+
+    class AsyncStartupRedis(redis.asyncio.Redis):
+        async def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(redis.asyncio, "Redis", AsyncStartupRedis)
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
+
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert isinstance(backend, RedisCache)
+    pool: Final = backend.async_redis_conn_pool
+    assert pool is not None
+    connection: Final = pool.connection_kwargs
+    assert (connection["host"], connection["port"], connection.get("password")) == (
+        "redis-host",
+        6379,
+        expected_password,
+    )
+    assert (connection.get("credential_provider") is not None) is (expected_password is None)
+
+
+def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Redis client re-reads a kept url only through password refresh. A client built or rebuilt later must
+    connect to the url config load resolved, even when a later read of it finds nothing."""
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("loaded", "value")) + "@redis-host:6379/0"
+    monkeypatch.setenv("CACHE_REDIS_URL", url)
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw: Final = _redis_blocks_config({"url": "os.environ/CACHE_REDIS_URL", "password_refresh": True}, {})
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+    monkeypatch.delenv("CACHE_REDIS_URL")
+
+    redis_kwargs: Final = litellm._redis.merge_redis_kwargs(config["litellm_settings"]["cache_params"])
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
+def test_environment_built_coordination_redis_keeps_the_url_it_read_when_password_refresh_is_on() -> None:
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("environment", "value")) + "@redis-host:6379/0"
+    with (
+        patch.dict(os.environ, {"REDIS_URL": url, "REDIS_PASSWORD_REFRESH": "true"}),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
+    ):
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
+    with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH": "true"}):
+        redis_kwargs: Final = litellm._redis.merge_redis_kwargs(usage_cache.init_kwargs)
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
+def _redis_blocks_config(cache_params: dict[str, object], coordination_redis: dict[str, object]) -> dict[str, object]:
+    return {
+        "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_key": "os.environ/MODEL_KEY"}}],
+        "litellm_settings": {"cache": True, "cache_params": cache_params},
+        "general_settings": {"master_key": "os.environ/MODEL_KEY", "coordination_redis": coordination_redis},
+    }
+
+
+@pytest.mark.parametrize(
+    ("cache_params", "coordination_redis", "expected"),
+    [
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            ("os.environ/CACHE_REDIS_PASSWORD", "read-at-startup"),
+            id="cache_params only",
+        ),
+        pytest.param(
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": "true"},
+            ("read-at-startup", "os.environ/CACHE_REDIS_PASSWORD"),
+            id="coordination_redis only",
+        ),
+        pytest.param(
+            {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": False},
+            ("read-at-startup", "read-at-startup"),
+            id="semantic cache and refresh off",
+        ),
+        pytest.param(
+            {"type": "os.environ/CACHE_TYPE", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+            {"password": "os.environ/CACHE_REDIS_PASSWORD"},
+            ("os.environ/CACHE_REDIS_PASSWORD", "read-at-startup"),
+            id="cache type given as a reference",
+        ),
+        pytest.param(
+            {"password": "written-password", "password_refresh": True},
+            {"password": "written-password", "password_refresh": True},
+            ("written-password", "written-password"),
+            id="password written in the config",
+        ),
+    ],
+)
+def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    cache_params: dict[str, object],
+    coordination_redis: dict[str, object],
+    expected: tuple[str, str],
+) -> None:
+    """Config load resolves every `os.environ/` value. A Redis block with password refresh on must come out with
+    its password still a reference, or the Redis client has no name to re-read after a rotation."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("CACHE_TYPE", "redis")
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw: Final = _redis_blocks_config(cache_params, coordination_redis)
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == expected
+    assert config["model_list"][0]["litellm_params"]["api_key"] == "resolved-key"
+    assert config["general_settings"]["master_key"] == "resolved-key"
+
+
+@pytest.mark.parametrize(
+    ("block_setting", "expected"),
+    [
+        pytest.param({}, "os.environ/CACHE_REDIS_PASSWORD", id="the config switch turns the refresh on"),
+        pytest.param({"password_refresh": False}, "read-at-startup", id="the block setting still wins"),
+    ],
+)
+def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_variables(
+    block_setting: dict[str, object], expected: str
+) -> None:
+    """`environment_variables` reaches the process environment only after config load has resolved the Redis
+    passwords, so the switch has to be read from the config itself at that point."""
+    block: Final = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
+    raw: Final = {**_redis_blocks_config(block, block), "environment_variables": {"REDIS_PASSWORD_REFRESH": "true"}}
+    resolved_block: Final = {**block, "password": "read-at-startup"}
+    resolved: Final = {
+        **_redis_blocks_config(resolved_block, resolved_block),
+        "environment_variables": raw["environment_variables"],
+    }
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    ("router_settings", "environment_variables", "expected"),
+    [
+        pytest.param(
+            {"cache_kwargs": {"password_refresh": True}}, {}, "os.environ/ROUTER_REDIS_PASSWORD", id="cache_kwargs"
+        ),
+        pytest.param({}, {"REDIS_PASSWORD_REFRESH": "true"}, "os.environ/ROUTER_REDIS_PASSWORD", id="config switch"),
+        pytest.param({}, {}, "read-at-startup", id="refresh off"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
+    router_settings: dict[str, object], environment_variables: dict[str, str], expected: str
+) -> None:
+    raw_router: Final = {
+        "redis_host": "router-redis",
+        "redis_port": 6379,
+        "redis_password": "os.environ/ROUTER_REDIS_PASSWORD",
+    }
+    raw: Final = {"router_settings": {**raw_router, **router_settings}, "environment_variables": environment_variables}
+    resolved: Final = {**raw, "router_settings": {**raw["router_settings"], "redis_password": "read-at-startup"}}
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"]["redis_password"] == expected
+    assert config["router_settings"]["redis_host"] == "router-redis"
+
+
+@pytest.mark.parametrize("key", ["password", "url"])
+def test_config_load_keeps_a_refreshed_reference_inside_router_cache_kwargs(key: str) -> None:
+    """The router lets `cache_kwargs` override its `redis_*` settings, so a reference there is the one the Redis
+    client connects with."""
+    raw_cache_kwargs: Final = {"password_refresh": True, key: "os.environ/ROUTER_CACHE_SECRET"}
+    raw: Final = {"router_settings": {"redis_host": "router-redis", "cache_kwargs": raw_cache_kwargs}}
+    resolved: Final = {
+        "router_settings": {"redis_host": "router-redis", "cache_kwargs": {**raw_cache_kwargs, key: "read-at-startup"}}
+    }
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"] == raw["router_settings"]
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        pytest.param({}, id="no password setting"),
+        pytest.param({"password": "os.environ/OTHER"}, id="password setting too"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(
+    password: dict[str, str],
+) -> None:
+    block: Final = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
+    raw: Final = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
+    resolved: Final = _redis_blocks_config(
+        {**block, **{key: "resolved" for key in password}, "url": "resolved-url"},
+        {"url": "resolved-url", "password": "resolved"},
+    )
+
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["litellm_settings"]["cache_params"] == {**block, **{key: "resolved" for key in password}} | {
+        key: block[key] for key in ("url", *password)
+    }
+    assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
+
+
+def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    proxy_server_module._warn_password_refresh_unsupported.cache_clear()
+    block: Final = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
+    raw: Final = _redis_blocks_config(block, {})
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        for _ in range(2):
+            proxy_server_module.keeping_refreshed_redis_passwords(resolved=raw, raw=raw)
+
+    assert [record.getMessage() for record in caplog.records if "password_refresh only" in record.getMessage()] == [
+        "password_refresh only refreshes the redis cache type, so the redis-semantic cache keeps the password it "
+        "read at startup"
+    ]
+
+
+def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved() -> None:
+    """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
+    name, and it must load the way it did before the refresh existed."""
+    resolved: Final = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
+    raw: Final = {
+        "litellm_settings": {
+            True: "kept",
+            "cache_params": {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+        },
+        1: "kept",
+    }
+
+    assert proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw={}) == resolved
+    assert (
+        proxy_server_module._section_keeping_refreshed_password(
+            "litellm_settings", resolved["litellm_settings"], raw["litellm_settings"], None
+        )
+        is resolved["litellm_settings"]
+    )
 
 
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
@@ -14260,6 +14743,39 @@ async def test_startup_applies_coordination_redis_saved_in_database():
     assert result.init_kwargs["host"] == "db-host"
     assert fresh_spend_cache.redis_cache is result
     assert fresh_config_cache.redis_cache is result
+
+
+@pytest.mark.asyncio
+async def test_startup_attaches_the_saved_coordination_redis_over_the_file_block():
+    """A consumer keeps the first Redis it is given, so startup resolves the file
+    block without attaching it and the block saved in the database is the one the
+    spend counter and config caches end up on."""
+    fresh_spend_cache = DualCache()
+    fresh_config_cache = types.SimpleNamespace(redis_cache=None)
+
+    with (
+        _patched_coordination_redis_module_state(spend_cache=fresh_spend_cache, config_cache=fresh_config_cache),
+        patch.object(
+            proxy_server_module,
+            "get_persisted_coordination_redis_settings",
+            AsyncMock(return_value={"host": "db-host", "port": 6381}),
+        ),
+    ):
+        from_file = proxy_server_module.ProxyConfig()._init_coordination_redis(
+            config={"general_settings": {"coordination_redis": {"host": "file-host", "port": 6380}}},
+            attach=False,
+        )
+        attached_before_saved_block = fresh_spend_cache.redis_cache
+        saved = await proxy_server_module.ProxyStartupEvent._init_coordination_redis_from_db(
+            litellm_settings={},
+            llm_router=None,
+        )
+
+    assert from_file.init_kwargs["host"] == "file-host"
+    assert attached_before_saved_block is None
+    assert saved.init_kwargs["host"] == "db-host"
+    assert fresh_spend_cache.redis_cache is saved
+    assert fresh_config_cache.redis_cache is saved
 
 
 @pytest.mark.asyncio

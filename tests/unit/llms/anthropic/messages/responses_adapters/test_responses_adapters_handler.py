@@ -500,6 +500,30 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     assert "reasoning" not in responses_kwargs
 
 
+@pytest.mark.parametrize(
+    "model, deployment_kwargs, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", {"custom_llm_provider": "openai"}, False),
+        ("azure/gpt-4o-mini", {"custom_llm_provider": "azure"}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-4o-mini"}}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "base_model": "azure/gpt-4o-mini"}, False),
+        ("azure/my-luna", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-5.6-luna"}}, True),
+        ("openai/gpt-5.6-luna", {"custom_llm_provider": "openai"}, True),
+        ("openai/my-unlisted-deployment", {"custom_llm_provider": "openai"}, True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, deployment_kwargs: dict[str, object], asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs=deployment_kwargs,
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
+
+
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
     responses_kwargs = _build_responses_kwargs(
         max_tokens=1024,
@@ -1197,6 +1221,22 @@ def test_build_responses_kwargs_asks_openai_for_search_sources_only_when_it_send
 
     assert isinstance(include, list) and "reasoning.encrypted_content" in include
     assert ("web_search_call.action.sources" in include) == asks_for_sources
+
+
+def test_build_responses_kwargs_asks_a_non_reasoning_openai_model_for_search_sources_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-4o-mini",
+        tools=[_HOSTED_WEB_SEARCH],
+        extra_kwargs={"custom_llm_provider": "openai"},
+    )
+
+    assert responses_kwargs.get("include") == ["web_search_call.action.sources"]
 
 
 def test_build_responses_kwargs_without_metadata_sets_no_prompt_cache_key():

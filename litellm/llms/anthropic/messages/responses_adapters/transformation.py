@@ -1372,7 +1372,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         ``include_encrypted_reasoning`` asks the provider for ``reasoning.encrypted_content``
         on every call, so a reasoning model's items can be replayed intact next turn even
         when the client sent no ``thinking`` block; pass False for a provider whose
-        Responses API rejects ``include``. ``include_web_search_sources`` also asks for each web search's
+        Responses API rejects ``include``. ``include_web_search_sources`` asks for each web search's
         sources, which become the search result's URLs, for a provider known to accept that ``include`` value.
         ``auto_summary_level`` is the ``reasoning.summary`` the opt-in auto summary injects when the client sent none.
         """
@@ -1429,11 +1429,12 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         asks_for_search_sources: Final = include_web_search_sources and any(
             _sends_hosted_web_search(tool, forced_tool_name) for tool in request_tools
         )
-        if include_encrypted_reasoning:
-            responses_kwargs["include"] = [
-                RESPONSES_INCLUDE_ENCRYPTED_REASONING,
-                *((RESPONSES_INCLUDE_WEB_SEARCH_SOURCES,) if asks_for_search_sources else ()),
-            ]
+        include: Final = (
+            *((RESPONSES_INCLUDE_ENCRYPTED_REASONING,) if include_encrypted_reasoning else ()),
+            *((RESPONSES_INCLUDE_WEB_SEARCH_SOURCES,) if asks_for_search_sources else ()),
+        )
+        if include:
+            responses_kwargs["include"] = list(include)
 
         if system and not developer_parts:
             if isinstance(system, str):

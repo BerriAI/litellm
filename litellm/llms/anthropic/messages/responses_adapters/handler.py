@@ -54,7 +54,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, is_known_non_reasoning_model
 
 from ..adapters.handler import (
     context_management_explicitly_dropped,
@@ -75,6 +75,7 @@ from ..utils import (
     ClientEffort,
     ThinkingOffSwitch,
     current_messages_key_hash_stamp,
+    deployment_base_model,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -288,10 +289,14 @@ def _responses_provider(model: str, custom_llm_provider: object) -> str:
     return custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
 
 
-def _provider_returns_encrypted_reasoning(model: str, provider: str) -> bool:
+def _provider_returns_encrypted_reasoning(model: str, provider: str, deployment_model_info: object) -> bool:
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
-    return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
+    return (
+        responses_config is not None
+        and "include" in responses_config.get_supported_openai_params(provider_model)
+        and not is_known_non_reasoning_model(deployment_base_model(deployment_model_info) or provider_model, provider)
+    )
 
 
 def _reads_prompt_cache_breakpoint(model: str, forwarded_kwargs: Mapping[str, object]) -> bool:
@@ -738,7 +743,9 @@ def _build_responses_kwargs(
     responses_provider: Final = _responses_provider(model, forwarded_kwargs.get("custom_llm_provider"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
-        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(model, responses_provider),
+        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
+            model, responses_provider, model_info_with_request_base_model(forwarded_kwargs)
+        ),
         auto_summary_level=auto_summary_level,
         include_web_search_sources=responses_provider == LlmProviders.OPENAI.value
         and targets_openai_api(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
