@@ -191,8 +191,8 @@ async def test_region_and_endpoint_lookups_leave_the_event_loop_free(monkeypatch
 
 
 _DEPLOYMENT_CREDENTIALS: Final = {
-    "aws_access_key_id": "AKIATESTACCESSKEY",
-    "aws_secret_access_key": "test-secret",
+    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
 }
 
 

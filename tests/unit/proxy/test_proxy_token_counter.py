@@ -10391,7 +10391,7 @@ async def test_responses_input_tokens_estimates_the_instructions_the_chat_bridge
 
 _MANTLE_US_EAST_1_COUNT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
 _AWS_TEST_CREDENTIALS: Final[Mapping[str, JsonValue]] = MappingProxyType(
-    {"aws_access_key_id": "AKIATESTACCESSKEY", "aws_secret_access_key": "test-secret"}
+    {"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"}
 )
 _PARIS_WEATHER_TURN: Final[dict[str, JsonValue]] = {"role": "user", "content": "What is the weather in Paris?"}
 
