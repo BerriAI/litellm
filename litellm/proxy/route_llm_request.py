@@ -377,7 +377,7 @@ _MESSAGE: Final = BodyParamShape(
     accepted=(Mapping,), description="an object", null_allowed=False, fields=_CONTENT_ITEMS
 )
 _CHAT_MESSAGES: Final = BodyParamShape(accepted=(list,), description="an array", items=_MESSAGE)
-_ANTHROPIC_CONTENT: Final = BodyParamShape(
+_OBJECT_ITEMS: Final = BodyParamShape(
     accepted=(object,),
     description="any value",
     items=BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False),
@@ -390,7 +390,7 @@ _ANTHROPIC_MESSAGES: Final = BodyParamShape(
         accepted=(Mapping,),
         description="an object",
         null_allowed=False,
-        fields=MappingProxyType({"content": _ANTHROPIC_CONTENT}),
+        fields=MappingProxyType({"content": _OBJECT_ITEMS}),
     ),
 )
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
@@ -400,18 +400,23 @@ _RESPONSES_INPUT: Final = BodyParamShape(
 _LLM_CALL_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"user_config": _OBJECT, "extra_body": _OBJECT, "cache": _OBJECT}
 )
-_ROUTES_WITHOUT_LLM_CALL_PARAMS: Final = frozenset({"call_mcp_tool", "asend_message", "apply_guardrail"})
+_ROUTES_WITHOUT_LLM_CALL_PARAM_SHAPES: Final = frozenset(
+    {"call_mcp_tool", "asend_message", "apply_guardrail", "aimage_generation"}
+)
 _FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"extra_body": BodyParamShape(accepted=(Mapping, str), description="an object")}
 )
 
-_BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, "anthropic_messages": "/v1/messages"})
+_BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType(
+    {**ROUTE_ENDPOINT_MAPPING, "anthropic_messages": "/v1/messages", "aimage_generation": "/images/generations"}
+)
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
         "acompletion": MappingProxyType({"messages": _CHAT_MESSAGES, "stream_options": _OBJECT}),
-        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "system": _ANTHROPIC_CONTENT}),
+        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "system": _OBJECT_ITEMS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+        "aimage_generation": MappingProxyType({"prompt": _OBJECT_ITEMS}),
     }
 )
 
@@ -506,7 +511,11 @@ def _mistyped_value(value: object, shape: BodyParamShape) -> _MistypedBodyParam 
 def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *, form_body: bool = False) -> None:
     shapes: Final = MappingProxyType(
         {
-            **(MappingProxyType({}) if route_type in _ROUTES_WITHOUT_LLM_CALL_PARAMS else _LLM_CALL_BODY_PARAM_SHAPES),
+            **(
+                MappingProxyType({})
+                if route_type in _ROUTES_WITHOUT_LLM_CALL_PARAM_SHAPES
+                else _LLM_CALL_BODY_PARAM_SHAPES
+            ),
             **BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})),
             **(_FORM_BODY_PARAM_SHAPES if form_body else MappingProxyType({})),
         }

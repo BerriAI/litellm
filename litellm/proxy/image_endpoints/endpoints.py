@@ -45,7 +45,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_inference_model,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
-from litellm.proxy.route_llm_request import route_request
+from litellm.proxy.route_llm_request import raise_if_body_param_mistyped, route_request
 from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import CallTypes, ImageResponse
@@ -238,6 +238,8 @@ async def image_generation(
                     apply_model_group_alias=request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is not True,
                 )
             )
+
+        raise_if_body_param_mistyped("aimage_generation", _REQUEST_FIELDS.validate_python(data))
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         prompt_value: Final = data.get("prompt")
