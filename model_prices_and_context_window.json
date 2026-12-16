@@ -38692,8 +38692,8 @@
     },
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
-        "deprecation_date": "2026-12-14",
-        "deprecation_source": "https://github.blog/changelog/2026-11-13-upcoming-deprecation-of-selected-github-copilot-models-in-december",
+        "deprecation_date": "2026-12-18",
+        "deprecation_source": "https://github.blog/changelog/2026-12-15-github-copilot-models-deprecated-on-december-14-2026",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 917504,
@@ -136712,5 +136712,25 @@
         "supports_vision": true,
         "supports_web_search": false,
         "tpm": 3000000
+    },
+    "github_copilot/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 917504,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
     }
 }
