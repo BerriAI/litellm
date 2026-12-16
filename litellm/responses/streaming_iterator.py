@@ -8,6 +8,7 @@ import json
 import time
 import traceback
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -3862,6 +3863,7 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
 # A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
+# Past this many characters of them, a connection forgets its oldest.
 _MAX_RETAINED_WARMUP_FRAME_CHARS: Final = 8_000_000
 
 
@@ -3871,6 +3873,7 @@ class _WarmupTurn:
 
     input: tuple[Mapping[str, object], ...] = ()
     previous_response_id: str | None = None
+    frame_chars: int = 0
 
 
 class ManagedResponsesWebSocketHandler:
@@ -3952,7 +3955,9 @@ class ManagedResponsesWebSocketHandler:
         # been committed yet when the next response.create arrives.
         self._session_history: dict[str, list[dict[str, object]]] = {}
         self._cut_off_call_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
-        self._warmup_turns: Mapping[str, _WarmupTurn] = MappingProxyType({})
+        self._warmup_turns: Final[OrderedDict[str, _WarmupTurn]] = (  # mutable-ok: oldest-first eviction queue
+            OrderedDict()
+        )
         self._retained_warmup_frame_chars: int = 0
 
     # ------------------------------------------------------------------
@@ -4176,7 +4181,7 @@ class ManagedResponsesWebSocketHandler:
             },
         }
 
-    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject) -> None:
+    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject, frame_chars: int) -> None:
         """
         Acknowledge a generate=false prewarm without calling the provider.
 
@@ -4187,15 +4192,16 @@ class ManagedResponsesWebSocketHandler:
         """
         response: Final = self._build_warmup_response(msg_obj)
         source: Final = self._warmup_source_params(msg_obj)
-        self._warmup_turns = MappingProxyType(
-            {
-                **self._warmup_turns,
-                str(response["id"]): _WarmupTurn(
-                    input=tuple(self._input_to_messages(source.get("input"))),
-                    previous_response_id=_optional_str(source.get("previous_response_id")),
-                ),
-            }
+        warmup: Final = _WarmupTurn(
+            input=tuple(self._input_to_messages(source.get("input"))),
+            previous_response_id=_optional_str(source.get("previous_response_id")),
+            frame_chars=frame_chars,
         )
+        if warmup.input or warmup.previous_response_id:
+            self._warmup_turns[str(response["id"])] = warmup
+            self._retained_warmup_frame_chars += frame_chars
+        while self._retained_warmup_frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS:
+            self._retained_warmup_frame_chars -= self._warmup_turns.popitem(last=False)[1].frame_chars
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
@@ -4450,16 +4456,8 @@ class ManagedResponsesWebSocketHandler:
         # equivalent. Managed providers must synthesize a completion so clients
         # like Codex can proceed.
         if self._is_warmup_frame(parsed):
-            if self._retained_warmup_frame_chars + len(raw_message) > _MAX_RETAINED_WARMUP_FRAME_CHARS:
-                await self._send_error(
-                    400,
-                    "This connection already holds as much generate=false input as it can. Open a new connection.",
-                    "invalid_request_error",
-                )
-                return
-            self._retained_warmup_frame_chars += len(raw_message)
             try:
-                await self._send_warmup_ack(parsed)
+                await self._send_warmup_ack(parsed, len(raw_message))
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
             return

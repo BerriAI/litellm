@@ -1232,22 +1232,39 @@ class TestManagedWebSocketHandlerIntegration:
         assert aresponses.call_args.kwargs["input"] == [_USER_TURN, reply, _SKILLS, _USER_TURN]
 
     @pytest.mark.asyncio
-    async def test_warmups_stop_being_acknowledged_once_the_connection_holds_its_limit_of_them(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "continued_warmup, expected_input",
+        [(0, [_USER_TURN]), (2, [_BASE_INSTRUCTIONS, _USER_TURN])],
+        ids=["oldest-warmup-forgotten", "newest-warmup-kept"],
+    )
+    async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_forgets_the_oldest(
+        self, monkeypatch: pytest.MonkeyPatch, continued_warmup: int, expected_input: list[dict[str, object]]
     ) -> None:
+        import litellm
         from litellm.responses import streaming_iterator
 
         warmup: Final = json.dumps({"type": "response.create", "generate": False, "input": [_BASE_INSTRUCTIONS]})
         monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUP_FRAME_CHARS", 2 * len(warmup))
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
         websocket: Final = MagicMock(send_text=AsyncMock())
         handler: Final = _managed_handler_on(websocket)
 
         for _ in range(3):
             await handler._process_response_create(warmup)
+        acks: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
+        await handler._process_response_create(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "previous_response_id": acks[2 * continued_warmup + 1]["response"]["id"],
+                    "input": [_USER_TURN],
+                }
+            )
+        )
 
-        sent: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
-        assert [event["type"] for event in sent] == [*["response.created", "response.completed"] * 2, "error"]
-        assert sent[-1]["status"] == 400
+        assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 3
+        assert aresponses.call_args.kwargs.get("input") == expected_input
 
 
 class TestChunkTransformation:
