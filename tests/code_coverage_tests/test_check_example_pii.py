@@ -113,11 +113,18 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         "ghp_" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2s",
         "sk_live_" + "Q7vZ2mK9pW4xR8nB3hT6yU1o",
         "AKIA" + "Q7VZ2MK9PW4XR8NB",
+        "xoxb-" + "823594356941-2909677761890-" + "53eunRSObkkjM83a2648qGgi",
     ],
-    ids=["google", "github", "stripe", "aws"],
+    ids=["google", "github", "stripe", "aws", "slack"],
 )
 def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
     assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
+
+
+def test_aws_key_ids_are_flagged_without_the_sk_entropy_and_digit_rules() -> None:
+    assert checks.example_pii_kinds("aws_access_key_id: " + "AKIA" + "HVQKRMPNHVQKRMWZ") == ("key",)
+    assert checks.example_pii_kinds("aws_access_key_id: " + "ASIA" + "HVQKRMPNHVQKRMWZ") == ("key",)
+    assert checks.example_pii_kinds("aws_access_key_id: " + "AKIA" + "YOURACCESSKEYID1") == ()
 
 
 def test_documented_aws_example_key_and_region_constants_pass() -> None:

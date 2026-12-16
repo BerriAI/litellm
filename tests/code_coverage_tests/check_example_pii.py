@@ -131,11 +131,22 @@ def has_sequential_run(text: str) -> bool:
     )
 
 
+def is_placeholder_key(suffix: str) -> bool:
+    return bool(PLACEHOLDER_KEY_RE.search(suffix)) or has_sequential_run(suffix)
+
+
 def is_real_key(suffix: str) -> bool:
-    if PLACEHOLDER_KEY_RE.search(suffix) or has_sequential_run(suffix) or not any(ch.isalpha() for ch in suffix):
+    if is_placeholder_key(suffix) or not any(ch.isalpha() for ch in suffix):
         return False
     mixed_case: Final = any(ch.isupper() for ch in suffix) and any(ch.islower() for ch in suffix)
     return (mixed_case or any(ch.isdigit() for ch in suffix)) and bits_per_char(suffix) >= MIN_KEY_BITS_PER_CHAR
+
+
+def is_real_key_match(match: re.Match[str]) -> bool:
+    prefixed_suffix: Final = match.group(1)
+    if prefixed_suffix is not None:
+        return is_real_key(prefixed_suffix)
+    return not is_placeholder_key(match.group(2))
 
 
 def example_pii_kinds(line: str) -> tuple[Kind, ...]:
@@ -147,7 +158,7 @@ def example_pii_kinds(line: str) -> tuple[Kind, ...]:
         "phone number" for match in EXAMPLE_PHONE_RE.finditer(line) if is_real_phone(match)
     )
     keys: Final[tuple[Kind, ...]] = tuple(
-        "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key(match.group(1) or match.group(2))
+        "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key_match(match)
     )
     return emails + phones + keys
 
