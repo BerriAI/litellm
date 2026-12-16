@@ -185,9 +185,17 @@ def _semconv_message(message: Mapping[str, object], default_role: str) -> Mappin
     chat_message: Final = _responses_item_as_chat_message(message)
     if chat_message is not None:
         return _semconv_chat_message(chat_message, default_role)
-    if message.get("role") is None and isinstance(message.get("type"), str):
-        return {"role": default_role, "parts": (message,)}
+    kind: Final = message.get("type")
+    if message.get("role") is None and isinstance(kind, str):
+        return {"role": _responses_item_role(kind, default_role), "parts": (message,)}
     return _semconv_chat_message(message, default_role)
+
+
+def _responses_item_role(kind: str, default_role: str) -> str:
+    """Who wrote a Responses API item: the model for calls and reasoning, a tool for call outputs."""
+    if kind.endswith("_call") or kind == "reasoning":
+        return "assistant"
+    return "tool" if kind.endswith("_call_output") else default_role
 
 
 def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -206,9 +214,11 @@ def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, 
         return {"role": "assistant", "tool_calls": ({"id": call_id, "type": "custom", "custom": custom},)}
     if kind in ("function_call_output", "custom_tool_call_output"):
         return {"role": "tool", "tool_call_id": call_id, "content": item.get("output")}
-    reasoning: Final = (*parts_of(item.get("summary")), *parts_of(item.get("content")))
-    if kind == "reasoning" and reasoning:
-        return {"role": "assistant", "content": reasoning}
+    content: Final = item.get("content")
+    reasoning_text: Final = content if isinstance(content, str) else None
+    reasoning_blocks: Final = (*parts_of(item.get("summary")), *parts_of(content))
+    if kind == "reasoning" and (reasoning_text or reasoning_blocks):
+        return {"role": "assistant", "reasoning_content": reasoning_text, "content": reasoning_blocks}
     return None
 
 

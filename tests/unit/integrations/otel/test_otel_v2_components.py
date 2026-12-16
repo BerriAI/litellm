@@ -456,7 +456,15 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             {"type": "custom_tool_call_output", "call_id": "call_2", "output": "1"},
             {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"},
             {"type": "reasoning", "id": "rs_3", "summary": [], "content": [{"type": "reasoning_text", "text": "raw"}]},
+            {
+                "type": "reasoning",
+                "id": "rs_4",
+                "summary": [{"type": "summary_text", "text": "short"}],
+                "content": "full chain",
+            },
             {"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"},
+            {"type": "shell_call_output", "call_id": "sh_1", "output": []},
+            {"type": "item_reference", "id": "msg_1"},
         ),
     )
     attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
@@ -473,12 +481,21 @@ def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
             "parts": [{"type": "tool_call", "id": "call_2", "name": "run_sql", "arguments": "select 1"}],
         },
         {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_2", "response": "1"}]},
-        {"role": "user", "parts": [{"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"}],
+        },
         {"role": "assistant", "parts": [{"type": "reasoning", "content": "raw"}]},
         {
-            "role": "user",
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "full chain"}, {"type": "reasoning", "content": "short"}],
+        },
+        {
+            "role": "assistant",
             "parts": [{"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"}],
         },
+        {"role": "tool", "parts": [{"type": "shell_call_output", "call_id": "sh_1", "output": []}]},
+        {"role": "user", "parts": [{"type": "item_reference", "id": "msg_1"}]},
     ]
 
 
