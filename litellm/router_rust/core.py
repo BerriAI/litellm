@@ -126,7 +126,6 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
-    python_handler_name,
     realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
@@ -2275,6 +2274,7 @@ class RustCore(
         deleted: Final = [self._hosted._core_delete_deployment(id=i) for i in changes.delete]  # pyright: ignore[reportPrivateUsage]  # see __init__
         if changes.redis_cache is not None:
             # `_core_update_redis_cache`: the routing state's cache gains the Redis cache.
+            first_redis: Final = self._cache.redis_cache is None
             self._cache.attach_redis_cache(changes.redis_cache)
             redis: Final = connect(changes.redis_cache)
             self._usage.attach_redis(redis)
@@ -2283,6 +2283,9 @@ class RustCore(
             self._session_pins.attach_redis(redis)
             self._checks.prompt_caching_pin_cache.attach_redis_cache(changes.redis_cache)
             self._prerouter.attach_redis_cache(changes.redis_cache)
+            budget_limiter: Final = self._checks.budget_limiter()
+            if first_redis and budget_limiter is not None:
+                budget_limiter.reopen_provider_budgets_from_shared_cache()
         return ApplyResult(
             version=self._hosted._registry_version,  # pyright: ignore[reportPrivateUsage]  # see __init__
             upserted=upserted,
@@ -5548,7 +5551,7 @@ class _Driver:
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
         from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
 
-        return is_create_that_may_already_exist(python_handler_name(self._plan), error)
+        return is_create_that_may_already_exist(self._plan.handler, error)
 
     def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
         from litellm.router_utils.fallback_event_handlers import log_create_not_resent
