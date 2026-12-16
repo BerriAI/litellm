@@ -201,6 +201,15 @@ class RouteChecks:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
+    def key_lists_route(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        listed_routes: Final = (r for r in valid_token.allowed_routes or () if isinstance(r, str))
+        return any(
+            RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route)
+            or RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
+            for allowed_route in listed_routes
+        )
+
+    @staticmethod
     def key_allowed_routes_grant(route: str, valid_token: UserAPIKeyAuth) -> bool:
         try:
             return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token)
@@ -480,18 +489,7 @@ class RouteChecks:
         ):
             pass
         elif valid_token.allowed_routes is not None:
-            # check if route is in allowed_routes (exact match or prefix match)
-            route_allowed = False
-            for allowed_route in valid_token.allowed_routes:
-                if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                    route_allowed = True
-                    break
-
-                if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
-                    route_allowed = True
-                    break
-
-            if not route_allowed:
+            if not RouteChecks.key_lists_route(route=route, valid_token=valid_token):
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
