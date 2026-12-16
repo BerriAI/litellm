@@ -10704,6 +10704,31 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, None, id="no-duration-requested"),
+        pytest.param("7d", datetime(2026, 2, 12, 12, tzinfo=timezone.utc), id="7d-requested"),
+    ],
+)
+@pytest.mark.parametrize("cleared", ["", "  "])
+async def test_cleared_team_member_key_duration_leaves_the_requested_expiry(
+    monkeypatch: pytest.MonkeyPatch, cleared: str, requested: str | None, expected: datetime | None
+) -> None:
+    import time_machine
+
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": cleared})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(datetime(2026, 2, 5, 12, tzinfo=timezone.utc), tick=False):
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration=requested),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expected
+
+
 async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     import time_machine
 
@@ -21110,6 +21135,17 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
     sent = mock_prisma_client.db.litellm_verificationtoken.update.call_args.kwargs["data"]
     assert sent["max_budget"] == 42.0
     assert before <= sent["settings_updated_at"] <= after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_invite_email", [True, False])
+async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row(send_invite_email: bool) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
 
 
 @pytest.mark.asyncio
