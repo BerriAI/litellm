@@ -5317,6 +5317,33 @@ async def test_output_parse_pii_streaming_passes_the_text_through_when_a_placeho
 
 
 @pytest.mark.asyncio
+async def test_output_parse_pii_streaming_restores_a_buffered_tool_call_when_another_placeholder_value_is_not_text():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="call_1",
+        type="function",
+        index=0,
+        function=Function(name="save_contact", arguments='{"name": "<PERSON_1>", "age": "<AGE_1>"}'),
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk(None, tool_calls=[tool_call])
+        yield _chat_text_chunk(None, finish_reason="tool_calls")
+
+    chunks: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<AGE_1>": 5, "<PERSON_1>": "John Smith"}}},
+        )
+    ]
+
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks))
+    assert [json.loads(call.function.arguments) for call in tool_calls] == [{"name": "John Smith", "age": "<AGE_1>"}]
+
+
+@pytest.mark.asyncio
 async def test_output_parse_pii_streaming_restores_a_tool_call_that_follows_streamed_text():
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
 

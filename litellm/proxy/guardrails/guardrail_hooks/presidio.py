@@ -1767,7 +1767,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 False, self.get_presidio_settings_from_request_data(request_data or {}), request_data
             )
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
-        pii_tokens: Final = metadata.get("pii_tokens", {})
+        raw_pii_tokens: Final = cast("object", metadata.get("pii_tokens"))  # cast-ok: untyped request metadata
+        pii_tokens: Final = dict(_string_pii_tokens(raw_pii_tokens))
         if not pii_tokens:
             verbose_proxy_logger.debug("No pii_tokens found in request_data['metadata'] — nothing to unmask")
 
