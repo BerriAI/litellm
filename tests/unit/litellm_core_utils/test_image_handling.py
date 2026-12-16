@@ -915,10 +915,11 @@ async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_
 @pytest.mark.parametrize(("encoding", "decoder"), (("gzip", "zlib"), ("br", "brotli"), ("zstd", "zstandard")))
 async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode, encoding, decoder):
     pytest.importorskip(decoder)
-    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (b"not a compressed stream",))
+    url, fetched = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (b"not a compressed stream",))
 
-    with pytest.raises(litellm.ImageFetchError, match="Unable to fetch image"):
+    with pytest.raises(litellm.ImageFetchError, match="compressed media body is invalid"):
         await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+    assert fetched == [url]
 
 
 def _raw_deflate(data: bytes) -> bytes:
@@ -1277,6 +1278,43 @@ async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_still_send
     with pytest.raises(litellm.ImageFetchError, match="compressed media body is larger than"):
         await _convert_url(mode, url, max_bytes=limit)
     assert next(empty_blocks, None) is not None
+
+
+_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS: Final = b"\x02\x08\x20\x80\x00" * 13107
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_that_burns_cpu_without_decoding_to_anything(
+    monkeypatch, mode
+):
+    empty_blocks: Final = repeat(_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS, 4096)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: _gzip_after_empty_blocks(PNG_BODY, empty_blocks))
+
+    with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
+        await _convert_url(mode, url, max_bytes=1024**3)
+    assert next(empty_blocks, None) is not None
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_one_byte_frames_that_burns_cpu(monkeypatch, mode):
+    one_byte_frames: Final = repeat(pytest.importorskip("zstandard").compress(b"\x00") * 6000, 4096)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: one_byte_frames)
+
+    with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
+        await _convert_url(mode, url, max_bytes=1024**3)
+    assert next(one_byte_frames, None) is not None
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_stacked_body_whose_inner_layer_burns_cpu_without_decoding(
+    monkeypatch, mode
+):
+    inner_layer: Final = b"".join(_gzip_after_empty_blocks(PNG_BODY, repeat(_EMPTY_FIXED_HUFFMAN_DEFLATE_BLOCKS, 1024)))
+    outer_layer: Final = gzip.compress(inner_layer, compresslevel=1)
+    url, _ = _serve_streamed_png(monkeypatch, mode, ("gzip", "gzip"), lambda: (outer_layer,))
+
+    with pytest.raises(litellm.ImageFetchError, match="took too much CPU time"):
+        await _convert_url(mode, url, max_bytes=2 * len(inner_layer))
 
 
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
