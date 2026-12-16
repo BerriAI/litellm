@@ -909,6 +909,114 @@ async def test_concurrent_relay_startup_scopes_listing_snapshots_per_server(monk
             await listener_task
 
 
+async def test_relay_startup_reads_one_catalog_snapshot_for_every_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from mcp.client.session import ClientSession
+    from mcp.types import ServerCapabilities, Tool, ToolsCapability
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import catalog, operations
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk
+
+    servers: Final = tuple(
+        MCPServer(
+            server_id=f"server-{index}",
+            name=f"upstream{index}",
+            url=f"http://localhost/{index}",
+            transport=MCPTransport.http,
+            protocol_version="2026-07-28",
+        )
+        for index in range(4)
+    )
+    servers_by_id: Final = {server.server_id: server for server in servers}
+    manager: Final = operations.global_mcp_server_manager
+    snapshots_read: Final = asyncio.Queue[object]()
+
+    async def allowed_servers(
+        *,
+        user_api_key_auth: object = None,
+        mcp_servers: Sequence[str] | None = None,
+        client_ip: str | None = None,
+    ) -> Sequence[MCPServer]:
+        _ = (user_api_key_auth, client_ip)
+        if mcp_servers is None:
+            return servers
+        return tuple(servers_by_id[name] for name in mcp_servers if name in servers_by_id)
+
+    async def filtered_tools(
+        server: MCPServer,
+        *,
+        context: OperationContext,
+        allowed_mcp_servers: Sequence[MCPServer],
+        prefetched_oauth_creds: Mapping[str, object],
+        params: object = None,
+        record_listing: bool = False,
+        listing_updates: object = None,
+        use_tool_list_cache: bool = True,
+    ) -> tuple[ListToolsResult, ServerListOk]:
+        _ = (context, allowed_mcp_servers, prefetched_oauth_creds, params, record_listing, listing_updates)
+        _ = use_tool_list_cache
+        snapshots_read.put_nowait(manager.catalog.current())
+        tools: Final = [Tool(name=f"{server.name}_tool", input_schema={"type": "object"})]
+        return ListToolsResult(tools=tools), ServerListOk(tool_count=len(tools))
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(manager, "registry", dict(servers_by_id))
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", allowed_servers)
+    monkeypatch.setattr(catalog, "get_filtered_server_tools", filtered_tools)
+
+    stop: Final = asyncio.Event()
+
+    def make_client() -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            await connected(upstream)
+            await stop.wait()
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = tuple(
+        subscriptions.SubscriptionTarget(server, make_client(), f"fp-{server.server_id}") for server in servers
+    )
+
+    async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    async def authorize() -> OperationContext:
+        return OperationContext(_caller=None)
+
+    acknowledged: Final = asyncio.Event()
+    sender: Final = Mock(spec=ServerSession)
+    sender.send_notification = AsyncMock(side_effect=lambda *_args, **_kwargs: acknowledged.set())
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve_targets)
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+
+    listener_task: Final = asyncio.create_task(service.listen(context(sender), request, authorize, "alice"))
+    try:
+        async with asyncio.timeout(2):
+            await acknowledged.wait()
+        read: Final = tuple(snapshots_read.get_nowait() for _ in range(snapshots_read.qsize()))
+        assert len(read) >= len(servers)
+        assert read[0] is not None
+        assert all(snapshot is read[0] for snapshot in read)
+    finally:
+        stop.set()
+        listener_task.cancel()
+        with pytest.raises((asyncio.CancelledError, MCPError)):
+            await listener_task
+
+
 async def test_relay_scoped_listing_withholds_request_wide_bearer_across_targets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

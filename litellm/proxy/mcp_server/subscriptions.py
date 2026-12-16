@@ -771,7 +771,8 @@ class GatewaySubscriptions:
 
         try:
             async with _listener_admission(targets), anyio.create_task_group() as group:
-                honored: Final = await _start_relays(group, relay, targets)
+                async with operations.global_mcp_server_manager.catalog.operation():
+                    honored: Final = await _start_relays(group, relay, targets)
                 notifications: Final = _merge_honored_filters(honored)
                 group.start_soon(_recheck_authorization, check)
                 try:
