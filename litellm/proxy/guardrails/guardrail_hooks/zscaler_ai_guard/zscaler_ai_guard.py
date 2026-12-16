@@ -32,7 +32,10 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.guardrails import LitellmParams
-    from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import (
+        ZscalerAIGuardConfigModel,
+        ZscalerAIGuardStreamingParams,
+    )
 
 DEFAULT_GUARDRAIL_TIMEOUT: Final = 5.0
 _ZSCALER_RESPONSE: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
@@ -55,6 +58,7 @@ class ZscalerAIGuard(CustomGuardrail):
         send_user_api_key_user_id: bool | None = None,
         send_user_api_key_team_id: bool | None = None,
         timeout: float | None = None,
+        streaming: "ZscalerAIGuardStreamingParams | None" = None,
         **kwargs,
     ):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
@@ -89,6 +93,8 @@ class ZscalerAIGuard(CustomGuardrail):
 
         super().__init__(**kwargs)
         self.timeout = self._resolve_timeout(timeout)
+        if streaming is not None:
+            self._apply_streaming_settings(streaming)
 
         verbose_proxy_logger.debug("ZscalerAIGuard Initializing ...")
 
@@ -110,6 +116,18 @@ class ZscalerAIGuard(CustomGuardrail):
             return DEFAULT_GUARDRAIL_TIMEOUT
 
         return timeout
+
+    def _apply_streaming_settings(self, streaming: "ZscalerAIGuardStreamingParams") -> None:
+        if streaming.streaming_buffer_until_moderated is not None:
+            self.streaming_buffer_until_moderated: bool = streaming.streaming_buffer_until_moderated
+        if streaming.streaming_buffer_release_on_scan is not None:
+            self.streaming_buffer_release_on_scan: bool = streaming.streaming_buffer_release_on_scan
+        if streaming.streaming_end_of_stream_only is not None:
+            self.streaming_end_of_stream_only: bool = streaming.streaming_end_of_stream_only
+        if streaming.streaming_sampling_rate is not None:
+            self.streaming_sampling_rate: int = streaming.streaming_sampling_rate
+        if streaming.streaming_scan_in_background is not None:
+            self.streaming_scan_in_background: bool = streaming.streaming_scan_in_background
 
     def update_in_memory_litellm_params(self, litellm_params: "LitellmParams") -> None:
         super().update_in_memory_litellm_params(litellm_params)

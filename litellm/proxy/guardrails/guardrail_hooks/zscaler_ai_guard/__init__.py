@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Final
 
 from litellm.types.guardrails import SupportedGuardrailIntegrations
+from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardStreamingParams
 
 from .zscaler_ai_guard import ZscalerAIGuard
 
@@ -11,6 +12,12 @@ if TYPE_CHECKING:
 def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"):
     import litellm
 
+    guardrail_name: Final = guardrail.get("guardrail_name", "")
+    nested: Final = litellm_params.optional_params
+    streaming_settings: Final = {
+        **(litellm_params.model_extra or {}),
+        **({} if nested is None else nested.model_dump(exclude_unset=True)),
+    }
     _zscaler_ai_guard_callback: Final = ZscalerAIGuard(
         api_base=litellm_params.api_base,
         api_key=litellm_params.api_key,
@@ -19,7 +26,10 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         send_user_api_key_user_id=litellm_params.send_user_api_key_user_id,
         send_user_api_key_team_id=litellm_params.send_user_api_key_team_id,
         timeout=litellm_params.timeout,
-        guardrail_name=guardrail.get("guardrail_name", ""),
+        streaming=ZscalerAIGuardStreamingParams.model_validate(
+            streaming_settings, context={"guardrail_name": guardrail_name}
+        ),
+        guardrail_name=guardrail_name,
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
     )
