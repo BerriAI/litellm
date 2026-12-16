@@ -190,6 +190,26 @@ def test_profile_arn_without_base_model_resends_without_signed_thinking_when_bed
     assert len(resent["messages"]) == len(first["messages"]) == 3
 
 
+@pytest.mark.parametrize(
+    ("model", "deployment"),
+    [(_PROFILE_ARN, {}), (_CONVERSE_LIKE_PROFILE_ARN, _CONVERSE_LIKE_API_BASE)],
+    ids=["converse", "converse_like"],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_resend_sends_the_same_extra_body_fields_as_the_first_call(
+    model: str, deployment: dict[str, str], asynchronous: bool
+) -> None:
+    guardrail: Final = {"guardrailIdentifier": "gr-profile", "guardrailVersion": "3"}
+    bedrock: Final = _rejecting_signed_thinking(_SIGNATURE_REJECTION)
+
+    answer: Final = _send(
+        model, bedrock, asynchronous=asynchronous, extra_body={"guardrailConfig": guardrail}, **deployment
+    )
+
+    assert answer == "13:10"
+    assert [body.get("guardrailConfig") for body in bedrock.bodies] == [guardrail, guardrail]
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_resend_keeps_a_tool_call_turn_and_drops_signed_thinking_from_its_content(asynchronous: bool) -> None:
     tool_call_history: Final = (

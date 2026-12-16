@@ -4895,13 +4895,16 @@ def _native_output_attempt_timeout(
 
 
 def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = dict(ctx.optional_params)
     return call_with_signed_thinking_retry(
         ctx.model,
         ctx.litellm_params.get("base_model"),
         ctx.messages,
         ctx.logging,
         lambda: _complete_bedrock_attempt(ctx),
-        lambda messages: _complete_bedrock_attempt(replace(ctx, messages=list(messages))),
+        lambda messages: _complete_bedrock_attempt(
+            replace(ctx, messages=list(messages), optional_params=params, unnarrowed_optional_params=params)
+        ),
     )
 
 
