@@ -3678,6 +3678,27 @@ def test_map_openai_params_translation_config_requires_target_language():
         assert "translationConfig" not in mapped.get("generationConfig", {})
 
 
+@pytest.mark.parametrize("bad", [{}, {"echo_target_language": True}, {"target_language_code": ""}, "ko"])
+def test_session_update_with_incomplete_translation_config_is_rejected_unless_drop_params(bad: object) -> None:
+    model: Final = "gemini-4-live-translate"
+    session: Final = {"modalities": ["audio"], "translation_config": bad}
+
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(model, session, setup_sent=False)
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.translation_config")
+    assert GeminiRealtimeConfig(drop_params=True).setup_session_update_rejection(model, session, setup_sent=False) is None
+
+
+def test_session_update_with_a_target_language_is_not_rejected() -> None:
+    session: Final = {"translation_config": {"targetLanguageCode": "es", "echoTargetLanguage": False}}
+
+    assert (
+        GeminiRealtimeConfig().setup_session_update_rejection("gemini-4-live-translate", session, setup_sent=False)
+        is None
+    )
+
+
 def test_gemini_session_update_forwards_translation_config_in_setup():
     """End to end: the first session.update carries translationConfig into the Gemini setup."""
     config: Final = GeminiRealtimeConfig()

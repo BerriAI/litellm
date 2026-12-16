@@ -179,26 +179,30 @@ class _TranslationGenerationConfig(TypedDict, total=False):
     translationConfig: ReadOnly[TranslationConfig]
 
 
-def _translation_generation_config(value: object) -> _TranslationGenerationConfig:
-    empty: Final[_TranslationGenerationConfig] = {}
-    settings: Final = as_str_mapping(value)
-    if settings is None:
-        return empty
+def _translation_config(value: object) -> TranslationConfig | None:
+    settings: Final = as_str_mapping(value) or {}
     target: Final = settings.get("target_language_code", settings.get("targetLanguageCode"))
     if not isinstance(target, str) or not target:
+        return None
+    echo: Final = settings.get("echo_target_language", settings.get("echoTargetLanguage"))
+    if isinstance(echo, bool):
+        return TranslationConfig(targetLanguageCode=target, echoTargetLanguage=echo)
+    return TranslationConfig(targetLanguageCode=target)
+
+
+def _translation_generation_config(value: object) -> _TranslationGenerationConfig:
+    empty: Final[_TranslationGenerationConfig] = {}
+    if value is None:
+        return empty
+    config: Final = _translation_config(value)
+    if config is None:
         verbose_logger.warning(
             "Gemini Realtime: translation_config without target_language_code dropped; "
             "live-translate models stream silence without one."
         )
         return empty
-    echo: Final = settings.get("echo_target_language", settings.get("echoTargetLanguage"))
-    if isinstance(echo, bool):
-        with_echo: Final[_TranslationGenerationConfig] = {
-            "translationConfig": TranslationConfig(targetLanguageCode=target, echoTargetLanguage=echo)
-        }
-        return with_echo
-    config: Final[_TranslationGenerationConfig] = {"translationConfig": TranslationConfig(targetLanguageCode=target)}
-    return config
+    translation: Final[_TranslationGenerationConfig] = {"translationConfig": config}
+    return translation
 
 
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
@@ -800,9 +804,25 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             )
         return (
             self._avatar_rejection(session)
+            or self._translation_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
+        )
+
+    @staticmethod
+    def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        value: Final = session.get("translation_config")
+        if value is None or _translation_config(value) is not None:
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=(
+                "Invalid value for 'session.translation_config': expected an object with a non-empty "
+                "target_language_code, since live-translate models stream silence without one. "
+                "Set drop_params to drop it instead"
+            ),
+            param="session.translation_config",
         )
 
     def _avatar_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
