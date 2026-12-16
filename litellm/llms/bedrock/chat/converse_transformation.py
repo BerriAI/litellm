@@ -3995,7 +3995,7 @@ class AmazonConverseConfig(BaseConfig):
             else sum(
                 1
                 for block in message["content"]
-                if (tool_use := block.get("toolUse")) is not None and self.is_web_grounding_search(tool_use)
+                if "toolUse" in block and self.is_web_grounding_search(block["toolUse"])
             ),
         )
 

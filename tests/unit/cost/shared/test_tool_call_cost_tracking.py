@@ -1690,9 +1690,6 @@ def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost
     [
         "amazon.nova-2-lite-v1:0",
         "us.amazon.nova-2-lite-v1:0",
-        "global.amazon.nova-2-lite-v1:0",
-        "us.amazon.nova-2-pro-preview-20251202-v1:0",
-        "amazon.nova-premier-v1:0",
     ],
 )
 def test_bedrock_nova_web_grounding_bills_each_search_on_top_of_tokens(local_model_cost_map, model: str):
