@@ -18,6 +18,9 @@ from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 
 _ADAPTIVE_BUDGET_REASON: Final = "it is not an integer, so litellm sends adaptive thinking with no budget."
 
+# The only levels every TokenHub reasoning model accepts: glm-* answers 400005 to "medium" and "xhigh".
+_FORWARDED_REASONING_EFFORTS: Final = frozenset({"low", "high", "max"})
+
 
 class ThinkingPayload(TypedDict, total=False):
     """Tencent TokenHub `thinking` object.
@@ -69,6 +72,8 @@ class TencentChatConfig(OpenAIGPTConfig):
             # spreads this dict into its own extra_body assembly downstream.
             extra_body: Final[ThinkingExtraBody] = {"thinking": thinking}
             mapped_params["extra_body"] = extra_body
+        if not isinstance(thinking_value, dict) and reasoning_effort in _FORWARDED_REASONING_EFFORTS:
+            mapped_params["reasoning_effort"] = reasoning_effort
         return mapped_params
 
     @classmethod

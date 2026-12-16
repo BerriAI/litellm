@@ -89,6 +89,28 @@ def test_map_openai_params_none_reasoning_effort_disables_thinking():
     assert "reasoning_effort" not in result
 
 
+@pytest.mark.parametrize(
+    "model, thinking_type",
+    (("tencent/deepseek-v4-pro", "enabled"), ("tencent/glm-5.3", "enabled"), ("tencent/minimax-m3", "adaptive")),
+)
+@pytest.mark.parametrize(
+    "reasoning_effort, forwarded",
+    (("low", "low"), ("high", "high"), ("max", "max"), ("medium", None), ("xhigh", None), ("minimal", None)),
+)
+def test_map_openai_params_forwards_the_reasoning_effort_level_next_to_thinking(
+    local_model_cost_map, model: str, thinking_type: str, reasoning_effort: str, forwarded: str | None
+):
+    result: Final = TencentChatConfig().map_openai_params(
+        non_default_params={"reasoning_effort": reasoning_effort},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert result["extra_body"]["thinking"] == {"type": thinking_type}
+    assert result.get("reasoning_effort") == forwarded
+
+
 def test_map_openai_params_thinking_priority_over_reasoning_effort():
     config = TencentChatConfig()
     with patch(
@@ -107,6 +129,7 @@ def test_map_openai_params_thinking_priority_over_reasoning_effort():
 
     assert "thinking" not in result
     assert result["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert "reasoning_effort" not in result
 
 
 def test_map_openai_params_extracts_thinking_and_effort_from_optional_params():
