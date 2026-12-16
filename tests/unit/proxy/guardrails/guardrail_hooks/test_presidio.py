@@ -11,6 +11,7 @@ import re
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from itertools import chain
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
@@ -5319,7 +5320,7 @@ async def test_output_parse_pii_streaming_restores_a_tool_call_that_follows_stre
     ]
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Saving John Smith"
-    tool_calls: Final = [call for chunk in chunks for call in chunk.choices[0].delta.tool_calls or []]
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks))
     assert [(call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [
         ("save_contact", {"name": "John Smith"})
     ]
@@ -5354,24 +5355,24 @@ async def test_output_parse_pii_streaming_keeps_a_tool_call_on_its_own_choice_af
         )
         yield choice_chunk(1, finish_reason="tool_calls")
 
-    choices: Final = [
-        choice
+    chunks: Final = [
+        chunk
         async for chunk in guardrail.async_post_call_streaming_iterator_hook(
             user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
             response=upstream(),
             request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "John Smith"}}},
         )
-        for choice in chunk.choices
     ]
+    choices: Final = list(chain.from_iterable(chunk.choices for chunk in chunks))
 
     assert {
         index: (
             "".join(choice.delta.content or "" for choice in choices if choice.index == index),
             [
                 json.loads(call.function.arguments)
-                for choice in choices
-                if choice.index == index
-                for call in choice.delta.tool_calls or []
+                for call in chain.from_iterable(
+                    choice.delta.tool_calls or [] for choice in choices if choice.index == index
+                )
             ],
             [choice.finish_reason for choice in choices if choice.index == index and choice.finish_reason],
         )
