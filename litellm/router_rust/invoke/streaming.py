@@ -1796,11 +1796,13 @@ def _stream_raised_error_status(error: Exception) -> int | None:
 def _stream_fallback_error_for_raised(
     attempt: StreamAttempt, error: Exception, model: str, has_generated_content: bool, llm_provider: str = "anthropic"
 ) -> MidStreamFallbackError | None:
-    """The pre-stream retry rule (408, 409, 429, 5xx); None means the raise propagates unchanged."""
+    """The pre-stream retry rule (408, 409, 429, 5xx), plus a 401, 403, 404 or 408 refusal, which retries in
+    its group and falls back as the same call without streaming does; None means the raise propagates
+    unchanged."""
     if has_generated_content:
         return None
     status_code: Final = _stream_raised_error_status(error)
-    if status_code is None or attempt.should_retry_status(status_code):
+    if status_code is None or status_code in _REFUSALS_RECOVERED_AS_A_CALL or attempt.should_retry_status(status_code):
         return _stream_pre_content_error(error, model, llm_provider)
     return None
 
