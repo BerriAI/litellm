@@ -998,9 +998,9 @@ _HARMLESS: Final = re.compile(
     |ALTER\s+TABLE\b)""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
-_BLOCK_OPENER: Final = re.compile(r"\s*(?:BEGIN|IF|ELSIF|ELSE|FOR|WHILE|LOOP)\b", re.IGNORECASE)
 _BLOCK_GUARD: Final = re.compile(
-    r"\s*(?:(?P<bare>BEGIN|ELSE|LOOP)|(?P<condition>IF|ELSIF)|(?P<loop>FOR|WHILE))\b", re.IGNORECASE
+    r"\s*(?:(?P<bare>BEGIN|ELSE|LOOP)|(?P<condition>IF|ELSIF|(?:EXCEPTION\s+)?WHEN|CASE)|(?P<loop>FOR|WHILE))\b",
+    re.IGNORECASE,
 )
 _GUARD_TOKEN: Final = re.compile(r"[()]|\b(?:CASE|END|THEN|LOOP)\b", re.IGNORECASE)
 _GUARD_DEPTH: Final = MappingProxyType({"(": 1, "CASE": 1, ")": -1, "END": -1})
@@ -1317,7 +1317,7 @@ MAX_ROWS: Final = 20
 
 def _clip(statement: str, limit: int = 90) -> str:
     """Render a statement for the table: the DDL itself, clipped, without its `DO $$` preamble."""
-    match: Final = None if _BLOCK_OPENER.match(statement) is None else _DDL_START.search(statement)
+    match: Final = None if _BLOCK_GUARD.match(statement) is None else _DDL_START.search(statement)
     ddl: Final = statement[match.start() :] if match is not None else statement
     clipped: Final = ddl if len(ddl) <= limit else f"{ddl[: limit - 1]}…"
     return clipped

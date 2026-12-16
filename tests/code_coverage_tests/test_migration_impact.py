@@ -1505,3 +1505,23 @@ def test_recreating_a_retired_table_locks_the_live_parent(
         impact.INFO,
         impact.LOCK,
     ]
+
+
+@pytest.mark.parametrize(
+    ("handler", "end"),
+    [
+        ("EXCEPTION WHEN undefined_table THEN", ""),
+        ("EXCEPTION WHEN division_by_zero THEN NULL; WHEN OTHERS THEN", ""),
+        ("CASE WHEN true THEN", "END CASE;"),
+    ],
+)
+def test_when_branch_tracks_new_table_and_its_foreign_key(handler: str, end: str) -> None:
+    sql = (
+        f'DO $$ BEGIN PERFORM 1; {handler} CREATE TABLE IF NOT EXISTS "New" '
+        '(id TEXT REFERENCES "LiteLLM_BudgetTable"("budget_id")); '
+        f'ALTER TABLE "New" ADD required TEXT NOT NULL; {end} END $$;'
+    )
+    statements = impact.split_statements(sql)
+    findings = tuple(impact._classify_in_order({"handler": statements}, _context(schema=_base_schema()), frozenset()))
+    assert next(f.severity for f in findings if "CREATE TABLE" in f.statement) == impact.LOCK
+    assert next(f.severity for f in findings if "ALTER TABLE" in f.statement) == impact.INFO
