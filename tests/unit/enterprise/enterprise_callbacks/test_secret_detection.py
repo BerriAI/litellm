@@ -1056,6 +1056,36 @@ def test_guardrail_naming_a_bundled_file_detector_without_its_path_scans_with_it
     assert token not in named.redact_text(text)
 
 
+@pytest.mark.parametrize("own_entry_name", ["OwnDetector", "GitHubTokenCustomDetector"])
+def test_guardrail_naming_a_bundled_detector_its_own_plugin_file_also_defines_scans_with_its_own(
+    tmp_path: Path, own_entry_name: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "own_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'own_[0-9]{8}')]\n\n\n"
+        "class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own GitHub'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector"},
+                {"name": own_entry_name, "path": f"file://{plugin_file}"},
+            ]
+        },
+    )
+
+    assert guardrail.redact_text("key oaix_12345678 here") == "key [REDACTED] here"
+
+
 def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
     guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="plain-names",
