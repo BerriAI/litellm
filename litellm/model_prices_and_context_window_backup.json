@@ -115444,23 +115444,26 @@
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says cache write pricing for Gemini 4 Hydrogen (33.482 DBU per 1M tokens, 60.268 Priority) is effective as of January 12, 2027, so until then cache writes bill at the input rate. Gemini 4 Hydrogen on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-hydrogen on a global endpoint, and Databricks supports text input only."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says cache write pricing for Gemini 4 Hydrogen (33.482 DBU per 1M tokens, 60.268 Priority) is effective as of January 12, 2027, so until then cache writes bill at the input rate. Gemini 4 Hydrogen on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-hydrogen on a global endpoint, and Databricks accepts text, image, video, and audio inputs."},
         "mode": "chat",
         "output_cost_per_token": 9.37503e-06,
         "output_cost_per_token_priority": 1.687497e-05,
         "output_dbu_cost_per_token": 0.000133929,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
-            "text"
+            "text",
+            "image",
+            "audio",
+            "video"
         ],
         "supported_output_modalities": [
             "text"
         ],
-        "supports_audio_input": false,
+        "supports_audio_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_video_input": false,
-        "supports_vision": false
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "gpt-6.3-astra": {
         "cache_creation_input_token_cost": 1e-05,
