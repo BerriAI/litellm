@@ -114,11 +114,18 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         "sk_live_" + "Q7vZ2mK9pW4xR8nB3hT6yU1o",
         "AKIA" + "Q7VZ2MK9PW4XR8NB",
         "xoxb-" + "823594356941-2909677761890-" + "53eunRSObkkjM83a2648qGgi",
+        "github_pat_" + "ZrVXDr0qT1vqHkN8ctjO77_MhYoFr8GSBzo6ovpCGSy3z8aWN4zRKnocdm3mUV4iPQOvyTnuMOzLbdWFsq",
+        "rk_live_" + "rRb3P9BaTYC9UNwlTlQFPj2f",
     ],
-    ids=["google", "github", "stripe", "aws", "slack"],
+    ids=["google", "github", "stripe", "aws", "slack", "github_fine_grained", "stripe_restricted"],
 )
 def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
     assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
+
+
+def test_slack_tokens_are_judged_by_their_secret_segment_not_their_numeric_ids() -> None:
+    assert checks.example_pii_kinds("token: " + "xoxb-" + "698734563346-8406500001795-VxIhIJM0zP91zlBzgx1kpUtw") == ("key",)
+    assert checks.example_pii_kinds("token: " + "xoxb-" + "123456789012-1234567890123-" + "yourslacktokenhere000000") == ()
 
 
 def test_aws_key_ids_are_flagged_without_the_sk_entropy_and_digit_rules() -> None:

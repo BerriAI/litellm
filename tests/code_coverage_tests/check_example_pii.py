@@ -57,7 +57,8 @@ EXAMPLE_PHONE_RE: Final = re.compile(
     r"|(?:(?:\+\d{1,3}|1)[\s.-]?)?(?:\((\d{3})\)[\s.-]?|(\d{3})[\s.-])(\d{3})[\s.-]\d{4})(?![\w-]|[ \t]+\d[\d.]*(?![\w/:]))"
 )
 EXAMPLE_KEY_RE: Final = re.compile(
-    r"(?<![\w-])(?:sk-|sk_live_|gh[pousr]_|xox[abprs]-|AIza)([A-Za-z0-9_-]{16,})"
+    r"(?<![\w-])(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza)([A-Za-z0-9_-]{16,})"
+    r"|(?<![\w-])xox[abprs]-([A-Za-z0-9-]{16,})"
     r"|(?<![\w-])(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
 )
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
@@ -143,10 +144,12 @@ def is_real_key(suffix: str) -> bool:
 
 
 def is_real_key_match(match: re.Match[str]) -> bool:
-    prefixed_suffix: Final = match.group(1)
+    prefixed_suffix, slack_suffix, aws_suffix = match.groups()
     if prefixed_suffix is not None:
         return is_real_key(prefixed_suffix)
-    return not is_placeholder_key(match.group(2))
+    if slack_suffix is not None:
+        return is_real_key(slack_suffix.rsplit("-", 1)[-1])
+    return not is_placeholder_key(aws_suffix)
 
 
 def example_pii_kinds(line: str) -> tuple[Kind, ...]:
