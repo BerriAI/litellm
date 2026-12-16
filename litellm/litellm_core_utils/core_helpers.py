@@ -1373,16 +1373,20 @@ def _numeric(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def stamp_litellm_bill_on_usage(response: object, usage: object, bill: float) -> None:
-    """Writes litellm's bill into ``usage.cost`` and the hidden ``response_cost`` cache, keeping the upstream's own
-    ``usage.cost`` under ``upstream_usage_cost`` so a later pricing pass still bills the upstream's charge instead of
-    reading litellm's bill back as if the upstream had reported it."""
+def stamp_litellm_bill_on_usage(
+    response: object, usage: object, bill: float, custom_llm_provider: str | None = None
+) -> None:
+    """Writes litellm's bill into ``usage.cost`` and the hidden ``response_cost`` cache, keeping the charge the
+    upstream reported under ``upstream_usage_cost`` so a later pricing pass still bills the upstream's charge instead
+    of reading litellm's bill back as if the upstream had reported it."""
     hidden: Final[object] = getattr(response, "_hidden_params", None)
     if isinstance(hidden, dict):
         hidden_params: Final = cast(dict[str, object], hidden)  # cast-ok: hidden params ride on the response as a dict
         upstream: Final = (
             hidden_params[UPSTREAM_USAGE_COST]
             if UPSTREAM_USAGE_COST in hidden_params
+            else provider_reported_usage_cost(usage, custom_llm_provider)
+            if custom_llm_provider == "empiriolabs"
             else _numeric(getattr(usage, "cost", None))
         )
         hidden_params.update({"response_cost": bill, UPSTREAM_USAGE_COST: upstream})
@@ -1428,9 +1432,13 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
+    EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
+    sends no ``usage.tool_usage`` count for them (a Linkup web search).
     """
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+    if custom_llm_provider == "empiriolabs":
+        return _reported_cost_value(_usage_field(usage, "cost_usd"))
     return _reported_cost_value(_usage_field(usage, "cost"))
 
 

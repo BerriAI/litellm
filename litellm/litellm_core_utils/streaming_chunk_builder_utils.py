@@ -1660,12 +1660,23 @@ def _set_stream_builder_response_cost(
     _set_hidden_response_cost(response, response_cost)
 
 
-def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]) -> None:
+def _carry_upstream_usage_cost(
+    response: ModelResponse, chunks: Sequence[object], logging_obj: Optional["Logging"]
+) -> None:
     chunk_hidden_params: Final = (get_hidden_params(chunk) for chunk in reversed(chunks))
     stamped: Final = (hidden for hidden in chunk_hidden_params if hidden is not None and UPSTREAM_USAGE_COST in hidden)
     for hidden in stamped:
         set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
         return
+    if _logged_provider(logging_obj) != LlmProviders.EMPIRIOLABS.value:
+        return
+    # usage.cost_usd only survives on the chunks, the assembled Usage keeps declared fields
+    reported: Final = (
+        provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.EMPIRIOLABS.value) for chunk in reversed(chunks)
+    )
+    cost: Final = next((cost for cost in reported if cost is not None), None)
+    if cost is not None:
+        set_hidden_param(response, UPSTREAM_USAGE_COST, cost)
 
 
 def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
@@ -2109,7 +2120,7 @@ def _assembled_stream_response(
                 response,
                 logging_obj,
             )
-            _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+            _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
             stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
@@ -2152,7 +2163,7 @@ def _assembled_stream_response(
                 )
                 break
 
-        _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+        _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
         stamp_streaming_usage_cost(usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,
