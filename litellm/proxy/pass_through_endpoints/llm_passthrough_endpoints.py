@@ -439,7 +439,7 @@ def _string_keyed_mapping(value: object) -> Mapping[str, object] | None:
 
 
 async def _json_request_value(request: Request) -> object:
-    return _DECODED_JSON.validate_python(await parse_json_route_body(request))
+    return _DECODED_JSON.validate_python(await request.json())
 
 
 async def _json_request_body(request: Request) -> SupportsGet:
@@ -2842,7 +2842,7 @@ async def assemblyai_proxy_route(
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = await _json_request_body(request)
+        _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
         if _request_body.get("stream"):
             is_streaming_request = True
 
