@@ -15,13 +15,24 @@ pub struct WireRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryReason {
     ThinkingSignature,
+    ToolUseIdRename,
     StrictTools { dropped: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredProviderError {
+    pub attempt: usize,
+    pub status_code: u16,
+    pub trigger: String,
+    pub error_type: Option<String>,
+    pub error_message: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetriedRequest {
     pub reasons: Vec<RetryReason>,
     pub body: Value,
+    pub recovered_error: Option<RecoveredProviderError>,
 }
 
 /// What the route knows about the request it is sending, for a host that logs it. The

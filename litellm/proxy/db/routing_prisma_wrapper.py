@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.db.prisma_client import PrismaWrapper
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
