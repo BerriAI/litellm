@@ -5,15 +5,15 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NamedTuple, Optional, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import override
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -131,6 +131,18 @@ def _normalize_content(raw: object) -> str | list[_ContentPart] | None:
         # Any other types are not recognized by the CrowdStrike AIDR API.
 
     return parts
+
+
+def _without_nul(value: JsonValue, depth: int = 0) -> JsonValue:
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return value
+    if isinstance(value, list):
+        return [_without_nul(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {key: _without_nul(item, depth + 1) for key, item in value.items()}
+    return value
 
 
 def _extract_text_from_content(content: object) -> str:
@@ -529,7 +541,7 @@ class CrowdStrikeAIDRHandler(CustomGuardrail):
             hook_name = "apply_guardrail (response)"
 
         ai_guard_payload: Final[dict[str, object]] = {
-            "guard_input": safe_json_structure(guard_input.model_dump(mode="json")),
+            "guard_input": _without_nul(guard_input.model_dump(mode="json")),
             "event_type": event_type,
         }
 

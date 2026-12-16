@@ -1,3 +1,4 @@
+import functools
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -1953,3 +1954,34 @@ async def test_apply_guardrail_sends_aidr_a_nul_free_copy_and_returns_the_origin
     assert "\\u0000" not in sent[0].decode()
     assert scanned in sent[0].decode()
     assert result is inputs
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_sends_aidr_tool_text_nested_past_the_depth_bound() -> None:
+    sent: Final[list[bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"result": {"blocked": False, "transformed": False}}, request=request)
+
+    nested: Final = functools.reduce(
+        lambda inner, _: {"properties": {"x": inner}}, range(150), {"description": "deep tool text"}
+    )
+    inputs: Final[GenericGuardrailAPIInputs] = {
+        "structured_messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": nested}}],
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler: Final = AsyncHTTPHandler()
+        handler.client = client
+        guardrail: Final = CrowdStrikeAIDRHandler(
+            mode="pre_call",
+            guardrail_name="crowdstrike-aidr-guard",
+            api_key="<API_KEY>",
+            api_base="https://api.crowdstrike.com/aidr/aiguard",
+            async_handler=handler,
+        )
+        await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="request")
+
+    assert len(sent) == 1
+    assert "deep tool text" in sent[0].decode()
