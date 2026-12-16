@@ -872,6 +872,36 @@ def test_config_field_update_accepts_config_reload_interval(client, auth_as, moc
     assert json.loads(upserted)["proxy_config_reload_interval_seconds"] == 45
 
 
+def test_config_field_update_persists_allow_non_admin_guardrail_opt_outs(client, auth_as, mock_prisma, monkeypatch):
+    """POST /config/field/update accepts allow_non_admin_guardrail_opt_outs and persists
+    it to the DB general_settings row."""
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    upsert_row = {
+        "param_name": "general_settings",
+        "param_value": {"allow_non_admin_guardrail_opt_outs": True},
+        "id": "row-1",
+    }
+    table.upsert = AsyncMock(return_value=upsert_row)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "allow_non_admin_guardrail_opt_outs",
+                "field_value": True,
+                "config_type": "general_settings",
+            },
+        )
+    assert response.status_code == 200
+    upserted = table.upsert.call_args.kwargs["data"]["create"]["param_value"]
+    assert json.loads(upserted)["allow_non_admin_guardrail_opt_outs"] is True
+
+
 def test_config_field_update_rejects_non_positive_config_reload_interval(client, auth_as, mock_prisma, monkeypatch):
     """A non-positive proxy_config_reload_interval_seconds from the UI is rejected with a 400
     and never persisted, since APScheduler requires a positive interval."""

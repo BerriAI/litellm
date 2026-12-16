@@ -15,6 +15,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "alerting_args",
     "alerting_threshold",
     "allow_cli_sso_verification_uri_complete",
+    "allow_non_admin_guardrail_opt_outs",
     "allow_unmanaged_response_ids",
     "allowed_client_side_s3_buckets",
     "allowed_client_side_s3_endpoint_urls",
