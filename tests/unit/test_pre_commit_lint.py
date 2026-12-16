@@ -230,6 +230,26 @@ def test_nothing_staged_deletion_only_branch_triggers_checks(tmp_path: Path) -> 
     assert "ruff format --check" not in proc.stdout
 
 
+def test_staged_merge_of_the_base_checks_the_branch_changes_and_not_the_bases(tmp_path: Path) -> None:
+    repo, bin_dir = _sandbox(tmp_path)
+    _commit_all(repo, "base")
+    subprocess.run(["git", "branch", "base_line"], cwd=repo, check=True)
+    (repo / "litellm" / "foo.py").write_text("x = 2\n")
+    _commit_all(repo, "branch change")
+    subprocess.run(["git", "checkout", "-q", "base_line"], cwd=repo, check=True)
+    (repo / "litellm" / "ui" / "litellm-dashboard" / "src" / "app.ts").write_text("export const moved = 1\n")
+    _commit_all(repo, "base moves on")
+    subprocess.run(["git", "checkout", "-q", "-"], cwd=repo, check=True)
+    subprocess.run(["git", "merge", "--no-commit", "--no-ff", "-q", "base_line"], cwd=repo, check=True)
+    proc = _run(repo, bin_dir, {"BASE_REF": "base_line"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "merge in progress" in proc.stdout
+    assert "    litellm/foo.py" in proc.stdout
+    assert "linting Python" in proc.stdout
+    assert "linting dashboard" not in proc.stdout
+    assert "app.ts" not in proc.stdout
+
+
 def test_staged_deletion_triggers_checks_without_feeding_missing_files_to_tools(tmp_path: Path) -> None:
     repo, bin_dir = _sandbox(tmp_path)
     _commit_all(repo, "base")
