@@ -2258,8 +2258,6 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_callback_vars(cls, values):
-        if isinstance(values, bytes):
-            return values
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:

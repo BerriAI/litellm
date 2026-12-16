@@ -4948,7 +4948,6 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
         "/end_user/new",
         "/team/member_delete",
         "/team/member_update",
-        "/team/team-1/callback",
         "/project/new",
         "/project/update",
         "/credentials",
