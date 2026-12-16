@@ -927,6 +927,10 @@ async def test_responses_retrieval_bills_the_round_that_asked_for_the_retrieve_w
     assert isinstance(billed, ResponsesAPIResponse)
     assert billed.usage is not None
     assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.total_tokens) == (4000, 70, 4070)
+    price: Final = litellm.model_cost["gpt-4o-mini"]
+    assert billed._hidden_params["response_cost"] == pytest.approx(
+        4000 * price["input_cost_per_token"] + 70 * price["output_cost_per_token"]
+    )
     assert billed.output == answer_round.output
 
 
