@@ -1,19 +1,34 @@
 import asyncio
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from threading import Event
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeVar
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.common_utils.ldap_directory import DirectoryError, DirectoryGroup, LDAPConnection, read_directory
+from litellm.proxy.auth.auth_checks import (
+    _default_internal_user_params,  # pyright: ignore[reportPrivateUsage]  # the proxy's typed view of the untyped global
+)
+from litellm.proxy.auth.litellm_license import LicenseCheck
+from litellm.proxy.common_utils.ldap_directory import (
+    DirectoryError,
+    DirectoryGroup,
+    DirectoryUser,
+    LDAPConnection,
+    read_directory,
+    users_matching,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.proxy.list_api.common import ManagementProblem
 from litellm.proxy.management_endpoints.team_endpoints import new_team
+from litellm.proxy.management_helpers.bulk_user_creation import bulk_create_users
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterSync,
@@ -25,8 +40,14 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
+from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
+    MAX_BULK_NEW_USERS,
+    BulkNewUserItem,
+    BulkNewUserResponse,
+)
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
+_T = TypeVar("_T")
 
 
 class LDAPScheduler(Protocol):
@@ -44,15 +65,19 @@ class LDAPScheduler(Protocol):
     ) -> object: ...
 
 
-async def resolve_user_ids(
-    users: UserRepository, group: DirectoryGroup, settings: LDAPSyncSettings
-) -> frozenset[str] | DirectoryError:
+def _match_key(settings: LDAPSyncSettings, identity: str) -> str:
+    return identity.casefold() if settings.litellm_match_field == "user_email" else identity
+
+
+async def _matching_rows(
+    users: UserRepository, identities: Sequence[str], settings: LDAPSyncSettings
+) -> tuple[Sequence[LiteLLM_UserTable], tuple[str, ...]]:
     rows: Final = (
-        await users.find_by_emails(group.identities)
+        await users.find_by_emails(identities)
         if settings.litellm_match_field == "user_email"
-        else await users.find_many_in(settings.litellm_match_field, group.identities)
+        else await users.find_many_in(settings.litellm_match_field, identities)
     )
-    identities: Final = tuple(
+    matched: Final = tuple(
         row.user_email
         if settings.litellm_match_field == "user_email"
         else row.user_id
@@ -60,17 +85,16 @@ async def resolve_user_ids(
         else row.sso_user_id
         for row in rows
     )
-    normalized: Final = tuple(
-        identity.casefold() if settings.litellm_match_field == "user_email" else identity
-        for identity in identities
-        if identity is not None
-    )
+    return rows, tuple(_match_key(settings, identity) for identity in matched if identity is not None)
+
+
+async def resolve_user_ids(
+    users: UserRepository, group: DirectoryGroup, settings: LDAPSyncSettings
+) -> frozenset[str] | DirectoryError:
+    rows, normalized = await _matching_rows(users, group.identities, settings)
     if len(normalized) != len(frozenset(normalized)):
         return DirectoryError("Multiple LiteLLM users match one LDAP identity")
-    expected: Final = frozenset(
-        identity.casefold() if settings.litellm_match_field == "user_email" else identity
-        for identity in group.identities
-    )
+    expected: Final = frozenset(_match_key(settings, identity) for identity in group.identities)
     verbose_proxy_logger.info(
         "LDAP sync team_id=%s matched_users=%d unmatched_users=%d",
         group.team_id,
@@ -78,6 +102,41 @@ async def resolve_user_ids(
         len(expected - frozenset(normalized)),
     )
     return frozenset(row.user_id for row in rows)
+
+
+def _one_per_identity(settings: LDAPSyncSettings, groups: Sequence[DirectoryGroup]) -> tuple[DirectoryUser, ...]:
+    users: Final = chain.from_iterable(group.users for group in groups)
+    return tuple({_match_key(settings, user.identity): user for user in users}.values())
+
+
+def _new_user_id(settings: LDAPSyncSettings, user: DirectoryUser) -> str | None:
+    return user.identity if settings.litellm_match_field == "user_id" else user.user_id
+
+
+def _new_user(settings: LDAPSyncSettings, user: DirectoryUser, role: object) -> BulkNewUserItem | None:
+    try:
+        return BulkNewUserItem.model_validate(
+            {
+                "user_id": _new_user_id(settings, user),
+                "user_email": user.identity if settings.litellm_match_field == "user_email" else user.user_email,
+                "sso_user_id": user.identity if settings.litellm_match_field == "sso_user_id" else None,
+                "user_role": role,
+                "auto_create_key": False,
+                "metadata": {"created_via": "ldap_sync"},
+            }
+        )
+    except ValidationError:
+        return None
+
+
+async def _in_thread(call: Callable[[Event], _T], timeout: float) -> _T | None:
+    cancellation: Final = Event()
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(call, cancellation), timeout=timeout)
+    except asyncio.TimeoutError:
+        return None
+    finally:
+        cancellation.set()
 
 
 class LDAPSync:
@@ -89,9 +148,13 @@ class LDAPSync:
         user_api_key_cache: UserApiKeyCache,
         proxy_logging_obj: ProxyLogging | None,
         *,
+        license_check: LicenseCheck,
+        litellm_proxy_admin_name: str,
         directory_connection: LDAPConnection | None = None,
     ) -> None:
         self.directory_connection = directory_connection
+        self.license_check = license_check
+        self.litellm_proxy_admin_name = litellm_proxy_admin_name
         self.settings = settings
         self.lease_seconds = math.ceil(settings.interval_minutes * 60) - 1
         self.time_budget_seconds = min(600, self.lease_seconds / 2)
@@ -168,29 +231,117 @@ class LDAPSync:
             "user disappeared before membership update" if isinstance(outcome, MembersMissing) else "team disappeared",
         )
 
+    async def _over_seat_limit(self, new_users: int) -> bool:
+        if self.license_check.user_seat_limit() is None:
+            return False
+        return self.license_check.is_over_limit(total_users=await self.users.count_billable_users() + new_users)
+
+    async def _passing_provision_filter(
+        self, candidates: tuple[DirectoryUser, ...], directory_settings: LDAPSyncSettings, deadline: float
+    ) -> tuple[DirectoryUser, ...] | None:
+        required: Final = self.settings.provision_filter
+        if required is None or not candidates:
+            return candidates
+        dns: Final = tuple(user.dn for user in candidates)
+        matched: Final = await _in_thread(
+            lambda stop: users_matching(directory_settings, required, dns, self.directory_connection, stop),
+            deadline - asyncio.get_running_loop().time(),
+        )
+        if not isinstance(matched, frozenset):
+            verbose_proxy_logger.warning(
+                "LDAP sync skipped provisioning: provision_filter search failed (%s); existing users still sync",
+                "timed out" if matched is None else matched.reason,
+            )
+            return None
+        return tuple(user for user in candidates if user.dn in matched)
+
+    async def _create_users(
+        self, items: Sequence[BulkNewUserItem], deadline: float
+    ) -> AsyncIterator[BulkNewUserResponse]:
+        loop: Final = asyncio.get_running_loop()
+        for start in range(0, len(items), MAX_BULK_NEW_USERS):
+            if loop.time() >= deadline:
+                verbose_proxy_logger.warning(
+                    "LDAP sync reached its time budget while provisioning; remaining users are created next interval"
+                )
+                return
+            try:
+                response = await bulk_create_users(
+                    users=items[start : start + MAX_BULK_NEW_USERS],
+                    user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                    prisma_client=self.prisma_client,
+                    license_check=self.license_check,
+                    litellm_proxy_admin_name=self.litellm_proxy_admin_name,
+                    user_api_key_cache=self.user_api_key_cache,
+                )
+            except ManagementProblem:
+                verbose_proxy_logger.warning(
+                    "LDAP sync stopped provisioning at the license seat limit; existing users still sync"
+                )
+                return
+            yield response
+
+    async def _provision(
+        self, groups: Sequence[DirectoryGroup], directory_settings: LDAPSyncSettings, deadline: float
+    ) -> None:
+        users: Final = _one_per_identity(self.settings, groups)
+        _, matched = await _matching_rows(self.users, tuple(user.identity for user in users), self.settings)
+        known: Final = frozenset(matched)
+        unmatched: Final = tuple(user for user in users if _match_key(self.settings, user.identity) not in known)
+        candidates: Final = tuple(user for user in unmatched if _new_user_id(self.settings, user) is not None)
+        if len(candidates) < len(unmatched):
+            verbose_proxy_logger.warning(
+                "LDAP sync cannot provision %d users without a single-valued %s",
+                len(unmatched) - len(candidates),
+                self.settings.user_id_attribute,
+            )
+        allowed: Final = await self._passing_provision_filter(candidates, directory_settings, deadline)
+        if not allowed:
+            return
+        role: Final = _default_internal_user_params().get("user_role") or LitellmUserRoles.INTERNAL_USER
+        items: Final = tuple(new for user in allowed if (new := _new_user(self.settings, user, role)) is not None)
+        if items and await self._over_seat_limit(len(items)):
+            verbose_proxy_logger.warning(
+                "LDAP sync skipped provisioning: %d new users would exceed the license seat limit; "
+                "existing users still sync",
+                len(items),
+            )
+            return
+        if self.settings.dry_run:
+            verbose_proxy_logger.info(
+                "LDAP sync dry_run would_create=%d user_ids=%s",
+                len(items),
+                sorted(item.user_id for item in items if item.user_id is not None),
+            )
+            return
+        responses: Final = tuple([response async for response in self._create_users(items, deadline)])
+        verbose_proxy_logger.info(
+            "LDAP sync provisioning created=%d skipped=%d",
+            sum(response.meta.created for response in responses),
+            sum(response.meta.failed for response in responses) + len(allowed) - len(items),
+        )
+
     async def _sync(self) -> None:
         loop: Final = asyncio.get_running_loop()
         deadline: Final = loop.time() + self.time_budget_seconds
-        cancellation: Final = Event()
         directory_settings: Final = self.settings.model_copy(
             update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, self.lease_seconds // 4))}
         )
-        try:
-            # Only the read is cancelled on timeout; it performs no writes.
-            snapshot: Final = await asyncio.wait_for(
-                asyncio.to_thread(
-                    read_directory, directory_settings, connection=self.directory_connection, stop=cancellation
-                ),
-                timeout=self.time_budget_seconds,
-            )
-        except asyncio.TimeoutError:
+        # Only the read is cancelled on timeout; it performs no writes.
+        snapshot: Final = await _in_thread(
+            lambda stop: read_directory(directory_settings, connection=self.directory_connection, stop=stop),
+            self.time_budget_seconds,
+        )
+        if snapshot is None:
             verbose_proxy_logger.warning("LDAP sync timed out reading the directory; retrying next interval")
             return
-        finally:
-            cancellation.set()
         if isinstance(snapshot, DirectoryError):
             verbose_proxy_logger.warning("LDAP sync aborted: %s", snapshot.reason)
             return
+        if self.settings.provision_users:
+            await self._provision(
+                tuple(group for group in snapshot if isinstance(group, DirectoryGroup)), directory_settings, deadline
+            )
         for group in snapshot:
             # Stop between teams rather than cancelling a team's write midway.
             if loop.time() >= deadline:
@@ -241,10 +392,20 @@ def initialize_ldap_sync(
     pod_lock_manager: PodLockManager,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    license_check: LicenseCheck,
+    litellm_proxy_admin_name: str,
 ) -> None:
     if pod_lock_manager.redis_cache is None:
         raise ValueError("ldap_sync requires shared Redis for cross-worker coordination")
-    job: Final = LDAPSync(settings, prisma_client, pod_lock_manager, user_api_key_cache, proxy_logging_obj)
+    job: Final = LDAPSync(
+        settings,
+        prisma_client,
+        pod_lock_manager,
+        user_api_key_cache,
+        proxy_logging_obj,
+        license_check=license_check,
+        litellm_proxy_admin_name=litellm_proxy_admin_name,
+    )
     scheduler.add_job(
         job.run,
         "interval",

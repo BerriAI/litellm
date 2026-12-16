@@ -1,14 +1,17 @@
 import asyncio
-
-from collections.abc import Iterator, Mapping, Sequence
+import json
+import logging
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from threading import Event
 from typing import Final
 
 import pytest
 
+import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy.common_utils.ldap_directory import DirectoryError, DirectoryGroup
+from litellm.proxy.common_utils.ldap_directory import DirectoryError, DirectoryGroup, DirectoryUser
 from litellm.proxy.common_utils.ldap_sync import (
     LDAP_SYNC_JOB_ID,
     LDAPSync,
@@ -18,13 +21,15 @@ from litellm.proxy.common_utils.ldap_sync import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
-from tests.unit.proxy.common_utils.test_ldap_directory import ALICE, Connection, entry, group, user
+from tests.unit.proxy.common_utils.test_ldap_directory import ALICE, BOB, CAROL, PEOPLE, Connection, group, person
 from tests.unit.proxy.management_helpers.test_team_roster_sync import (
     TEAM,
     _FakePrisma,  # pyright: ignore[reportPrivateUsage]  # reuse the transactional database fake
     _member,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
     _team,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
     _user,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
+    _UserRow,  # pyright: ignore[reportPrivateUsage]  # fake user row with extra columns
+    _UserTable,  # pyright: ignore[reportPrivateUsage]  # fake user table extended with inserts below
 )
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
@@ -36,6 +41,12 @@ SETTINGS: Final = LDAPSyncSettings(
     group_filter="(cn=project-*)",
     user_search_base="ou=people,dc=example,dc=org",
 )
+BY_USER_ID: Final = SETTINGS.model_copy(update={"litellm_match_field": "user_id", "user_match_attribute": "uid"})
+PROVISIONING: Final = SETTINGS.model_copy(update={"provision_users": True, "user_id_attribute": "uid"})
+
+
+def users(*identities: str) -> tuple[DirectoryUser, ...]:
+    return tuple(DirectoryUser(identity, f"uid={identity},{PEOPLE}") for identity in identities)
 
 
 class _SkippableLoopClock:
@@ -69,26 +80,26 @@ class Users:
 
 @pytest.mark.asyncio
 async def test_existing_users_match_case_insensitively_without_creating_unknown_users():
-    users: Final = Users([LiteLLM_UserTable(user_id="alice", user_email="Alice@example.org")])
+    rows: Final = Users([LiteLLM_UserTable(user_id="alice", user_email="Alice@example.org")])
     result: Final = await resolve_user_ids(
-        UserRepository(users),
-        DirectoryGroup("project-a", "project-a", ("alice@example.org", "unknown@example.org")),
+        UserRepository(rows),
+        DirectoryGroup("project-a", "project-a", users("alice@example.org", "unknown@example.org")),
         SETTINGS,
     )
     assert result == frozenset({"alice"})
-    assert len(users.rows) == 1
+    assert len(rows.rows) == 1
 
 
 @pytest.mark.asyncio
 async def test_duplicate_email_accounts_abort_group_matching():
-    users: Final = Users(
+    rows: Final = Users(
         [
             LiteLLM_UserTable(user_id="alice", user_email="Alice@example.org"),
             LiteLLM_UserTable(user_id="other", user_email="alice@example.org"),
         ]
     )
     result: Final = await resolve_user_ids(
-        UserRepository(users), DirectoryGroup("project-a", "project-a", ("alice@example.org",)), SETTINGS
+        UserRepository(rows), DirectoryGroup("project-a", "project-a", users("alice@example.org")), SETTINGS
     )
     assert isinstance(result, DirectoryError)
 
@@ -96,11 +107,11 @@ async def test_duplicate_email_accounts_abort_group_matching():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["user_id", "sso_user_id"])
 async def test_configured_identity_field_matches_existing_user(field: str):
-    users: Final = Users([LiteLLM_UserTable(user_id="alice", sso_user_id="z1234")])
+    rows: Final = Users([LiteLLM_UserTable(user_id="alice", sso_user_id="z1234")])
     identity: Final = "alice" if field == "user_id" else "z1234"
     result: Final = await resolve_user_ids(
-        UserRepository(users),
-        DirectoryGroup("project-a", "project-a", (identity,)),
+        UserRepository(rows),
+        DirectoryGroup("project-a", "project-a", users(identity)),
         SETTINGS.model_copy(update={"litellm_match_field": field}),
     )
     assert result == frozenset({"alice"})
@@ -121,12 +132,24 @@ class LeaseRedis:
         return self.values.get(key)
 
 
+class Seats:
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = limit
+
+    def user_seat_limit(self) -> int | None:
+        return self.limit
+
+    def is_over_limit(self, total_users: int) -> bool:
+        return self.limit is not None and total_users > self.limit
+
+
 def job_for(
     prisma: _FakePrisma,
     connection: Connection,
     settings: LDAPSyncSettings = SETTINGS,
     redis: LeaseRedis | None = None,
     cache: UserApiKeyCache | None = None,
+    seats: Seats | None = None,
 ) -> LDAPSync:
     lock: Final = PodLockManager(redis or LeaseRedis())  # pyright: ignore[reportArgumentType]  # in-process Redis boundary
     return LDAPSync(
@@ -135,6 +158,8 @@ def job_for(
         lock,
         cache or UserApiKeyCache(),
         None,
+        license_check=seats or Seats(),  # pyright: ignore[reportArgumentType]  # fake LicenseCheck
+        litellm_proxy_admin_name="admin",
         directory_connection=connection,
     )
 
@@ -148,8 +173,8 @@ async def test_job_updates_existing_roster_and_revokes_only_removed_members_team
         memberships=[(TEAM, "bob")],
         tokens=[{"token": "bob-team-key", "user_id": "bob", "team_id": TEAM}],
     )
-    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice")]})
-    await job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"})).run()
+    connection: Final = Connection([group(TEAM, member=[ALICE])], [person("alice")])
+    await job_for(prisma, connection, BY_USER_ID).run()
     assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["alice"]
     assert prisma.writer_db.litellm_usertable.rows["bob"].teams == []
     assert prisma.writer_db.litellm_usertable.rows["alice"].teams == [TEAM]
@@ -237,7 +262,9 @@ async def test_bad_group_does_not_prevent_later_healthy_group_from_syncing():
         teams=[_team(_member("bob"))],
         memberships=[(TEAM, "bob")],
     )
-    connection: Final = Connection([group("broken", member=[ALICE]), group(TEAM, member=[])])
+    connection: Final = Connection(
+        [group("broken", member=[ALICE, "not a dn"]), group(TEAM, member=[])], [person("alice")]
+    )
     await job_for(prisma, connection, SETTINGS.model_copy(update={"allow_empty_groups": True})).run()
     assert set(prisma.writer_db.litellm_teamtable.rows) == {TEAM}
     assert prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles == []
@@ -263,8 +290,8 @@ async def test_missing_team_is_created_with_defaults_and_only_existing_users(mon
     prisma: Final = _FakePrisma(users=[_user("alice")])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(litellm, "default_team_params", {"models": ["test-model"], "max_budget": 42})
-    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice")]})
-    await job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"})).run()
+    connection: Final = Connection([group(TEAM, member=[ALICE])], [person("alice")])
+    await job_for(prisma, connection, BY_USER_ID).run()
     assert set(prisma.writer_db.litellm_teamtable.rows) == {TEAM}
     created: Final = prisma.writer_db.litellm_teamtable.rows[TEAM]
     assert created.models == ["test-model"]
@@ -296,10 +323,8 @@ async def test_failed_team_creation_does_not_block_later_groups(monkeypatch: pyt
 @pytest.mark.asyncio
 async def test_team_write_already_started_finishes_past_the_time_budget(monkeypatch: pytest.MonkeyPatch):
     prisma: Final = _FakePrisma(users=[_user("alice")], teams=[_team()])
-    connection: Final = Connection(
-        [group(TEAM, member=[ALICE]), group("later", member=[ALICE])], {ALICE: [user("alice")]}
-    )
-    job: Final = job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"}))
+    connection: Final = Connection([group(TEAM, member=[ALICE]), group("later", member=[ALICE])], [person("alice")])
+    job: Final = job_for(prisma, connection, BY_USER_ID)
     job.time_budget_seconds = 60
     clock: Final = _SkippableLoopClock(monkeypatch)
     transaction: Final = prisma.tx
@@ -320,8 +345,8 @@ async def test_team_write_already_started_finishes_past_the_time_budget(monkeypa
 @pytest.mark.asyncio
 async def test_no_team_write_starts_once_the_time_budget_is_spent(monkeypatch: pytest.MonkeyPatch):
     prisma: Final = _FakePrisma(users=[_user("alice")], teams=[_team()])
-    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice")]})
-    job: Final = job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"}))
+    connection: Final = Connection([group(TEAM, member=[ALICE])], [person("alice")])
+    job: Final = job_for(prisma, connection, BY_USER_ID)
     job.time_budget_seconds = 60
     clock: Final = _SkippableLoopClock(monkeypatch)
     users: Final = prisma.writer_db.litellm_usertable
@@ -364,7 +389,7 @@ async def test_group_resolving_to_no_users_keeps_a_populated_team_by_default(
         memberships=[(TEAM, "bob")],
         tokens=[{"token": "bob-team-key", "user_id": "bob", "team_id": TEAM}],
     )
-    connection: Final = Connection([group(TEAM, **group_attributes)], {ALICE: [user("alice")]})
+    connection: Final = Connection([group(TEAM, **group_attributes)], [person("alice")])
     await job_for(prisma, connection, SETTINGS.model_copy(update=dict(settings_update))).run()
     assert prisma.transactions == 0
     assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["bob"]
@@ -389,27 +414,36 @@ async def test_allow_empty_groups_removes_every_member_of_an_emptied_group():
 
 
 @pytest.mark.asyncio
+async def test_nested_group_members_join_the_parent_team():
+    staff: Final = "cn=staff,ou=groups,dc=example,dc=org"
+    prisma: Final = _FakePrisma(users=[_user("alice"), _user("bob")], teams=[_team()])
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, staff])], [person("alice"), person("bob"), group("staff", member=[BOB])]
+    )
+    await job_for(prisma, connection, BY_USER_ID).run()
+    assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == [
+        "alice",
+        "bob",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
 @pytest.mark.parametrize("object_class", ["groupOfMembers", "groupOfURLs", "groupOfEntries"])
-async def test_nested_group_of_any_class_keeps_the_team_and_its_keys(object_class: str):
+async def test_nested_entry_of_an_unsupported_group_class_is_not_followed(object_class: str):
     nested: Final = "cn=eng,ou=groups,dc=example,dc=org"
     prisma: Final = _FakePrisma(
         users=[_user("alice", TEAM), _user("bob", TEAM)],
         teams=[_team(_member("alice"), _member("bob"))],
         memberships=[(TEAM, "alice"), (TEAM, "bob")],
-        tokens=[{"token": "bob-team-key", "user_id": "bob", "team_id": TEAM}],
     )
     connection: Final = Connection(
         [group(TEAM, member=[ALICE, nested])],
-        {ALICE: [user("alice")], nested: [entry(nested, mail=["eng"], objectClass=["top", object_class])]},
+        [person("alice"), person("bob"), group("eng", objectClass=["top", object_class], member=[BOB])],
     )
-    await job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"})).run()
-    assert prisma.transactions == 0
+    await job_for(prisma, connection, BY_USER_ID).run()
     assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == [
-        "alice",
-        "bob",
-    ]
-    assert prisma.writer_db.litellm_verificationtoken.rows == [
-        {"token": "bob-team-key", "user_id": "bob", "team_id": TEAM}
+        "alice"
     ]
 
 
@@ -448,6 +482,8 @@ def test_initialize_registers_one_interval_job():
         PodLockManager(LeaseRedis()),  # pyright: ignore[reportArgumentType]  # in-process Redis boundary
         UserApiKeyCache(),
         None,  # pyright: ignore[reportArgumentType]  # proxy logging is unused at registration
+        Seats(),  # pyright: ignore[reportArgumentType]  # fake LicenseCheck
+        "admin",
     )
     assert [(job["trigger"], job["id"], job["minutes"]) for job in scheduler.jobs] == [
         ("interval", LDAP_SYNC_JOB_ID, SETTINGS.interval_minutes)
@@ -463,15 +499,14 @@ def test_initialize_requires_shared_redis():
             PodLockManager(None),
             UserApiKeyCache(),
             None,  # pyright: ignore[reportArgumentType]  # proxy logging is unused at registration
+            Seats(),  # pyright: ignore[reportArgumentType]  # fake LicenseCheck
+            "admin",
         )
 
 
 @pytest.mark.asyncio
 async def test_configured_ldap_and_litellm_identity_fields_create_and_fill_the_team(monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy import proxy_server
-    from tests.unit.proxy.management_helpers.test_team_roster_sync import (
-        _UserRow,  # pyright: ignore[reportPrivateUsage]  # fake user row with extra columns
-    )
 
     alice: Final = _UserRow.model_validate(
         {"user_id": "alice", "user_email": "alice@example.com", "sso_user_id": "z-alice"}
@@ -482,16 +517,286 @@ async def test_configured_ldap_and_litellm_identity_fields_create_and_fill_the_t
         update={
             "group_id_attribute": "entryUUID",
             "group_name_attribute": "description",
-            "user_match_attribute": "uid",
+            "user_match_attribute": "employeeNumber",
             "litellm_match_field": "sso_user_id",
         }
     )
     connection: Final = Connection(
         [group(member=[ALICE], entryUUID=[TEAM], description=["Project A"])],
-        {ALICE: [user("alice@example.org", uid=["z-alice"])]},
+        [person("alice", employeeNumber=["z-alice"])],
     )
     await job_for(prisma, connection, settings).run()
     created: Final = prisma.writer_db.litellm_teamtable.rows[TEAM]
     assert created.team_alias == "Project A"
     assert [member.user_id for member in created.members_with_roles] == ["alice"]
     assert prisma.writer_db.litellm_usertable.rows["bob"].teams == []
+
+
+class _InsertingUserTable(_UserTable):
+    def __init__(self, prisma: "ProvisioningPrisma", rows: Sequence[_UserRow]) -> None:
+        super().__init__(prisma.ledger, rows)
+        self.prisma = prisma
+
+    async def count(self, where: Mapping[str, object] | None = None) -> int:
+        return len(self.rows) if where is None else 0
+
+    async def create_many(self, data: Sequence[Mapping[str, object]]) -> int:
+        self.prisma.on_insert()
+        self.rows.update({str(row["user_id"]): _UserRow.model_validate(row) for row in data})
+        return len(data)
+
+
+class ProvisioningPrisma(_FakePrisma):
+    """The roster fake plus the user inserts and seat count `bulk_create_users` issues."""
+
+    def __init__(self, *rows: _UserRow) -> None:
+        members: Final = tuple(row.user_id for row in rows if TEAM in row.teams)
+        super().__init__(
+            users=rows,
+            teams=[_team(*(_member(user_id) for user_id in members))],
+            memberships=[(TEAM, user_id) for user_id in members],
+        )
+        self.on_insert: Callable[[], None] = lambda: None
+        self.writer_db.litellm_usertable = _InsertingUserTable(self, rows)
+
+    def created(self) -> Mapping[str, Mapping[str, object]]:
+        return {
+            user_id: {**row.model_dump(), "metadata": json.loads(str(row.model_dump()["metadata"]))}
+            for user_id, row in self.writer_db.litellm_usertable.rows.items()
+            if "metadata" in row.model_dump()
+        }
+
+    def roster(self) -> list[str | None]:
+        return [member.user_id for member in self.writer_db.litellm_teamtable.rows[TEAM].members_with_roles]
+
+
+def existing(uid: str, *teams: str) -> _UserRow:
+    return _UserRow(user_id=uid, user_email=f"{uid}@example.org", teams=list(teams))
+
+
+def provisioning_logs(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "provision" in record.getMessage()]
+
+
+@pytest.fixture
+def info_logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.INFO, logger=verbose_proxy_logger.name)
+    return caplog
+
+
+@pytest.mark.asyncio
+async def test_missing_users_are_not_created_unless_provisioning_is_enabled():
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, BY_USER_ID).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+    assert prisma.roster() == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_provisioned_user_is_created_without_a_key_and_joins_its_team_in_the_same_run(
+    info_logs: pytest.LogCaptureFixture,
+):
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, PROVISIONING).run()
+    created: Final = prisma.created()
+    assert set(created) == {"carol"}
+    assert created["carol"]["user_email"] == "carol@example.org"
+    assert created["carol"]["user_role"] == "internal_user"
+    assert created["carol"]["metadata"] == {"created_via": "ldap_sync"}
+    assert prisma.writer_db.litellm_verificationtoken.rows == []
+    assert prisma.roster() == ["alice", "carol"]
+    assert prisma.writer_db.litellm_usertable.rows["carol"].teams == [TEAM]
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=1 skipped=0"]
+
+
+@pytest.mark.asyncio
+async def test_provisioned_user_role_follows_the_default_internal_user_role(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"user_role": "internal_user_viewer"})
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert prisma.created()["carol"]["user_role"] == "internal_user_viewer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "expected"),
+    [
+        ({}, {"user_id": "carol", "user_email": "carol@example.org", "sso_user_id": None}),
+        (
+            {"litellm_match_field": "user_id", "user_match_attribute": "uid", "user_id_attribute": None},
+            {"user_id": "carol", "user_email": None, "sso_user_id": None},
+        ),
+        (
+            {"litellm_match_field": "user_id", "user_match_attribute": "uid", "user_email_attribute": "mail"},
+            {"user_id": "carol", "user_email": "carol@example.org", "sso_user_id": None},
+        ),
+        (
+            {"litellm_match_field": "sso_user_id", "user_match_attribute": "employeeNumber"},
+            {"user_id": "carol", "user_email": None, "sso_user_id": "e-carol"},
+        ),
+    ],
+    ids=["user_email", "user_id", "user_id_with_email", "sso_user_id"],
+)
+async def test_provisioned_user_carries_the_matched_field_so_later_runs_find_it(
+    updates: Mapping[str, object], expected: Mapping[str, object], info_logs: pytest.LogCaptureFixture
+):
+    settings: Final = LDAPSyncSettings.model_validate({**PROVISIONING.model_dump(), **updates})
+    prisma: Final = ProvisioningPrisma(
+        _UserRow(user_id="alice", user_email="alice@example.org", sso_user_id="e-alice", teams=[TEAM])
+    )
+    directory: Final = [person("alice", employeeNumber=["e-alice"]), person("carol", employeeNumber=["e-carol"])]
+    await job_for(prisma, Connection([group(TEAM, member=[ALICE, CAROL])], directory), settings).run()
+    created: Final = prisma.created()
+    assert {key: created["carol"].get(key) for key in expected} == expected
+    assert prisma.roster() == ["alice", "carol"]
+
+    await job_for(prisma, Connection([group(TEAM, member=[ALICE, CAROL])], directory), settings).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice", "carol"}
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=1 skipped=0"]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_reports_users_it_would_create_and_writes_nothing(info_logs: pytest.LogCaptureFixture):
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, PROVISIONING.model_copy(update={"dry_run": True})).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+    assert prisma.transactions == 0
+    assert provisioning_logs(info_logs) == []
+    assert "LDAP sync dry_run would_create=1 user_ids=['carol']" in info_logs.text
+
+
+@pytest.mark.asyncio
+async def test_batch_over_the_seat_limit_creates_nobody_and_existing_users_still_sync(caplog: pytest.LogCaptureFixture):
+    uids: Final = tuple(f"user{index:03d}" for index in range(501))
+    prisma: Final = ProvisioningPrisma(existing("alice"))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, *(f"uid={uid},{PEOPLE}" for uid in uids)])],
+        [person("alice"), *(person(uid) for uid in uids)],
+    )
+    await job_for(prisma, connection, PROVISIONING, seats=Seats(limit=501)).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+    assert prisma.roster() == ["alice"]
+    assert (
+        "LDAP sync skipped provisioning: 501 new users would exceed the license seat limit; existing users still sync"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_within_the_seat_limit_is_created(caplog: pytest.LogCaptureFixture):
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, PROVISIONING, seats=Seats(limit=2)).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice", "carol"}
+
+
+@pytest.mark.asyncio
+async def test_provision_filter_keeps_only_entries_the_directory_matches():
+    dave: Final = f"uid=dave,{PEOPLE}"
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, dave])],
+        [person("alice"), person("carol", employeeType=["staff"]), person("dave", employeeType=["contractor"])],
+    )
+    settings: Final = PROVISIONING.model_copy(update={"provision_filter": "(employeeType=staff)"})
+    await job_for(prisma, connection, settings).run()
+    assert set(prisma.created()) == {"carol"}
+    assert prisma.roster() == ["alice", "carol"]
+
+
+@pytest.mark.asyncio
+async def test_failed_provision_filter_search_skips_provisioning_and_existing_users_still_sync(
+    caplog: pytest.LogCaptureFixture,
+):
+    prisma: Final = ProvisioningPrisma(existing("alice"))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL])],
+        [person("alice"), person("carol", employeeType=["staff"])],
+        failing={"(employeeType=staff)": 50},
+    )
+    settings: Final = PROVISIONING.model_copy(update={"provision_filter": "(employeeType=staff)"})
+    await job_for(prisma, connection, settings).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+    assert prisma.roster() == ["alice"]
+    assert (
+        "LDAP sync skipped provisioning: provision_filter search failed "
+        "(LDAP member search did not complete successfully); existing users still sync"
+    ) in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rows_that_conflict_with_existing_users_are_skipped_and_counted(info_logs: pytest.LogCaptureFixture):
+    dave: Final = f"uid=dave,{PEOPLE}"
+    prisma: Final = ProvisioningPrisma(
+        existing("alice", TEAM), _UserRow(user_id="carol", user_email="someone-else@example.org")
+    )
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, dave])], [person("alice"), person("carol"), person("dave")]
+    )
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert set(prisma.created()) == {"dave"}
+    assert prisma.writer_db.litellm_usertable.rows["carol"].user_email == "someone-else@example.org"
+    assert prisma.roster() == ["alice", "dave"]
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=1 skipped=1"]
+
+
+@pytest.mark.asyncio
+async def test_candidates_that_cannot_form_a_valid_user_are_skipped_and_counted(
+    monkeypatch: pytest.MonkeyPatch, info_logs: pytest.LogCaptureFixture
+):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"user_role": "not-a-role"})
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection([group(TEAM, member=[ALICE, CAROL])], [person("alice"), person("carol")])
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+    assert provisioning_logs(info_logs) == ["LDAP sync provisioning created=0 skipped=1"]
+
+
+@pytest.mark.asyncio
+async def test_candidates_without_a_single_valued_user_id_are_not_created(caplog: pytest.LogCaptureFixture):
+    dave: Final = f"uid=dave,{PEOPLE}"
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, CAROL, dave])],
+        [person("alice"), person("carol"), person("dave", employeeNumber=["e-dave"])],
+    )
+    await job_for(prisma, connection, PROVISIONING.model_copy(update={"user_id_attribute": "employeeNumber"})).run()
+    assert set(prisma.created()) == {"e-dave"}
+    assert "LDAP sync cannot provision 1 users without a single-valued employeeNumber" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_members_of_a_group_that_failed_to_read_are_not_provisioned():
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group("broken", member=[CAROL, "not a dn"]), group(TEAM, member=[ALICE])], [person("alice"), person("carol")]
+    )
+    await job_for(prisma, connection, PROVISIONING).run()
+    assert set(prisma.writer_db.litellm_usertable.rows) == {"alice"}
+
+
+@pytest.mark.asyncio
+async def test_provisioning_stops_between_chunks_once_the_time_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    uids: Final = tuple(f"user{index:03d}" for index in range(501))
+    prisma: Final = ProvisioningPrisma(existing("alice", TEAM))
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, *(f"uid={uid},{PEOPLE}" for uid in uids)])],
+        [person("alice"), *(person(uid) for uid in uids)],
+    )
+    job: Final = job_for(prisma, connection, PROVISIONING)
+    job.time_budget_seconds = 60
+    clock: Final = _SkippableLoopClock(monkeypatch)
+    prisma.on_insert = lambda: clock.skip(61)
+    await job.run()
+    assert len(prisma.created()) == 500
+    assert prisma.roster() == ["alice"]
+    assert (
+        "LDAP sync reached its time budget while provisioning; remaining users are created next interval"
+        in caplog.text
+    )

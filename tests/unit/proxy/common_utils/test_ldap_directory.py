@@ -1,70 +1,159 @@
+import re
 import ssl
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from threading import Event
+from types import MappingProxyType
 from typing import Final
 
 import pytest
-from ldap3.core.exceptions import LDAPInsufficientAccessRightsResult, LDAPNoSuchObjectResult, LDAPSocketReceiveError
-from pydantic import ValidationError
+from ldap3.core.exceptions import LDAPInsufficientAccessRightsResult, LDAPOperationsErrorResult, LDAPSocketReceiveError
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.ldap_directory import (
     DirectoryError,
     DirectoryGroup,
+    DirectoryUser,
     open_ldap_connection,
     read_directory,
+    users_matching,
 )
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
+PEOPLE: Final = "ou=people,dc=example,dc=org"
+GROUPS: Final = "ou=groups,dc=example,dc=org"
 SETTINGS: Final = LDAPSyncSettings(
     enabled=True,
     server_url="ldap://directory.example.org",
     start_tls=True,
-    group_search_base="ou=groups,dc=example,dc=org",
+    group_search_base=GROUPS,
     group_filter="(cn=project-*)",
-    user_search_base="ou=people,dc=example,dc=org",
+    user_search_base=PEOPLE,
 )
-ALICE: Final = "uid=alice,ou=people,dc=example,dc=org"
-BOB: Final = "uid=bob,ou=people,dc=example,dc=org"
+ALICE: Final = f"uid=alice,{PEOPLE}"
+BOB: Final = f"uid=bob,{PEOPLE}"
+CAROL: Final = f"uid=carol,{PEOPLE}"
+_STRINGS: Final = TypeAdapter(tuple[str, ...])
+_ATTRIBUTES: Final = TypeAdapter(Mapping[str, object])
+
+Entry = Mapping[str, object]
+Predicate = Callable[[Mapping[str, object]], bool]
 
 
-def entry(dn: str, **attributes: object) -> Mapping[str, object]:
+@dataclass(frozen=True)
+class Partial:
+    """A result code other than success that still carries entries, as size and time limits do."""
+
+    code: int
+    entries: Sequence[Entry]
+
+
+Answer = int | Exception | Partial | Sequence[Entry]
+
+
+def entry(dn: str, **attributes: object) -> Entry:
     return {"type": "searchResEntry", "dn": dn, "attributes": attributes}
 
 
-def group(name: str = "project-a", **attributes: object) -> Mapping[str, object]:
-    return entry(f"cn={name},ou=groups,dc=example,dc=org", cn=[name], **attributes)
+def group(name: str = "project-a", **attributes: object) -> Entry:
+    return entry(f"cn={name},{GROUPS}", **{"cn": [name], "objectClass": ["groupOfNames"], **attributes})
 
 
-def user(mail: str, **attributes: object) -> Mapping[str, object]:
-    return entry(ALICE, mail=[mail], objectClass=["person"], **attributes)
+def group_dn(name: str) -> str:
+    return f"cn={name},{GROUPS}"
+
+
+def person(name: str, **attributes: object) -> Entry:
+    return entry(
+        f"uid={name},{PEOPLE}",
+        **{"uid": [name], "mail": [f"{name}@example.org"], "objectClass": ["person"], **attributes},
+    )
+
+
+def found(uid: str) -> DirectoryUser:
+    return DirectoryUser(f"{uid}@example.org", f"uid={uid},{PEOPLE}")
+
+
+def team(name: str, *uids: str) -> DirectoryGroup:
+    return DirectoryGroup(name, name, tuple(found(uid) for uid in sorted(uids)))
+
+
+def _values(attributes: Mapping[str, object], name: str) -> tuple[str, ...]:
+    value: Final = next((value for key, value in attributes.items() if key.lower() == name.lower()), ())
+    return (value,) if isinstance(value, str) else _STRINGS.validate_python(value)
+
+
+def _unescape(value: str) -> str:
+    return re.sub(r"\\([0-9a-fA-F]{2})", lambda escape: chr(int(escape[1], 16)), value)
+
+
+def _project(item: Entry, attributes: Sequence[str]) -> Entry:
+    if "attributes" not in item:
+        return item
+    wanted: Final = {name.lower() for name in attributes}
+    held: Final = _ATTRIBUTES.validate_python(item["attributes"])
+    return {**item, "attributes": {key: value for key, value in held.items() if key.split(";")[0].lower() in wanted}}
+
+
+def _children(text: str) -> tuple[tuple[Predicate, ...], str]:
+    if text[0] == ")":
+        return (), text[1:]
+    child, rest = _parse(text)
+    siblings, remaining = _children(rest)
+    return (child, *siblings), remaining
+
+
+def _parse(text: str) -> tuple[Predicate, str]:
+    """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence."""
+    if text[1] in "&|":
+        children, rest = _children(text[2:])
+        combine: Final = all if text[1] == "&" else any
+        return (lambda attributes: combine(child(attributes) for child in children)), rest
+    if text[1] == "!":
+        negated, rest = _parse(text[2:])
+        return (lambda attributes: not negated(attributes)), rest[1:]
+    end: Final = text.index(")")
+    name, _, value = text[1:end].partition("=")
+    if value == "*":
+        return (lambda attributes: bool(_values(attributes, name))), text[end + 1 :]
+    expected: Final = _unescape(value).casefold()
+    return (
+        lambda attributes: expected in {held.casefold() for held in _values(attributes, name)},
+        text[end + 1 :],
+    )
 
 
 class Connection:
+    """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
+    `directory`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only requested attributes."""
+
     def __init__(
         self,
-        groups: Iterable[Mapping[str, object]],
-        users: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
+        selected: Iterable[Entry],
+        directory: Sequence[Entry] = (),
+        *,
         result_code: int = 0,
         tls_ok: bool = True,
         stop_after_search: Event | None = None,
-        raising: Mapping[str, tuple[int | None, Exception]] | None = None,
+        failing: Mapping[str, Answer] = MappingProxyType({}),
+        ranges: Mapping[tuple[str, str], Answer] = MappingProxyType({}),
     ) -> None:
-        self.groups = groups
-        self.users = users or {}
-        self.raising = raising or {}
+        self.selected = selected
+        self.directory = directory
+        self.failing = failing
+        self.ranges = ranges
         self.result_code = result_code
         self.result: Mapping[str, object] = {"result": result_code}
         self.response: object = ()
         self.extend = self
         self.standard = self
-        self.searches: list[tuple[str, str, str]] = []
-        self.requested_attributes: list[tuple[str, ...]] = []  # mutable-ok: records attributes each search asked for
+        self.searches: list[tuple[str, str, str]] = []  # mutable-ok: records every search the reader sent
         self.closed = False
         self.tls_ok = tls_ok
         self.stop_after_search = stop_after_search
 
     def open(self) -> None:
-        pass
+        self.closed = False
 
     def bind(self) -> bool:
         return True
@@ -75,6 +164,18 @@ class Connection:
 
     def start_tls(self) -> bool:
         return self.tls_ok
+
+    def _answer(self, answer: Answer) -> Sequence[Entry]:
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            self.result = {"result": answer}
+            return ()
+        if isinstance(answer, Partial):
+            self.result = {"result": answer.code}
+            return answer.entries
+        self.result = {"result": 0}
+        return answer
 
     def paged_search(
         self,
@@ -87,8 +188,24 @@ class Connection:
         time_limit: int,
         generator: bool,
     ) -> object:
-        self.requested_attributes.append(tuple(attributes))
-        return self.groups
+        self.searches.append((search_base, search_filter, search_scope))
+        if search_filter == SETTINGS.group_filter:
+            self.result = {"result": self.result_code}
+            return (_project(item, attributes) for item in self.selected)
+        if self.stop_after_search is not None:
+            self.stop_after_search.set()
+        injected: Final = next((answer for marker, answer in self.failing.items() if marker in search_filter), None)
+        if injected is not None:
+            return self._answer(injected)
+        matches: Final = _parse(search_filter)[0]
+        return self._answer(
+            tuple(
+                _project(item, attributes)
+                for item in self.directory
+                if str(item["dn"]).casefold().endswith(search_base.casefold())
+                and matches(_ATTRIBUTES.validate_python(item["attributes"]))
+            )
+        )
 
     def search(
         self,
@@ -100,120 +217,119 @@ class Connection:
         time_limit: int,
     ) -> bool:
         self.searches.append((search_base, search_filter, search_scope))
-        self.requested_attributes.append(tuple(attributes))
-        if search_base in self.raising:
-            result_code, exception = self.raising[search_base]
-            if result_code is not None:
-                self.result = {"result": result_code}
-            raise exception
-        self.response = self.users.get(search_base if search_scope == "BASE" else search_filter, ())
-        self.result = {"result": self.result_code}
         if self.stop_after_search is not None:
             self.stop_after_search.set()
-        return self.result_code == 0
+        self.response = self._answer(self.ranges.get((search_base, attributes[0]), ()))
+        return self.result.get("result") == 0
+
+
+def member_searches(connection: Connection, marker: str = "") -> list[str]:
+    return [
+        search_filter
+        for _, search_filter, scope in connection.searches
+        if search_filter != SETTINGS.group_filter and scope == "SUBTREE" and marker in search_filter
+    ]
 
 
 def test_direct_members_resolve_to_user_identities_and_connection_is_closed():
-    connection: Final = Connection(
-        [group(member=[ALICE, BOB])], {ALICE: [user("alice@example.org")], BOB: [user("bob@example.org")]}
-    )
-    result: Final = read_directory(SETTINGS, connection)
-    assert result == (DirectoryGroup("project-a", "project-a", ("alice@example.org", "bob@example.org")),)
-    assert connection.closed
-
-
-def test_deleted_member_entry_skips_only_its_group():
-    connection: Final = Connection(
-        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])],
-        {ALICE: [user("alice@example.org")]},
-        raising={BOB: (32, LDAPNoSuchObjectResult(result=32, description="noSuchObject"))},
-    )
-    assert read_directory(SETTINGS, connection) == (
-        DirectoryError("LDAP member entry does not exist", "cn=project-a,ou=groups,dc=example,dc=org"),
-        DirectoryGroup("project-b", "project-b", ("alice@example.org",)),
-    )
+    connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), person("bob")])
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
     assert connection.closed
 
 
 def test_member_shared_by_groups_is_looked_up_once_per_snapshot():
     connection: Final = Connection(
+        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])], [person("alice"), person("bob")]
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"), team("project-b", "alice"))
+    assert len(member_searches(connection, "(uid=alice)")) == 1
+
+
+def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members():
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[BOB])], [person("alice")]
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"), team("project-b"))
+
+
+@pytest.mark.parametrize(
+    "not_a_user",
+    [
+        entry(BOB, uid=["bob"], mail=["bob@example.org"], objectClass=["groupOfNames"]),
+        entry(BOB, uid=["bob"], mail=["bob@example.org"], objectClass=["top", "groupOfMembers"]),
+        entry(BOB, uid=["bob"], mail=["bob@example.org"]),
+    ],
+    ids=["group_class", "unknown_class", "no_object_class"],
+)
+def test_member_entry_that_is_not_a_user_is_not_a_member(not_a_user: Entry):
+    connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), not_a_user])
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+
+
+@pytest.mark.parametrize("mail", [[], ["one@example.org", "two@example.org"], [" "]])
+def test_member_with_a_missing_or_multivalued_identity_fails_its_group(mail: list[str]):
+    connection: Final = Connection(
         [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])],
-        {ALICE: [user("alice@example.org")], BOB: [user("bob@example.org")]},
+        [person("alice"), person("bob", mail=mail)],
     )
     assert read_directory(SETTINGS, connection) == (
-        DirectoryGroup("project-a", "project-a", ("alice@example.org", "bob@example.org")),
-        DirectoryGroup("project-b", "project-b", ("alice@example.org",)),
+        DirectoryError("LDAP member identity is missing or multivalued", group_dn("project-a")),
+        team("project-b", "alice"),
     )
-    assert [search[0] for search in connection.searches] == [ALICE, BOB]
 
 
-def test_deleted_member_shared_by_groups_skips_each_group_after_one_lookup():
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Partial(4, [person("alice")]),
+        LDAPInsufficientAccessRightsResult(result=50),
+        [{"type": "searchResRef", "uri": ["ldap://other.example.org"]}],
+    ],
+    ids=["size_limit_with_partial_results", "server_error", "continuation_reference"],
+)
+def test_failed_member_search_fails_only_the_groups_that_needed_it(failure: Answer):
     connection: Final = Connection(
-        [group("project-a", member=[BOB]), group("project-b", member=[ALICE, BOB]), group("project-c", member=[ALICE])],
-        {ALICE: [user("alice@example.org")]},
-        raising={BOB: (32, LDAPNoSuchObjectResult(result=32, description="noSuchObject"))},
+        [group("project-a", member=[ALICE]), group("project-b", member=[group_dn("staff")]), group("project-c")],
+        [person("alice"), person("bob"), group("staff", member=[BOB])],
+        failing={"(uid=alice)": failure},
     )
-    assert read_directory(SETTINGS, connection) == (
-        DirectoryError("LDAP member entry does not exist", "cn=project-a,ou=groups,dc=example,dc=org"),
-        DirectoryError("LDAP member entry does not exist", "cn=project-b,ou=groups,dc=example,dc=org"),
-        DirectoryGroup("project-c", "project-c", ("alice@example.org",)),
-    )
-    assert [search[0] for search in connection.searches] == [BOB, ALICE]
+    result: Final = read_directory(SETTINGS, connection)
+    assert isinstance(result, tuple) and isinstance(result[0], DirectoryError), result
+    assert result[0].group_dn == group_dn("project-a")
+    assert result[1:] == (team("project-b", "bob"), team("project-c"))
 
 
-def test_unreadable_member_entry_still_aborts_snapshot():
+def test_connection_failure_during_member_search_aborts_the_snapshot():
     connection: Final = Connection(
-        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])],
-        {ALICE: [user("alice@example.org")]},
-        raising={BOB: (50, LDAPInsufficientAccessRightsResult(result=50, description="insufficientAccessRights"))},
+        [group("project-a", member=[ALICE]), group("project-b")],
+        [person("alice")],
+        failing={"(uid=alice)": LDAPSocketReceiveError("connection lost")},
     )
-    assert read_directory(SETTINGS, connection) == DirectoryError(
-        "LDAP read failed (LDAPInsufficientAccessRightsResult)"
-    )
+    assert read_directory(SETTINGS, connection) == DirectoryError("LDAP read failed (LDAPSocketReceiveError)")
+    assert connection.closed
 
 
 @pytest.mark.parametrize("membership", [[], ()])
 def test_successfully_read_empty_group_has_empty_roster(membership: Sequence[str]):
-    assert read_directory(SETTINGS, Connection([group(member=membership)])) == (
-        DirectoryGroup("project-a", "project-a", ()),
-    )
+    assert read_directory(SETTINGS, Connection([group(member=membership)])) == (team("project-a"),)
 
 
 def test_omitted_membership_attribute_is_an_empty_roster_with_complete_read_permissions():
-    assert read_directory(SETTINGS, Connection([group()])) == (DirectoryGroup("project-a", "project-a", ()),)
+    assert read_directory(SETTINGS, Connection([group()])) == (team("project-a"),)
 
 
 def test_ldap_attribute_names_are_case_insensitive():
     connection: Final = Connection(
-        [entry("group", CN=["project-a"], MEMBER=[ALICE])],
-        {ALICE: [entry(ALICE, MAIL=["a@example.org"], OBJECTCLASS=["InetOrgPerson"])]},
+        [entry(group_dn("project-a"), CN=["project-a"], MEMBER=[ALICE])],
+        [entry(ALICE, UID=["alice"], MAIL=["alice@example.org"], OBJECTCLASS=["InetOrgPerson"])],
     )
-    assert read_directory(SETTINGS, connection) == (DirectoryGroup("project-a", "project-a", ("a@example.org",)),)
-
-
-@pytest.mark.parametrize(
-    "members",
-    [
-        (),
-        (user("one@example.org"), user("two@example.org")),
-        (entry(ALICE, mail=["one@example.org"], objectClass=["groupOfNames"]),),
-        (entry(ALICE, mail=["one@example.org"], objectClass=["top", "groupOfMembers"]),),
-        (entry(ALICE, mail=["one@example.org"], objectClass=["top", "groupOfURLs"]),),
-        (entry(ALICE, mail=["one@example.org"]),),
-        (entry(ALICE, mail=[], objectClass=["person"]),),
-    ],
-)
-def test_incomplete_or_nested_member_does_not_become_empty_group(members: Sequence[Mapping[str, object]]):
-    result: Final = read_directory(SETTINGS, Connection([group(member=[ALICE])], {ALICE: members}))
-    assert isinstance(result, tuple) and isinstance(result[0], DirectoryError)
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
 
 
 @pytest.mark.parametrize("object_class", ["person", "inetOrgPerson", "organizationalPerson", "user", "posixAccount"])
 def test_standard_user_object_classes_resolve_as_members(object_class: str):
-    connection: Final = Connection(
-        [group(member=[ALICE])], {ALICE: [entry(ALICE, mail=["a@example.org"], objectClass=["top", object_class])]}
-    )
-    assert read_directory(SETTINGS, connection) == (DirectoryGroup("project-a", "project-a", ("a@example.org",)),)
+    connection: Final = Connection([group(member=[ALICE])], [person("alice", objectClass=["top", object_class])])
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
 
 
 def test_configured_group_id_and_name_attributes_identify_the_team():
@@ -221,37 +337,41 @@ def test_configured_group_id_and_name_attributes_identify_the_team():
         update={"group_id_attribute": "entryUUID", "group_name_attribute": "description"}
     )
     connection: Final = Connection(
-        [group(member=[ALICE], entryUUID=["0b6f-team"], description=["Project A"])],
-        {ALICE: [user("alice@example.org")]},
+        [group(member=[ALICE], entryUUID=["0b6f-team"], description=["Project A"])], [person("alice")]
     )
-    assert read_directory(settings, connection) == (DirectoryGroup("0b6f-team", "Project A", ("alice@example.org",)),)
-    assert connection.requested_attributes[0] == ("entryUUID", "description", "member")
+    assert read_directory(settings, connection) == (DirectoryGroup("0b6f-team", "Project A", (found("alice"),)),)
 
 
 def test_configured_user_match_attribute_supplies_member_identity():
     settings: Final = SETTINGS.model_copy(update={"user_match_attribute": "uid"})
-    connection: Final = Connection([group(member=[ALICE])], {ALICE: [user("alice@example.org", uid=["alice"])]})
-    assert read_directory(settings, connection) == (DirectoryGroup("project-a", "project-a", ("alice",)),)
-    assert connection.requested_attributes[1] == ("uid", "objectClass")
+    connection: Final = Connection([group(member=[ALICE])], [person("alice")])
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", (DirectoryUser("alice", ALICE),)),
+    )
+
+
+def test_provisioning_attributes_are_read_with_each_member():
+    settings: Final = SETTINGS.model_copy(
+        update={"provision_users": True, "user_id_attribute": "uid", "user_email_attribute": "mail"}
+    )
+    connection: Final = Connection([group(member=[ALICE])], [person("alice")])
+    assert read_directory(settings, connection) == (
+        DirectoryGroup(
+            "project-a", "project-a", (DirectoryUser("alice@example.org", ALICE, "alice", "alice@example.org"),)
+        ),
+    )
 
 
 @pytest.mark.parametrize("member_attribute", ["uniqueMember", "roleOccupant"])
 def test_dn_valued_member_attributes_resolve_member_entries(member_attribute: str):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
-    connection: Final = Connection([group(**{member_attribute: [ALICE]})], {ALICE: [user("alice@example.org")]})
-    assert read_directory(settings, connection) == (DirectoryGroup("project-a", "project-a", ("alice@example.org",)),)
-    assert connection.searches == [(ALICE, "(objectClass=*)", "BASE")]
+    connection: Final = Connection([group(**{member_attribute: [ALICE]})], [person("alice")])
+    assert read_directory(settings, connection) == (team("project-a", "alice"),)
 
 
 def test_duplicate_ids_are_rejected_even_when_one_group_cannot_resolve_members():
     result: Final = read_directory(SETTINGS, Connection([group(member=[]), group(member=[ALICE])]))
     assert result == DirectoryError("LDAP group IDs are not unique within the selected groups")
-
-
-def test_ranged_membership_is_rejected_instead_of_removing_unread_members():
-    result: Final = read_directory(SETTINGS, Connection([group(**{"member;range=0-1499": [ALICE]})]))
-    assert isinstance(result, tuple) and isinstance(result[0], DirectoryError)
-    assert "ranged" in result[0].reason
 
 
 @pytest.mark.parametrize("code", [4, 10, 50])
@@ -272,16 +392,277 @@ def test_missing_group_preserves_absence_in_snapshot():
 
 
 def test_binary_group_identifiers_are_not_implicitly_decoded():
-    result: Final = read_directory(SETTINGS, Connection([entry("group", cn=[b"project-a"], member=[])]))
+    result: Final = read_directory(SETTINGS, Connection([entry(group_dn("project-a"), cn=[b"project-a"], member=[])]))
     assert isinstance(result, DirectoryError)
+
+
+def test_ranged_membership_is_completed_with_follow_up_range_reads():
+    dn: Final = group_dn("project-a")
+    connection: Final = Connection(
+        [group(**{"member;range=0-1": [ALICE, BOB]})],
+        [person("alice"), person("bob"), person("carol"), person("dave")],
+        ranges={
+            (dn, "member;range=2-*"): [entry(dn, **{"member;range=2-2": [CAROL]})],
+            (dn, "member;range=3-*"): [entry(dn, **{"member;range=3-*": [f"uid=dave,{PEOPLE}"]})],
+        },
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob", "carol", "dave"),)
+
+
+@pytest.mark.parametrize("empty", [None, []], ids=["decoded_as_none", "empty_list"])
+def test_ranged_membership_ending_exactly_on_a_range_boundary_completes_on_an_empty_final_range(empty: object):
+    dn: Final = group_dn("project-a")
+    connection: Final = Connection(
+        [group(**{"member": [], "member;range=0-1": [ALICE, BOB]})],
+        [person("alice"), person("bob")],
+        ranges={(dn, "member;range=2-*"): [entry(dn, **{"member;range=2-*": empty})]},
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(
+    ("first", "follow_up"),
+    [
+        ({"member;range=0-1": [ALICE, BOB]}, {"member;range=3-*": [CAROL]}),
+        ({"member;range=0-1": [ALICE, BOB]}, {"member;range=1-*": [CAROL]}),
+        ({"member;range=0-1": [ALICE, BOB]}, {"member": [CAROL]}),
+        ({"member;range=0-1": [ALICE, BOB]}, {"member;range=2-1": [CAROL]}),
+        ({"member;range=0-1": [ALICE, BOB]}, 51),
+        ({"member;range=0-1": [ALICE, BOB]}, Partial(3, [entry(group_dn("project-a"), **{"member;range=2-*": []})])),
+        ({"member;range=0-1": [ALICE, BOB]}, LDAPOperationsErrorResult(result=1)),
+        ({"member;range=1-2": [ALICE, BOB]}, {"member;range=3-*": [CAROL]}),
+        ({"member": [ALICE], "member;range=0-1": [ALICE, BOB]}, {"member;range=2-*": [CAROL]}),
+        ({"member;range=0-*": [ALICE], "member;range=0-1": [ALICE, BOB]}, {"member;range=2-*": [CAROL]}),
+        ({"member;binary": [ALICE]}, {"member;range=2-*": [CAROL]}),
+    ],
+    ids=[
+        "gap",
+        "overlap",
+        "missing_ranged_key",
+        "high_below_low",
+        "failed_result",
+        "time_limit_with_partial_result",
+        "server_error",
+        "first_range_not_at_zero",
+        "values_next_to_ranged_key",
+        "two_ranged_keys",
+        "unknown_option",
+    ],
+)
+def test_incomplete_ranged_membership_fails_only_its_group(
+    first: Mapping[str, object], follow_up: Mapping[str, object] | int | Exception | Partial
+):
+    dn: Final = group_dn("project-a")
+    answer: Final = follow_up if isinstance(follow_up, int | Exception | Partial) else [entry(dn, **follow_up)]
+    connection: Final = Connection(
+        [group(**first), group("project-b", member=[ALICE])],
+        [person("alice"), person("bob"), person("carol")],
+        ranges={(dn, "member;range=2-*"): answer},
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP ranged membership read was incomplete", dn),
+        team("project-b", "alice"),
+    )
+
+
+def test_nested_group_members_join_the_parent_group_with_its_direct_members():
+    connection: Final = Connection(
+        [group(member=[ALICE, group_dn("staff")])], [person("alice"), person("bob"), group("staff", member=[BOB])]
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+
+
+def test_nested_group_with_ranged_members_is_completed():
+    staff: Final = group_dn("staff")
+    connection: Final = Connection(
+        [group(member=[staff])],
+        [person("bob"), person("carol"), group("staff", **{"member;range=0-0": [BOB]})],
+        ranges={(staff, "member;range=1-*"): [entry(staff, **{"member;range=1-*": [CAROL]})]},
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "bob", "carol"),)
+
+
+def test_failed_range_read_of_a_nested_group_fails_every_group_that_reaches_it():
+    staff: Final = group_dn("staff")
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, staff]), group("project-b", member=[ALICE])],
+        [person("alice"), person("bob"), group("staff", **{"member;range=0-0": [BOB]})],
+        ranges={(staff, "member;range=1-*"): 51},
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP ranged membership read was incomplete", group_dn("project-a")),
+        team("project-b", "alice"),
+    )
+
+
+def test_group_cycle_terminates_with_each_member_once():
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, group_dn("staff")])],
+        [
+            person("alice"),
+            person("bob"),
+            group("staff", member=[BOB, group_dn("eng")]),
+            group("eng", member=[group_dn("staff"), group_dn("project-a")]),
+        ],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+    assert member_searches(connection, "(cn=project-a)") == []
+
+
+def test_group_reached_by_two_paths_is_read_once_even_when_spelled_differently():
+    shared: Final = group_dn("shared")
+    connection: Final = Connection(
+        [group("project-a", member=[group_dn("staff"), shared]), group("project-b", member=[shared])],
+        [
+            person("bob"),
+            group("staff", member=["CN=Shared, OU=Groups,DC=Example,DC=Org"]),
+            group("shared", member=[BOB]),
+        ],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "bob"), team("project-b", "bob"))
+    assert len(member_searches(connection, "(cn=shared)")) == 1
+    assert member_searches(connection, "(CN=Shared)") == []
+
+
+def test_nested_group_outside_the_group_base_is_not_followed():
+    outsiders: Final = "cn=outsiders,ou=elsewhere,dc=example,dc=org"
+    connection: Final = Connection(
+        [group(member=[ALICE, outsiders])],
+        [
+            person("alice"),
+            person("bob"),
+            entry(outsiders, cn=["outsiders"], objectClass=["groupOfNames"], member=[BOB]),
+        ],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+    assert member_searches(connection, "outsiders") == []
+
+
+def test_dns_under_both_bases_resolve_as_users_and_as_groups():
+    settings: Final = SETTINGS.model_copy(
+        update={"user_search_base": "dc=example,dc=org", "group_search_base": "dc=example,dc=org"}
+    )
+    connection: Final = Connection(
+        [group(member=[ALICE, group_dn("staff")])], [person("alice"), person("bob"), group("staff", member=[BOB])]
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(
+    "unparseable",
+    ["not a dn", "cn=#04024869,ou=people,dc=example,dc=org", r"cn=bad\escape,ou=people,dc=example,dc=org", "cn=a,"],
+    ids=["no_attribute", "ber_value", "invalid_escape", "trailing_separator"],
+)
+def test_unparseable_member_dn_fails_its_group(unparseable: str):
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, unparseable]), group("project-b", member=[ALICE])], [person("alice")]
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member DN cannot be parsed", group_dn("project-a")),
+        team("project-b", "alice"),
+    )
+
+
+def test_escaped_member_dns_are_unescaped_into_safe_search_filter_values():
+    tricky: Final = r"cn=Smith\, John (\2A)\+1,ou=people,dc=example,dc=org"
+    accented: Final = r"cn=J\C3\BCrgen,ou=people,dc=example,dc=org"
+    connection: Final = Connection(
+        [group(member=[tricky, accented])],
+        [
+            entry(
+                r"CN=Smith\, John (*)\+1, OU=People,dc=example,dc=org",
+                cn=["Smith, John (*)+1"],
+                mail=["smith"],
+                objectClass=["person"],
+            ),
+            entry("cn=Jürgen,ou=people,dc=example,dc=org", cn=["Jürgen"], mail=["jurgen"], objectClass=["person"]),
+        ],
+    )
+    result: Final = read_directory(SETTINGS, connection)
+    assert isinstance(result, tuple) and isinstance(result[0], DirectoryGroup), result
+    assert result[0].identities == ("jurgen", "smith")
+    assert r"(cn=Smith, John \28\2a\29+1)" in member_searches(connection)[0]
+
+
+def test_same_named_entry_elsewhere_under_the_base_is_not_a_member():
+    connection: Final = Connection(
+        [group(member=[ALICE])],
+        [entry(f"uid=alice,ou=x,{PEOPLE}", uid=["alice"], mail=["contractor@example.org"], objectClass=["person"])],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a"),)
+
+
+def test_member_lookups_are_batched_into_bounded_or_filters():
+    uids: Final = tuple(f"user{index:03d}" for index in range(150))
+    connection: Final = Connection(
+        [group(member=[f"uid={uid},{PEOPLE}" for uid in uids])], [person(uid) for uid in uids]
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", *uids),)
+    searches: Final = member_searches(connection)
+    assert len(searches) == 2
+    assert max(search.count("(uid=") for search in searches) <= 100
+
+
+def test_failed_batch_is_not_masked_by_an_entry_a_later_batch_returned():
+    later: Final = tuple(f"user{index:03d}" for index in range(1, 101))
+    connection: Final = Connection(
+        [
+            group("project-a", member=[f"uid=user000,{PEOPLE}"]),
+            group("project-b", member=[f"uid={uid},{PEOPLE}" for uid in later]),
+        ],
+        [person("user000", uid=["user000", "user100"]), *(person(uid) for uid in later)],
+        failing={"(uid=user000)": 50},
+    )
+    result: Final = read_directory(SETTINGS, connection)
+    assert isinstance(result, tuple)
+    assert [item.group_dn for item in result if isinstance(item, DirectoryError)] == [
+        group_dn("project-a"),
+        group_dn("project-b"),
+    ]
+
+
+def test_member_uid_values_are_resolved_in_one_batch_and_unknown_names_are_skipped():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "BOB", "ghost"])], [person("alice"), person("bob"), person("carol")]
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    assert len(member_searches(connection)) == 1
 
 
 def test_member_uid_lookup_escapes_filter_values():
     settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
-    expected_filter: Final = r"(uid=alice\2a\29\28uid=\2a)"
-    connection: Final = Connection([group(memberUid=["alice*)(uid=*"])], {expected_filter: [user("alice@example.org")]})
-    assert read_directory(settings, connection) == (DirectoryGroup("project-a", "project-a", ("alice@example.org",)),)
-    assert connection.searches == [(SETTINGS.user_search_base, expected_filter, "SUBTREE")]
+    connection: Final = Connection(
+        [group(memberUid=["alice*)(uid=*"])], [person("alice"), person("x", uid=["alice*)(uid=*"])]
+    )
+    assert read_directory(settings, connection) == (team("project-a", "x"),)
+    assert r"(uid=alice\2a\29\28uid=\2a)" in member_searches(connection)[0]
+
+
+def test_ambiguous_member_uid_fails_its_group():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group("project-a", memberUid=["alice"]), group("project-b", memberUid=["bob"])],
+        [person("alice"), person("alice2", uid=["alice"]), person("bob")],
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a")),
+        team("project-b", "bob"),
+    )
+
+
+def test_users_matching_keeps_only_dns_the_server_side_filter_accepts():
+    connection: Final = Connection(
+        [], [person("alice", employeeType=["staff"]), person("bob", employeeType=["contractor"])]
+    )
+    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE, BOB), connection) == frozenset({ALICE})
+
+
+def test_users_matching_reports_a_failed_search():
+    connection: Final = Connection([], [person("alice")], failing={"(employeeType=staff)": 50})
+    assert users_matching(SETTINGS, "(employeeType=staff)", (ALICE,), connection) == DirectoryError(
+        "LDAP member search did not complete successfully"
+    )
 
 
 def test_start_tls_failure_prevents_search_and_closes_connection():
@@ -306,11 +687,38 @@ def test_disabled_configuration_needs_no_connection_details():
         {"litellm_match_field": "user_role"},
         {"interval_minutes": 0},
         {"interval_minutes": 4.9},
+        {"user_id_attribute": "uid"},
+        {"user_email_attribute": "mail"},
+        {"provision_filter": "(employeeType=staff)"},
+        {"provision_users": True, "user_id_attribute": "uid)(cn=*", "litellm_match_field": "user_email"},
+        {"provision_users": True, "litellm_match_field": "user_email"},
+        {"provision_users": True, "litellm_match_field": "sso_user_id"},
+        {"provision_users": True, "litellm_match_field": "user_id", "user_id_attribute": "cn"},
+        {
+            "provision_users": True,
+            "litellm_match_field": "user_email",
+            "user_id_attribute": "uid",
+            "user_email_attribute": "otherMail",
+        },
     ],
 )
 def test_invalid_configuration_is_rejected(updates: Mapping[str, object]):
     with pytest.raises(ValidationError):
         LDAPSyncSettings.model_validate({**SETTINGS.model_dump(), **updates})
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"provision_users": True, "litellm_match_field": "user_id"},
+        {"provision_users": True, "litellm_match_field": "user_id", "user_id_attribute": "MAIL"},
+        {"provision_users": True, "user_id_attribute": "uid", "user_email_attribute": "mail"},
+        {"provision_users": True, "litellm_match_field": "sso_user_id", "user_id_attribute": "uid"},
+        {"provision_users": True, "litellm_match_field": "user_id", "provision_filter": "(employeeType=staff)"},
+    ],
+)
+def test_provisioning_configuration_that_fills_the_matched_field_is_accepted(updates: Mapping[str, object]):
+    assert LDAPSyncSettings.model_validate({**SETTINGS.model_dump(), **updates}).provision_users
 
 
 @pytest.mark.parametrize(
@@ -339,23 +747,23 @@ def test_cancelled_reader_stops_before_opening_ldap():
     assert connection.searches == []
 
 
-def test_cancellation_after_member_read_stops_remaining_lookups_and_closes_connection():
+def test_cancellation_after_a_member_search_stops_remaining_lookups_and_closes_connection():
     cancellation: Final = Event()
     connection: Final = Connection(
-        [group(member=[ALICE, BOB])],
-        {ALICE: [user("alice@example.org")], BOB: [user("bob@example.org")]},
+        [group(member=[ALICE, group_dn("staff")])],
+        [person("alice"), person("bob"), group("staff", member=[BOB])],
         stop_after_search=cancellation,
     )
     result: Final = read_directory(SETTINGS, connection, cancellation)
     assert isinstance(result, DirectoryError)
-    assert len(connection.searches) == 1
+    assert len(member_searches(connection)) == 1
     assert connection.closed
 
 
 def test_cancellation_during_paged_snapshot_discards_results_before_membership_reads():
     cancellation: Final = Event()
 
-    def pages() -> Iterable[Mapping[str, object]]:
+    def pages() -> Iterable[Entry]:
         cancellation.set()
         yield group(member=[ALICE])
         pytest.fail("LDAP snapshot should stop consuming pages after cancellation")
@@ -363,7 +771,7 @@ def test_cancellation_during_paged_snapshot_discards_results_before_membership_r
     connection: Final = Connection(pages())
     result: Final = read_directory(SETTINGS, connection, cancellation)
     assert isinstance(result, DirectoryError)
-    assert connection.searches == []
+    assert member_searches(connection) == []
     assert connection.closed
 
 
@@ -388,25 +796,13 @@ def test_multiple_malformed_group_ids_do_not_block_healthy_groups(invalid_id: tu
             entry("cn=broken-b", cn=invalid_id, member=[ALICE]),
             group("healthy", member=[ALICE]),
         ],
-        {ALICE: [user("alice@example.org")]},
+        [person("alice")],
     )
     result: Final = read_directory(SETTINGS, connection)
     assert isinstance(result, tuple)
     assert len(result) == 3
     assert all(isinstance(item, DirectoryError) for item in result[:2])
-    assert result[2] == DirectoryGroup("healthy", "healthy", ("alice@example.org",))
-    assert connection.closed
-
-
-def test_connection_failure_after_deleted_member_aborts_snapshot_instead_of_reusing_old_result():
-    connection: Final = Connection(
-        [group("deleted", member=[ALICE]), group("unreadable", member=[BOB]), group("healthy", member=[])],
-        raising={
-            ALICE: (32, LDAPNoSuchObjectResult(result=32, description="noSuchObject")),
-            BOB: (None, LDAPSocketReceiveError("connection lost")),
-        },
-    )
-    assert read_directory(SETTINGS, connection) == DirectoryError("LDAP read failed (LDAPSocketReceiveError)")
+    assert result[2] == team("healthy", "alice")
     assert connection.closed
 
 
@@ -428,10 +824,6 @@ def test_anonymous_sync_accepts_verified_encrypted_transport(url: str, start_tls
     assert client.server.ssl or settings.start_tls
 
 
-def test_real_client_leaves_ranged_memberships_for_our_completeness_guard():
+def test_real_client_leaves_ranged_memberships_to_the_explicit_range_loop():
     client: Final = open_ldap_connection(SETTINGS)
     assert client.auto_range is False
-    connection: Final = Connection([group(**{"member;range=0-1499": [ALICE]})], {ALICE: [user("alice@example.org")]})
-    result: Final = read_directory(SETTINGS, connection)
-    assert isinstance(result, tuple) and isinstance(result[0], DirectoryError)
-    assert connection.searches == []

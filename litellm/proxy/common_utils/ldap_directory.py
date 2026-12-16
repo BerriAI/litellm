@@ -1,10 +1,12 @@
 import importlib
+import re
 import ssl
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import accumulate, chain, repeat
 from threading import Event
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias, runtime_checkable
+from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
@@ -16,13 +18,36 @@ _ITEMS: Final = TypeAdapter(Iterable[object])
 _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
+_PAGE_SIZE: Final = 1000
+_VALUES_PER_FILTER: Final = 100
+_DN_AVA: Final = re.compile(
+    r" *(?P<type>[A-Za-z][A-Za-z0-9-]*|[0-9]+(?:\.[0-9]+)*) *="
+    r"(?P<value>(?:\\[0-9A-Fa-f]{2}|\\[ \"#+,;<=>\\]|[^\\\",+;<>\x00])*)(?P<separator>[,+]|\Z)"
+)
+_DN_VALUE_PART: Final = re.compile(r"\\[0-9A-Fa-f]{2}|\\.|.", re.DOTALL)
+_RANGE: Final = re.compile(r"range=([0-9]+)-([0-9]+|\*)", re.IGNORECASE)
+_T = TypeVar("_T")
+
+DnKey: TypeAlias = tuple[tuple[tuple[str, str], ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryUser:
+    identity: str
+    dn: str
+    user_id: str | None = None
+    user_email: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class DirectoryGroup:
     team_id: str
     name: str
-    identities: tuple[str, ...]
+    users: tuple[DirectoryUser, ...]
+
+    @property
+    def identities(self) -> tuple[str, ...]:
+        return tuple(user.identity for user in self.users)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +57,30 @@ class DirectoryError:
 
 
 DirectoryResult: TypeAlias = tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError
+
+
+@dataclass(frozen=True, slots=True)
+class _Dn:
+    key: DnKey
+    term: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Subgroup:
+    key: DnKey
+
+
+@dataclass(frozen=True, slots=True)
+class _Chunk:
+    values: tuple[str, ...]
+    next_low: int | None
+
+
+_Member: TypeAlias = DirectoryUser | _Subgroup | DirectoryError | None
+_Members: TypeAlias = tuple[str, ...] | DirectoryError
+_Outcomes: TypeAlias = tuple[DirectoryUser | DirectoryError, ...]
+_INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incomplete")
+_MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
 
 
 class _Entry(BaseModel):
@@ -131,6 +180,7 @@ def open_ldap_connection(settings: LDAPSyncSettings) -> LDAPConnection:
         tls=tls,
         connect_timeout=settings.timeout_seconds,
     )
+    # ldap3 2.9.1 raises KeyError on a ranged attribute read when it pads missing attributes with empty lists.
     return library.Connection(
         server,
         user=_secret(settings.bind_dn),
@@ -141,13 +191,18 @@ def open_ldap_connection(settings: LDAPSyncSettings) -> LDAPConnection:
         raise_exceptions=True,
         receive_timeout=settings.timeout_seconds,
         check_names=False,
-        return_empty_attributes=True,
+        return_empty_attributes=False,
     )
 
 
-def _values(entry: _Entry, attribute: str) -> tuple[str, ...]:
-    value: Final = next((value for key, value in entry.attributes.items() if key.lower() == attribute.lower()), ())
+def _strings(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
     return (value,) if isinstance(value, str) else _STRINGS.validate_python(value)
+
+
+def _values(entry: _Entry, attribute: str) -> tuple[str, ...]:
+    return _strings(next((value for key, value in entry.attributes.items() if key.lower() == attribute.lower()), ()))
 
 
 def _one(entry: _Entry, attribute: str) -> str | None:
@@ -168,6 +223,18 @@ def _escape_filter(value: str) -> str:
     )
 
 
+def _any_of(terms: Iterable[str]) -> str:
+    return f"(|{''.join(terms)})"
+
+
+_PERSON_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_PERSON_CLASSES))
+_GROUP_FILTER: Final = _any_of(f"(objectClass={name})" for name in sorted(_GROUP_CLASSES))
+
+
+def _batches(items: Sequence[_T]) -> Iterator[Sequence[_T]]:
+    return (items[start : start + _VALUES_PER_FILTER] for start in range(0, len(items), _VALUES_PER_FILTER))
+
+
 def _check_cancelled(stop: Event) -> None:
     if stop.is_set():
         raise InterruptedError("LDAP sync cancelled")
@@ -183,40 +250,364 @@ def _checked_items(raw: object, stop: Event) -> Iterable[object]:
             return
 
 
-def _resolve_member(
-    connection: LDAPConnection, settings: LDAPSyncSettings, value: str, stop: Event
-) -> str | DirectoryError:
-    from ldap3.core.exceptions import LDAPNoSuchObjectResult
+def _dn_value(raw: str) -> str | None:
+    parts: Final = tuple(part.group(0) for part in _DN_VALUE_PART.finditer(raw))
+    first: Final = next((index for index, part in enumerate(parts) if part != " "), len(parts))
+    last: Final = max((index + 1 for index, part in enumerate(parts) if part != " "), default=first)
+    kept: Final = parts[first:last]
+    if kept[:1] == ("#",):
+        return None
+    try:
+        return b"".join(bytes.fromhex(part[1:]) if len(part) == 3 else part[-1].encode() for part in kept).decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_dn(dn: str) -> _Dn | None:
+    avas: Final = tuple(_DN_AVA.finditer(dn))
+    if "".join(ava.group(0) for ava in avas) != dn or (avas and avas[-1]["separator"]):
+        return None
+    values: Final = tuple(unescaped for ava in avas if (unescaped := _dn_value(ava["value"])) is not None)
+    if len(values) != len(avas):
+        return None
+    normalized: Final = tuple((ava["type"].lower(), value.casefold()) for ava, value in zip(avas, values))
+    ends: Final = tuple(index + 1 for index, ava in enumerate(avas) if ava["separator"] != "+")
+    return _Dn(
+        tuple(tuple(sorted(normalized[start:end])) for start, end in zip((0, *ends), ends)),
+        f"({avas[0]['type']}={_escape_filter(values[0])})" if avas else "",
+    )
+
+
+def _under(key: DnKey, base: DnKey) -> bool:
+    return len(key) >= len(base) and key[len(key) - len(base) :] == base
+
+
+def _search_pages(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    base: str,
+    search_filter: str,
+    attributes: Sequence[str],
+    stop: Event,
+    failure: str,
+) -> tuple[_Entry, ...] | DirectoryError:
+    raw: Final = client.extend.standard.paged_search(
+        search_base=base,
+        search_filter=search_filter,
+        search_scope="SUBTREE",
+        attributes=attributes,
+        paged_size=_PAGE_SIZE,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, stop))
+    _check_cancelled(stop)
+    if client.result.get("result") != 0:
+        return DirectoryError(failure)
+    return _entries(items)
+
+
+def _search_members(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    base: str,
+    search_filter: str,
+    attributes: Sequence[str],
+    stop: Event,
+) -> tuple[_Entry, ...] | DirectoryError:
+    from ldap3.core.exceptions import LDAPOperationResult
+
+    try:
+        return _search_pages(client, settings, base, search_filter, attributes, stop, _MEMBER_SEARCH_FAILED)
+    except LDAPOperationResult:
+        return DirectoryError(_MEMBER_SEARCH_FAILED)
+
+
+def _lookup_batch(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    base: str,
+    object_filter: str,
+    batch: Sequence[_Dn],
+    attributes: Sequence[str],
+    stop: Event,
+) -> Mapping[DnKey, _Entry | DirectoryError]:
+    entries: Final = _search_members(
+        client, settings, base, f"(&{object_filter}{_any_of(dn.term for dn in batch)})", attributes, stop
+    )
+    if isinstance(entries, DirectoryError):
+        return MappingProxyType(dict.fromkeys((dn.key for dn in batch), entries))
+    wanted: Final = frozenset(dn.key for dn in batch)
+    return MappingProxyType(
+        {found.key: entry for entry in entries if (found := _parse_dn(entry.dn)) is not None and found.key in wanted}
+    )
+
+
+def _lookup(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    base: str,
+    object_filter: str,
+    dns: Sequence[_Dn],
+    attributes: Sequence[str],
+    stop: Event,
+) -> Mapping[DnKey, _Entry | DirectoryError]:
+    return MappingProxyType(
+        dict(
+            chain.from_iterable(
+                _lookup_batch(client, settings, base, object_filter, batch, attributes, stop).items()
+                for batch in _batches(dns)
+            )
+        )
+    )
+
+
+def _member_options(settings: LDAPSyncSettings, entry: _Entry) -> tuple[tuple[str, object], ...]:
+    prefix: Final = f"{settings.member_attribute.lower()};"
+    return tuple(
+        (key[len(prefix) :], value) for key, value in entry.attributes.items() if key.lower().startswith(prefix)
+    )
+
+
+def _chunk(settings: LDAPSyncSettings, entry: _Entry, low: int) -> _Chunk | DirectoryError:
+    options: Final = _member_options(settings, entry)
+    found: Final = _RANGE.fullmatch(options[0][0]) if len(options) == 1 else None
+    if found is None or int(found[1]) != low or _values(entry, settings.member_attribute):
+        return _INCOMPLETE_RANGE
+    if found[2] == "*":
+        return _Chunk(_strings(options[0][1]), None)
+    high: Final = int(found[2])
+    return _Chunk(_strings(options[0][1]), high + 1) if high >= low else _INCOMPLETE_RANGE
+
+
+def _read_chunk(
+    client: LDAPConnection, settings: LDAPSyncSettings, dn: str, low: int, stop: Event
+) -> _Chunk | DirectoryError:
+    from ldap3.core.exceptions import LDAPOperationResult
 
     _check_cancelled(stop)
-    usernames: Final = settings.member_attribute.lower() == "memberuid"
     try:
-        _ = connection.search(
-            search_base=settings.user_search_base if usernames else value,
-            search_filter=f"({settings.member_lookup_attribute}={_escape_filter(value)})"
-            if usernames
-            else "(objectClass=*)",
-            search_scope="SUBTREE" if usernames else "BASE",
-            attributes=(settings.user_match_attribute, "objectClass"),
+        _ = client.search(
+            search_base=dn,
+            search_filter="(objectClass=*)",
+            search_scope="BASE",
+            attributes=(f"{settings.member_attribute};range={low}-*",),
             time_limit=settings.timeout_seconds,
         )
-    except LDAPNoSuchObjectResult:
-        if usernames:
-            raise
-        return DirectoryError("LDAP member entry does not exist")
-    if connection.result.get("result") != 0:
-        return DirectoryError("LDAP member lookup did not complete successfully")
-    entries: Final = _entries(connection.response)
-    if isinstance(entries, DirectoryError):
-        return entries
-    if len(entries) != 1:
-        return DirectoryError("LDAP member lookup was missing or ambiguous")
-    entry: Final = entries[0]
-    object_classes: Final = frozenset(value.lower() for value in _values(entry, "objectClass"))
-    if object_classes & _GROUP_CLASSES or not object_classes & _PERSON_CLASSES:
-        return DirectoryError("LDAP member is not a user entry")
+    except LDAPOperationResult:
+        return _INCOMPLETE_RANGE
+    entries: Final = _entries(client.response) if client.result.get("result") == 0 else _INCOMPLETE_RANGE
+    if isinstance(entries, DirectoryError) or len(entries) != 1:
+        return _INCOMPLETE_RANGE
+    return _chunk(settings, entries[0], low)
+
+
+def _until_complete(chunks: Iterable[_Chunk | DirectoryError]) -> Iterator[_Chunk | DirectoryError]:
+    for chunk in chunks:
+        yield chunk
+        if isinstance(chunk, DirectoryError) or chunk.next_low is None:
+            return
+
+
+def _group_members(client: LDAPConnection, settings: LDAPSyncSettings, entry: _Entry, stop: Event) -> _Members:
+    if not _member_options(settings, entry):
+        return _values(entry, settings.member_attribute)
+
+    def following(previous: _Chunk | DirectoryError, _: None) -> _Chunk | DirectoryError:
+        if isinstance(previous, DirectoryError) or previous.next_low is None:
+            return previous
+        return _read_chunk(client, settings, entry.dn, previous.next_low, stop)
+
+    chunks: Final = tuple(_until_complete(accumulate(repeat(None), following, initial=_chunk(settings, entry, 0))))
+    failure: Final = next((chunk for chunk in chunks if isinstance(chunk, DirectoryError)), None)
+    if failure is not None:
+        return failure
+    return tuple(chain.from_iterable(chunk.values for chunk in chunks if isinstance(chunk, _Chunk)))
+
+
+def _user_attributes(settings: LDAPSyncSettings) -> tuple[str, ...]:
+    attributes: Final = (settings.user_match_attribute, settings.user_id_attribute, settings.user_email_attribute)
+    return tuple(attribute for attribute in attributes if attribute is not None)
+
+
+def _optional_one(entry: _Entry, attribute: str | None) -> str | None:
+    return _one(entry, attribute) if attribute is not None else None
+
+
+def _user(settings: LDAPSyncSettings, entry: _Entry) -> DirectoryUser | DirectoryError:
     identity: Final = _one(entry, settings.user_match_attribute)
-    return identity if identity is not None else DirectoryError("LDAP member identity is missing or multivalued")
+    if identity is None:
+        return DirectoryError("LDAP member identity is missing or multivalued")
+    return DirectoryUser(
+        identity,
+        entry.dn,
+        _optional_one(entry, settings.user_id_attribute),
+        _optional_one(entry, settings.user_email_attribute),
+    )
+
+
+def _listed(lists: Iterable[_Members]) -> Iterator[str]:
+    for members in lists:
+        if not isinstance(members, DirectoryError):
+            yield from members
+
+
+def _outcomes(members: _Members, resolved: Mapping[str, _Member]) -> _Outcomes:
+    if isinstance(members, DirectoryError):
+        return (members,)
+    return tuple(member for value in members if isinstance(member := resolved[value], DirectoryUser | DirectoryError))
+
+
+def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Member:
+    if len(matches) > 1:
+        return DirectoryError("LDAP member lookup was ambiguous")
+    return _user(settings, matches[0]) if matches else None
+
+
+def _uid_batch(
+    client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
+) -> Mapping[str, _Member]:
+    lookup: Final = settings.member_lookup_attribute
+    entries: Final = _search_members(
+        client,
+        settings,
+        settings.user_search_base,
+        f"(&{_PERSON_FILTER}{_any_of(f'({lookup}={_escape_filter(name)})' for name in names)})",
+        (*_user_attributes(settings), lookup),
+        stop,
+    )
+    if isinstance(entries, DirectoryError):
+        return MappingProxyType(dict.fromkeys(names, entries))
+    keyed: Final = tuple((frozenset(value.casefold() for value in _values(entry, lookup)), entry) for entry in entries)
+    return MappingProxyType(
+        {
+            name: _uid_member(settings, tuple(entry for keys, entry in keyed if name.casefold() in keys))
+            for name in names
+        }
+    )
+
+
+def _uid_outcomes(
+    client: LDAPConnection, settings: LDAPSyncSettings, lists: Mapping[str, _Members], stop: Event
+) -> Mapping[str, _Outcomes]:
+    names: Final = tuple(dict.fromkeys(_listed(lists.values())))
+    found: Final = MappingProxyType(
+        dict(chain.from_iterable(_uid_batch(client, settings, batch, stop).items() for batch in _batches(names)))
+    )
+    return MappingProxyType({dn: _outcomes(members, found) for dn, members in lists.items()})
+
+
+def _dn_member(
+    settings: LDAPSyncSettings,
+    dn: _Dn | None,
+    groups: Mapping[DnKey, _Members],
+    users: Mapping[DnKey, _Entry | DirectoryError],
+    found_groups: Mapping[DnKey, _Entry | DirectoryError],
+) -> _Member:
+    if dn is None:
+        return DirectoryError("LDAP member DN cannot be parsed")
+    if dn.key in groups:
+        return _Subgroup(dn.key)
+    user: Final = users.get(dn.key)
+    if isinstance(user, _Entry):
+        return _user(settings, user)
+    return next((failure for failure in (user, found_groups.get(dn.key)) if isinstance(failure, DirectoryError)), None)
+
+
+def _walk(
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    bases: tuple[DnKey, DnKey],
+    groups: Mapping[DnKey, _Members],
+    resolved: Mapping[str, _Member],
+    stop: Event,
+) -> tuple[Mapping[DnKey, _Members], Mapping[str, _Member]]:
+    pending: Final = tuple(dict.fromkeys(value for value in _listed(groups.values()) if value not in resolved))
+    if not pending:
+        return groups, resolved
+    user_base, group_base = bases
+    parsed: Final = MappingProxyType({value: _parse_dn(value) for value in pending})
+    unknown: Final = tuple({dn.key: dn for dn in parsed.values() if dn is not None and dn.key not in groups}.values())
+    users: Final = _lookup(
+        client,
+        settings,
+        settings.user_search_base,
+        _PERSON_FILTER,
+        tuple(dn for dn in unknown if _under(dn.key, user_base)),
+        _user_attributes(settings),
+        stop,
+    )
+    found_groups: Final = _lookup(
+        client,
+        settings,
+        settings.group_search_base,
+        _GROUP_FILTER,
+        tuple(dn for dn in unknown if _under(dn.key, group_base)),
+        (settings.member_attribute, "objectClass"),
+        stop,
+    )
+    known: Final = MappingProxyType(
+        {
+            **groups,
+            **{
+                key: _group_members(client, settings, entry, stop)
+                for key, entry in found_groups.items()
+                if isinstance(entry, _Entry)
+            },
+        }
+    )
+    level: Final = {value: _dn_member(settings, dn, known, users, found_groups) for value, dn in parsed.items()}
+    return _walk(client, settings, bases, known, MappingProxyType({**resolved, **level}), stop)
+
+
+def _subgroups(members: _Members, resolved: Mapping[str, _Member]) -> frozenset[DnKey]:
+    if isinstance(members, DirectoryError):
+        return frozenset()
+    return frozenset(member.key for value in members if isinstance(member := resolved[value], _Subgroup))
+
+
+def _reachable(
+    frontier: frozenset[DnKey],
+    seen: frozenset[DnKey],
+    groups: Mapping[DnKey, _Members],
+    resolved: Mapping[str, _Member],
+) -> frozenset[DnKey]:
+    if not frontier:
+        return seen
+    reached: Final = seen | frontier
+    children: Final = frozenset(chain.from_iterable(_subgroups(groups[key], resolved) for key in frontier))
+    return _reachable(children - reached, reached, groups, resolved)
+
+
+def _closure(key: DnKey, groups: Mapping[DnKey, _Members], resolved: Mapping[str, _Member]) -> _Outcomes:
+    scope: Final = _reachable(frozenset({key}), frozenset(), groups, resolved)
+    return tuple(chain.from_iterable(_outcomes(groups[reached], resolved) for reached in scope))
+
+
+def _dn_outcomes(
+    client: LDAPConnection, settings: LDAPSyncSettings, lists: Mapping[str, _Members], stop: Event
+) -> Mapping[str, _Outcomes] | DirectoryError:
+    user_base: Final = _parse_dn(settings.user_search_base)
+    group_base: Final = _parse_dn(settings.group_search_base)
+    if user_base is None or group_base is None:
+        return DirectoryError("LDAP search base is not a valid DN")
+    selected: Final = MappingProxyType({dn: _parse_dn(dn) for dn in lists})
+    groups, resolved = _walk(
+        client,
+        settings,
+        (user_base.key, group_base.key),
+        MappingProxyType({parsed.key: lists[dn] for dn, parsed in selected.items() if parsed is not None}),
+        MappingProxyType({}),
+        stop,
+    )
+    return MappingProxyType(
+        {
+            dn: _closure(parsed.key, groups, resolved)
+            if parsed is not None
+            else (DirectoryError("LDAP group DN cannot be parsed"),)
+            for dn, parsed in selected.items()
+        }
+    )
 
 
 def _group_header(settings: LDAPSyncSettings, entry: _Entry) -> tuple[str, str] | DirectoryError:
@@ -224,78 +615,116 @@ def _group_header(settings: LDAPSyncSettings, entry: _Entry) -> tuple[str, str] 
     name: Final = _one(entry, settings.group_name_attribute)
     if team_id is None or name is None:
         return DirectoryError("LDAP group ID or name is missing or multivalued", entry.dn)
-    if any(";range=" in key.lower() for key in entry.attributes):
-        return DirectoryError("LDAP ranged membership responses are not supported", entry.dn)
     return team_id, name
 
 
-def _member_values(settings: LDAPSyncSettings, entries: Iterable[_Entry]) -> Iterator[str]:
-    for entry in entries:
-        if not isinstance(_group_header(settings, entry), DirectoryError):
-            yield from _values(entry, settings.member_attribute)
-
-
 def _read_group(
-    settings: LDAPSyncSettings, entry: _Entry, members: Mapping[str, str | DirectoryError]
+    settings: LDAPSyncSettings, entry: _Entry, outcomes: Mapping[str, _Outcomes]
 ) -> DirectoryGroup | DirectoryError:
     header: Final = _group_header(settings, entry)
     if isinstance(header, DirectoryError):
         return header
     team_id, name = header
-    identities: Final = tuple(members[value] for value in _values(entry, settings.member_attribute))
-    error: Final = next((identity for identity in identities if isinstance(identity, DirectoryError)), None)
+    members: Final = outcomes[entry.dn]
+    error: Final = next((member for member in members if isinstance(member, DirectoryError)), None)
     if error is not None:
         return DirectoryError(error.reason, entry.dn)
-    return DirectoryGroup(team_id, name, tuple(identity for identity in identities if isinstance(identity, str)))
+    users: Final = frozenset(member for member in members if isinstance(member, DirectoryUser))
+    return DirectoryGroup(team_id, name, tuple(sorted(users, key=lambda user: (user.identity, user.dn))))
+
+
+def _read(client: LDAPConnection, settings: LDAPSyncSettings, stop: Event) -> DirectoryResult:
+    selected: Final = _search_pages(
+        client,
+        settings,
+        settings.group_search_base,
+        settings.group_filter,
+        (settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
+        stop,
+        "LDAP group search did not complete successfully",
+    )
+    if isinstance(selected, DirectoryError):
+        return selected
+    group_ids: Final = tuple(
+        group_id for entry in selected if (group_id := _one(entry, settings.group_id_attribute)) is not None
+    )
+    if len(group_ids) != len(frozenset(group_ids)):
+        return DirectoryError("LDAP group IDs are not unique within the selected groups")
+    lists: Final = MappingProxyType(
+        {
+            entry.dn: _group_members(client, settings, entry, stop)
+            for entry in selected
+            if not isinstance(_group_header(settings, entry), DirectoryError)
+        }
+    )
+    outcomes: Final = (
+        _uid_outcomes(client, settings, lists, stop)
+        if settings.member_attribute.lower() == "memberuid"
+        else _dn_outcomes(client, settings, lists, stop)
+    )
+    if isinstance(outcomes, DirectoryError):
+        return outcomes
+    groups: Final = tuple(_read_group(settings, entry, outcomes) for entry in selected)
+    _check_cancelled(stop)
+    return groups
+
+
+def _with_connection(
+    settings: LDAPSyncSettings,
+    connection: LDAPConnection | None,
+    stop: Event,
+    action: Callable[[LDAPConnection], _T],
+) -> _T | DirectoryError:
+    try:
+        _check_cancelled(stop)
+        client: Final = connection if connection is not None else open_ldap_connection(settings)
+        try:
+            _ = client.open()
+            _check_cancelled(stop)
+            if settings.start_tls and urlsplit(settings.server_url).scheme == "ldap" and not client.start_tls():
+                return DirectoryError("LDAP TLS negotiation failed")
+            _check_cancelled(stop)
+            if not client.bind():
+                return DirectoryError("LDAP bind failed")
+            _check_cancelled(stop)
+            return action(client)
+        finally:
+            _ = client.unbind()
+    except Exception as exc:  # noqa: BLE001  # SDK errors must abort safely without exposing bind credentials
+        return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
 
 
 def read_directory(
     settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
 ) -> DirectoryResult:
     cancellation: Final = stop if stop is not None else Event()
-    try:
-        _check_cancelled(cancellation)
-        client: Final = connection if connection is not None else open_ldap_connection(settings)
-        try:
-            _ = client.open()
-            _check_cancelled(cancellation)
-            if settings.start_tls and urlsplit(settings.server_url).scheme == "ldap" and not client.start_tls():
-                return DirectoryError("LDAP TLS negotiation failed")
-            _check_cancelled(cancellation)
-            if not client.bind():
-                return DirectoryError("LDAP bind failed")
-            _check_cancelled(cancellation)
-            raw: Final = client.extend.standard.paged_search(
-                search_base=settings.group_search_base,
-                search_filter=settings.group_filter,
-                search_scope="SUBTREE",
-                attributes=(settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
-                paged_size=500,
-                time_limit=settings.timeout_seconds,
-                generator=True,
-            )
-            items: Final = tuple(_checked_items(raw, cancellation))
-            _check_cancelled(cancellation)
-            if client.result.get("result") != 0:
-                return DirectoryError("LDAP group search did not complete successfully")
-            entries: Final = _entries(items)
-            if isinstance(entries, DirectoryError):
-                return entries
-            group_ids: Final = tuple(
-                group_id for entry in entries if (group_id := _one(entry, settings.group_id_attribute)) is not None
-            )
-            if len(group_ids) != len(frozenset(group_ids)):
-                return DirectoryError("LDAP group IDs are not unique within the selected groups")
-            members: Final = MappingProxyType(
-                {
-                    value: _resolve_member(client, settings, value, cancellation)
-                    for value in dict.fromkeys(_member_values(settings, entries))
-                }
-            )
-            groups: Final = tuple(_read_group(settings, entry, members) for entry in entries)
-            _check_cancelled(cancellation)
-            return groups
-        finally:
-            _ = client.unbind()
-    except Exception as exc:  # noqa: BLE001  # SDK errors must abort safely without exposing bind credentials
-        return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
+    return _with_connection(settings, connection, cancellation, lambda client: _read(client, settings, cancellation))
+
+
+def _matching_dns(
+    client: LDAPConnection, settings: LDAPSyncSettings, required_filter: str, dns: Sequence[str], stop: Event
+) -> frozenset[str] | DirectoryError:
+    parsed: Final = MappingProxyType({dn: candidate for dn in dns if (candidate := _parse_dn(dn)) is not None})
+    matches: Final = _lookup(
+        client, settings, settings.user_search_base, required_filter, tuple(parsed.values()), ("objectClass",), stop
+    )
+    failure: Final = next((match for match in matches.values() if isinstance(match, DirectoryError)), None)
+    if failure is not None:
+        return failure
+    return frozenset(dn for dn, user in parsed.items() if user.key in matches)
+
+
+def users_matching(
+    settings: LDAPSyncSettings,
+    required_filter: str,
+    dns: Sequence[str],
+    connection: LDAPConnection | None = None,
+    stop: Event | None = None,
+) -> frozenset[str] | DirectoryError:
+    cancellation: Final = stop if stop is not None else Event()
+    return _with_connection(
+        settings,
+        connection,
+        cancellation,
+        lambda client: _matching_dns(client, settings, required_filter, dns, cancellation),
+    )
