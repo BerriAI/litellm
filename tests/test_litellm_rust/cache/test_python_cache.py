@@ -531,3 +531,47 @@ async def test_a_cache_entry_written_by_one_leg_is_stored_and_served_like_the_re
     own: Final = await _write_then_read(recording_server, monkeypatch, reader, reader, stream)
     assert crossed == own
     assert crossed[3] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True))
+async def test_a_no_cache_messages_request_replaces_the_reply_later_requests_are_served(
+    recording_server: RecordingServer, stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording_server.expected_requests = 2
+    monkeypatch.setattr(litellm, "cache", Cache())
+    refreshed: Final = {**MESSAGES_RESPONSE, "id": "msg_refreshed"}
+    parameters: Final = {
+        "model": MESSAGES_MODEL,
+        "messages": list(MESSAGES),
+        "max_tokens": 32,
+        "api_key": "test-key",
+        "api_base": recording_server.base_url,
+        "stream": stream,
+    }
+
+    def serve(message: dict[str, object]) -> None:
+        start: Final = {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}}
+        recording_server.default_response = (
+            ResponseSpec(body=None, events=(("message_start", start), *MESSAGES_EVENTS[1:]))
+            if stream
+            else ResponseSpec(body=message)
+        )
+
+    async def reply(options: dict[str, object]) -> object:
+        response: Final = await litellm.anthropic_messages(**parameters, **options)
+        result: Final = await collect(response) if stream else payload(response)
+        await drain_logging()
+        await asyncio.gather(*tuple(_PENDING_CACHE_WRITES))
+        return result
+
+    with native_route(Route.MESSAGES):
+        serve(dict(MESSAGES_RESPONSE))
+        await reply({})
+        serve(refreshed)
+        fresh: Final = await reply({"cache": {"no-cache": True}})
+        served: Final = await reply({})
+
+    assert len(recording_server.requests) == 2
+    assert b"msg_refreshed" in fresh if stream else "msg_refreshed" in str(fresh)
+    assert payload(served) == payload(fresh)

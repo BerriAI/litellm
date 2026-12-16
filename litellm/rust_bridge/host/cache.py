@@ -42,9 +42,13 @@ def _python_entry(response: Mapping[str, object]) -> Mapping[str, object]:
 
 def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG
+    from litellm.types.utils import CallTypes
 
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
-    return handler.known_cache_key_kwargs(kwargs) if isinstance(handler, LLMCachingHandler) else {}
+    if isinstance(handler, LLMCachingHandler):
+        return handler.known_cache_key_kwargs(kwargs)
+    return {} if "cache_key" in kwargs else {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages.value}
 
 
 def store_response(
