@@ -335,10 +335,6 @@ def _www_authenticate_header(headers: Mapping[str, str]) -> str | None:
     return headers.get("WWW-Authenticate") or headers.get("www-authenticate")
 
 
-def _is_mcp_apps_ui_tool(tool: MCPTool) -> bool:
-    return tool.meta is not None and ("ui" in tool.meta or "ui/resourceUri" in tool.meta)
-
-
 @dataclass(frozen=True, slots=True)
 class ListedToolsCaller:
     """Request inputs that select which upstream catalog a caller was shown by tools/list."""
@@ -2363,7 +2359,7 @@ class MCPServerManager:
         self._upstream_tool_names_by_server_id: dict[  # mutable-ok: refreshed per tools/list
             str, _UpstreamToolNamesByCaller
         ] = {}
-        self._ui_tool_names_listed_to_mcp_apps_clients: dict[  # mutable-ok: refreshed per tools/list
+        self._tool_names_listed_to_mcp_apps_clients: dict[  # mutable-ok: refreshed per tools/list
             str, frozenset[str]
         ] = {}
         self._tool_names_listed_to_plain_clients: dict[str, frozenset[str]] = {}  # mutable-ok: refreshed per tools/list
@@ -3445,7 +3441,7 @@ class MCPServerManager:
 
         for key in stale_mapping_keys:
             del self.tool_name_to_mcp_server_name_mapping[key]
-        self._ui_tool_names_listed_to_mcp_apps_clients.pop(server.server_id, None)
+        self._tool_names_listed_to_mcp_apps_clients.pop(server.server_id, None)
         self._tool_names_listed_to_plain_clients.pop(server.server_id, None)
 
     def owned_mapping_values(self, server: MCPServer) -> frozenset[str]:
@@ -5305,9 +5301,9 @@ class MCPServerManager:
         """A plain listing overtaken by a cache invalidation is not remembered: it would keep a tool callable
         without the MCP Apps UI capability after the upstream stopped listing it to plain clients."""
         if get_client_ui_extension() is not None:
-            self._ui_tool_names_listed_to_mcp_apps_clients[server.server_id] = (
-                self._ui_tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
-                | {tool.name for tool in tools if _is_mcp_apps_ui_tool(tool)}
+            self._tool_names_listed_to_mcp_apps_clients[server.server_id] = (
+                self._tool_names_listed_to_mcp_apps_clients.get(server.server_id, frozenset())
+                | {tool.name for tool in tools}
             )
         elif generation == self._listed_tools_generations.get(server.server_id, 0):
             self._tool_names_listed_to_plain_clients[server.server_id] = self._tool_names_listed_to_plain_clients.get(
@@ -6557,10 +6553,10 @@ class MCPServerManager:
         proxy_logging_obj: ProxyLogging | None,
     ) -> MCPTool | None:
         """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
-        upstream as a plain client, so an MCP Apps UI tool the upstream lists only to MCP Apps clients is refused.
-        A tool without MCP Apps UI metadata, or one the upstream has listed to a plain client, needs no check."""
+        upstream as a plain client, so a tool the upstream lists only to MCP Apps clients is refused.
+        A tool the upstream has listed to a plain client needs no check."""
         listed: Final = self.get_listed_tool(server, name, caller) if served is ... else served
-        only_listed_to_mcp_apps_clients: Final = name in self._ui_tool_names_listed_to_mcp_apps_clients.get(
+        only_listed_to_mcp_apps_clients: Final = name in self._tool_names_listed_to_mcp_apps_clients.get(
             server.server_id, frozenset()
         ) and name not in self._tool_names_listed_to_plain_clients.get(server.server_id, frozenset())
         if listed is not None or get_client_ui_extension() is not None or not only_listed_to_mcp_apps_clients:

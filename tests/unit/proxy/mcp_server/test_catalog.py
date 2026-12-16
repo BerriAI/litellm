@@ -1409,16 +1409,22 @@ _BYOK: Final = MCPServer(
     "caches_invalidated_since",
     [pytest.param(False, id="caches-kept"), pytest.param(True, id="server-caches-invalidated-since")],
 )
+@pytest.mark.parametrize(
+    "with_ui_metadata", [pytest.param(("dashboard",), id="ui-metadata"), pytest.param((), id="no-ui-metadata")]
+)
 async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_without_the_ui_capability(
     monkeypatch: pytest.MonkeyPatch,
     server: MCPServer,
     served_to_the_model: EllipsisType | None,
     listing_on_record: bool,
     caches_invalidated_since: bool,
+    with_ui_metadata: Sequence[str],
 ) -> None:
     called_tools: Final[list[str]] = []
     manager: Final = MCPServerManager(
-        upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients([], called_tools))
+        upstream_transport=httpx2.MockTransport(
+            _upstream_listing_a_ui_tool_for_ui_clients([], called_tools, with_ui_metadata=with_ui_metadata)
+        )
     )
     monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(mcp_operations, "_get_byok_credential", AsyncMock(return_value="stored"))
@@ -1537,9 +1543,7 @@ async def test_a_plain_tool_is_still_callable_when_the_server_caches_are_invalid
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     called_tools: Final[list[str]] = []
-    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients(
-        [], called_tools, with_ui_metadata=("report", "dashboard")
-    )
+    upstream: Final = _upstream_listing_a_ui_tool_for_ui_clients([], called_tools)
     invalidations_left: Final = [0]
 
     def upstream_overtaken_by_an_invalidation(request: httpx2.Request) -> httpx2.Response:
@@ -1631,7 +1635,7 @@ async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_while_the_up
 
 
 @pytest.mark.asyncio
-async def test_a_plain_tool_an_mcp_apps_session_was_listed_is_called_while_the_upstream_cannot_be_listed(
+async def test_a_tool_listed_to_a_plain_client_and_an_mcp_apps_session_is_called_while_the_upstream_cannot_be_listed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     called_tools: Final[list[str]] = []
@@ -1654,6 +1658,9 @@ async def test_a_plain_tool_an_mcp_apps_session_was_listed_is_called_while_the_u
     monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
     manager.registry[_STATIC.server_id] = _STATIC
     context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    await catalog.get_filtered_server_tools(
+        _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}
+    )
     gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
     token: Final = active_mcp_request_ctx_var.set(
         _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
