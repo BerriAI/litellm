@@ -258,17 +258,20 @@ class LDAPSync:
         candidates: tuple[DirectoryUser, ...],
         directory_settings: LDAPSyncSettings,
         deadline: float,
-        executor: Executor,
     ) -> tuple[DirectoryUser, ...] | None:
         required: Final = self.settings.provision_filter
         if required is None or not candidates:
             return candidates
         dns: Final = tuple(user.dn for user in candidates)
-        matched: Final = await _in_thread(
-            lambda stop: users_matching(directory_settings, required, dns, self.connect, stop),
-            deadline - asyncio.get_running_loop().time(),
-            executor,
-        )
+        filter_reader: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ldap-sync-provision")
+        try:
+            matched: Final = await _in_thread(
+                lambda stop: users_matching(directory_settings, required, dns, self.connect, stop),
+                deadline - asyncio.get_running_loop().time(),
+                filter_reader,
+            )
+        finally:
+            filter_reader.shutdown(wait=False, cancel_futures=True)
         if not isinstance(matched, frozenset):
             verbose_proxy_logger.warning(
                 "LDAP sync skipped provisioning: provision_filter search failed (%s); existing users still sync",
@@ -322,7 +325,6 @@ class LDAPSync:
         groups: Sequence[DirectoryGroup],
         directory_settings: LDAPSyncSettings,
         deadline: float,
-        executor: Executor,
     ) -> None:
         users: Final = _one_per_identity(self.settings, groups)
         _, matched = await _matching_rows(self.users, tuple(user.identity for user in users), self.settings)
@@ -335,7 +337,7 @@ class LDAPSync:
                 len(unmatched) - len(candidates),
                 self.settings.user_id_attribute,
             )
-        allowed: Final = await self._passing_provision_filter(candidates, directory_settings, deadline, executor)
+        allowed: Final = await self._passing_provision_filter(candidates, directory_settings, deadline)
         if not allowed:
             return
         role: Final = _default_internal_user_params().get("user_role") or LitellmUserRoles.INTERNAL_USER
@@ -367,11 +369,10 @@ class LDAPSync:
         groups: Sequence[DirectoryGroup],
         directory_settings: LDAPSyncSettings,
         deadline: float,
-        executor: Executor,
     ) -> None:
         started: Final = asyncio.get_running_loop().time()
         try:
-            await self._provision(groups, directory_settings, started + (deadline - started) / 2, executor)
+            await self._provision(groups, directory_settings, started + (deadline - started) / 2)
         except Exception as exc:  # noqa: BLE001  # a provisioning failure must not stop existing users from syncing
             verbose_proxy_logger.warning(
                 "LDAP sync skipped provisioning (%s); existing users still sync", type(exc).__name__
@@ -422,7 +423,6 @@ class LDAPSync:
                 tuple(group for group in snapshot if isinstance(group, DirectoryGroup)),
                 directory_settings,
                 write_deadline,
-                executor,
             )
         for group in snapshot:
             # Stop between teams rather than cancelling a team's write midway.
