@@ -15,7 +15,7 @@ from .transformation import GoogleGenAIAdapter
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
-REQUEST_CACHE_CONTROL_PARAMS: Final = ("caching", "cache")
+REQUEST_CACHE_CONTROL_PARAMS: Final = ("caching", "cache", "cache_key", "ttl")
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
