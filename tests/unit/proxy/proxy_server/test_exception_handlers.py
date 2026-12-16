@@ -15,6 +15,7 @@ import gc
 import json
 import logging
 import weakref
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Final
@@ -359,6 +360,34 @@ async def test_openai_exception_handler_keeps_the_status_of_a_budget_failure_on_
     assert body["error"]["message"] == "Budget exceeded"
     assert body["error"]["litellm_error_type"] == "budget_exceeded"
     assert "param" not in body["error"] and "code" not in body["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, 100, 102, 204, 205, 304, 600, "²"])
+async def test_openai_exception_handler_answers_an_anthropic_500_for_a_code_no_error_response_can_carry(
+    code: int | str,
+) -> None:
+    exc: Final = ProxyException(message="custom auth rejected", type="auth_error", param=None, code=code)
+
+    response: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body) == {
+        "type": "error",
+        "error": {"type": "api_error", "message": "custom auth rejected", "litellm_error_type": "auth_error"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [302, 418, " 429", "+429", "429\n"])
+async def test_openai_exception_handler_answers_messages_with_the_status_other_routes_answer(code: int | str) -> None:
+    exc: Final = ProxyException(message="rejected", type="auth_error", param=None, code=code)
+
+    messages: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+    chat: Final = await openai_exception_handler(request=_make_request(path="/v1/chat/completions"), exc=exc)
+
+    assert messages.status_code == chat.status_code
+    assert json.loads(messages.body)["type"] == "error"
 
 
 @pytest.mark.asyncio
@@ -995,6 +1024,85 @@ async def test_http_exception_on_a_plain_http_request_keeps_the_default_json_bod
     assert response is not None
     assert response.status_code == 404
     assert json.loads(bytes(response.body)) == {"detail": "not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connect",
+    [lambda: _make_request(path="/v1/models"), lambda: _websocket([])],
+    ids=["http", "connecting-websocket"],
+)
+async def test_http_exception_answers_with_only_the_raised_headers_http_can_carry(
+    connect: Callable[[], Request | WebSocket],
+) -> None:
+    raised: Final = HTTPException(
+        429, "busy", headers={"Retry-After": "3", "Content-Length": "1", "X-Busy-Reason": "queue full \u2192 retry"}
+    )
+
+    response: Final = await otlp_http_exception_handler(connect(), raised)
+
+    assert response is not None
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert response.headers["content-length"] == str(len(bytes(response.body)))
+    assert "x-busy-reason" not in response.headers
+
+
+def _busy_proxy_exception() -> ProxyException:
+    return ProxyException(
+        message="busy",
+        type="rate_limit_error",
+        param=None,
+        code=429,
+        headers={
+            "Retry-After": "3",
+            "x-api-key": "<HOOK_API_KEY>",
+            "X-Busy-Reason": "queue full \u2192 retry",
+            "X-Padded": " 3",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: openai_exception_handler(request=_make_request(), exc=_busy_proxy_exception()),
+        lambda: openai_exception_handler(request=_make_request(path="/v1/messages"), exc=_busy_proxy_exception()),
+        lambda: aws_error_type_exception_handler(
+            _make_request(), AwsErrorTypeProxyException(_busy_proxy_exception(), "ThrottlingException")
+        ),
+    ],
+    ids=["openai", "anthropic", "aws"],
+)
+async def test_a_proxy_exception_answers_its_status_with_only_the_headers_http_can_carry(
+    answer: Callable[[], Awaitable[Response]],
+) -> None:
+    response: Final = await answer()
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert response.headers["x-api-key"] == "<HOOK_API_KEY>"
+    assert "x-busy-reason" not in response.headers
+    assert response.headers["x-padded"] == "3"
+
+
+@pytest.mark.asyncio
+async def test_an_aws_error_answers_one_error_type_even_when_the_raised_headers_spell_it_differently() -> None:
+    raised: Final = ProxyException(
+        message="busy",
+        type="rate_limit_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "3", "X-Amzn-ErrorType": "Raised"},
+    )
+
+    response: Final = await aws_error_type_exception_handler(
+        _make_request(), AwsErrorTypeProxyException(raised, "ThrottlingException")
+    )
+
+    assert response.headers.getlist("x-amzn-errortype") == ["ThrottlingException"]
+    assert response.headers["retry-after"] == "3"
 
 
 @pytest.mark.asyncio

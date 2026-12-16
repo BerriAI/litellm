@@ -4,13 +4,16 @@ import { createContext, Fragment, useContext, useState, type ReactNode } from "r
 import { useTranslation } from "react-i18next";
 import {
   Activity,
-  Bell,
   BookOpen,
   Bot,
   CalendarDays,
   ChartNoAxesColumn,
   Database,
+  FileText,
   FlaskConical,
+  Layers,
+  Lightbulb,
+  Radio,
   House,
   Plug,
   Settings,
@@ -34,6 +37,7 @@ export const LENS_FRAME_CHANNEL = "litellm-lens:v1";
 const option = z.object({ value: z.string(), label: z.string() });
 const tabFields = {
   status: z.string().optional(),
+  disabledReason: z.string().optional(),
   group: z.string().optional(),
   badge: z.string().optional(),
   badgeLabel: z.string().optional(),
@@ -45,10 +49,12 @@ const navigationFields = {
   agents: z.array(option),
   agentLabel: z.string(),
   bookCallLabel: z.string(),
+  docsUrl: z.string().url().startsWith("https://docs.litellm.ai/").optional().catch(undefined),
 };
 const model = z.object(navigationFields);
 
 export const lensFrameMessage = z.discriminatedUnion("type", [
+  z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("location"), search: z.string() }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("ready") }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("auth-ready") }),
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("navigation"), navigation: model }),
@@ -77,10 +83,16 @@ export function useSetLensNavigation() {
 }
 
 const tabIcons = new Map([
+  ["overview", House],
+  ["work", Layers],
+  ["insights", ChartNoAxesColumn],
+  ["opportunities", Lightbulb],
+  ["signals", Radio],
   ["home", House],
   ["agents", Bot],
   ["traces", Activity],
-  ["alerts", Bell],
+  ["alerts", Radio],
+  ["prompts", FileText],
   ["profiles", ChartNoAxesColumn],
   ["findings", Sparkles],
   ["datasets", Database],
@@ -95,7 +107,7 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
   const { setOpenMobile } = useSidebar();
   const { t } = useTranslation();
   if (!navigation) return null;
-  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel } = navigation.model;
+  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel, docsUrl } = navigation.model;
   const selectedAgent =
     currentAgent === null
       ? null
@@ -137,9 +149,9 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
             </Combobox>
           </SidebarMenuItem>
         )}
-        {tabs.map(({ value, label, status, group, badge, badgeLabel }, index) => {
+        {tabs.map(({ value, label, status, group, badge, badgeLabel, disabledReason }, index) => {
           const Icon = tabIcons.get(value) ?? Activity;
-          const description = [badgeLabel, status].filter(Boolean).join(". ") || undefined;
+          const description = disabledReason || [badgeLabel, status].filter(Boolean).join(". ") || undefined;
           return (
             <Fragment key={value}>
               {group && group !== tabs[index - 1]?.group && (
@@ -158,9 +170,15 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
                   aria-current={value === activeTab ? "page" : undefined}
                   aria-description={description}
                   title={description}
-                  tooltip={label}
-                  className={buttonClassName}
-                  onClick={() => select({ type: "tab", value })}
+                  aria-disabled={disabledReason ? true : undefined}
+                  tooltip={disabledReason ? { children: disabledReason, hidden: false } : label}
+                  className={cn(
+                    buttonClassName,
+                    disabledReason && "aria-disabled:pointer-events-auto cursor-default hover:bg-transparent",
+                  )}
+                  onClick={() => {
+                    if (!disabledReason) select({ type: "tab", value });
+                  }}
                 >
                   <Icon aria-hidden />
                   <span className={collapsed ? "sr-only" : undefined}>{label}</span>
@@ -186,7 +204,7 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
           <SidebarMenuButton
             tooltip={t("lensWorkspace.docs")}
             className={buttonClassName}
-            render={<a href="https://docs.litellm.ai/docs/proxy/lens" target="_blank" rel="noreferrer" />}
+            render={<a href={docsUrl ?? "https://docs.litellm.ai/docs/proxy/lens"} target="_blank" rel="noreferrer" />}
           >
             <BookOpen aria-hidden />
             <span className={collapsed ? "sr-only" : undefined}>{t("lensWorkspace.docs")}</span>

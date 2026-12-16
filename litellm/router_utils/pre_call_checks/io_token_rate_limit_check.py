@@ -289,6 +289,9 @@ def _otpm_reservation(
     return default if from_deployment is None else min(from_deployment, default)
 
 
+TPM_COUNTS_CACHED_TOKENS_KEY: Final = "tpm_counts_cached_tokens"
+
+
 def _usage_field(container: object, name: str) -> object:
     if is_str_keyed_mapping(container):
         return container.get(name)
@@ -301,7 +304,107 @@ def _cached_prompt_tokens(usage: object) -> int:
         _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
         _usage_field(usage, "cache_read_input_tokens"),
     )
-    return next((int(tokens) for tokens in reported if isinstance(tokens, int | float) and tokens), 0)
+    return next(
+        (int(tokens) for tokens in reported if isinstance(tokens, int | float) and 0 < tokens < float("inf")), 0
+    )
+
+
+def model_info_with_tpm_counts_cached_tokens(
+    deployment_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+) -> Mapping[str, object]:
+    configured: Final = {key: value for key, value in model_info.items() if key != TPM_COUNTS_CACHED_TOKENS_KEY}
+    if deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False:
+        return {**configured, TPM_COUNTS_CACHED_TOKENS_KEY: False}
+    return configured
+
+
+def carries_tpm_counts_cached_tokens(metadata: object) -> bool:
+    return _usage_field(_usage_field(metadata, "model_info"), TPM_COUNTS_CACHED_TOKENS_KEY) is not None
+
+
+def _cache_reads_every_report_agrees_on(usage: object) -> int:
+    reported: Final = tuple(
+        tokens
+        for tokens in (
+            _usage_field(_usage_field(usage, "prompt_tokens_details"), "cached_tokens"),
+            _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
+            _usage_field(usage, "cache_read_input_tokens"),
+        )
+        if tokens is not None
+    )
+    counts: Final = tuple(
+        int(tokens)
+        for tokens in reported
+        if isinstance(tokens, int | float) and not isinstance(tokens, bool) and 0 <= tokens < float("inf")
+    )
+    return min(counts) if counts and len(counts) == len(reported) else 0
+
+
+def _prompt_tokens_holding_cache_reads(usage: object) -> object:
+    prompt_tokens: Final = _usage_field(usage, "prompt_tokens")
+    if prompt_tokens is not None or _usage_field(usage, "input_tokens_details") is None:
+        return prompt_tokens
+    return _usage_field(usage, "input_tokens")
+
+
+def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+    usage: Final = _readable_openai_shaped_usage(
+        logged if logged is not None else _extract_response_usage(response_obj)
+    )
+    cached: Final = _cache_reads_every_report_agrees_on(usage)
+    prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
+    if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
+        return 0
+    return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
+
+
+def _readable_openai_shaped_usage(usage: object) -> object:
+    try:
+        return _openai_shaped_usage(usage)
+    except (TypeError, ValueError):
+        return None
+
+
+def _token_count(usage: object, *fields: str) -> int | None:
+    return next(
+        (tokens for tokens in (_usage_field(usage, field) for field in fields) if type(tokens) is int and tokens >= 0),
+        None,
+    )
+
+
+def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
+    total: Final = _token_count(usage, "total_tokens")
+    output: Final = _token_count(usage, "completion_tokens", "output_tokens")
+    prompt: Final = _token_count({"prompt_tokens": prompt_tokens}, "prompt_tokens")
+    if total is None or output is None or prompt is None:
+        return False
+    return total >= prompt + output
+
+
+def _leaves_cache_reads_out(model_info: object) -> bool:
+    return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
+
+
+def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    litellm_params: Final = kwargs.get("litellm_params")
+    counted_id: Final = _usage_field(kwargs.get("standard_logging_object"), "model_id")
+    attempt_model_infos: Final = (
+        _usage_field(_usage_field(litellm_params, "litellm_metadata"), "model_info"),
+        _usage_field(_usage_field(litellm_params, "metadata"), "model_info"),
+    )
+    if counted_id is None or not any(
+        _usage_field(info, "id") == counted_id and _leaves_cache_reads_out(info) for info in attempt_model_infos
+    ):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
+
+
+def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    if not _leaves_cache_reads_out(_usage_field(kwargs.get("litellm_params"), "model_info")):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens({}, response_obj))
 
 
 def _get_usage_tokens(usage: object) -> tuple[int, int, int]:
