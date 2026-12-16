@@ -1781,8 +1781,9 @@ Model Info:
             )
 
     def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
-        if self.alert_to_webhook_url is not None and alert_type in self.alert_to_webhook_url:
-            return self.alert_to_webhook_url[alert_type]
+        configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
+        if configured:
+            return configured
         if self.default_webhook_url is not None:
             return self.default_webhook_url
         return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")

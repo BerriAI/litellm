@@ -572,7 +572,11 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
       return;
     }
 
-    const payload = slackToPayload(values, slackAlertTypes, savedAlerts);
+    const payload = slackToPayload(values, slackAlertTypes, {
+      alertTypes: savedAlerts,
+      webhooks: alertToWebhooks,
+      catchAllWebhook: catchAllWebhookURL,
+    });
 
     try {
       await setCallbacksCall(accessToken, payload);
@@ -581,6 +585,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
       return;
     }
     setSavedAlerts(values.activeAlerts);
+    setAlertToWebhooks(payload.general_settings.alert_to_webhook_url ?? alertToWebhooks);
     toast.success(t("loggingAndAlerts.alertTypes.toasts.saved"));
   };
 
@@ -689,21 +694,12 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                   {slackAlertTypes.map((key, index) => (
                     <TableRow key={index}>
                       <TableCell>
-                        {key == "region_outage_alerts" ? (
-                          premiumUser ? (
-                            <Switch
-                              id="switch"
-                              name="switch"
-                              checked={activeAlerts.includes(key)}
-                              onCheckedChange={() => handleSwitchChange(key)}
-                            />
-                          ) : (
-                            <Button className="flex items-center justify-center">
-                              <a href="https://forms.gle/W3U4PZpJGFHWtHyA9" target="_blank">
-                                {t("loggingAndAlerts.alertTypes.enterpriseFeature")}
-                              </a>
-                            </Button>
-                          )
+                        {key === "region_outage_alerts" && !premiumUser ? (
+                          <Button className="flex items-center justify-center">
+                            <a href="https://forms.gle/W3U4PZpJGFHWtHyA9" target="_blank">
+                              {t("loggingAndAlerts.alertTypes.enterpriseFeature")}
+                            </a>
+                          </Button>
                         ) : (
                           <Switch
                             id="switch"

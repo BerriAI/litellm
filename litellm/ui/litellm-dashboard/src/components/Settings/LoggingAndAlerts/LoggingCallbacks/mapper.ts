@@ -31,7 +31,13 @@ export const callbackToPayload = (formValues: CallbackFormValues, callbackName: 
 });
 
 type SlackPayload = {
-  general_settings: Pick<NonNullable<ConfigPayload["general_settings"]>, "alert_to_webhook_url" | "alert_types">;
+  general_settings: { alert_to_webhook_url?: Record<string, string>; alert_types?: AlertType[] };
+};
+
+type SavedSlackAlerting = {
+  alertTypes: readonly AlertType[];
+  webhooks: Readonly<Record<string, string>>;
+  catchAllWebhook: string;
 };
 
 const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
@@ -40,13 +46,34 @@ const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[])
   return leftSet.size === rightSet.size && left.every((alert) => rightSet.has(alert));
 };
 
+const changedWebhooks = (
+  webhookUrls: Omit<SlackFormValues, "activeAlerts">,
+  rows: readonly AlertType[],
+  { webhooks, catchAllWebhook }: SavedSlackAlerting,
+): Record<string, string> | undefined => {
+  const typed = (key: AlertType): string => {
+    const url = webhookUrls[key];
+    return typeof url === "string" && url !== catchAllWebhook ? url : "";
+  };
+  if (rows.every((key) => typed(key) === (webhooks[key] ?? ""))) {
+    return undefined;
+  }
+  return {
+    ...webhooks,
+    ...Object.fromEntries(rows.filter((key) => typed(key) !== "" || key in webhooks).map((key) => [key, typed(key)])),
+  };
+};
+
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
-  alertTypes: AlertType[],
-  savedAlerts: readonly AlertType[],
-): SlackPayload => ({
-  general_settings: {
-    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
-    ...(sameAlertTypes(activeAlerts, savedAlerts) ? {} : { alert_types: activeAlerts }),
-  },
-});
+  rows: readonly AlertType[],
+  saved: SavedSlackAlerting,
+): SlackPayload => {
+  const webhooks = changedWebhooks(webhookUrls, rows, saved);
+  return {
+    general_settings: {
+      ...(webhooks === undefined ? {} : { alert_to_webhook_url: webhooks }),
+      ...(sameAlertTypes(activeAlerts, saved.alertTypes) ? {} : { alert_types: activeAlerts }),
+    },
+  };
+};

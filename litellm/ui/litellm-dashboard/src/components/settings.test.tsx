@@ -67,6 +67,22 @@ const callbacksWithoutSlackAlerting = {
   active_alerting_destinations: [],
 };
 
+const maskedDefaultWebhook = "http***********************hall";
+
+const callbacksWithSlackWebhooks = (alertsToWebhook: Record<string, string>) => ({
+  callbacks: [],
+  available_callbacks: {},
+  alerts: [
+    {
+      name: "slack",
+      variables: { SLACK_WEBHOOK_URL: maskedDefaultWebhook },
+      alerts_to_webhook: alertsToWebhook,
+      active_alerts: ["llm_exceptions"],
+    },
+  ],
+  alert_types: ["llm_exceptions"],
+});
+
 const findAlertSwitch = async (label: string, checked: boolean) =>
   within(await screen.findByRole("row", { name: label })).findByRole("switch", { checked });
 
@@ -106,21 +122,9 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("saves a cleared Slack webhook alongside the inherited default without resending untouched alert types", async () => {
-    const fallback = "https://example.invalid/default";
+  it("clears a Slack webhook override without saving the default webhook into the other rows", async () => {
     const custom = "https://example.invalid/exceptions";
-    mockGetCallbacksCall.mockResolvedValue({
-      callbacks: [],
-      available_callbacks: {},
-      alerts: [
-        {
-          name: "slack",
-          variables: { SLACK_WEBHOOK_URL: fallback },
-          alerts_to_webhook: { llm_exceptions: custom },
-          active_alerts: ["llm_exceptions"],
-        },
-      ],
-    });
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: custom }));
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
 
     const exceptions = await screen.findByDisplayValue(custom);
@@ -129,12 +133,57 @@ describe("Settings", () => {
 
     await waitFor(() =>
       expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
-        general_settings: {
-          alert_to_webhook_url: expect.objectContaining({
-            llm_exceptions: "",
-            llm_too_slow: fallback,
-          }),
-        },
+        general_settings: { alert_to_webhook_url: { llm_exceptions: "" } },
+      }),
+    );
+  });
+
+  it("saves only the typed webhook and keeps overrides for alert types without a row", async () => {
+    const typed = "https://example.invalid/hanging";
+    const spendReports = "https://example.invalid/spend";
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ spend_reports: spendReports }));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const hanging = await screen.findByRole("row", { name: "LLM Requests Hanging" });
+    fireEvent.input(within(hanging).getByDisplayValue(maskedDefaultWebhook), { target: { value: typed } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: { alert_to_webhook_url: { spend_reports: spendReports, llm_requests_hanging: typed } },
+      }),
+    );
+  });
+
+  it("clears rows an earlier save filled with the masked default webhook", async () => {
+    const custom = "https://example.invalid/exceptions";
+    mockGetCallbacksCall.mockResolvedValue(
+      callbacksWithSlackWebhooks({ llm_exceptions: custom, budget_alerts: maskedDefaultWebhook }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await screen.findByDisplayValue(custom);
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: { alert_to_webhook_url: { llm_exceptions: custom, budget_alerts: "" } },
+      }),
+    );
+  });
+
+  it("leaves webhooks out of a save where no webhook changed", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await findAlertSwitch("LLM Exceptions", true));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: { alert_types: [] },
       }),
     );
   });
@@ -150,6 +199,22 @@ describe("Settings", () => {
     expect(deprecationWarnings).not.toBeChecked();
   });
 
+  it("shows the enterprise link instead of the Region Outage Alerts switch for non-premium users", async () => {
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const row = await screen.findByRole("row", { name: /Region Outage Alerts/ });
+    expect(within(row).getByRole("link", { name: /Enterprise Feature/ })).toBeInTheDocument();
+    expect(within(row).queryByRole("switch")).not.toBeInTheDocument();
+  });
+
+  it("shows the Region Outage Alerts switch for premium users", async () => {
+    renderWithProviders(<Settings {...defaultProps} premiumUser />, { searchParams: { tab: "alerting-types" } });
+
+    const row = await screen.findByRole("row", { name: /Region Outage Alerts/ });
+    expect(within(row).getByRole("switch")).toBeInTheDocument();
+    expect(within(row).queryByRole("link")).not.toBeInTheDocument();
+  });
+
   it("saves every other alert type, including ones without a switch, after one is turned off", async () => {
     mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
     const user = userEvent.setup();
@@ -161,6 +226,23 @@ describe("Settings", () => {
     await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
     const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
     expect(new Set(payload.general_settings.alert_types)).toEqual(new Set(["llm_exceptions", "spend_reports"]));
+  });
+
+  it("saves the new set when one alert type is turned off and another turned on", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await findAlertSwitch("Model Deprecation Warnings", true));
+    await user.click(await findAlertSwitch("Performance Alerts", false));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
+    expect(payload.general_settings).not.toHaveProperty("alert_to_webhook_url");
+    expect(new Set(payload.general_settings.alert_types)).toEqual(
+      new Set(["llm_exceptions", "spend_reports", "performance_alerts"]),
+    );
   });
 
   it("leaves alert types out of the save when a switch is turned off and on again", async () => {
