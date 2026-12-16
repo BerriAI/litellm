@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import subprocess
 import sys
@@ -25,7 +26,7 @@ REAL_PHONE: Final = "+1 099-" + "612-9992"
 REAL_KEY: Final = "sk-" + "tXL0wt5lOOVK" + "9sfY2UacA"
 DIGIT_FREE_KEY: Final = "sk-" + "tXLawtflOOVK" + "bsfYAUacA"
 REDIS_URL: Final = "redis://" + "default" + ":" + "pass" + "word" + "@cache.internal.net:6379"
-DATABASE_URL_LINE: Final = "DATABASE_URL=postgresql://admin:" + "pw" + "@db.corp.io:5432/litellm"
+DATABASE_URL_LINE: Final = "DATABASE_URL=postgresql://admin:" + "password" + "@db.corp.io:5432/litellm"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -117,11 +118,110 @@ def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
         "xoxb-" + "823594356941-2909677761890-" + "53eunRSObkkjM83a2648qGgi",
         "github_pat_" + "ZrVXDr0qT1vqHkN8ctjO77_MhYoFr8GSBzo6ovpCGSy3z8aWN4zRKnocdm3mUV4iPQOvyTnuMOzLbdWFsq",
         "rk_live_" + "rRb3P9BaTYC9UNwlTlQFPj2f",
+        "hf_" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0d",
+        "gsk_" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWq",
+        "pplx-" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWq",
+        "r8_" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9f",
+        "pypi-" + "AgEIcHlwaS5vcmc" + "CJGQ3ZjM5NzE0LWE2ZjYtNDRhZi1hMjE3",
+        "SG." + "Q7vZ2mK9pW4xR8nB3hT6yU" + "." + "1oL5zC0dE9fA2sWqJ7vZ2mK9pW4xR8nB3hT6yU1oL5z",
+        "xai-" + "Q7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWqJ7vZ2mK9pW4xR8nB3hT6yU1oL5zC0dE9fA2sWqJ7vZ2mK9",
+        "glpat-" + "Q7vZ2mK9pW4xR8nB3hT6",
     ],
-    ids=["google", "github", "stripe", "aws", "slack", "github_fine_grained", "stripe_restricted"],
+    ids=[
+        "google",
+        "github",
+        "stripe",
+        "aws",
+        "slack",
+        "github_fine_grained",
+        "stripe_restricted",
+        "huggingface",
+        "groq",
+        "perplexity",
+        "replicate",
+        "pypi",
+        "sendgrid",
+        "xai",
+        "gitlab",
+    ],
 )
 def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
     assert checks.example_pii_kinds(f'api_key="{key}"') == ("key",)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "token = " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiJxN3Z6Mm1rOSJ9" + "." + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f",
+        "Authorization: Bearer " + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9fA2s",
+        "Authorization: Basic " + base64.b64encode(b"admin:" + b"Zk9pW4xR8nB3").decode(),
+        "postgresql://admin:" + "Zk9pW4xR8nB3" + "@db.corp.io:5432/litellm",
+        "-----BEGIN PRIVATE KEY-----" + "\\n" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "url: https://hooks.slack.com/services/" + "T04Q7VZ2M" + "/B06K9PW4X" + "/fHOzP9UIfyzuNPxdOvYpEAlH",
+    ],
+    ids=["jwt", "bearer", "basic", "connection_string_password", "escaped_private_key", "slack_webhook"],
+)
+def test_credential_shaped_values_are_flagged(line: str) -> None:
+    assert checks.example_pii_kinds(line) == ("credential",)
+
+
+def test_a_private_key_block_split_across_lines_is_flagged() -> None:
+    assert checks.example_pii_kinds("-----BEGIN RSA PRIVATE KEY-----", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC") == (
+        "credential",
+    )
+    assert checks.example_pii_kinds("-----BEGIN RSA PRIVATE KEY-----", "...") == ()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Authorization: Bearer <API_KEY>",
+        "Authorization: Bearer $LITELLM_API_KEY",
+        "Authorization: Bearer your-litellm-virtual-key-here",
+        "Authorization: Basic " + base64.b64encode(b"admin:" + b"password").decode(),
+        "postgresql://admin:" + "${DB_PASSWORD}" + "@db.corp.io:5432/litellm",
+        "postgresql://admin:" + "<password>" + "@db.corp.io:5432/litellm",
+        "-----BEGIN PRIVATE KEY-----" + "\\n" + "...",
+        "Authorization: Bearer " + "abcdefghijklmnopqrstuvwxyz0123",
+        "postgresql://u:" + "p" + "@h:5432/db",
+        "postgresql://postgres:" + "postgres" + "@localhost:5432/litellm",
+        "Authorization: Basic " + base64.b64encode(b"admin:" + b"admin").decode(),
+        "Authorization: Bearer " + "os.environ/LITELLM_MASTER_KEY",
+        "postgresql://u:" + "abc123" + "@h:5432/db",
+        "postgresql://u:" + "MyPassword" + "@h:5432/db",
+        "postgresql://u:" + "abcd1234" + "@h:5432/db",
+        "api_key=" + "pypi-" + "AgEIcHlwaS5vcmc" + "your-pypi-token-goes-here-000000",
+        "url: https://hooks.slack.com/services/" + "T00000000" + "/B00000000" + "/XXXXXXXXXXXXXXXXXXXXXXXX",
+        "api_key=" + "SG." + "your_sendgrid_key_id00" + "." + "your_sendgrid_secret_goes_here_000000000000",
+    ],
+    ids=[
+        "bearer_angle",
+        "bearer_env",
+        "bearer_words",
+        "basic_password",
+        "env_password",
+        "angle_password",
+        "pem_dots",
+        "bearer_sequential",
+        "one_letter_password",
+        "default_postgres_password",
+        "basic_short_password",
+        "bearer_os_environ",
+        "short_password",
+        "my_password",
+        "sequential_password",
+        "pypi_placeholder",
+        "slack_webhook_placeholder",
+        "sendgrid_placeholder",
+    ],
+)
+def test_credential_placeholders_pass(line: str) -> None:
+    assert checks.example_pii_kinds(line) == ()
+
+
+def test_a_bearer_key_with_a_known_prefix_is_reported_once_as_a_key() -> None:
+    assert checks.example_pii_kinds("Authorization: Bearer " + "sk-" + "tXL0wt5lOOVK9sfY2UacAq7Zr3Np") == ("key",)
+    assert checks.example_pii_kinds("Authorization: Bearer " + "sk-" + "your-litellm-key-goes-here") == ()
 
 
 def test_slack_tokens_are_flagged_unless_their_secret_segment_is_a_placeholder() -> None:
@@ -370,6 +470,22 @@ def test_extra_copies_of_a_moved_line_are_flagged(tmp_path: Path) -> None:
         ("litellm/proxy/new_module.py", 4, "key"),
         ("litellm/proxy/other_module.py", 1, "key"),
     ]
+
+
+def test_a_private_key_block_added_across_two_lines_is_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/auth_docs.py", '"""Doc"""\n')
+    _commit_all(tmp_path)
+
+    _write(
+        tmp_path,
+        "litellm/proxy/auth_docs.py",
+        '"""Doc\n' + "-----BEGIN PRIVATE KEY-----\n" + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n" + '"""\n',
+    )
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    assert not isinstance(findings, checks.DiffError)
+    assert [(f.path, f.line_no, f.kind) for f in findings] == [("litellm/proxy/auth_docs.py", 2, "credential")]
 
 
 def test_a_value_moved_from_an_unchecked_file_into_a_checked_one_is_flagged(tmp_path: Path) -> None:

@@ -5,13 +5,14 @@ Checks lines added since ``--base=<git ref>`` in every Python file under ``litel
 since route models, docstrings, and field descriptions anywhere in the package can reach the
 proxy's OpenAPI, plus ``litellm/proxy/_lazy_openapi_snapshot.json`` and the generated API
 types under ``litellm/ui/litellm-dashboard/src/lib/http/``, so real team emails, phone
-numbers, and realistic keys do not re-enter API docstrings or generated types. The rules
-follow the litellm-docs example-pii check, plus this repo's public inboxes, ``%40``
-decoding, the common non-``sk-`` key prefixes, and a lower entropy floor for hex keys,
-and each line the same diff removes from a checked file lets one added copy of its exact text count
-as moved, not added.
-There is no per-line opt-out, because the line that holds a value is the line FastAPI
-publishes.
+numbers, and realistic keys do not re-enter API docstrings or generated types. Other files
+under ``litellm/`` never feed the API reference, so they are not checked. The rules follow
+the litellm-docs example-pii check, including its JWT, Bearer, Basic auth, connection-string
+and private key rules, plus Slack webhook URLs, this repo's public inboxes, ``%40`` decoding, more key prefixes,
+a randomness test so placeholder keys, tokens and passwords pass, and a lower entropy floor
+for hex keys. Each line the same diff removes from a checked file lets one added copy of its
+exact text count as moved, not added. There is no per-line opt-out, because the line that
+holds a value is the line FastAPI publishes.
 
 Never prints the flagged value to stdout or stderr so a real key or address is never
 copied into public CI logs.
@@ -20,6 +21,8 @@ copied into public CI logs.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import collections
 import itertools
 import math
@@ -29,6 +32,7 @@ import subprocess
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, NamedTuple
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
@@ -36,7 +40,7 @@ DEFAULT_ROOTS: Final[tuple[str, ...]] = ("litellm",)
 GENERATED_TYPES_DIR: Final = "litellm/ui/litellm-dashboard/src/lib/http/"
 ESCAPE_BOUNDARY: Final = r"(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4})"
 
-Kind = Literal["email address", "phone number", "key"]
+Kind = Literal["email address", "phone number", "key", "credential"]
 
 EXAMPLE_EMAIL_RE: Final = re.compile(
     rf"(?:(?<![\w.%+\\-])|{ESCAPE_BOUNDARY})"
@@ -62,16 +66,41 @@ EXAMPLE_PHONE_RE: Final = re.compile(
 )
 EXAMPLE_KEY_RE: Final = re.compile(
     rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
-    r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza)([A-Za-z0-9_-]{16,})"
+    r"(?:(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|AIza|hf_|gsk_|pplx-|r8_|xai-|glpat-)([A-Za-z0-9_-]{16,})"
     r"|xox[abprs]-([A-Za-z0-9-]{16,})"
-    r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-]))"
+    r"|(?:AKIA|ASIA)([A-Z0-9]{16})(?![\w-])"
+    r"|pypi-AgEIcHlwaS5vcmc([A-Za-z0-9_-]{30,})"
+    r"|SG\.([A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})(?![\w-]))"
 )
+CREDENTIAL_BOUNDARY: Final = rf"(?:(?<![\w-])|{ESCAPE_BOUNDARY})"
+JWT_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}eyJ[A-Za-z0-9_-]{{8,}}\.eyJ[A-Za-z0-9_-]{{8,}}\.[A-Za-z0-9_-]{{8,}}")
+BEARER_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}Bearer\s+([A-Za-z0-9._~+/-]{{26,}})")
+BEARER_PLACEHOLDER_RE: Final = re.compile(
+    r"^os\.environ/|\.\.\.|[*<${}]"
+    r"|(?:^|[-_/.])(?:your|placeholder|example|token|key|secret|credential|replace|litellm|xxx)(?:$|[-_/.])",
+    re.IGNORECASE,
+)
+BASIC_RE: Final = re.compile(rf"{CREDENTIAL_BOUNDARY}Basic\s+([A-Za-z0-9+/]{{8,}}={{0,2}})(?![A-Za-z0-9+/=])")
+BASIC_CREDENTIALS_RE: Final = re.compile(r"[\x21-\x7e]+:([\x21-\x7e]+)")
+CONNECTION_STRING_RE: Final = re.compile(
+    r"(?<![\w+.-])(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|mssql)://[^\s:@/]+:([^\s@/]+)@[^\s/]+",
+    re.IGNORECASE,
+)
+PLACEHOLDER_PASSWORD_RE: Final = re.compile(
+    r"os\.environ/[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\{[^}]+\}|\[[^\]]+\]|\.\.\."
+    r"|(?:your[-_]?|my[-_]?|replace[-_]?with[-_]?|example[-_]?|dummy[-_]?|test[-_]?|fake[-_]?|db)?"
+    r"(?:pass(?:word)?|pwd|secret|token|auth|changeme|change[-_]?me)(?:9090)?",
+    re.IGNORECASE,
+)
+SLACK_WEBHOOK_RE: Final = re.compile(r"hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/([A-Za-z0-9]{20,})")
+PEM_PRIVATE_KEY_RE: Final = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----(?:\\n|\r?\n)[ \t]*[A-Za-z0-9+/=]{16,}")
 URL_USERINFO_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*\Z")
 PLACEHOLDER_KEY_RE: Final = re.compile(r"your|example|placeholder|test", re.IGNORECASE)
 HEX_KEY_RE: Final = re.compile(r"[0-9a-f]+|[0-9A-F]+")
 CHARS_PER_ALLOWED_RUN: Final = 64
 MIN_KEY_BITS_PER_CHAR: Final = 3.5
 MIN_HEX_KEY_BITS_PER_CHAR: Final = 3.0
+MIN_PASSWORD_LENGTH: Final = 8
 DIFF_FILE_RE: Final = re.compile(r"^diff --git .*$", re.MULTILINE)
 DIFF_HUNK_RE: Final = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@.*$", re.MULTILINE)
 DIFF_OLD_PATH_RE: Final = re.compile(r"^--- (.*)$", re.MULTILINE)
@@ -150,15 +179,52 @@ def is_real_key(suffix: str) -> bool:
 
 
 def is_real_key_match(match: re.Match[str]) -> bool:
-    prefixed_suffix, slack_suffix, aws_suffix = match.groups()
+    prefixed_suffix, slack_suffix, aws_suffix, pypi_suffix, sendgrid_suffix = match.groups()
     if prefixed_suffix is not None:
         return is_real_key(prefixed_suffix)
     if slack_suffix is not None:
         return is_real_key(slack_suffix.rsplit("-", 1)[-1])
-    return not is_placeholder_key(aws_suffix)
+    return not is_placeholder_key(aws_suffix or pypi_suffix or sendgrid_suffix)
 
 
-def example_pii_kinds(line: str) -> tuple[Kind, ...]:
+def is_real_bearer(match: re.Match[str]) -> bool:
+    token: Final = match.group(1)
+    return EXAMPLE_KEY_RE.match(token) is None and BEARER_PLACEHOLDER_RE.search(token) is None and is_real_key(token)
+
+
+def is_real_password(password: str) -> bool:
+    return (
+        len(password) >= MIN_PASSWORD_LENGTH
+        and PLACEHOLDER_PASSWORD_RE.fullmatch(password) is None
+        and not is_placeholder_key(password)
+        and has_key_alphabet(password)
+    )
+
+
+def _decoded_basic_credentials(encoded: str) -> str | None:
+    try:
+        return base64.b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+
+
+def is_real_basic(match: re.Match[str]) -> bool:
+    credentials: Final = BASIC_CREDENTIALS_RE.fullmatch(_decoded_basic_credentials(match.group(1)) or "")
+    return credentials is not None and is_real_password(credentials.group(1))
+
+
+def credential_count(line: str, next_line: str) -> int:
+    return (
+        len(JWT_RE.findall(line))
+        + sum(is_real_bearer(match) for match in BEARER_RE.finditer(line))
+        + sum(is_real_basic(match) for match in BASIC_RE.finditer(line))
+        + sum(is_real_password(match.group(1)) for match in CONNECTION_STRING_RE.finditer(line))
+        + sum(is_real_key(match.group(1)) for match in SLACK_WEBHOOK_RE.finditer(line))
+        + len(PEM_PRIVATE_KEY_RE.findall(f"{line}\n{next_line}"))
+    )
+
+
+def example_pii_kinds(line: str, next_line: str = "") -> tuple[Kind, ...]:
     email_line: Final = PERCENT_AT_RE.sub("@", line)
     emails: Final[tuple[Kind, ...]] = tuple(
         "email address" for match in EXAMPLE_EMAIL_RE.finditer(email_line) if is_real_email(match, email_line)
@@ -169,7 +235,8 @@ def example_pii_kinds(line: str) -> tuple[Kind, ...]:
     keys: Final[tuple[Kind, ...]] = tuple(
         "key" for match in EXAMPLE_KEY_RE.finditer(line) if is_real_key_match(match)
     )
-    return emails + phones + keys
+    credentials: Final[tuple[Kind, ...]] = ("credential",) * credential_count(line, next_line)
+    return emails + phones + keys + credentials
 
 
 def _example_replacement(kind: Kind) -> str:
@@ -180,6 +247,8 @@ def _example_replacement(kind: Kind) -> str:
             return "a 555 number such as +1 202-555-0123"
         case "key":
             return "`sk-your-key` or an environment variable"
+        case "credential":
+            return "a placeholder such as `<API_KEY>` or `<password>`, or an environment variable"
 
 
 def example_pii_message(kind: Kind, path: str) -> str:
@@ -308,10 +377,11 @@ def added_lines(base_ref: str, roots: Sequence[str], repo_root: Path) -> tuple[A
 
 
 def _iter_findings(lines: Sequence[AddedLine]) -> Iterator[Finding]:
+    texts_by_location: Final = MappingProxyType({(path, line_no): text for path, line_no, text in lines})
     for path, line_no, text in lines:
         if not is_checked_path(path):
             continue
-        for kind in example_pii_kinds(text):
+        for kind in example_pii_kinds(text, texts_by_location.get((path, line_no + 1), "")):
             yield Finding(path=path, line_no=line_no, kind=kind, message=example_pii_message(kind, path))
 
 
