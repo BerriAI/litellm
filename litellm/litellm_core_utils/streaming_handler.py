@@ -345,6 +345,14 @@ def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
 
+def _later_upstream_choice_carries_payload(upstream_chunk: object) -> bool:
+    return any(
+        isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
+        and any(delta.model_dump(exclude_none=True, exclude={"role"}).values())
+        for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
+    )
+
+
 def _delta_choice_index(completion_fields: Mapping[str, object], response_fields: Mapping[str, object]) -> object:
     return completion_fields.get("index", response_fields.get("choice_index"))
 
@@ -1496,6 +1504,7 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
+            or _later_upstream_choice_carries_payload(response_obj.get("original_chunk"))
         ):
             return True
         else:

@@ -12557,6 +12557,51 @@ def test_openai_stream_finishes_a_later_choice_packed_behind_a_silent_choice_onc
     ) == "Hi?", emitted
 
 
+@pytest.mark.parametrize(
+    "first_listed_choice",
+    [
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {"content": ""}, "finish_reason": None}, id="behind-an-empty-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": None}, id="behind-a-silent-later-choice"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": "stop"}, id="behind-a-later-choice-finishing"),
+    ],
+)
+def test_openai_stream_keeps_the_text_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [first_listed_choice, {"index": 2, "delta": {"content": " there"}, "finish_reason": None}]
+            ),
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}])
+                for index in (0, 1, 2)
+                if (index, "stop") != (first_listed_choice["index"], first_listed_choice["finish_reason"])
+            ),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == index)
+        for index in (0, 1, 2)
+    } == {0: "Hi", 1: "Hi", 2: "Hi there"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "stop"),
+    ], emitted
+
+
 def test_openai_stream_keeps_the_first_choices_own_reason_when_it_finishes_behind_another_choice(
     logging_obj: Logging,
 ) -> None:
