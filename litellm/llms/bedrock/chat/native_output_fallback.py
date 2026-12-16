@@ -73,7 +73,7 @@ def _header_error_type(error: BaseLLMException) -> str | None:
     return None
 
 
-def build_recovered_provider_error(
+def build_bedrock_recovered_provider_error(
     *,
     attempt: int,
     error: BaseLLMException,
@@ -163,7 +163,7 @@ def _native_output_retry(
             else _SelectedFallback(
                 rejection_retry,
                 native_output_retry=True,
-                recovered_error=build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
@@ -178,7 +178,7 @@ def _native_output_retry(
             else _SelectedFallback(
                 stream_retry,
                 native_output_retry=True,
-                recovered_error=build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_BUFFERED_STREAM_FALLBACK,
@@ -223,7 +223,7 @@ def _fallback_for(
     return _SelectedFallback(
         strict_tools_retry,
         native_output_retry=False,
-        recovered_error=build_recovered_provider_error(
+        recovered_error=build_bedrock_recovered_provider_error(
             attempt=1,
             error=error,
             trigger=_TRIGGER_STRICT_TOOLS_DROP,
@@ -277,7 +277,7 @@ def _next_retry(
             else _SelectedFallback(
                 _buffered(rejection_retry),
                 native_output_retry=True,
-                recovered_error=build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
@@ -293,7 +293,7 @@ def _next_retry(
         else _SelectedFallback(
             composed_retry,
             native_output_retry=False,
-            recovered_error=build_recovered_provider_error(
+            recovered_error=build_bedrock_recovered_provider_error(
                 attempt=failed_attempt,
                 error=error,
                 trigger=_TRIGGER_STRICT_TOOLS_DROP,

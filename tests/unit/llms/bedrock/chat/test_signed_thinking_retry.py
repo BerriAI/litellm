@@ -295,7 +295,9 @@ def test_bedrock_400_is_raised_after_one_call_when_there_is_no_signed_thinking_t
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_resend_that_fails_again_raises_its_own_error_without_a_third_call(asynchronous: bool) -> None:
+def test_resend_that_fails_again_raises_its_own_error_without_a_third_call(
+    asynchronous: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     text_rejection: Final = (
         "This model doesn't support the reasoningContent.reasoningText.text field for assistant messages."
     )
@@ -306,12 +308,15 @@ def test_resend_that_fails_again_raises_its_own_error_without_a_third_call(async
             request=request,
         )
     )
+    logging_obj: Final = _logging_obj()
 
-    with pytest.raises(litellm.BadRequestError) as raised:
-        _send(_PROFILE_ARN, bedrock, asynchronous=asynchronous)
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(litellm.BadRequestError) as raised:
+        _send(_PROFILE_ARN, bedrock, asynchronous=asynchronous, litellm_logging_obj=logging_obj)
 
     assert text_rejection in raised.value.message
     assert len(bedrock.bodies) == 2
+    assert "signed_thinking_drop" not in caplog.text
+    assert not logging_obj.recovered_provider_errors
 
 
 @pytest.mark.parametrize(
@@ -357,11 +362,17 @@ def _logging_obj() -> Logging:
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_resend_logs_the_request_the_client_sent_and_records_the_recovered_rejection(asynchronous: bool) -> None:
+def test_resend_logs_the_request_the_client_sent_and_records_the_recovered_rejection(
+    asynchronous: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     bedrock: Final = _rejecting_signed_thinking(_SIGNATURE_REJECTION)
     logging_obj: Final = _logging_obj()
 
-    _send(_PROFILE_ARN, bedrock, asynchronous=asynchronous, litellm_logging_obj=logging_obj)
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        _send(_PROFILE_ARN, bedrock, asynchronous=asynchronous, litellm_logging_obj=logging_obj)
+
+    assert caplog.text.count("signed_thinking_drop") == 1
+    assert "base_model" in caplog.text
 
     recorded: Final = logging_obj.recovered_provider_errors
     assert recorded is not None and len(recorded) == 1

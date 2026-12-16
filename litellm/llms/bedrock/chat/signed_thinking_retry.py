@@ -6,7 +6,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.chat.native_output_fallback import (
     NativeOutputAttemptResult,
     NativeOutputResponse,
-    build_recovered_provider_error,
+    build_bedrock_recovered_provider_error,
 )
 from litellm.llms.bedrock.common_utils import bedrock_converse_target_unidentified
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantMessage
@@ -73,21 +73,18 @@ def without_signed_thinking(messages: Sequence[AllMessageValues]) -> tuple[AllMe
     return tuple(map(_message_without_signed_thinking, messages))
 
 
-def _warn_resending(model: str, error: BaseLLMException) -> None:
+def _report_recovered(model: str, logging_obj: "LiteLLMLoggingObj", error: BaseLLMException) -> None:
     verbose_logger.warning(
         "Bedrock rejected the signed thinking replayed to %s (status=%s, trigger=%s), whose ARN names no model and "
-        "has no base_model, so litellm sent the request again without it. Set model_info.base_model to the "
-        "profile's model to skip the failed first call.",
+        "has no base_model, so litellm sent the request again without it and that call succeeded. Set "
+        "model_info.base_model to the profile's model to skip the failed first call.",
         model,
         error.status_code,
         _TRIGGER,
     )
-
-
-def _record_recovered(logging_obj: "LiteLLMLoggingObj", error: BaseLLMException) -> None:
     logging_obj.record_recovered_provider_errors(
         (
-            build_recovered_provider_error(attempt=1, error=error, trigger=_TRIGGER),
+            build_bedrock_recovered_provider_error(attempt=1, error=error, trigger=_TRIGGER),
             *(logging_obj.recovered_provider_errors or ()),
         )
     )
@@ -100,23 +97,23 @@ def _resend(
     resend: SignedThinkingResend,
     logging_obj: "LiteLLMLoggingObj",
 ) -> NativeOutputAttemptResult:
-    _warn_resending(model, error)
     with logging_obj.preserving_original_request_for_retry():
         response: Final = resend(resend_messages)
     if isinstance(response, Coroutine):
-        return _await_resend(response, error, logging_obj)
-    _record_recovered(logging_obj, error)
+        return _await_resend(response, model, error, logging_obj)
+    _report_recovered(model, logging_obj, error)
     return response
 
 
 async def _await_resend(
     resend: Coroutine[object, object, NativeOutputResponse],
+    model: str,
     error: BaseLLMException,
     logging_obj: "LiteLLMLoggingObj",
 ) -> NativeOutputResponse:
     with logging_obj.preserving_original_request_for_retry():
         response: Final = await resend
-    _record_recovered(logging_obj, error)
+    _report_recovered(model, logging_obj, error)
     return response
 
 
