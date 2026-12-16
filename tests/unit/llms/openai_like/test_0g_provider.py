@@ -291,6 +291,53 @@ def test_0g_chat_cost_bills_cache_writes_at_the_cache_write_rate():
     assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
 
 
+def _cost_of_0g_usage(model: str, prompt: int, cached: int, written: int) -> float:
+    usage: Final = {
+        "prompt_tokens": prompt,
+        "completion_tokens": 10,
+        "total_tokens": prompt + 10,
+        "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written, "cache_creation_tokens": written},
+    }
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(
+            200, json={**_CHAT_COMPLETION, "model": model.removeprefix("0g/"), "usage": usage}
+        )
+        response: Final = litellm.completion(
+            model=model, messages=[{"role": "user", "content": "Say hello"}], api_key="0g-test-key"
+        )
+    return litellm.completion_cost(completion_response=response)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_cached_prompt_tokens_cost_the_cache_read_rate():
+    row: Final = _COST_MAP_ROWS["0g/deepseek-v4-flash"]
+    # 0G lists a cached_prompt price for deepseek-v4-flash at https://router-api.0g.ai/v1/providers (2026-12-16)
+    expected: Final = (
+        200 * row["input_cost_per_token"]
+        + 800 * row["cache_read_input_token_cost"]
+        + 10 * row["output_cost_per_token"]
+    )
+
+    assert _cost_of_0g_usage("0g/deepseek-v4-flash", prompt=1000, cached=800, written=0) == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_0g_long_prompt_bills_every_token_kind_at_its_tier():
+    row: Final = _COST_MAP_ROWS["0g/gpt-6-luna"]
+    # 0G lists gpt-6-luna's tiered_pricing and cache_write at https://router-api.0g.ai/v1/providers (2026-12-16)
+    tier: Final = row["tiered_pricing"][-1]
+    prompt: Final = tier["range"][0] + 100_000
+    expected: Final = (
+        (prompt - 250_000) * tier["input_cost_per_token"]
+        + 200_000 * tier["cache_read_input_token_cost"]
+        + 50_000 * tier["cache_creation_input_token_cost"]
+        + 10 * tier["output_cost_per_token"]
+    )
+
+    assert len(row["tiered_pricing"]) > 1
+    assert _cost_of_0g_usage("0g/gpt-6-luna", prompt=prompt, cached=200_000, written=50_000) == pytest.approx(expected)
+
+
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("model", sorted(name for name in _0G_ROWS if "supports_reasoning" not in _COST_MAP_ROWS[name])[:3])
 def test_0g_row_without_a_reasoning_flag_still_sends_reasoning_effort(model: str):
