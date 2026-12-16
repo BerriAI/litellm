@@ -29,6 +29,7 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_profile,
     build_agent_env,
     codex_model_sync_args,
+    load_opencode_launch_config,
     opencode_model_sync_env,
     running_opencode_server_id,
     run_agent,
@@ -2668,7 +2669,15 @@ _MODELS = ("/usr/local/bin/opencode", "models")
 
 
 class _OpencodeService:
-    def __init__(self, status=(0, _RUNNING), restart=0, start=0, models=0, readable_state=True, installed="opencode"):
+    def __init__(
+        self,
+        status=(0, _RUNNING),
+        restart=0,
+        start=0,
+        models=(0, "litellm/m\n"),
+        readable_state=True,
+        installed="opencode",
+    ):
         self.outcomes = {"status": status, "restart": restart, "start": start, "models": models}
         self.calls = []
         self.installed = installed
@@ -2678,7 +2687,9 @@ class _OpencodeService:
 
     def __call__(self, args, **kwargs):
         self.calls.append(tuple(args))
-        outcome = self.outcomes[args[-1]]
+        planned = self.outcomes[args[-1]]
+        outcome = planned.pop(0) if isinstance(planned, list) and len(planned) > 1 else planned
+        outcome = outcome[0] if isinstance(outcome, list) else outcome
         if isinstance(outcome, BaseException):
             raise outcome
         returncode, stdout = outcome if isinstance(outcome, tuple) else (outcome, None)
@@ -2695,6 +2706,10 @@ class _OpencodeService:
 
 
 _SYNCED_CONFIG = MappingProxyType({"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'})
+_LITELLM_CONFIG = MappingProxyType(
+    {"OPENCODE_CONFIG_CONTENT": '{"provider":{"litellm":{"models":{"m":{"name":"m"}}}}}'}
+)
+_OPENCODE_ONLY = (0, "opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\n")
 _LIMITED = '{"provider":{"litellm":{"models":{"m":{"name":"m","limit":{"context":%d,"output":4096}}}}}}'
 
 
@@ -2915,6 +2930,58 @@ class TestOpencodeServiceRestart:
         assert start[2] == load[2] == launch[2] and launch[2]["OPENAI_API_KEY"] == "sk-current"
         assert _kinds(_launch_recording_order(["opencode"], upgraded, fingerprint[1])) == ["launch"]
         assert _kinds(_launch_recording_order(["opencode", "run", "x"], upgraded, fingerprint[1])) == ["launch"]
+
+    @pytest.mark.parametrize("user_args", [["-p", "x"], ["--prompt", "x"]], ids=["p", "prompt"])
+    def test_a_prompt_waits_until_opencode_lists_the_litellm_models(self, user_args, fingerprint):
+        run = _OpencodeService()
+        _launch_recording_order(["opencode"], run, fingerprint[1], synced=_LITELLM_CONFIG)
+        run.outcomes["models"] = [_OPENCODE_ONLY, _OPENCODE_ONLY, (0, "opencode/big-pickle\nlitellm/m\n")]
+        events = _launch_recording_order(["opencode", *user_args], run, fingerprint[1], synced=_LITELLM_CONFIG)
+        assert run.calls == [_STATUS, _RESTART, _MODELS, _MODELS, _MODELS, _MODELS]
+        assert _kinds(events) == ["run", "run", "run", "launch"]
+
+    def test_a_restarted_server_is_asked_again_until_it_lists_the_litellm_models(self, fingerprint):
+        run = _OpencodeService(models=[_OPENCODE_ONLY, (0, "litellm/m\n")])
+        events = _launch_recording_order(["opencode"], run, fingerprint[1], synced=_LITELLM_CONFIG)
+        assert run.calls == [_STATUS, _RESTART, _MODELS, _MODELS]
+        assert _kinds(events) == ["run", "run", "run", "run", "launch"]
+
+    def test_a_config_without_litellm_models_asks_opencode_for_its_models_once(self, fingerprint):
+        run = _OpencodeService(models=_OPENCODE_ONLY)
+        events = _launch_recording_order(["opencode", "-p", "x"], run, fingerprint[1])
+        assert run.calls == [_STATUS, _RESTART, _MODELS]
+        assert "warn" not in _kinds(events)
+
+    @pytest.mark.parametrize(
+        "models, reason, asked_again",
+        [
+            (_OPENCODE_ONLY, "they were not listed within 30 s", True),
+            (subprocess.TimeoutExpired("opencode", 30), "`opencode models` did not finish", False),
+            ((1, "Error: Unable to connect\n"), "`opencode models` exited with 1", False),
+        ],
+        ids=["never_listed", "timed_out", "failed"],
+    )
+    def test_a_launch_warns_when_opencode_never_lists_the_litellm_models(
+        self, models, reason, asked_again, fingerprint
+    ):
+        ticks = iter(range(1000))
+        run = _OpencodeService(models=models)
+        warnings = []
+        load_opencode_launch_config(
+            "/usr/local/bin/opencode",
+            _LITELLM_CONFIG,
+            ("-p", "x"),
+            installed="opencode",
+            server_replaced=False,
+            run=run,
+            fingerprint_path=fingerprint[1],
+            warn=warnings.append,
+            clock=lambda: next(ticks),
+        )
+        assert set(run.calls) == {_MODELS}
+        assert (len(run.calls) > 1) == asked_again
+        assert len(warnings) == 1
+        assert "not loaded" in warnings[0] and reason in warnings[0]
 
     def test_a_launch_with_the_same_server_env_does_not_restart_it_again(self, fingerprint):
         path, path_of = fingerprint

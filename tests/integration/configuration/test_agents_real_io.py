@@ -24,6 +24,11 @@ if sys.argv[1:] == ["models"]:
     entry["cwd"] = os.getcwd()
 with open(os.environ["STAND_IN_LOG"], "a") as log:
     log.write(json.dumps(entry) + "\\n")
+if sys.argv[1:] == ["models"]:
+    with open(os.environ["STAND_IN_LOG"]) as log:
+        answered = sum(1 for line in log if json.loads(line)["argv"] == ["models"]) - 1
+    listings = os.environ["STAND_IN_MODELS"].split("|")
+    print(listings[min(answered, len(listings) - 1)].replace(",", "\\n"))
 if sys.argv[1:] == ["service", "status"]:
     print(os.environ["STAND_IN_STATUS"])
     sys.exit(int(os.environ["STAND_IN_STATUS_EXIT"]))
@@ -74,6 +79,7 @@ def launch_lite_opencode(tmp_path: Path, opencode_server_url: str) -> _Launch:
         status: str = "http://127.0.0.1:4096",
         status_exit: int = 0,
         config: str | None = _OPENCODE_CONFIG,
+        models: str = "litellm/gpt",
     ) -> tuple[list[dict[str, object]], str]:
         log.write_text("")
         lite: Final = subprocess.run(
@@ -105,6 +111,7 @@ def launch_lite_opencode(tmp_path: Path, opencode_server_url: str) -> _Launch:
                 "STAND_IN_RESTART_EXIT": str(restart_exit),
                 "STAND_IN_STATUS": status,
                 "STAND_IN_STATUS_EXIT": str(status_exit),
+                "STAND_IN_MODELS": models,
                 "STAND_IN_SERVER_URL": opencode_server_url,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 **({} if config is None else {"OPENCODE_CONFIG_CONTENT": config}),
@@ -273,6 +280,17 @@ def test_a_prompt_for_another_directory_has_the_server_load_that_directorys_conf
         _load_config("sk-key", project),
         _launch("sk-key", str(project), "-p", "hi"),
     ]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_a_prompt_waits_until_opencode_lists_the_litellm_models(launch_lite_opencode: _Launch, tmp_path: Path):
+    project: Final = tmp_path / "project"
+    project.mkdir()
+    launch_lite_opencode("sk-key")
+    late_listing: Final = "opencode/big-pickle|opencode/big-pickle|opencode/big-pickle,litellm/gpt"
+    events, stderr = launch_lite_opencode("sk-key", str(project), "-p", "hi", models=late_listing)
+    assert events == [*[_load_config("sk-key", project)] * 3, _launch("sk-key", str(project), "-p", "hi")]
+    assert "not loaded" not in stderr
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
