@@ -3863,8 +3863,8 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
 # A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
-# Past either limit a connection forgets its oldest. A turn continuing from a warmup it does not hold is refused.
-_MAX_RETAINED_WARMUP_FRAME_CHARS: Final = 8_000_000
+# Past either limit a connection forgets its oldest, and refuses a turn continuing from one it forgot.
+_MAX_RETAINED_WARMUP_INPUT_BYTES: Final = 8_000_000
 _MAX_RETAINED_WARMUPS: Final = 1_000
 
 
@@ -3872,9 +3872,12 @@ _MAX_RETAINED_WARMUPS: Final = 1_000
 class _WarmupTurn:
     """What a ``generate: false`` frame carried, which the turn continuing from its synthetic response inherits."""
 
-    input_json: str = "null"
+    input_json: bytes = b"null"
     previous_response_id: str | None = None
-    frame_chars: int = 0
+
+    @property
+    def retained_bytes(self) -> int:
+        return len(self.input_json) + len((self.previous_response_id or "").encode())
 
 
 class ManagedResponsesWebSocketHandler:
@@ -3959,7 +3962,8 @@ class ManagedResponsesWebSocketHandler:
         self._warmup_turns: Final[OrderedDict[str, _WarmupTurn]] = (  # mutable-ok: oldest-first eviction queue
             OrderedDict()
         )
-        self._retained_warmup_frame_chars: int = 0
+        self._retained_warmup_input_bytes: int = 0
+        self._own_warmup_id_prefix: Final = f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4143,7 +4147,8 @@ class ManagedResponsesWebSocketHandler:
     def _continues_a_forgotten_warmup(self, msg_obj: _MutableJsonObject) -> bool:
         previous_response_id: Final = _optional_str(self._warmup_source_params(msg_obj).get("previous_response_id"))
         return any(
-            warmup_id not in self._warmup_turns for warmup_id in self._warmup_ids_ending_at(previous_response_id)
+            warmup_id.startswith(self._own_warmup_id_prefix) and warmup_id not in self._warmup_turns
+            for warmup_id in self._warmup_ids_ending_at(previous_response_id)
         )
 
     def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
@@ -4179,7 +4184,7 @@ class ManagedResponsesWebSocketHandler:
         source: Final = self._warmup_source_params(msg_obj)
         wire_model: Final = source.get("model") or self.model_group or self.model
         return {
-            "id": f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}",
+            "id": f"{self._own_warmup_id_prefix}{uuid.uuid4().hex}",
             "object": "response",
             "created_at": int(time.time()),
             "status": "completed",
@@ -4192,7 +4197,7 @@ class ManagedResponsesWebSocketHandler:
             },
         }
 
-    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject, frame_chars: int) -> None:
+    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject) -> None:
         """
         Acknowledge a generate=false prewarm without calling the provider.
 
@@ -4204,18 +4209,17 @@ class ManagedResponsesWebSocketHandler:
         response: Final = self._build_warmup_response(msg_obj)
         source: Final = self._warmup_source_params(msg_obj)
         warmup: Final = _WarmupTurn(
-            input_json=json.dumps(source.get("input")),
+            input_json=json.dumps(source.get("input"), ensure_ascii=False).encode(),
             previous_response_id=_optional_str(source.get("previous_response_id")),
-            frame_chars=frame_chars,
         )
-        if frame_chars <= _MAX_RETAINED_WARMUP_FRAME_CHARS:
+        if warmup.retained_bytes <= _MAX_RETAINED_WARMUP_INPUT_BYTES:
             self._warmup_turns[str(response["id"])] = warmup
-            self._retained_warmup_frame_chars += frame_chars
+            self._retained_warmup_input_bytes += warmup.retained_bytes
         while (
-            self._retained_warmup_frame_chars > _MAX_RETAINED_WARMUP_FRAME_CHARS
+            self._retained_warmup_input_bytes > _MAX_RETAINED_WARMUP_INPUT_BYTES
             or len(self._warmup_turns) > _MAX_RETAINED_WARMUPS
         ):
-            self._retained_warmup_frame_chars -= self._warmup_turns.popitem(last=False)[1].frame_chars
+            self._retained_warmup_input_bytes -= self._warmup_turns.popitem(last=False)[1].retained_bytes
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
@@ -4471,7 +4475,7 @@ class ManagedResponsesWebSocketHandler:
         # like Codex can proceed.
         if self._is_warmup_frame(parsed):
             try:
-                await self._send_warmup_ack(parsed, len(raw_message))
+                await self._send_warmup_ack(parsed)
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
             return
