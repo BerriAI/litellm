@@ -182,6 +182,28 @@ def _finish_reason(choice: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _semconv_message(message: Mapping[str, object], default_role: str) -> Mapping[str, object]:
+    chat_message: Final = _responses_item_as_chat_message(message)
+    return _semconv_chat_message(chat_message if chat_message is not None else message, default_role)
+
+
+def _responses_item_as_chat_message(item: Mapping[str, object]) -> Mapping[str, object] | None:
+    """A role-less Responses API ``input`` item (tool call, tool output, reasoning) as its chat-message equivalent."""
+    kind: Final = item.get("type")
+    call_id: Final = item.get("call_id")
+    if kind == "function_call":
+        function: Final = {"name": item.get("name"), "arguments": item.get("arguments")}
+        return {"role": "assistant", "tool_calls": ({"id": call_id, "type": "function", "function": function},)}
+    if kind == "custom_tool_call":
+        custom: Final = {"name": item.get("name"), "input": item.get("input")}
+        return {"role": "assistant", "tool_calls": ({"id": call_id, "type": "custom", "custom": custom},)}
+    if kind in ("function_call_output", "custom_tool_call_output"):
+        return {"role": "tool", "tool_call_id": call_id, "content": item.get("output")}
+    if kind == "reasoning":
+        return {"role": "assistant", "content": item.get("summary")}
+    return None
+
+
+def _semconv_chat_message(message: Mapping[str, object], default_role: str) -> Mapping[str, object]:
     role: Final = message.get("role") or default_role
     content: Final = message.get("content")
     tool_call_id: Final = message.get("tool_call_id")
@@ -243,8 +265,10 @@ def _semconv_content_part(part: object) -> object:
         return {"type": "text", "content": str(part)}
     kind: Final = fields.get("type")
     text: Final = fields.get("text")
-    if kind == "text" and isinstance(text, str):
+    if kind in ("text", "input_text", "output_text") and isinstance(text, str):
         return {"type": "text", "content": text}
+    if kind == "summary_text" and isinstance(text, str):
+        return {"type": "reasoning", "content": text}
     if kind == "thinking":
         return {"type": "reasoning", "content": fields.get("thinking")}
     if kind == "tool_use":

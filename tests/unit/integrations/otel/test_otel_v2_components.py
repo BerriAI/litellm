@@ -354,9 +354,9 @@ def _tool_turn_llm_call() -> LLMCallSpanData:
 
 
 def test_genai_mapper_writes_semconv_message_parts_when_opted_in():
-    config = OpenTelemetryV2Config(semconv_stability_opt_in="http, gen_ai_latest_experimental")
+    config: Final = OpenTelemetryV2Config(semconv_stability_opt_in="http, gen_ai_latest_experimental")
     (mapper,) = resolve_mappers(["genai"], semconv_message_parts=config.semconv_message_parts)
-    attrs = mapper.map(_tool_turn_llm_call())
+    attrs: Final = mapper.map(_tool_turn_llm_call())
     assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
         {"role": "system", "parts": [{"type": "text", "content": "Be concise."}]},
         {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
@@ -379,20 +379,20 @@ def test_genai_mapper_writes_semconv_message_parts_when_opted_in():
 
 
 def test_genai_mapper_keeps_refusal_text_in_semconv_message_parts():
-    data = replace(
+    data: Final = replace(
         _full_llm_call(),
         choices_out=(
             {"finish_reason": "stop", "message": {"role": "assistant", "content": None, "refusal": "I can't help."}},
         ),
     )
-    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
     assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
         {"role": "assistant", "parts": [{"type": "text", "content": "I can't help."}], "finish_reason": "stop"}
     ]
 
 
 def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
-    data = replace(
+    data: Final = replace(
         _full_llm_call(),
         messages_in=(
             {
@@ -420,7 +420,7 @@ def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
             },
         ),
     )
-    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
     assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
         {
             "role": "assistant",
@@ -444,8 +444,37 @@ def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
     ]
 
 
+def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
+    data: Final = replace(
+        _full_llm_call(),
+        messages_in=(
+            {"role": "user", "content": [{"type": "input_text", "text": "Weather in Paris?"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "need the tool"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "run_sql", "input": "select 1"},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": "1"},
+        ),
+    )
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
+        {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
+        {"role": "assistant", "parts": [{"type": "reasoning", "content": "need the tool"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_1", "name": "get_weather", "arguments": {"city": "Paris"}}],
+        },
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_1", "response": "18C"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_2", "name": "run_sql", "arguments": "select 1"}],
+        },
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_2", "response": "1"}]},
+    ]
+
+
 def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_call_parts():
-    data = replace(
+    data: Final = replace(
         _full_llm_call(),
         choices_out=(
             {
@@ -478,7 +507,7 @@ def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_ca
             },
         ),
     )
-    attrs = GenAIMapper(semconv_message_parts=True).map(data)
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
     assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
         {
             "role": "assistant",
