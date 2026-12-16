@@ -2402,6 +2402,23 @@ async def test_bucket_config_reload_serves_a_model_group_alias_added_with_its_mo
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_drops_a_removed_model_group_alias_after_a_db_model_sync_ran_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bucket: Final = _FakeBucket({**_LUNA_V1, "router_settings": {"model_group_alias": {"luna-latest": "luna-fast"}}})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    bucket.config = _LUNA_V1
+
+    await sync_db_models()
+    await proxy_config.reload_bucket_config_models()
+    await sync_db_models()
+
+    with pytest.raises(litellm.BadRequestError):
+        await router.acompletion(model="luna-latest", messages=list(_HI), mock_response="hi")
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_sends_the_key_of_a_credential_added_or_changed_with_its_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2585,6 +2602,39 @@ async def test_db_credential_refresh_keeps_a_credential_the_bucket_reload_kept_f
         await router.acompletion(model="luna-vault", messages=list(_HI))
 
     assert authorizations == ["Bearer luna-vault-key"]
+
+
+@pytest.mark.asyncio
+async def test_db_model_sync_keeps_a_new_credential_a_partly_refused_upload_put_live_for_its_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    misspelled_provider: Final = {
+        "model_name": "luna-typo",
+        "litellm_params": {"model": "opnai/gpt-6-luna", "api_key": "fake-luna-key"},
+    }
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    CredentialAccessor.upsert_credentials(
+        [CredentialItem.model_validate({**_LUNA_CREDENTIAL, "credential_name": "luna-deleted-from-db"})]
+    )
+
+    with _luna_upstream() as (api_base, authorizations):
+        bucket.config = _vault_upload(api_base, "luna-vault-key", *_LUNA_V1["model_list"], misspelled_provider)
+        await proxy_config.reload_bucket_config_models()
+        await sync_db_models()
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer luna-vault-key"]
+    assert _credential_names() == {"luna-vault"}
+
+    bucket.config = _LUNA_V2
+    await proxy_config.reload_bucket_config_models()
+    await sync_db_models()
+    assert _credential_names() == frozenset()
 
 
 @pytest.mark.asyncio

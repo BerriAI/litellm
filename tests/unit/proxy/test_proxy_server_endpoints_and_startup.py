@@ -1999,6 +1999,7 @@ async def test_proxy_startup_loads_models_from_config_bucket(
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
     monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "proxy_config", proxy_server_module.ProxyConfig())
     monkeypatch.setattr(proxy_server_module, "llm_router", None)
     monkeypatch.setattr(proxy_server_module, "scheduler", None)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")

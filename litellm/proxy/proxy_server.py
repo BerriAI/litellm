@@ -5707,14 +5707,6 @@ def _litellm_attribute(name: str) -> object:
     return copy.deepcopy(value)
 
 
-def _restore_credentials(before: tuple[CredentialItem, ...]) -> None:
-    names_before: Final = frozenset(credential.credential_name for credential in before)
-    litellm.credential_list[:] = (
-        *before,
-        *(credential for credential in litellm.credential_list if credential.credential_name not in names_before),
-    )
-
-
 def _remove_deployments_outside(router: Router, served_ids: frozenset[str]) -> frozenset[str]:
     for model_id in router.registry().names(kind="ids"):
         if model_id not in served_ids:
@@ -6890,10 +6882,14 @@ class ProxyConfig:
             if object_key is None:
                 raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
 
-            bucket_config: Final = await self._read_bucket_config(
-                bucket_type=bucket_type,
-                bucket_name=bucket_name,
-                object_key=object_key,
+            bucket_config: Final = (
+                copy.deepcopy(dict(self._bucket_config_accepted))
+                if self._bucket_config_accepted
+                else await self._read_bucket_config(
+                    bucket_type=bucket_type,
+                    bucket_name=bucket_name,
+                    object_key=object_key,
+                )
             )
 
             if bucket_config is None:
@@ -9386,7 +9382,7 @@ class ProxyConfig:
                 upload.location,
                 e,
             )
-            _restore_credentials(credentials_before)
+            self._restore_credentials(credentials_before, llm_router)
             return False
         rejected_ids: Final = frozenset(
             model_id for model_id in upsert_ids if not _router_serves(llm_router, upload.deployments[model_id])
@@ -9413,7 +9409,7 @@ class ProxyConfig:
                 sorted(_config_model_names(upload.models, rejected_ids)),
                 upload.location,
             )
-            _restore_credentials(credentials_before)
+            self._restore_credentials(credentials_before, llm_router)
             return False
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
@@ -9431,6 +9427,19 @@ class ProxyConfig:
                 sorted(previous_names - wanted_names),
             )
         return True
+
+    def _restore_credentials(self, before: tuple[CredentialItem, ...], router: Router) -> None:
+        names_before: Final = frozenset(credential.credential_name for credential in before)
+        in_use: Final = _credential_names_used_by(router)
+        put_live: Final = tuple(
+            credential
+            for credential in litellm.credential_list
+            if credential.credential_name not in names_before and credential.credential_name in in_use
+        )
+        litellm.credential_list[:] = (*before, *put_live)
+        self._bucket_credentials_kept_in_use = self._bucket_credentials_kept_in_use | frozenset(
+            credential.credential_name for credential in put_live
+        )
 
     def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
         dropped: Final = (
