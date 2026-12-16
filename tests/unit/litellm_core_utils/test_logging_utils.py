@@ -11,6 +11,7 @@ from types import FrameType
 from unittest.mock import MagicMock
 
 import pytest
+from openai.types.responses.response_output_item import ImageGenerationCall
 
 from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.logging_utils import (
@@ -28,6 +29,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from datetime import datetime as datetime_assemble_streaming
 from litellm import(
     Choices,
+    Message,
     ModelResponse,
     ModelResponseStream,
     TextChoices,
@@ -541,6 +543,33 @@ class TestStripFilePartsFromMessages:
 
         assert strip_file_parts_from_messages([assistant]) == [
             {"role": "assistant", "content": "Here is the edit", "images": []}
+        ]
+
+    def test_drops_attachments_from_tuples_an_sdk_caller_passes(self) -> None:
+        question: Final = {"type": "text", "text": "What is this?"}
+        turn: Final = {"role": "user", "content": (_IMAGE_PART, question, _FILE_PART)}
+
+        assert strip_file_parts_from_messages((turn,)) == [{"role": "user", "content": [question]}]
+        assert turn["content"] == (_IMAGE_PART, question, _FILE_PART)
+
+    def test_drops_images_from_a_reply_message_object_appended_to_the_history(self) -> None:
+        reply: Final = Message(role="assistant", content="Here is the edit", images=[{**_IMAGE_PART, "index": 0}])
+
+        stripped: Final = strip_file_parts_from_messages([reply, {"role": "user", "content": "Make it blue"}])
+
+        assert stripped == [{**reply.model_dump(), "images": []}, {"role": "user", "content": "Make it blue"}]
+        assert reply.images is not None and reply.images[0]["image_url"] == _IMAGE_PART["image_url"]
+
+    def test_drops_a_generated_image_object_replayed_as_a_responses_item(self) -> None:
+        generated: Final = ImageGenerationCall(
+            id="ig_1", type="image_generation_call", status="completed", result="QUJD"
+        )
+        item_holding_object: Final = {"type": "computer_call_output", "call_id": "call_1", "output": generated}
+        question: Final = {"role": "user", "content": "Make it blue"}
+
+        assert strip_file_parts_from_messages([generated, item_holding_object, question]) == [
+            {"type": "computer_call_output", "call_id": "call_1"},
+            question,
         ]
 
     def test_keeps_a_typed_text_part_that_carries_a_file_key(self) -> None:

@@ -7,6 +7,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
+from pydantic import BaseModel
+
 from litellm._logging import format_base64_size, verbose_logger
 from litellm.constants import (
     BASE64_TRUNCATION_INLINE_COPY_MAX_CHARS,
@@ -232,6 +234,14 @@ def _is_attachment_part(part: object) -> bool:
     return part_type in _ATTACHMENT_PART_TYPES if isinstance(part_type, str) else "file" in mapping
 
 
+def _plain(value: object) -> object:
+    return value.model_dump() if isinstance(value, BaseModel) else value
+
+
+def _as_parts(value: object) -> Sequence[object] | None:
+    return tuple(_plain(part) for part in value) if isinstance(value, list | tuple) else None
+
+
 def _copy_of(value: object) -> tuple[object, dict[str, object] | None]:  # mutable-ok: the copy is rewritten in place
     mapping: Final = as_str_mapping(value)
     if mapping is None:
@@ -245,9 +255,10 @@ def strip_file_parts_from_messages(
 ) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
     """
     Return a copy of *messages* without the file, image, audio, and video parts under each ``content``,
-    ``output``, or ``images`` key, including those nested inside a kept part such as a tool result.
+    ``output``, or ``images`` key, including those nested inside a kept part such as a tool result. SDK
+    callers can pass tuples and pydantic objects, which come back as lists and dicts.
     """
-    entries: Final = as_object_list(messages)
+    entries: Final = _as_parts(messages)
     if entries is None:
         return messages
     copies: Final = tuple(_copy_of(entry) for entry in entries if not _is_attachment_part(entry))
@@ -257,7 +268,7 @@ def strip_file_parts_from_messages(
     while stack:
         holder = stack.pop()
         for key in _PART_LIST_KEYS:
-            value = holder.get(key)
+            value = _plain(holder.get(key))
             if _is_attachment_part(value):
                 del holder[key]
                 continue
@@ -266,7 +277,7 @@ def strip_file_parts_from_messages(
                 holder[key] = copy
                 stack.append(nested)
                 continue
-            parts = as_object_list(value)
+            parts = _as_parts(value)
             if parts is None:
                 continue
             kept = tuple(_copy_of(part) for part in parts if key != _IMAGE_LIST_KEY and not _is_attachment_part(part))
