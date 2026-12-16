@@ -73,6 +73,14 @@ def test_a2a_feature_matches_v1_message_stream() -> None:
     assert feature.matches("/v1/a2a/x/message/stream")
 
 
+def test_inventory_reads_do_not_load_the_registry_but_an_agent_named_discovery_still_does() -> None:
+    feature: Final = next(feature for feature in LAZY_FEATURES if feature.name == "agents")
+    assert not feature.matches("/v1/agents/discovery/inventory")
+    assert not feature.matches("/v1/agents/discovery/sources/one/sync")
+    assert feature.matches("/v1/agents/discovery")
+    assert feature.matches("/v1/agents/discovery/identity")
+
+
 @pytest.mark.parametrize("disable_lazy_routes", ("false", "true"))
 def test_retired_roi_calculator_cannot_be_loaded_or_called(
     monkeypatch: pytest.MonkeyPatch, disable_lazy_routes: str

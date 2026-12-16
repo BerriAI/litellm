@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras.migration_data_checks import pending_migrations
+from litellm_proxy_extras.migration_recovery import DiscoveryRepairDeferred, ensure_discovery_indexes
 
 if TYPE_CHECKING:
     import psycopg
@@ -136,16 +137,37 @@ def dry_run(
     connection: psycopg.Connection[tuple[object, ...]],
     schema: str,
     migrations_dir: Path,
-    baseline_check: Callable[[], str | None] | None = None,
+    baseline_check: Callable[[], str | frozenset[str] | None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> DryRun:
     """Apply every pending migration in order, each in its own transaction that is rolled back
     before the next one starts. The first migration Postgres rejects ends the run with its error.
-    `baseline_check` (None when the boot would baseline, otherwise why it refuses) stands in for
-    the replay on a database that has tables but no migration history, which the boot baselines."""
-    if baseline_check is not None and not _has_ledger(connection, schema) and _has_litellm_tables(connection, schema):
-        return DryRun((), None, Baseline(baseline_check()))
-    pending: Final = pending_migrations(connection, schema, migrations_dir)
+    On a database without history, the baseline check returns a refusal, None for a full
+    match, or the names verified at boot. Only the remaining migrations need a dry run."""
+    verified: Final = (
+        baseline_check()
+        if baseline_check is not None
+        and not _has_ledger(connection, schema)
+        and _has_litellm_tables(connection, schema)
+        else frozenset[str]()
+    )
+    if not isinstance(verified, frozenset):
+        return DryRun((), None, Baseline(verified))
+    if verified:
+        import psycopg
+
+        try:
+            with connection.transaction(force_rollback=True):
+                ensure_discovery_indexes(connection, schema)
+        except DiscoveryRepairDeferred as exc:
+            return DryRun((), None, Baseline(exc.reason))
+        except psycopg.Error as exc:
+            return DryRun((), None, Baseline(exc.diag.message_primary or "could not verify discovery indexes"))
+    pending: Final = tuple(
+        row for row in pending_migrations(connection, schema, migrations_dir) if row[0] not in verified
+    )
+    if verified and not pending:
+        return DryRun((), None, Baseline(None))
     return reduce(
         lambda done, position: _run(connection, schema, pending, position, done, clock),
         range(len(pending)),

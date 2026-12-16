@@ -1,6 +1,7 @@
 import hashlib
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -111,6 +112,120 @@ def has_packaged_history(migrations_dir: Path) -> bool:
     )
 
 
+_DISCOVERY_INDEXES: Final = """
+    FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    WHERE i.indisunique AND i.indisvalid AND i.indimmediate AND i.indpred IS NOT NULL
+      AND (c.relname, pg_get_expr(i.indpred, i.indrelid),
+           ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, false) FROM generate_series(1, i.indnatts) k))
+      IN (('discovery_claim', '(scan_id IS NOT NULL)', ARRAY['installation_id']),
+          ('discovery_scope', '(state <> ''retired''::text)', ARRAY['installation_id','resource_type','scope']),
+          ('discovery_name', '(state <> ''retired''::text)', ARRAY['installation_id','name']))"""
+
+MISSING_DISCOVERY_INDEXES_SQL: Final = (
+    """
+    SELECT 1 FROM pg_class t JOIN pg_namespace n ON t.relnamespace=n.oid
+    WHERE n.nspname=%s AND t.relname='LiteLLM_ResourceDiscoverySource'
+      AND (SELECT count(*) """
+    + _DISCOVERY_INDEXES
+    + " AND i.indrelid=t.oid) < 3"
+)
+
+READY_DISCOVERY_INDEXES_SQL: Final = (
+    "SELECT 1 "
+    + _DISCOVERY_INDEXES
+    + """ AND i.indrelid='"LiteLLM_ResourceDiscoverySource"'::regclass HAVING count(*)=3"""
+)
+
+
+class DiscoveryRepairDeferred(Exception):
+    """A verified schema needs partial indexes before it can be recorded in the ledger."""
+
+    def __init__(self, reason: str = "discovery indexes are unavailable") -> None:
+        super().__init__(reason)
+        self.reason: Final = reason
+
+
+def apply_discovery_indexes(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> None:
+    """Restore the partial unique indexes Prisma cannot express when it creates the source table."""
+    from psycopg import sql
+
+    source: Final = sql.Identifier(schema, "LiteLLM_ResourceDiscoverySource")
+    connection.execute(
+        sql.SQL(
+            """LOCK TABLE {0} IN SHARE MODE NOWAIT;
+            CREATE UNIQUE INDEX IF NOT EXISTS discovery_claim ON {0} (installation_id) WHERE scan_id IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS discovery_scope ON {0} (installation_id, resource_type, scope)
+                WHERE state <> 'retired';
+            CREATE UNIQUE INDEX IF NOT EXISTS discovery_name ON {0} (installation_id, name) WHERE state <> 'retired';"""
+        ).format(source)
+    )
+
+
+def ensure_discovery_indexes(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> None:
+    from psycopg import errors
+
+    if not connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+        return
+    try:
+        apply_discovery_indexes(connection, schema)
+    except errors.LockNotAvailable as exc:
+        raise DiscoveryRepairDeferred("discovery source table is locked; retry when writes settle") from exc
+    if connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+        raise DiscoveryRepairDeferred("existing discovery index does not match the required columns or predicate")
+
+
+def verified_history(
+    directory: Path, prisma_command: str, prisma_env: Mapping[str, str]
+) -> tuple[tuple[str, str], ...]:
+    """Only baseline migrations whose schema matches the live database exactly."""
+    schema: Final = directory / "schema.prisma"
+    migrations: Final = migration_files(directory)
+
+    def verify(target: Path) -> None:
+        prisma_toolchain.run_prisma(
+            (
+                prisma_command,
+                "migrate",
+                "diff",
+                "--from-schema-datasource",
+                str(schema),
+                "--to-schema-datamodel",
+                str(target),
+                "--exit-code",
+            ),
+            timeout=prisma_toolchain.prisma_command_timeout(),
+            env=prisma_env,
+        )
+
+    def matches(target: Path) -> bool:
+        try:
+            verify(target)
+            return True
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 2:
+                raise
+            return False
+
+    if matches(schema):
+        return migrations
+    source_only: Final = re.sub(
+        r"(?ms)^model LiteLLM_ResourceDiscoveryInventory \{.*?^\}|^ +inventory +LiteLLM_ResourceDiscoveryInventory\[\]$",
+        "",
+        schema.read_text(),
+    )
+    inventory: Final = "20261215090100_resource_discovery_inventory"
+    with tempfile.TemporaryDirectory() as scratch:
+        target: Final = Path(scratch) / "schema.prisma"
+        if any(name == inventory for name, _ in migrations):
+            target.write_text(source_only)
+            if matches(target):
+                return tuple(row for row in migrations if row[0] != inventory)
+        target.write_text(re.sub(r"(?ms)^model LiteLLM_ResourceDiscoverySource \{.*?^\}", "", source_only))
+        verify(target)
+    pending: Final = ("20261215090000_resource_discovery", inventory)
+    return tuple(row for row in migrations if row[0] not in pending)
+
+
 def baseline_current_schema(
     coordinator: MigrationCoordinator,
     schema: str,
@@ -122,7 +237,6 @@ def baseline_current_schema(
 
     if not has_packaged_history(migrations_dir):
         raise RuntimeError("Cannot automatically baseline an existing database with custom migration history.")
-    migrations: Final = migration_files(migrations_dir)
 
     coordinator.acquire_prisma_lock()
     existing: Final = coordinator.connection.execute(
@@ -131,20 +245,7 @@ def baseline_current_schema(
     if existing is not None and existing[0] is not None:
         return
     try:
-        prisma_toolchain.run_prisma(
-            (
-                prisma_command,
-                "migrate",
-                "diff",
-                "--from-schema-datasource",
-                str(migrations_dir / "schema.prisma"),
-                "--to-schema-datamodel",
-                str(migrations_dir / "schema.prisma"),
-                "--exit-code",
-            ),
-            timeout=prisma_toolchain.prisma_command_timeout(),
-            env=prisma_env,
-        )
+        migrations: Final = verified_history(migrations_dir, prisma_command, prisma_env)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(
             "Cannot automatically baseline this database: its schema has not been verified to match this build. "
@@ -154,6 +255,7 @@ def baseline_current_schema(
         ) from exc
 
     coordinator.check_connection()
+    ensure_discovery_indexes(coordinator.connection, schema)
     ledger: Final = sql.Identifier(schema, "_prisma_migrations")
     coordinator.connection.execute(
         sql.SQL(
@@ -171,8 +273,8 @@ def baseline_current_schema(
             tuple((str(uuid4()), checksum, name) for name, checksum in migrations),
         )
     logger.warning(
-        "Legacy migration history was missing. The existing Prisma schema matches this build; "
-        "adopted %s packaged migrations as a baseline. No schema changes were applied, and "
+        "Legacy migration history was missing. Verified the existing Prisma schema and "
+        "adopted %s packaged migrations as a baseline. Pending migrations will deploy next. "
         "historical data backfills were not replayed or verified. Continuing startup; "
         "review any feature-specific backfill requirements.",
         len(migrations),

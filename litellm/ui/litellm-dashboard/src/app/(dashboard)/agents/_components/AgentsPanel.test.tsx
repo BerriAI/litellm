@@ -1,9 +1,37 @@
 import React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { renderWithProviders as render } from "@/../tests/test-utils";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
 import * as networking from "@/components/networking";
+import type { Agent, AgentsResponse } from "@/components/agents/types";
+
+const registration: Agent = {
+  agent_id: "new",
+  agent_name: "New registration",
+  enabled: true,
+  execution_mode: "autonomous",
+  identity_managed: false,
+  jwt_auth_configured: false,
+  agent_card_params: {},
+  object_permission: null,
+  litellm_params: {},
+  spend: 0,
+  keys: [],
+};
+const offline: Agent = { ...registration, agent_id: "offline", agent_name: "Offline Agent" };
+
+const uiConfig = vi.hoisted(() => ({ agent_discovery_enabled: false }));
+vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
+  useUIConfig: () => ({ data: uiConfig }),
+}));
+
+vi.mock("./DiscoveredAgents", () => ({
+  DiscoveredAgents: ({ canWrite }: { canWrite: boolean }) => (
+    <div>{canWrite ? "Cloud inventory" : "Read-only cloud inventory"}</div>
+  ),
+}));
 
 vi.mock("@/components/networking", () => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
@@ -20,9 +48,86 @@ vi.mock("./agent_info", () => ({
 
 describe("AgentsPanel", () => {
   beforeEach(() => {
+    uiConfig.agent_discovery_enabled = false;
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
+  });
+
+  it("opens read-only inventory for a viewer with the effective Admin role", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" isViewOnly />);
+    await user.click(await screen.findByRole("button", { name: "Discovered" }));
+    expect(await screen.findByText("Read-only cloud inventory")).toBeVisible();
+  });
+
+  it("keeps unreachable agents filtered out when returning from discovery", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    vi.mocked(networking.getAgentsList).mockImplementation(async (_, check) => ({ agents: check ? [] : [offline] }));
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    expect(await screen.findByText("Offline Agent")).toBeVisible();
+    await user.click(screen.getByRole("switch"));
+    expect(await screen.findByText("No agents yet")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Discovered" }));
+    await user.click(await screen.findByRole("button", { name: "Registered" }));
+    expect(await screen.findByRole("switch")).toBeChecked();
+    expect(await screen.findByText("No agents yet")).toBeVisible();
+    expect(screen.queryByText("Offline Agent")).not.toBeInTheDocument();
+  });
+
+  it("ignores a previous health check that finishes after returning from discovery", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    let finish!: (value: { agents: [] }) => void;
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [] })
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce({ agents: [registration] });
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    await user.click(await screen.findByRole("switch"));
+    await user.click(screen.getByRole("button", { name: "Discovered" }));
+    await user.click(await screen.findByRole("button", { name: "Registered" }));
+    expect(await screen.findByText("New registration")).toBeVisible();
+    await act(async () => finish({ agents: [] }));
+    expect(screen.getByText("New registration")).toBeVisible();
+    expect(screen.getByRole("switch")).toBeChecked();
+  });
+
+  it.each([true, false])("keeps Health Check at %s when the earlier Registered load finishes last", async (checked) => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    const list = vi.mocked(networking.getAgentsList);
+    list.mockImplementation(async (_, check) => ({ agents: check ? [] : [offline] }));
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    expect(await screen.findByText("Offline Agent")).toBeVisible();
+    if (!checked) {
+      await user.click(screen.getByRole("switch"));
+      expect(await screen.findByText("No agents yet")).toBeVisible();
+    }
+    await user.click(screen.getByRole("button", { name: "Discovered" }));
+    let finish!: (response: AgentsResponse) => void;
+    list.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    await user.click(await screen.findByRole("button", { name: "Registered" }));
+    await user.click(await screen.findByRole("switch"));
+    expect(list).toHaveBeenLastCalledWith("test-token", checked);
+    await act(async () => finish({ agents: checked ? [offline] : [] }));
+    expect(await screen.findByText(checked ? "No agents yet" : "Offline Agent")).toBeVisible();
+    expect(screen.getByRole("switch")).toBeEnabled();
+  });
+
+  it("sees a new registration when returning from discovery", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    await user.click(await screen.findByRole("button", { name: "Discovered" }));
+    expect(await screen.findByText("Cloud inventory")).toBeVisible();
+    vi.mocked(networking.getAgentsList).mockResolvedValue({
+      agents: [registration],
+    });
+    await user.click(screen.getByRole("button", { name: "Registered" }));
+    expect(await screen.findByText("New registration")).toBeVisible();
   });
 
   it("should render the Agents panel title", () => {
@@ -159,6 +264,17 @@ describe("AgentsPanel", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("skeleton-row")).not.toBeInTheDocument();
     });
+  });
+
+  it.each([null, ""])("keeps Health Check interactive without a token (%s)", async (token) => {
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken={token} userRole="Admin" />);
+    const toggle = screen.getByRole("switch");
+    await user.click(toggle);
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(networking.getAgentsList).not.toHaveBeenCalled();
   });
 
   it("should clear the loading state when there is no access token rather than skeleton forever", async () => {

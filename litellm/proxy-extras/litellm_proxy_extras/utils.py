@@ -20,6 +20,11 @@ from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_recovery import (
+    MISSING_DISCOVERY_INDEXES_SQL,
+    DiscoveryRepairDeferred,
+    verified_history,
+)
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -624,6 +629,9 @@ class ProxyExtrasDBManager:
     @staticmethod
     def _mark_migrations_applied(migrations_dir: str) -> None:
         migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
+        if "20261215090000_resource_discovery" in migration_names:
+            if not ProxyExtrasDBManager.repair_invalid_indexes(discovery_only=True):
+                raise DiscoveryRepairDeferred
         logger.info(f"Resolving {len(migration_names)} migrations")
         for migration_name in migration_names:
             try:
@@ -910,6 +918,8 @@ class ProxyExtrasDBManager:
     def repair_invalid_indexes(
         lock_timeout: str = "30s",
         repair: "Callable[[psycopg.Connection[tuple[str, str, str]], _InvalidIndex], None] | None" = None,
+        *,
+        discovery_only: bool = False,
     ) -> bool:
         """Rebuild LiteLLM indexes an interrupted CREATE INDEX CONCURRENTLY left
         INVALID (a migration deadlock between replicas is the usual cause; the
@@ -946,7 +956,20 @@ class ProxyExtrasDBManager:
                 with conn.transaction():
                     conn.execute("SET LOCAL statement_timeout = 0")
                     conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_timeout)))
-                    found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
+                    found: Final = () if discovery_only else ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
+                    # Legacy Prisma adoption can record the migration without its partial indexes.
+                    missing: Final = conn.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone()
+                if missing:
+                    from litellm_proxy_extras.migration_recovery import apply_discovery_indexes
+
+                    with held_migration_lock(conn) as acquired:
+                        if not acquired:
+                            logger.info("Migration lock busy, retrying discovery indexes on the next database setup")
+                            return False
+                        with conn.transaction():
+                            apply_discovery_indexes(conn, schema)
+                            if discovery_only and conn.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+                                return False
                 if not found:
                     return True
                 stack.callback(ProxyExtrasDBManager._reset_session_timeouts, conn)
@@ -1510,7 +1533,11 @@ class ProxyExtrasDBManager:
             bool: True if setup was successful, False otherwise
         """
         ensure_prisma_toolchain(prisma_command=_get_prisma_command(), prisma_env=_get_prisma_env())
-        migrated = ProxyExtrasDBManager._run_migrations(use_migrate=use_migrate, use_v2_resolver=use_v2_resolver)
+        try:
+            migrated = ProxyExtrasDBManager._run_migrations(use_migrate=use_migrate, use_v2_resolver=use_v2_resolver)
+        except DiscoveryRepairDeferred:
+            logger.warning("Discovery indexes unavailable. Deferring baseline until the next database setup.")
+            return True
         if not migrated:
             return False
         ProxyExtrasDBManager.repair_invalid_indexes()
@@ -1518,10 +1545,8 @@ class ProxyExtrasDBManager:
         return True
 
     @staticmethod
-    def _baseline_refusal(prisma_dir: Path) -> str | None:
-        """Why `baseline_current_schema` would refuse this database at boot, None when it would baseline:
-        the migrations folder must be the packaged one, then `prisma migrate diff` must find the live
-        database and this build's schema.prisma identical."""
+    def _baseline_refusal(prisma_dir: Path) -> str | frozenset[str]:
+        """Return the refusal reason or the names startup can baseline without replay."""
         from litellm_proxy_extras.migration_lock import migration_environment
         from litellm_proxy_extras.migration_recovery import has_packaged_history
 
@@ -1531,26 +1556,15 @@ class ProxyExtrasDBManager:
                 "migrations this build ships, and the proxy only baselines onto the packaged history."
             )
         try:
-            prisma_toolchain.run_prisma(
-                (
-                    _get_prisma_command(),
-                    "migrate",
-                    "diff",
-                    "--from-schema-datasource",
-                    str(prisma_dir / "schema.prisma"),
-                    "--to-schema-datamodel",
-                    str(prisma_dir / "schema.prisma"),
-                    "--exit-code",
-                ),
-                timeout=prisma_toolchain.prisma_command_timeout(),
-                env=migration_environment(_get_prisma_env()),
+            verified: Final = verified_history(
+                prisma_dir, _get_prisma_command(), migration_environment(_get_prisma_env())
             )
         except subprocess.CalledProcessError as exc:
             diff: Final = str(exc.stdout or exc.stderr or exc).strip()
             return f"the schema differs from this build. prisma migrate diff:\n{diff}"
         except subprocess.TimeoutExpired as exc:
             return f"prisma migrate diff did not finish within {exc.timeout} s"
-        return None
+        return frozenset(name for name, _ in verified)
 
     @staticmethod
     def migration_dry_run_summary(use_migrate: bool = True) -> tuple[bool, str]:
