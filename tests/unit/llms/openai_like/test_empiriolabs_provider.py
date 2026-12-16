@@ -304,3 +304,36 @@ async def test_empiriolabs_unusable_cost_usd_falls_back_to_the_cost_map(
     token_priced: Final = await _billed_cost(recorder, "chat", False, {})
 
     assert await _billed_cost(recorder, "chat", False, {"cost_usd": cost_usd}) == pytest.approx(token_priced)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("sync", "stream"))
+@pytest.mark.parametrize("endpoint", ("chat", "responses"))
+async def test_empiriolabs_discount_applies_to_the_reported_cost_usd(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, stream: bool
+) -> None:
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    undiscounted: Final = await _billed_cost(recorder, endpoint, stream, {"cost_usd": 0.5})
+    monkeypatch.setattr(litellm, "cost_discount_config", {"empiriolabs": 0.25})
+
+    assert await _billed_cost(recorder, endpoint, stream, {"cost_usd": 0.5}) == pytest.approx(undiscounted * 0.75)
+
+
+@pytest.mark.asyncio
+async def test_empiriolabs_responses_body_reprices_to_the_reported_cost_usd(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    model: Final = f"empiriolabs/{BILLED_MODEL}"
+    with respx.mock(using="httpx") as upstream:
+        upstream.post(f"{EMPIRIOLABS_BASE_URL}/responses").mock(
+            return_value=_responses_reply({**RESPONSES_TOKEN_USAGE, "cost_usd": 0.5}, stream=False)
+        )
+        reply: Final = await litellm.aresponses(model=model, api_key="test-key", input="hello")
+    billed: Final = await _logged_cost(recorder, 1)
+
+    repriced: Final = litellm.completion_cost(
+        completion_response=reply, model=model, custom_llm_provider="empiriolabs", call_type="aresponses"
+    )
+
+    assert repriced == pytest.approx(billed) == pytest.approx(0.5)
