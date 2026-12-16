@@ -804,7 +804,7 @@ def _is_allowed_to_make_key_request(
     team_id: str | None,
 ) -> bool:
     """
-    Assert user only creates/updates keys for themselves
+    Check that a user only creates/updates keys for themselves
 
     Relevant issue: https://github.com/BerriAI/litellm/issues/7336
     """
@@ -812,8 +812,8 @@ def _is_allowed_to_make_key_request(
     if user_api_key_dict.user_role is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return True
 
-    if user_id is not None:
-        assert user_id == user_api_key_dict.user_id, (
+    if user_id is not None and user_id != user_api_key_dict.user_id:
+        raise AssertionError(
             f"User can only create keys for themselves. Got user_id={user_id}, Your ID={user_api_key_dict.user_id}"
         )
 
@@ -1427,6 +1427,25 @@ def check_permissions_caller_permission(
 
 
 _check_permissions_caller_permission: Final = check_permissions_caller_permission
+
+
+def _is_same_json(sent: object, stored: object) -> bool:
+    # `==` alone treats 1 as True, and only an identical JSON encoding keeps the value's type
+    return sent == stored and json.dumps(sent, sort_keys=True) == json.dumps(stored, sort_keys=True)
+
+
+def _resends_stored_permissions(
+    data: UpdateKeyRequest | RegenerateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> bool:
+    return (
+        "permissions" in data.model_fields_set
+        and data.permissions is not None
+        and _is_same_json(
+            data.permissions,  # pyright: ignore[reportUnknownMemberType]  # request models declare `permissions` as bare dict
+            existing_key_row.permissions or {},  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the key row declares `permissions` as bare Dict
+        )
+    )
 
 
 def _check_budget_limits_delegation_ceiling(
@@ -2830,7 +2849,7 @@ async def generate_key_fn(
     - max_budget: Optional[float] - Specify max budget for a given key.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - guardrails: Optional[List[str]] - List of active guardrails for the key
     - policies: Optional[List[str]] - List of policy names to apply to the key. Policies define guardrails, conditions, and inheritance rules.
     - disable_global_guardrails: Optional[bool] - Whether to disable global guardrails for the key. Proxy admin only.
@@ -3048,7 +3067,7 @@ async def generate_service_account_key_fn(
     - max_budget: Optional[float] - Specify max budget for a given key.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - guardrails: Optional[List[str]] - List of active guardrails for the key
     - permissions: Optional[dict] - key-specific permissions. Currently just used for turning off pii masking (if connected). Example - {"pii": false}
     - model_max_budget: Optional[Dict[str, BudgetConfig]] - Model-specific budgets keyed by model name, `*` pattern like "claude-opus*", or model access group, e.g. {"gpt-4": {"budget_limit": 0.0005, "time_period": "30d"}}}. IF null or {} then no model specific budget.
@@ -3654,8 +3673,11 @@ async def prepare_key_update_data(
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
+    data_json.pop("send_invite_email", None)
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
+    if _resends_stored_permissions(data, existing_key_row):
+        data_json.pop("permissions", None)
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None
@@ -4307,10 +4329,11 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
     )
     check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
-    check_permissions_caller_permission(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
+    if not _resends_stored_permissions(data, existing_key_row):
+        check_permissions_caller_permission(
+            data=data,
+            user_api_key_dict=user_api_key_dict,
+        )
     check_disable_global_guardrails_caller_permission(
         data.disable_global_guardrails,
         data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -5757,11 +5780,11 @@ async def delete_key_fn(
     Delete a key from the key management system.
 
     Parameters::
-    - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+    - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
     - key_aliases (List[str]): A list of key aliases to delete. Can be passed instead of `keys`.Example {"key_aliases": ["alias1", "alias2"]}
 
     Returns:
-    - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+    - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
 
     Example:
     ```bash
@@ -5769,7 +5792,7 @@ async def delete_key_fn(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "keys": ["sk-QWrxEynunsNpV1zT48HIrw"]
+        "keys": ["sk-your-key"]
     }'
     ```
 
@@ -9042,7 +9065,7 @@ async def block_key(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+        "key": "sk-your-key"
     }'
     ```
 
@@ -9159,7 +9182,7 @@ async def unblock_key(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+        "key": "sk-your-key"
     }'
     ```
 

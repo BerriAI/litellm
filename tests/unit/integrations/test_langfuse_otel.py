@@ -35,6 +35,7 @@ from litellm.integrations.otel.model.destination import OtelDestination
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.rerank import RerankResponse
 from litellm.types.utils import Choices, Message, ModelResponse, StandardCallbackDynamicParams
 
 CHAT_MESSAGE_DICTS: Final = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi back"})
@@ -1326,6 +1327,7 @@ class TestDerivedTraceFields:
         [
             ("single", ["single", "req"]),
             ("h1, h2", ["h1", "h2", "req"]),
+            ("h1,, h2,", ["h1", "h2", "req"]),
             ('["j1", "j2"]', ["j1", "j2", "req"]),
             (["x", 1], ["x", "1", "req"]),
             ("", ["req"]),
@@ -1411,6 +1413,20 @@ class TestDerivedTraceFields:
 
         assert "langfuse.trace.input" not in attributes
         assert "langfuse.observation.input" not in attributes
+        assert attributes["langfuse.trace.output"] == attributes["langfuse.observation.output"]
+
+    def test_rerank_call_carries_its_ranked_results_as_observation_and_trace_output(self) -> None:
+        results: Final = [
+            {"index": 2, "relevance_score": 0.91, "document": {"text": "Paris is the capital of France"}},
+            {"index": 0, "relevance_score": 0.12},
+        ]
+
+        attributes: Final = _emitted(
+            {"call_type": "arerank", "messages": "capital of France?", "litellm_params": {"metadata": {}}},
+            RerankResponse(id="rerank-derived", results=results),
+        )
+
+        assert json.loads(str(attributes["langfuse.observation.output"])) == results
         assert attributes["langfuse.trace.output"] == attributes["langfuse.observation.output"]
 
 

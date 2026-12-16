@@ -353,6 +353,27 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
     )
 
 
+def _request_team_id(request_data: Mapping[str, object]) -> str | None:
+    """Team id of the key that made the request, from the first metadata bucket that carries one."""
+    params: Final = _str_keyed_dict(request_data.get("litellm_params"))
+    holders: Final = (request_data, params) if params is not None else (request_data,)
+    for holder in holders:
+        for bucket_name in ("metadata", "litellm_metadata"):
+            bucket = _str_keyed_dict(holder.get(bucket_name))
+            if bucket is not None and "user_api_key_team_id" in bucket:
+                team_id = bucket["user_api_key_team_id"]
+                return team_id if isinstance(team_id, str) and team_id else None
+    return None
+
+
+# interface-ok: call sites that hand a client body to guardrails use it so the key's team is the one they read
+def stamp_request_team_id(request_data: dict[str, object], team_id: str | None) -> None:  # mutable-ok: stamps in place
+    """Set the key's team in `metadata`, the first bucket `_request_team_id` reads, over any client value."""
+    metadata: Final = _str_keyed_dict(request_data.get("metadata"))
+    stamped: Final = {**(metadata or {}), "user_api_key_team_id": team_id}
+    request_data["metadata"] = stamped  # rebind-ok: stamping the caller's request is this function's job
+
+
 def _unified_hook_fields(guardrail: "CustomGuardrail", request_data: Mapping[str, object]) -> Mapping[str, object]:
     metadata_bucket: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
     return {
@@ -638,6 +659,8 @@ class CustomGuardrail(CustomLogger):
     records_own_guardrail_information: ClassVar[bool] = False
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
+    team_id: str | None = None
+    team_submitted: bool = False
     scan_tool_descriptions_as_text: bool | None = None
     scan_tool_calls_as_text: bool | None = None
 
@@ -1689,6 +1712,9 @@ class CustomGuardrail(CustomLogger):
             return is_streaming
         return not is_streaming
 
+    def team_scope_allows(self, data: Mapping[str, object]) -> bool:
+        return self.team_id is None or self.team_id == _request_team_id(data)
+
     def should_run_guardrail(
         self,
         data,
@@ -1701,6 +1727,9 @@ class CustomGuardrail(CustomLogger):
             return False
 
         attached_data: Final = cast(object, data)  # cast-ok: untyped data param
+        if not self.team_scope_allows(_str_keyed_dict(attached_data) or {}):
+            return False
+
         if self._attached_to_mcp_server(attached_data, event_type):
             return self._runs_on_event(attached_data, event_type)
 

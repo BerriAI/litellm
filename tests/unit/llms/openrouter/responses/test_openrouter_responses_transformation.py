@@ -15,10 +15,12 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from fastapi.encoders import jsonable_encoder
 
 import litellm
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
 )
@@ -157,6 +159,36 @@ def test_openrouter_responses_returns_provider_reported_cost(cost):
     )
 
     assert get_response_cost_from_hidden_params(response.hidden_params) == cost
+
+
+def test_openrouter_reply_failing_validation_reaches_the_client_as_sent_and_keeps_its_reported_cost() -> None:
+    sent: Final = {
+        "id": "resp_test",
+        "created_at": 1,
+        "model": "unmapped-model",
+        "object": "response",
+        "output": [],
+        "status": "completed",
+        "truncation": "",
+        "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5, "cost": 1.23e-5},
+    }
+
+    response: Final = OpenRouterResponsesAPIConfig().transform_response_api_response(
+        model="openrouter/unmapped-model",
+        raw_response=httpx.Response(200, json=sent),
+        logging_obj=Logging(
+            model="openrouter/unmapped-model",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    assert get_response_cost_from_hidden_params(response.hidden_params) == 1.23e-5
+    assert {key: value for key, value in jsonable_encoder(response).items() if key in sent} == sent
 
 
 @pytest.mark.parametrize("cost", [float("nan"), float("inf")])

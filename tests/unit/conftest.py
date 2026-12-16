@@ -140,7 +140,8 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 def run_in_utc() -> None:
     os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
 
 
 run_in_utc()
@@ -368,6 +369,19 @@ def socket_dir(tmp_path: Path) -> Iterator[Path]:
     link.symlink_to(tmp_path, target_is_directory=True)
     yield link
     shutil.rmtree(link_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def symlinks(tmp_path: Path) -> None:
+    """Skips on a Windows account that may not create symlinks, which takes elevation or Developer Mode."""
+    probe: Final = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path, target_is_directory=True)
+    except OSError as error:
+        if os.name != "nt":
+            raise
+        pytest.skip(f"this Windows account cannot create symlinks: {error}")
+    probe.unlink()
 
 
 @pytest.fixture
