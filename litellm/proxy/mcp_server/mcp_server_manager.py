@@ -6503,26 +6503,33 @@ class MCPServerManager:
                 self.tool_name_to_mcp_server_name_mapping[spelling] = prefix
 
     def get_listed_tool(self, server: MCPServer, name: str, caller: ListedToolsCaller | None = None) -> MCPTool | None:
-        """The tool as it was listed to ``caller``. A caller outside an MCP session (REST, chat, responses)
-        declares no client capabilities, so it also finds what its MCP Apps sessions were listed."""
         records: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
-        own_extension: Final = get_client_ui_extension()
-        session_extensions: Final = (
-            ()
-            if has_active_mcp_request_context()
-            else reversed(self._listed_ui_extensions_by_server_id.get(server.server_id, ()))
+        return (records.get(self._listed_tools_identity(server, caller, get_client_ui_extension())) or {}).get(name)
+
+    def _was_listed_to_an_mcp_apps_session(self, server: MCPServer, name: str, caller: ListedToolsCaller) -> bool:
+        records: Final = self._listed_tools_by_server_id.get(server.server_id, MappingProxyType({}))
+        return any(
+            name in (records.get(self._listed_tools_identity(server, caller, extension)) or {})
+            for extension in self._listed_ui_extensions_by_server_id.get(server.server_id, ())
         )
-        return next(
-            (
-                listed[name]
-                for listed in (
-                    records.get(self._listed_tools_identity(server, caller, extension))
-                    for extension in (own_extension, *session_extensions)
-                )
-                if listed and name in listed
-            ),
-            None,
-        )
+
+    async def _listed_tool_for_call(
+        self, server: MCPServer, name: str, caller: ListedToolsCaller, context: OperationContext
+    ) -> MCPTool | None:
+        """A call without the MCP Apps UI capability (REST, chat, responses, a plain MCP session) reaches the
+        upstream as a plain client, so a tool only the caller's MCP Apps sessions were listed is refused."""
+        listed: Final = self.get_listed_tool(server, name, caller)
+        if (
+            listed is not None
+            or get_client_ui_extension() is not None
+            or not self._was_listed_to_an_mcp_apps_session(server, name, caller)
+        ):
+            return listed
+        await self._list_tools_for_call(server, context, record_listing=True)
+        listed_to_plain_client: Final = self.get_listed_tool(server, name, caller)
+        if listed_to_plain_client is None:
+            raise ValueError(f"Tool {name} not found")
+        return listed_to_plain_client
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
@@ -6745,22 +6752,15 @@ class MCPServerManager:
                 is_error=True,
             )
 
-    async def _resolve_guarded_tool_for_call(
-        self,
-        name: str,
-        server: MCPServer,
-        context: OperationContext,
-        proxy_logging_obj: ProxyLogging,
-        guardrail_auth: UserAPIKeyAuth | None,
-        guardrail_context: Mapping[str, object] | None,
-        litellm_logging_obj: "LiteLLMLoggingObj | None",
-    ) -> MCPTool | BlockedTool:
+    async def _list_tools_for_call(
+        self, server: MCPServer, context: OperationContext, *, record_listing: bool
+    ) -> Sequence[MCPTool]:
         from litellm.proxy.mcp_server.catalog import prepare_tool_listing_headers
 
         server_auth_header, extra_headers, catalog_auth_header = await prepare_tool_listing_headers(
             server, context, (server,), None
         )
-        upstream: Final = await self.get_tools_from_server(
+        return await self.get_tools_from_server(
             server=server,
             mcp_auth_header=dict(server_auth_header) if isinstance(server_auth_header, Mapping) else server_auth_header,
             extra_headers=dict(extra_headers) if extra_headers is not None else None,
@@ -6772,9 +6772,21 @@ class MCPServerManager:
             catalog_auth_header=(
                 dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header
             ),
-            record_listing=False,
-            use_tool_list_cache=False,
+            record_listing=record_listing,
+            use_tool_list_cache=record_listing,
         )
+
+    async def _resolve_guarded_tool_for_call(
+        self,
+        name: str,
+        server: MCPServer,
+        context: OperationContext,
+        proxy_logging_obj: ProxyLogging,
+        guardrail_auth: UserAPIKeyAuth | None,
+        guardrail_context: Mapping[str, object] | None,
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+    ) -> MCPTool | BlockedTool:
+        upstream: Final = await self._list_tools_for_call(server, context, record_listing=False)
         selected: Final = tuple(tool for tool in upstream if tool.name == name)
         scan: Final = await scan_tool_descriptions(
             selected,
@@ -7872,6 +7884,24 @@ class MCPServerManager:
             mcp_server, user_api_key_auth, client_auth_header, mcp_server_auth_headers, raw_headers, oauth2_headers
         )
 
+        tool_as_listed: Final = (
+            await self._listed_tool_for_call(
+                mcp_server,
+                name,
+                listed_caller,
+                OperationContext(
+                    _caller=user_api_key_auth,
+                    mcp_auth_header=mcp_auth_header,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    client_ip=client_ip,
+                ),
+            )
+            if listed_tool is ...
+            else listed_tool
+        )
+
         #########################################################
         # Pre MCP Tool Call Hook
         # Allow validation and modification of tool calls before execution
@@ -7887,7 +7917,7 @@ class MCPServerManager:
             raw_headers=raw_headers,
             litellm_logging_obj=litellm_logging_obj,
             guardrail_context=guardrail_context,
-            tool=self.get_listed_tool(mcp_server, name, listed_caller) if listed_tool is ... else listed_tool,
+            tool=tool_as_listed,
             incoming_bearer_token=incoming_bearer_token,
             guardrail_auth=effective_guardrail_auth,
             mcp_auth_header=mcp_auth_header,

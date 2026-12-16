@@ -12,6 +12,7 @@ import pytest
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    CallToolResult,
     ClientCapabilities,
     ListPromptsRequest,
     ListPromptsResult,
@@ -199,7 +200,8 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
             handler=tool_handler,
         )
     original: Final = UserAPIKeyAuth(
-        api_key="catalog-key-hash", object_permission=grants,
+        api_key="catalog-key-hash",
+        object_permission=grants,
         object_permission_id=grants.object_permission_id,
     )
     original.via_virtual_key = True
@@ -345,7 +347,9 @@ def rate_limit_catalog_setup(
     limiter: Final = AsyncMock(side_effect=enforce_rate_limit)
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(enforce_mcp_server_rate_limits=limiter))
     monkeypatch.setattr(proxy_server, "prisma_client", None)
-    monkeypatch.setattr(operations.global_mcp_server_manager, "registry", {server.server_id: server for server in servers})
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager, "registry", {server.server_id: server for server in servers}
+    )
     monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=list(servers)))
     context: Final = operations.prepare_context(
         user_api_key_auth=caller,
@@ -354,15 +358,11 @@ def rate_limit_catalog_setup(
     return servers, context, limiter
 
 
-def optional_catalog_page(
-    kind: CatalogKind, server_id: str, next_cursor: str | None = None
-) -> OptionalCatalogResult:
+def optional_catalog_page(kind: CatalogKind, server_id: str, next_cursor: str | None = None) -> OptionalCatalogResult:
     from mcp import types
 
     if kind == "prompts":
-        return types.ListPromptsResult(
-            prompts=[types.Prompt(name=f"{server_id}-item")], next_cursor=next_cursor
-        )
+        return types.ListPromptsResult(prompts=[types.Prompt(name=f"{server_id}-item")], next_cursor=next_cursor)
     if kind == "resources":
         return types.ListResourcesResult(
             resources=[types.Resource(name=f"{server_id}-item", uri=f"https://example.com/{server_id}")],
@@ -385,9 +385,7 @@ async def run_catalog_listing(
     from mcp import types
 
     if kind == "tools":
-        return await catalog.aggregate_gateway_tools(
-            context, PaginatedRequestParams(cursor=cursor), servers, {}
-        )
+        return await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(cursor=cursor), servers, {})
     request: Final = {
         "prompts": types.ListPromptsRequest,
         "resources": types.ListResourcesRequest,
@@ -702,10 +700,12 @@ async def test_gateway_tools_continuation_rejects_an_upstream_failure(monkeypatc
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     server = MCPServer(server_id="pages", name="pages", transport=MCPTransport.http)
     monkeypatch.setattr(operations.global_mcp_server_manager, "registry", {server.server_id: server})
-    fetch = AsyncMock(side_effect=[
-        (page("first", "next"), ServerListOk(tool_count=1)),
-        (ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))),
-    ])
+    fetch = AsyncMock(
+        side_effect=[
+            (page("first", "next"), ServerListOk(tool_count=1)),
+            (ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))),
+        ]
+    )
     monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch)
     context = operations.prepare_context()
     first = await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), [server], {})
@@ -718,12 +718,17 @@ async def test_gateway_tools_continuation_rejects_an_upstream_failure(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_name,result_name,field", [
-    ("ListPromptsRequest", "ListPromptsResult", "prompts"),
-    ("ListResourcesRequest", "ListResourcesResult", "resources"),
-    ("ListResourceTemplatesRequest", "ListResourceTemplatesResult", "resource_templates"),
-])
-async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_failed_continuation(monkeypatch, request_name, result_name, field):
+@pytest.mark.parametrize(
+    "request_name,result_name,field",
+    [
+        ("ListPromptsRequest", "ListPromptsResult", "prompts"),
+        ("ListResourcesRequest", "ListResourcesResult", "resources"),
+        ("ListResourceTemplatesRequest", "ListResourceTemplatesResult", "resource_templates"),
+    ],
+)
+async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_failed_continuation(
+    monkeypatch, request_name, result_name, field
+):
     from unittest.mock import AsyncMock
 
     from mcp import types
@@ -747,15 +752,19 @@ async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_fail
     assert getattr(failed, field) == [] and failed.next_cursor is None
     assert next(iter(failed.meta[SERVER_OUTCOMES_META_KEY].values()))["status"] == "timeout"
     assert "upstream secret" not in failed.model_dump_json()
-    fetch.side_effect = [getattr(types, result_name)(**{field: [], "next_cursor": "next"}), TimeoutError("upstream secret")]
+    fetch.side_effect = [
+        getattr(types, result_name)(**{field: [], "next_cursor": "next"}),
+        TimeoutError("upstream secret"),
+    ]
     first = await catalog.list_gateway_catalog(context, request())
     assert first.next_cursor
     with pytest.raises(MCPError, match="Upstream continuation failed; start a fresh listing") as denied:
-        await catalog.list_gateway_catalog(context, request(params=types.PaginatedRequestParams(cursor=first.next_cursor)))
+        await catalog.list_gateway_catalog(
+            context, request(params=types.PaginatedRequestParams(cursor=first.next_cursor))
+        )
     assert "upstream secret" not in str(denied.value)
     assert fetch.await_count == 3
     assert fetch.await_args.args[-1] == "next"
-
 
 
 @pytest.mark.asyncio
@@ -1286,6 +1295,7 @@ _UI_EXTENSION: Final = {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;
 
 def _upstream_listing_a_ui_tool_for_ui_clients(
     advertised_extensions: list[object],
+    called_tools: list[str] | None = None,
 ) -> Callable[[httpx2.Request], httpx2.Response]:
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -1306,6 +1316,11 @@ def _upstream_listing_a_ui_tool_for_ui_clients(
                 headers={"mcp-session-id": "ui" if extensions else "plain"},
                 json={"jsonrpc": "2.0", "id": payload["id"], "result": initialized},
             )
+        if payload["method"] == "tools/call":
+            if called_tools is not None:
+                called_tools.append(payload["params"]["name"])
+            ran: Final = {"content": [{"type": "text", "text": f"ran {payload['params']['name']}"}]}
+            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": ran})
         names: Final = ["report", "dashboard"] if request.headers["mcp-session-id"] == "ui" else ["report"]
         tools: Final = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": tools}})
@@ -1354,10 +1369,41 @@ async def test_tools_listing_forwards_the_client_ui_extension_upstream_and_cache
     assert listed == [["report"], ["report", "dashboard"], ["report"]]
     assert remembers_dashboard_for(ui_client)
     assert not remembers_dashboard_for(ClientCapabilities())
-    assert manager.get_listed_tool(server, "dashboard", caller) is not None
-    assert manager.get_listed_tool(server, "report", caller) is not None
     assert _UI_EXTENSION in advertised_extensions
     assert all(extensions in (None, _UI_EXTENSION) for extensions in advertised_extensions)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_only_mcp_apps_sessions_were_listed_is_refused_to_a_call_without_the_ui_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called_tools: Final[list[str]] = []
+    manager: Final = MCPServerManager(
+        upstream_transport=httpx2.MockTransport(_upstream_listing_a_ui_tool_for_ui_clients([], called_tools))
+    )
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    manager.registry[_STATIC.server_id] = _STATIC
+    context: Final = mcp_operations.prepare_context(UserAPIKeyAuth(token="h", user_id="u1"))
+    gate: Final = OAuthScopeResponse(AsyncMock(), _GATEWAY, "/docs/mcp", reauthorize_as="docs")
+    token: Final = active_mcp_request_ctx_var.set(
+        _request_context(gate, "tools/list", ClientCapabilities(extensions=_UI_EXTENSION))
+    )
+    try:
+        await catalog.get_filtered_server_tools(
+            _STATIC, context=context, allowed_mcp_servers=[_STATIC], prefetched_oauth_creds={}, record_listing=True
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+
+    async def called_outside_an_mcp_session(name: str) -> CallToolResult:
+        result: Final = await manager.call_tool("docs", name, {}, user_api_key_auth=context.user_api_key_auth)
+        assert isinstance(result, CallToolResult)
+        return result
+
+    assert (await called_outside_an_mcp_session("report")).content[0].text == "ran report"
+    with pytest.raises(ValueError, match="Tool dashboard not found"):
+        await called_outside_an_mcp_session("dashboard")
+    assert called_tools == ["report"]
 
 
 @pytest.mark.asyncio
@@ -1470,7 +1516,9 @@ def test_the_challenge_names_the_metadata_route_under_a_server_root_path(
         pytest.param("/日本/mcp", "日本", "%E6%97%A5%E6%9C%AC/mcp", id="non-ascii-name-legacy-path"),
     ],
 )
-async def test_the_challenge_names_the_url_the_client_addressed(request_path: str, addressed: str, resource: str) -> None:
+async def test_the_challenge_names_the_url_the_client_addressed(
+    request_path: str, addressed: str, resource: str
+) -> None:
     send: Final = AsyncMock()
     gate: Final = OAuthScopeResponse(send, _GATEWAY, request_path, reauthorize_as=addressed)
     aliased: Final = _server(MCPAuth.oauth2, name="docs_internal", oauth2_flow="authorization_code", alias="docs")
