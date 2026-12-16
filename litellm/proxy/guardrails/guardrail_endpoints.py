@@ -2658,6 +2658,8 @@ async def _run_guardrail_answering_blocks(
     try:
         return await _run_guardrail(active_guardrail, request, request_data, input_type)
     except ModifyResponseException as block:
+        if getattr(active_guardrail, "disable_exception_on_block", False) is not True:
+            raise
         return {"texts": [block.message]}
 
 
