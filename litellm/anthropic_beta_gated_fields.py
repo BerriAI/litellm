@@ -41,6 +41,7 @@ SYSTEM_OUTPUT_CONFIG_WITHOUT_PER_TURN_EFFORT: Final = (
 )
 SYSTEM_TOOL_CHANGES: Final = "messages[].system.content[].tool_addition|tool_removal"
 SYSTEM_MESSAGE_EMPTIED: Final = "messages[].system (emptied by the strip)"
+SAFEGUARDS: Final = "safeguards"
 FALLBACKS: Final = "fallbacks"
 
 _TOOL_CHANGE_BLOCK_TYPES: Final = frozenset({"tool_addition", "tool_removal"})
