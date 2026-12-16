@@ -4,6 +4,7 @@ import base64
 import hashlib
 import itertools
 import json
+import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -578,6 +579,10 @@ def test_guardrails_whose_plugin_files_share_a_class_name_each_use_their_own_det
 
 GITHUB_TOKEN: Final = "gh" + "p_" + hashlib.sha256(b"github").hexdigest()[:36]
 GITHUB_DETECTED_AS: Final = "GitHub Token"
+BUNDLED_PLUGINS: Final = (
+    Path(os.environ.get("INTEGRATION_PROXY_ROOT") or Path(__file__).resolve().parents[3])
+    / "litellm/enterprise/litellm_enterprise/enterprise_callbacks/secrets_plugins"
+)
 GITHUB_WITHOUT_PATH: Final = {
     "plugins-used": Variant(
         "hs-github",
@@ -595,6 +600,17 @@ GITHUB_WITHOUT_PATH: Final = {
             "plugins_removed": [{"name": "Base64HighEntropyString"}],
         },
         frozenset({"opaque", "beamer", "bittrex"}),
+    ),
+    "beside-a-bundled-path-spelled-another-way": Variant(
+        "hs-github",
+        {
+            "plugins_used": [
+                {"name": "AWSKeyDetector"},
+                {"name": "BeamerApiTokenDetector", "path": f"file://{BUNDLED_PLUGINS}/./beamer_api_token.py"},
+                {"name": "GitHubTokenCustomDetector"},
+            ]
+        },
+        frozenset({"opaque", "bittrex"}),
     ),
 }
 
@@ -617,9 +633,12 @@ def _assert_withheld(rig: Rig, calls: Sequence[Call], kept: frozenset[str], toke
         assert token not in json.dumps(attempts[0]), (call, attempts[0])
 
 
+@pytest.mark.parametrize("config", ("plugins-used", "beside-a-bundled-path-spelled-another-way"))
 @pytest.mark.parametrize("first", ("legacy-callback", "default-guardrail"))
-def test_bundled_detector_named_without_a_path_redacts_after_the_default_list_scans(tmp_path: Path, first: str) -> None:
-    github: Final = GITHUB_WITHOUT_PATH["plugins-used"]
+def test_bundled_detector_named_without_a_path_redacts_after_the_default_list_scans(
+    tmp_path: Path, first: str, config: str
+) -> None:
+    github: Final = GITHUB_WITHOUT_PATH[config]
     defaults: Final = () if first == "legacy-callback" else (_guardrail(VARIANTS["defaults"], default_on=True),)
     callbacks: Final = ("hide_secrets",) if first == "legacy-callback" else ()
     calls: Final = _calls_carrying(github.guardrail, f"github {GITHUB_TOKEN}")
@@ -640,7 +659,8 @@ def test_bundled_detector_named_without_a_path_redacts_when_it_scans_first(tmp_p
         _assert_withheld(rig, calls, github.kept, GITHUB_TOKEN)
         for call in calls:
             runs = _guardrail_runs(_spend_row(rig, call.marker))
-            assert _masked_types(runs, github.guardrail) == {DETECTED_AS["aws"], GITHUB_DETECTED_AS}, (call, runs)
+            masked = {*(DETECTED_AS[kind] for kind in TOKENS if kind not in github.kept), GITHUB_DETECTED_AS}
+            assert _masked_types(runs, github.guardrail) == masked, (call, runs)
 
 
 def test_builtin_detector_name_shared_with_a_bundled_file_keeps_the_builtin_detector(tmp_path: Path) -> None:
