@@ -198,7 +198,12 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   configures, with its `tracestate`. A caller's explicit `x-pass-traceparent` or
   `x-pass-baggage` header still goes upstream and still replaces a route-configured value of the same
   name, and an A2A caller's `x-a2a-<agent>-baggage` still goes upstream unless the agent's
-  `static_headers` set one, as they do with the flag off. LiteLLM's
+  `static_headers` set one, as they do with the flag off. An MCP server's or A2A agent's `extra_headers`
+  that names `traceparent` sends the caller's unchanged, with its `tracestate` only when
+  `extra_headers` names that too. The flag covers the W3C headers the proxy reads, so relays still copy
+  other trace formats, such as B3, `uber-trace-id`, `x-amzn-trace-id` or `sentry-trace`, as on main.
+  The caller's sampling flag is ignored too, so the SDK's sampler (`OTEL_TRACES_SAMPLER`) decides
+  whether a request is recorded. LiteLLM's
   request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
