@@ -236,11 +236,6 @@ class TestDiarize:
         assert set(body) == {"model", "input", "generation_config"}
         assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
 
-    @pytest.mark.parametrize("optional_params", [{}, {"timestamp_granularities": ["word"]}])
-    def test_diarized_json_requests_speaker_labels_without_diarize(self, config, optional_params):
-        body = self._request_body(config, {**optional_params, "response_format": "diarized_json"})
-        assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
-
     def test_diarize_keeps_the_requested_language(self, config):
         body = self._request_body(config, {"language": "en", "diarize": True})
         assert body["generation_config"] == {
@@ -297,10 +292,6 @@ class TestDiarizeThroughTranscription:
     def test_word_timestamps_alone_reach_gemini_without_diarization(self):
         body = self._sent_body(timestamp_granularities=["word"])
         assert body["generation_config"] == {"transcription_config": {"mode": WORD_TIMESTAMP_MODE}}
-
-    def test_diarized_json_reaches_gemini_as_speaker_diarization(self):
-        body = self._sent_body(response_format="diarized_json", timestamp_granularities=["word"])
-        assert body["generation_config"] == {"transcription_config": {"mode": DIARIZED_WORD_TIMESTAMP_MODE}}
 
     def test_malformed_diarize_answers_400_before_calling_gemini(self):
         with respx.mock:

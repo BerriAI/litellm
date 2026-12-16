@@ -212,7 +212,7 @@ def requested_transcription_diarization(
         case _MalformedTranscriptionDiarize(message=message):
             raise UnsupportedParamsError(message=message, llm_provider=llm_provider)
         case diarize:
-            return diarize or optional_params.get("response_format") == "diarized_json"
+            return diarize
 
 
 class _NamedFile(Protocol):
