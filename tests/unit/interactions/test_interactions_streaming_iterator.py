@@ -156,6 +156,81 @@ async def test_stream_logs_its_first_event_time_measured_from_the_call_start():
     assert recorder.logged == [(call_start, first_event_at)]
 
 
+class _CostRecorder(CustomLogger):
+    def __init__(self):
+        super().__init__()
+        self.costs: list[object] = []
+        self.logged_steps: list[object] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.costs.append(kwargs.get("response_cost"))
+        self.logged_steps.append(getattr(response_obj, "steps", "not an interaction"))
+
+
+def _song_stream(audio_deltas: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+        {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "lyrics"}},
+        *(
+            {"event_type": "step.delta", "index": 0, "delta": {"type": "audio", "mime_type": "audio/mpeg", "data": ""}}
+            for _ in range(audio_deltas)
+        ),
+        {"event_type": "step.stop", "index": 0},
+        {
+            "event_type": "interaction.completed",
+            "interaction": {
+                "id": "interaction-1",
+                "status": "completed",
+                "model": "lyria-3-clip-preview",
+                "usage": {"total_input_tokens": 11, "total_output_tokens": 0, "total_tokens": 11},
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("audio_deltas", "songs"), [(1, 1), (0, 0), (2, 1)])
+async def test_a_streamed_interaction_costs_the_rows_flat_price_for_the_song_it_streams(
+    monkeypatch: pytest.MonkeyPatch, audio_deltas: int, songs: int
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    model: Final = "gemini/lyria-3-clip-preview"
+    recorder: Final = _CostRecorder()
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=[{"role": "user", "content": "a song"}],
+        stream=True,
+        call_type="acreate_interaction",
+        start_time=datetime(2026, 12, 15, 12, 0, 0),
+        litellm_call_id="interactions-song-stream",
+        function_id="interactions-song-stream",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="gemini"
+    )
+    iterator: Final = InteractionsAPIStreamingIterator(
+        response=httpx.Response(
+            200, content="".join(f"data: {json.dumps(e)}\n\n" for e in _song_stream(audio_deltas)).encode()
+        ),
+        model=model,
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="gemini",
+    )
+    tasks_before: Final = asyncio.all_tasks()
+
+    events: Final = [event async for event in iterator]
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before))
+
+    assert recorder.costs == [pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"])]
+    assert events[-1].interaction is not None and "steps" not in events[-1].interaction
+    assert recorder.logged_steps == [None], "the logged response is the provider's, with no steps added to it"
+
+
 _LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
 
 

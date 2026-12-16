@@ -3187,6 +3187,78 @@ async def test_default_mode_acknowledges_each_held_session_update_before_any_bac
     backend_ws.send.assert_not_awaited()
 
 
+def _input_rate_update(rate: int, **session_fields: object) -> str:
+    return json.dumps(
+        {
+            "type": "session.update",
+            "session": {**session_fields, "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}},
+        }
+    )
+
+
+_AUDIO_APPEND: Final = json.dumps(
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * 320).decode()}
+)
+
+
+_AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
+
+
+def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=8000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_rate", [8000, 16000])
+async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(monkeypatch, late_rate):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(late_rate), _AUDIO_APPEND],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_keeps_the_input_rate_when_a_late_session_update_is_rejected(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _input_rate_update(16000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+            _input_rate_update(8000, instructions="Be brief."),
+            _AUDIO_APPEND,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"]["code"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert errors == ["session_update_not_applied"]
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
+
+
 _LATE_INSTRUCTIONS_UPDATE = json.dumps(
     {"type": "session.update", "event_id": "evt_late", "session": {"instructions": "Be brief."}}
 )
