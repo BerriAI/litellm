@@ -458,22 +458,25 @@ def read_migration(repo: Path, ref: str, name: str) -> str | None:
     return next((text for text in texts if text is not None), None)
 
 
-def tables_created_before(repo: Path, ref: str) -> frozenset[str]:
-    """Every table some migration at `ref` creates, so a later `CREATE TABLE IF NOT EXISTS` re-declaration
-    of an existing table is not mistaken for a new one."""
-    # Fixed string: `git grep -E` is POSIX ERE, where `\s` is not portable.
-    listing: Final = _git_or_none(
-        repo,
-        "grep",
-        "-h",
-        "-i",
-        "--fixed-strings",
-        "CREATE TABLE",
-        ref,
-        "--",
-        *(f"{directory}/" for directory in MIGRATIONS_DIRS),
-    )
-    return frozenset(match.group("table") for match in _CREATE_TABLE.finditer(listing or ""))
+def _after_table_statement(live: Mapping[str, bool], statement: str) -> Mapping[str, bool]:
+    """Track live names in migration order. True means the table was created during this upgrade."""
+    sql: Final = _innermost(statement).lstrip()
+    created: Final = _CREATE_TABLE.match(sql)
+    if created is not None:
+        name: Final = created.group("table")
+        return live if name in live else {**live, name: True}
+    dropped: Final = _DROP_TABLE_LIST.match(sql)
+    if dropped is not None:
+        removed: Final = _identifiers(_SCHEMA_PREFIX.sub("", dropped.group("tables")))
+        return {table: fresh for table, fresh in live.items() if table not in removed}
+    altered: Final = _ALTER_TABLE.match(sql)
+    if altered is None:
+        return live
+    renamed: Final = re.match(r'\s+RENAME\s+TO\s+"?(\w+)"?', sql[altered.end() :], re.IGNORECASE)
+    old: Final = altered.group("table")
+    if renamed is None or old not in live:
+        return live
+    return {renamed.group(1) if table == old else table: fresh for table, fresh in live.items()}
 
 
 def _model_columns(body: str, enums: frozenset[str]) -> Mapping[str, Column]:
@@ -551,20 +554,8 @@ def _defaulted_columns(statements: Iterable[str]) -> frozenset[tuple[str, str]]:
     )
 
 
-def _index_statements(repo: Path, ref: str) -> tuple[str, ...]:
-    listing: Final = _git_or_none(
-        repo,
-        "grep",
-        "-l",
-        "-i",
-        "--fixed-strings",
-        "INDEX",
-        ref,
-        "--",
-        *(f"{directory}/" for directory in MIGRATIONS_DIRS),
-    )
-    paths: Final = tuple(line.split(":", 1)[1] if ":" in line else line for line in (listing or "").splitlines())
-    sources: Final = tuple(text for path in paths if (text := _git_or_none(repo, "show", f"{ref}:{path}")) is not None)
+def _base_statements(repo: Path, ref: str, names: Sequence[str]) -> tuple[str, ...]:
+    sources: Final = (sql for name in names if (sql := read_migration(repo, ref, name)) is not None)
     return tuple(chain.from_iterable(split_statements(source) for source in sources))
 
 
@@ -759,7 +750,7 @@ def _rule_new_table(site: _Site) -> Finding | None:
         if create is None:
             return None
         if create.group("if_not_exists"):
-            return site.rate(INFO, "Table already exists at the base, so IF NOT EXISTS skips this definition.")
+            return site.rate(INFO, "Table already exists, so IF NOT EXISTS skips this definition.")
     # Even an empty referencing table takes a SHARE ROW EXCLUSIVE lock on its parent.
     if create is not None or _ALTER_TABLE.search(site.statement) is not None:
         parents: Final = (match.group("table") for match in _REFERENCE.finditer(site.statement))
@@ -1153,6 +1144,22 @@ def _context_for(
     )
 
 
+def _classify_in_order(
+    migrations: Mapping[str, tuple[str, ...]], context: UpgradeContext, existing: frozenset[str]
+) -> Iterator[Finding]:
+    live: Mapping[str, bool] = dict.fromkeys(existing, False)  # rebind-ok: each statement sees the prior table state
+    for name, statements in migrations.items():
+        for statement in statements:
+            after: Final = _after_table_statement(live, statement)
+            creating: Final = _CREATE_TABLE.match(_innermost(statement).lstrip())
+            visible: Final = after if creating is not None else live
+            fresh: Final = frozenset(table for table, new in visible.items() if new)
+            target: Final = creating.group("table") if creating is not None else ""
+            current: Final = fresh - {target} if target in live else fresh
+            yield classify(name, statement, replace(context, fresh_tables=current))
+            live = after
+
+
 def build_report(repo: Path, base: str, head: str) -> Report:
     base_names: Final = frozenset(migration_names(repo, base))
     new_names: Final = tuple(name for name in migration_names(repo, head) if name not in base_names)
@@ -1163,20 +1170,16 @@ def build_report(repo: Path, base: str, head: str) -> Report:
         {name: split_statements(sql) for name in new_names if (sql := read_migration(repo, head, name)) is not None}
     )
     all_statements: Final = tuple(chain.from_iterable(statements_by_migration.values()))
-    created_here: Final = frozenset(
-        match.group("table") for statement in all_statements if (match := _CREATE_TABLE.search(statement)) is not None
-    )
-    # A re-declared `CREATE TABLE IF NOT EXISTS` of a table the old pods already use is not a new table.
     schema: Final = load_base_schema(repo, base)
-    # A base older than the migrations directory still has every table its schema declares.
-    fresh_tables: Final = created_here - tables_created_before(repo, base) - frozenset(schema or ())
+    history: Final = _base_statements(repo, base, sorted(base_names))
+    existing: Final = frozenset(reduce(_after_table_statement, history, {})) | frozenset(schema or ())
     defaulted: Final = _defaulted_columns(all_statements)
-    index_statements: Final = _index_statements(repo, base)
+    index_statements: Final = tuple(sql for sql in history if "INDEX" in sql.upper())
 
     # Every new migration is applied in one deploy, so an index dropped in one file is gone for all of them.
     context: Final = _context_for(
         all_statements,
-        fresh_tables,
+        frozenset(),
         star_reads,
         schema,
         defaulted,
@@ -1184,12 +1187,7 @@ def build_report(repo: Path, base: str, head: str) -> Report:
         load_base_enums(repo, base),
         unique_index_tables(index_statements),
     )
-    findings: Final = tuple(
-        chain.from_iterable(
-            (classify(name, statement, context) for statement in statements)
-            for name, statements in statements_by_migration.items()
-        )
-    )
+    findings: Final = tuple(_classify_in_order(statements_by_migration, context, existing))
     ranked: Final = sorted(findings, key=lambda finding: (SEVERITY_ORDER.index(finding.severity), finding.migration))
     return Report(
         base=base,

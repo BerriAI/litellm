@@ -1476,3 +1476,32 @@ def test_redeclaring_an_existing_table_does_not_add_a_foreign_key(schema_availab
     assert _classify(statement, schema=schema).severity == impact.INFO
     fresh_statement = statement.replace("LiteLLM_VerificationToken", "New")
     assert _classify(fresh_statement, fresh=frozenset({"New"}), schema=schema).severity == impact.LOCK
+
+
+@pytest.mark.parametrize("retire_before_base", [True, False])
+@pytest.mark.parametrize(
+    "retirement",
+    [
+        'DROP TABLE IF EXISTS public."Old", "Other" CASCADE;',
+        'ALTER TABLE "Old" RENAME TO "Archived";',
+    ],
+)
+def test_recreating_a_retired_table_locks_the_live_parent(
+    tmp_path: Path, retire_before_base: bool, retirement: str
+) -> None:
+    repo = _two_version_repo(tmp_path)
+    _write_migration(repo, "20250301_create", 'CREATE TABLE "Old" (id TEXT); CREATE TABLE "Other" (id TEXT);')
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "create")
+    _write_migration(repo, "20250302_retire", retirement)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "retire")
+    create = 'CREATE TABLE IF NOT EXISTS "Old" (id TEXT REFERENCES "LiteLLM_BudgetTable"("budget_id"));'
+    _write_migration(repo, "20250303_recreate", create + create)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "recreate")
+    report = impact.build_report(repo, "HEAD~1" if retire_before_base else "HEAD~2", "HEAD")
+    assert sorted(f.severity for f in report.findings if f.migration == "20250303_recreate") == [
+        impact.INFO,
+        impact.LOCK,
+    ]
