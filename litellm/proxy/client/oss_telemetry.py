@@ -59,9 +59,21 @@ def _endpoint(env: Mapping[str, str]) -> str:
     return DEFAULT_OSS_TELEMETRY_ENDPOINT
 
 
-def _machine_id(env: Mapping[str, str]) -> tuple[str, bool]:
+def _config_dir(env: Mapping[str, str]) -> Path | None:
     xdg: Final = (env.get("XDG_CONFIG_HOME") or "").strip()
-    directory: Final = (Path(xdg) if xdg else Path.home() / ".config") / "litellm"
+    if xdg:
+        return Path(xdg) / "litellm"
+    try:
+        return Path.home() / ".config" / "litellm"
+    except (OSError, RuntimeError):
+        return None
+
+
+def _machine_id(env: Mapping[str, str]) -> tuple[str, bool]:
+    directory: Final = _config_dir(env)
+    candidate: Final = uuid.uuid4().hex
+    if directory is None:
+        return candidate, True
     id_file: Final = directory / "telemetry_id"
     try:
         existing: Final = id_file.read_text(encoding="utf-8").strip()
@@ -69,7 +81,6 @@ def _machine_id(env: Mapping[str, str]) -> tuple[str, bool]:
             return existing, False
     except OSError:
         pass
-    candidate: Final = uuid.uuid4().hex
     try:
         directory.mkdir(parents=True, exist_ok=True)
         id_file.write_text(candidate, encoding="utf-8")

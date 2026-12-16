@@ -149,15 +149,22 @@ def oss_heartbeat_interval_seconds(env: Mapping[str, str] | None = None) -> floa
     return parsed if parsed > 0 else DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS
 
 
-def default_config_dir(env: Mapping[str, str] | None = None) -> Path:
+def default_config_dir(env: Mapping[str, str] | None = None) -> Path | None:
     environ: Final = os.environ if env is None else env
     xdg: Final = (environ.get("XDG_CONFIG_HOME") or "").strip()
-    base: Final = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "litellm"
+    if xdg:
+        return Path(xdg) / "litellm"
+    try:
+        return Path.home() / ".config" / "litellm"
+    except (OSError, RuntimeError):
+        return None
 
 
 def load_or_create_machine_id(config_dir: Path | None = None) -> tuple[str, bool]:
     directory: Final = default_config_dir() if config_dir is None else config_dir
+    candidate: Final = uuid.uuid4().hex
+    if directory is None:
+        return candidate, True
     id_file: Final = directory / "telemetry_id"
     try:
         existing: Final = id_file.read_text(encoding="utf-8").strip()
@@ -166,7 +173,6 @@ def load_or_create_machine_id(config_dir: Path | None = None) -> tuple[str, bool
     except OSError:
         pass
 
-    candidate: Final = uuid.uuid4().hex
     try:
         directory.mkdir(parents=True, exist_ok=True)
         id_file.write_text(candidate, encoding="utf-8")
@@ -182,6 +188,8 @@ def maybe_emit_first_run_notice(
     config_dir: Path | None = None,
 ) -> bool:
     directory: Final = default_config_dir() if config_dir is None else config_dir
+    if directory is None:
+        return False
     marker: Final = directory / ".telemetry_notice_shown"
     try:
         if marker.exists():

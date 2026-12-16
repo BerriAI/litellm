@@ -173,3 +173,19 @@ def test_build_cli_event_includes_only_coarse_command_metadata(tmp_path: Path) -
     assert props["command"] == "lite"
     assert props["subcommand"] == "models"
     assert props["is_ci"] is True
+
+
+def test_build_cli_event_falls_back_to_ephemeral_when_home_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", _raise_home)
+    event = build_cli_event(
+        command="lite",
+        subcommand="models",
+        litellm_version="1.115.0",
+        env={},
+    )
+    props = event["properties"]
+    assert isinstance(props, dict)
+    assert props["ephemeral"] is True
