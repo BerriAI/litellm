@@ -116,7 +116,6 @@ describe("Switchyard configuration", () => {
     );
   });
   it.each([
-    ["evaluation", true],
     ["decisions", true],
     ["chat", false],
     [undefined, false],

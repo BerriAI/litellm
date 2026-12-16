@@ -43,6 +43,7 @@ class _AccountingAlerts(Protocol):
 _JOB: Final = "accounting_delivery"
 _RETRY_RESERVE_SECONDS: Final = 5.0
 _HARD_STOP_MARGIN_SECONDS: Final = 5.0
+_EXPIRED_APPLIED_CHECK_SECONDS: Final = 3600.0
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
@@ -66,6 +67,19 @@ def _applies_deliveries() -> bool:
     return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
 
 
+def _retention_days() -> int:
+    return int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
+
+
+async def _needs_flush(writer: "DBSpendUpdateWriter", repository: AccountingDeliveryRepository) -> bool:
+    """A pod that does not drain every flush looks for a due delivery each time, and for applied rows past retention
+    once an hour, since that query reads the whole table until the background index build has run."""
+    return await repository.has_due_delivery() or (
+        writer.expired_applied_checks.due(_EXPIRED_APPLIED_CHECK_SECONDS)
+        and await repository.has_expired_applied(retention_days=_retention_days())
+    )
+
+
 def _drain_seconds() -> float:
     """How long one flush keeps starting batches, kept under the drain lock's expiry."""
     return min(
@@ -75,7 +89,11 @@ def _drain_seconds() -> float:
 
 
 async def flush_accounting_deliveries(
-    writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+    writer: "DBSpendUpdateWriter",
+    prisma_client: "PrismaClient",
+    proxy_logging_obj: "ProxyLogging",
+    *,
+    only_when_needed: bool = False,
 ) -> None:
     if not _applies_deliveries():
         return
@@ -92,6 +110,8 @@ async def flush_accounting_deliveries(
         clock=time.monotonic,
         drain_deadline=deadline,
     )
+    if only_when_needed and not await _needs_flush(writer, repository):
+        return
     try:
         await asyncio.wait_for(
             _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository, deadline),
@@ -198,11 +218,10 @@ async def _clean_up_and_report(
     if acquired is False:
         return
     try:
-        retention_days: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
         cleanup_deadline: Final = time.monotonic() + 5
         for _ in range(batch_size):
             if (
-                await repository.cleanup_applied(retention_days=retention_days, batch_size=batch_size * 2)
+                await repository.cleanup_applied(retention_days=_retention_days(), batch_size=batch_size * 2)
                 < batch_size * 2
                 or time.monotonic() >= cleanup_deadline
             ):

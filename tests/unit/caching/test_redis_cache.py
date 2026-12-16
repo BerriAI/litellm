@@ -871,19 +871,21 @@ async def test_circuit_breaker_covers_lua_script_execution():
     counted toward taking Redis out of the pool and kept paying a full socket timeout
     each, which is the traffic the outage hurts most.
     """
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
     from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 
-    cache = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_closed_port(), socket_timeout=0.5)
-    run_script = cache.async_register_script("return 1")
+    server = FakeServer()
+    server.connected = False
+    with patch("litellm._redis.get_redis_client", return_value=MagicMock()):
+        cache = await asyncio.to_thread(RedisCache, host=_redis_host_no_other_test_names(), port=6379)
+    async with FakeRedis(server=server) as client:
+        with patch.object(cache, "init_async_client", return_value=client):
+            run_script = cache.async_register_script("return 1")
+            for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+                with pytest.raises(RedisConnectionError):
+                    await run_script(keys=["lit4930"], args=[1])
 
-    for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
-        with pytest.raises(RedisConnectionError):
-            await run_script(keys=["lit4930"], args=[1])
-
-    with pytest.raises(Exception, match="circuit breaker is open"):
-        await run_script(keys=["lit4930"], args=[1])
+            with pytest.raises(RedisCircuitBreakerOpenError, match="circuit breaker is open"):
+                await run_script(keys=["lit4930"], args=[1])
 
 
 @pytest.mark.asyncio
