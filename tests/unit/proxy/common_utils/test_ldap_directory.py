@@ -342,6 +342,27 @@ def test_member_entry_that_is_not_a_user_is_not_a_member(not_a_user: Entry):
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice", ignored=(BOB,)),)
 
 
+@pytest.mark.parametrize(
+    "object_classes",
+    [
+        ["top", "person", "organizationalPerson", "contact"],
+        ["top", "person", "organizationalPerson", "user", "computer"],
+    ],
+    ids=["contact", "computer"],
+)
+@pytest.mark.parametrize(
+    ("member_attribute", "alice", "other"),
+    [("member", ALICE, f"cn=srv01,{PEOPLE}"), ("memberUid", "alice", "srv01")],
+)
+def test_contact_or_computer_without_an_identity_is_ignored_and_its_group_still_syncs(
+    member_attribute: str, alice: str, other: str, object_classes: list[str]
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    no_mail: Final = entry(f"cn=srv01,{PEOPLE}", cn=["srv01"], uid=["srv01"], objectClass=object_classes)
+    connection: Final = Connection([group(**{member_attribute: [alice, other]})], [person("alice"), no_mail])
+    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=(other,)),)
+
+
 @pytest.mark.parametrize("mail", [[], ["one@example.org", "two@example.org"], [" "]])
 def test_member_with_a_missing_or_multivalued_identity_fails_its_group(mail: list[str]):
     connection: Final = Connection(
@@ -806,6 +827,23 @@ def test_member_uid_lookup_escapes_filter_values():
     )
     assert read_directory(settings, connection) == (team("project-a", "x"),)
     assert r"(uid=alice\2a\29\28uid=\2a)" in member_searches(connection)[0]
+
+
+@pytest.mark.parametrize(
+    "object_classes",
+    [
+        ["top", "person", "organizationalPerson", "contact"],
+        ["top", "person", "organizationalPerson", "user", "computer"],
+    ],
+    ids=["contact", "computer"],
+)
+def test_member_uid_shared_by_an_account_and_a_contact_or_computer_resolves_to_the_account(object_classes: list[str]):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group("project-a", memberUid=["alice"])],
+        [person("alice"), person("alice-contact", uid=["alice"], objectClass=object_classes)],
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice"),)
 
 
 def test_ambiguous_member_uid_fails_its_group():

@@ -482,16 +482,17 @@ def _optional_one(entry: _Entry, attribute: str | None) -> str | None:
     return _one(entry, attribute) if attribute is not None else None
 
 
-def _user(settings: LDAPSyncSettings, entry: _Entry) -> DirectoryUser | DirectoryError:
+def _user(settings: LDAPSyncSettings, entry: _Entry) -> DirectoryUser | DirectoryError | None:
     identity: Final = _one(entry, settings.user_match_attribute)
+    account: Final = not _is_computer_or_contact(entry)
     if identity is None:
-        return DirectoryError("LDAP member identity is missing or multivalued")
+        return DirectoryError("LDAP member identity is missing or multivalued") if account else None
     return DirectoryUser(
         identity,
         entry.dn,
         _optional_one(entry, settings.user_id_attribute),
         _optional_one(entry, settings.user_email_attribute),
-        not _is_computer_or_contact(entry),
+        account,
     )
 
 
@@ -512,9 +513,11 @@ def _outcomes(members: _Members, resolved: Mapping[str, _Member]) -> _Outcomes:
 
 
 def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Member:
-    if len(matches) > 1:
+    accounts: Final = tuple(entry for entry in matches if not _is_computer_or_contact(entry))
+    candidates: Final = accounts or tuple(matches)
+    if len(candidates) > 1:
         return DirectoryError("LDAP member lookup was ambiguous")
-    return _user(settings, matches[0]) if matches else None
+    return _user(settings, candidates[0]) if candidates else None
 
 
 def _uid_batch(
