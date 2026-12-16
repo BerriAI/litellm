@@ -233,7 +233,10 @@ def credential_count(line: str, next_line: str) -> int:
         + sum(is_real_password(match.group(1)) for match in CONNECTION_STRING_RE.finditer(line))
         + sum(is_real_key(match.group(1)) for match in SLACK_WEBHOOK_RE.finditer(line))
         + sum(is_real_key(match.group(1)) for match in DISCORD_WEBHOOK_RE.finditer(line))
-        + sum(not is_placeholder_key(match.group(1)) for match in PEM_PRIVATE_KEY_RE.finditer(f"{line}\n{next_line}"))
+        + sum(
+            match.start() < len(line) and not is_placeholder_key(match.group(1))
+            for match in PEM_PRIVATE_KEY_RE.finditer(f"{line}\n{next_line}")
+        )
     )
 
 

@@ -164,6 +164,8 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "redis://:" + "Zk9pW4xR8nB3" + "@cache.corp.io:6379",
         "postgresql://admin:" + "Zk9pW4xR8" + "@db.corp.io:5432/litellm",
         "postgresql://admin:" + "Zk9passW4xR8" + "@db.corp.io:5432/litellm",
+        "postgresql://admin:" + "Zk9pW4xR" + "@db.corp.io:5432/litellm",
+        "-----BEGIN PRIVATE KEY-----" + "\\n" + "M" + "IIBVAIBADANBgkq",
         "url: https://discord.com/api/webhooks/"
         + "1184729305618273940/"
         + "Zk9pW4xR8nB3hT6yU1oL5zC0dE9f-A2sWqJ7vQ2mK9pW4xR8nB3_hT6yU1oL5zC0dE9fA2sW",
@@ -178,11 +180,19 @@ def test_common_non_sk_key_formats_are_flagged(key: str) -> None:
         "redis_password_without_username",
         "nine_character_password",
         "password_containing_a_placeholder_word",
+        "eight_character_password",
+        "short_private_key_body",
         "discord_webhook",
     ],
 )
 def test_credential_shaped_values_are_flagged(line: str) -> None:
     assert checks.example_pii_kinds(line) == ("credential",)
+
+
+def test_an_escaped_private_key_flags_only_its_own_line() -> None:
+    key_line: Final = '"private_key": "-----BEGIN PRIVATE KEY-----' + "\\n" + "M" + 'IIEvQIBADANBgkqhkiG9w0BAQEFAASC",'
+    assert checks.example_pii_kinds('"type": "service_account",', key_line) == ()
+    assert checks.example_pii_kinds(key_line) == ("credential",)
 
 
 def test_a_private_key_block_split_across_lines_is_flagged() -> None:
@@ -223,6 +233,9 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         "token = " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "xxxxxxxxxxxxxxxx",
         "-----BEGIN PRIVATE KEY-----" + "\\n" + "MIIxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         "redis://:" + "<password>" + "@cache.corp.io:6379",
+        'api_key="' + "gsk_" + "yourGroqApiKeyHere123456" + '"',
+        "token = " + "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "signature",
+        "postgresql://u:" + "Zk9pW4x" + "@h:5432/db",
     ],
     ids=[
         "bearer_angle",
@@ -248,6 +261,9 @@ def test_a_private_key_block_split_across_lines_is_flagged() -> None:
         "jwt_placeholder_signature",
         "pem_placeholder_body",
         "redis_angle_password",
+        "groq_placeholder",
+        "jwt_word_signature",
+        "seven_character_password",
     ],
 )
 def test_credential_placeholders_pass(line: str) -> None:
@@ -261,8 +277,15 @@ def test_credential_placeholders_pass(line: str) -> None:
         "path = self." + "hf_" + "model_cache_dir_v2 / name",
         'model = "' + "xai-" + 'grok-code-fast-1-preview"',
         "repo = " + "hf_" + "MetaLlama31Instruct8B" + "_weights",
+        "name = " + "pplx-" + "MetaLlama31Instruct8B" + "-online",
     ],
-    ids=["perplexity_model_name", "hf_identifier", "xai_model_name", "hf_identifier_with_a_long_mixed_case_part"],
+    ids=[
+        "perplexity_model_name",
+        "hf_identifier",
+        "xai_model_name",
+        "hf_identifier_with_a_long_mixed_case_part",
+        "pplx_name_with_a_long_mixed_case_part",
+    ],
 )
 def test_names_that_start_with_a_vendor_key_prefix_pass(line: str) -> None:
     assert checks.example_pii_kinds(line) == ()
