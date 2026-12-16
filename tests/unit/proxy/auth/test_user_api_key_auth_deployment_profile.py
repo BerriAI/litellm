@@ -25,13 +25,13 @@ from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_TeamTable,
     ProxyException,
-    TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import forget_missing_user
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, end_user_cache_key
-from litellm.proxy.management_endpoints import team_endpoints
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pass_through
+from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.auth._user_table import UserTable, user_store_over
 from tests.unit.proxy.rust_auth_stores import (
     FakeJwtKeyMappingStore,
@@ -136,11 +136,11 @@ def _cache(database_up: bool) -> UserApiKeyCache:
     if not database_up:
         return cache
     for team in TEAMS:
-        cache.set_cache(f"team_id:{team.team_id}", team, model_type=LiteLLM_TeamTable)
+        cache.set_cache(AuthObject.team(team.team_id), team, model_type=LiteLLM_TeamTable)
     for customer in CUSTOMERS:
-        cache.set_cache(end_user_cache_key(customer.user_id), customer, model_type=LiteLLM_EndUserTable)
+        cache.set_cache(AuthObject.end_user(customer.user_id), customer, model_type=LiteLLM_EndUserTable)
     cache.set_cache(
-        _hash(MAPPED_KEY),
+        AuthObject.virtual_key(_hash(MAPPED_KEY)),
         UserAPIKeyAuth(
             token=_hash(MAPPED_KEY), team_id="team-a", user_id="key-owner", models=[], team_models=["model-a"]
         ),
@@ -234,20 +234,13 @@ async def _reply(call: Call, failure_hook: AsyncMock) -> Served | Refused:
     return Served(auth.user_id, auth.team_id, user_email=auth.user_email, end_user_id=auth.end_user_id)
 
 
-async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
-    users: Final = UserTable() if call.database_up else _UnreachableUsers()
-    added: Final[list[tuple[str, str]]] = []  # mutable-ok: records the team members auth adds
+def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tuple[RustAuthStores, AsyncMock]:
+    """Points the proxy at `users` and the profile's JWT settings, returning its stores and failure hook."""
     failure_hook: Final = AsyncMock(return_value=None)
-
-    async def add_member(data: TeamMemberAddRequest, **_: object) -> None:
-        assert not isinstance(data.member, list)
-        added.append((data.team_id, str(data.member.user_id)))
-
-    install_rust_auth_stores(monkeypatch, _stores(users, call.database_up))
+    stores: Final = install_rust_auth_stores(monkeypatch, _stores(users, call.database_up))
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", JWKS_URL)
     monkeypatch.delenv("JWT_ISSUER", raising=False)
     monkeypatch.delenv("JWT_AUDIENCE", raising=False)
-    monkeypatch.setattr(team_endpoints, "team_member_add", add_member)
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     for name, value in {
         "prisma_client": _prisma(users, call.database_up),
@@ -262,6 +255,12 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
         "litellm_jwtauth": LiteLLM_JWTAuth(**{**JWT_AUTH, **call.jwt_auth}),
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
+    return stores, failure_hook
+
+
+async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
+    users: Final = UserTable() if call.database_up else _UnreachableUsers()
+    stores, failure_hook = _deploy(monkeypatch, call, users)
     await pass_through.initialize_pass_through_endpoints(
         [{"path": SOLVER, "target": "https://host-005.invalid/solver/solution", "auth": True, "include_subpath": True}]
     )
@@ -269,7 +268,8 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
         reply: Final = await _reply(call, failure_hook)
     finally:
         await pass_through.initialize_pass_through_endpoints([])
-    return Outcome(reply, created=tuple(row.user_id for row in users.rows), added=tuple(added))
+    added: Final = tuple((team_id, user_id) for user_id, team_id, _ in stores.team_membership.adds)
+    return Outcome(reply, created=tuple(row.user_id for row in users.rows), added=added)
 
 
 def _joined(team_id: str) -> Outcome:
@@ -398,3 +398,26 @@ async def test_a_jwt_request_is_served_or_refused(
     monkeypatch: pytest.MonkeyPatch, call: Call, expected: Outcome
 ) -> None:
     assert await _outcome(monkeypatch, call) == expected
+
+
+@pytest.mark.asyncio
+async def test_repeated_jwt_requests_for_a_subject_with_no_user_row_read_the_user_table_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
+    call: Final = Call(claims={**MEMBER, "roles": ["team-a"]}, jwt_auth={"user_id_upsert": False})
+    stores, failure_hook = _deploy(monkeypatch, call, UserTable())
+    forget_missing_user("new-oid")
+    try:
+        replies: Final = [await _reply(call, failure_hook) for _ in range(2)]
+    finally:
+        forget_missing_user("new-oid")
+
+    refused: Final = Refused(
+        "401",
+        "auth_error",
+        "Exception",
+        "Authentication Error, User doesn't exist in db. 'user_id'=new-oid. Create user via `/user/new` call.",
+    )
+    assert replies == [refused, refused]
+    assert len(stores.user.sign_ins) == 1

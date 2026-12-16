@@ -237,7 +237,7 @@ def _deployment(name: str, **litellm_params: JsonValue) -> dict[str, JsonValue]:
     return {
         "model_name": name,
         "litellm_params": {"model": _MODEL, **litellm_params},
-        "model_info": {"id": name, "mode": "evaluation"},
+        "model_info": {"id": name, "mode": "decisions"},
     }
 
 
@@ -368,7 +368,7 @@ def _assert_signed(request: Request, region: str = _US_EAST) -> None:
 
 def _assert_answered(response: httpx.Response, model: str, route: _Route = _SYSTEMONE) -> None:
     assert response.status_code == 200, response.text
-    assert response.json() == route.answer, response.text
+    assert response.json() == {**route.answer, "model": model}, response.text
     assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
 
 
@@ -545,7 +545,7 @@ def test_health_and_test_connection_probe_the_runtime_signed(agentcore: Gateway,
         "/health/test_connection",
         {
             "litellm_params": {"model": _MODEL, "api_base": _arn("audit_test_connection"), **_SIGNING},
-            "mode": "evaluation",
+            "mode": "decisions",
         },
     )
     assert connection.status_code == 200, connection.text

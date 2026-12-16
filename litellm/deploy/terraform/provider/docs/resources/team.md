@@ -98,6 +98,36 @@ resource "litellm_team" "model_dependent_team" {
 }
 ```
 
+### Team with Concurrent Budget Windows
+
+```hcl
+resource "litellm_team" "budget_windows" {
+  team_alias = "budget-windows"
+  max_budget = 1000.0
+
+  budget_limits = [
+    { budget_duration = "1d", max_budget = 10.0 },
+    { budget_duration = "1mo", max_budget = 50.0 },
+  ]
+}
+```
+
+The team has a lifetime cap of $1,000 and separate daily and monthly caps.
+
+### Team with Scoped Router Fallbacks
+
+```hcl
+resource "litellm_team" "engineering" {
+  team_alias = "engineering"
+  models     = ["gpt-4", "gpt-4o", "claude-3-5-sonnet"]
+
+  router_settings_fallbacks {
+    model           = "gpt-4"
+    fallback_models = ["gpt-4o", "claude-3-5-sonnet"]
+  }
+}
+```
+
 ### Team with Per-Member Model Budgets
 
 ```hcl
@@ -116,6 +146,20 @@ resource "litellm_team" "engineering" {
 }
 ```
 
+### Clearing Limits vs. Preserving UI-Managed Values
+
+Budget, limit, and model attributes on `litellm_team` are optional and computed. Omitting an attribute leaves whatever value the proxy currently holds untouched, with no diff on future plans. Setting a numeric limit to `0` sends `0` to the proxy. To explicitly clear a limit or budget on the proxy, list the attribute name in `clear_fields` (or set collection attributes to `[]` or `{}`):
+
+```hcl
+resource "litellm_team" "engineering" {
+  team_alias = "engineering"
+
+  # Explicitly clear these limits on the proxy while leaving other omitted fields
+  # (such as models managed in the Admin UI) untouched.
+  clear_fields = ["tpm_limit", "rpm_limit", "max_budget", "budget_duration"]
+}
+```
+
 ## Argument Reference
 
 The following arguments are supported:
@@ -128,7 +172,8 @@ The following arguments are supported:
 
 * `models` - (Optional) List of model names that this team can access.
 
-* `metadata` - (Optional) A map of string metadata key-value pairs associated with the team. `tags` and `soft_budget_alerting_emails` are stored by the proxy under metadata but are managed through their own attributes below, not this map.
+* `metadata` - (Optional) A map of string metadata key-value pairs associated with the team. `tags` and `soft_budget_alerting_emails` are stored by the proxy under metadata but are managed through their own attributes below, not this map. Only declared keys are tracked in `metadata`; undeclared keys are exposed in `server_metadata`. Updates send only the declared keys (and `null` for keys removed from configuration) as an RFC 7386 merge patch via `PATCH /team/{team_id}` (proxy v1.100.0+), falling back to `POST /team/update` on older proxies or when a caller lacks route access to `PATCH /team/{team_id}` so undeclared server metadata is preserved.
+* `logging_callback` - (Optional, repeatable) Logging callback managed by Terraform. Requires Terraform 1.11 or later.
 
 * `tags` - (Optional) List of tags applied to the team, used for [spend tracking](https://docs.litellm.ai/docs/proxy/enterprise#tracking-spend-for-custom-tags) and [tag-based routing](https://docs.litellm.ai/docs/proxy/tag_routing).
 
@@ -150,6 +195,8 @@ The following arguments are supported:
   * `monthly`
   * `yearly`
 
+* `budget_limits` - (Optional) List of concurrent team budget windows. Each entry requires a `budget_duration` (for example `1d` or `1mo`) and a `max_budget` in USD. The proxy manages each window's reset time. Set it to `[]` or include `"budget_limits"` in `clear_fields` to clear the windows. Omitting it leaves the proxy value unchanged.
+
 * `team_member_permissions` - (Optional) List of permissions granted to team members. This controls what actions team members can perform within the team context.
 
 * `model_aliases` - (Optional) Map of alias names to model names, letting the team call models under stable alias names.
@@ -168,11 +215,13 @@ The following arguments are supported:
 
 * `team_member_key_duration` - (Optional) Lifetime for keys created by team members (e.g. `1d`, `1w`).
 
-* `team_member_model_max_budget` - (Optional) JSON string of per-model budgets applied to each individual team member, e.g. `jsonencode({"claude-opus" = {budget_limit = 400, time_period = "1d"}})`. Each model maps to an object with `budget_limit` (or `max_budget`) and `time_period` (or `budget_duration`). The proxy rejects `tpm_limit` and `rpm_limit` on team budgets, so the provider rejects them at plan time. A member who reaches a model's cap is blocked on that model only and can keep calling the team's other models until `team_member_budget` runs out. The key is matched against the model name on the request, so for a router alias the cap applies to the alias, not the model the router picks. Remove the attribute to clear every per-model member budget. Requires a LiteLLM Enterprise license on the proxy, and a proxy that includes [#43887](https://github.com/BerriAI/litellm/pull/43887). Older proxies, including v1.105.0 and v1.106.0-rc.1, accept the field but silently drop it, so every plan shows a diff.
+* `team_member_model_max_budget` - (Optional) JSON string of per-model budgets applied to each individual team member, e.g. `jsonencode({"claude-opus" = {budget_limit = 400, time_period = "1d"}})`. Each model maps to an object with `budget_limit` (or `max_budget`) and `time_period` (or `budget_duration`). The proxy rejects `tpm_limit` and `rpm_limit` on team budgets, so the provider rejects them at plan time. A member who reaches a model's cap is blocked on that model only and can keep calling the team's other models until `team_member_budget` runs out. The key is matched against the model name on the request, so for a router alias the cap applies to the alias, not the model the router picks. Set it to `"{}"` or include `"team_member_model_max_budget"` in `clear_fields` to clear every per-model member budget. Requires a LiteLLM Enterprise license on the proxy, and a proxy that includes [#43887](https://github.com/BerriAI/litellm/pull/43887). Older proxies, including v1.105.0 and v1.106.0-rc.1, accept the field but silently drop it, so every plan shows a diff.
 
 * `model_rpm_limit` - (Optional) Map of model name to requests per minute limit for that model.
 
 * `model_tpm_limit` - (Optional) Map of model name to tokens per minute limit for that model.
+
+* `clear_fields` - (Optional) Set of team budget, limit, or model attribute names to explicitly clear on the proxy (`tpm_limit`, `rpm_limit`, `max_budget`, `soft_budget`, `budget_duration`, `budget_limits`, `models`, `team_member_budget`, `team_member_budget_duration`, `team_member_rpm_limit`, `team_member_tpm_limit`, `team_member_key_duration`, `team_member_model_max_budget`, `model_rpm_limit`, or `model_tpm_limit`). An attribute listed here cannot also be configured in the same resource block. Omitting an attribute without listing it in `clear_fields` preserves the value managed outside Terraform.
 
 * `allowed_passthrough_routes` - (Optional) List of pass-through routes this team is allowed to call.
 
@@ -180,11 +229,39 @@ The following arguments are supported:
 
 * `tpm_limit_type` - (Optional) How the TPM limit is enforced: `guaranteed_throughput` or `best_effort_throughput`. Changing this forces a new team to be created.
 
+* `router_settings_fallbacks` - (Optional, repeatable) Team-scoped model fallback rules stored under `router_settings.fallbacks`. Updating or removing this block merges against the team's current `router_settings` from `/team/info` so other keys in `router_settings` are preserved. Each block supports:
+  * `model` - (Required) Primary model name to configure fallbacks for.
+  * `fallback_models` - (Required) Ordered list of at least one fallback model name.
+
+## Logging callbacks
+
+```hcl
+resource "litellm_team" "example" {
+  team_alias = "logging-example"
+
+  logging_callback {
+    callback_name = "langfuse"
+    callback_vars_wo = jsonencode({
+      langfuse_public_key = var.langfuse_public_key
+      langfuse_secret_key = var.langfuse_secret_key
+    })
+    callback_vars_wo_version = 1
+  }
+}
+```
+
+Set `callback_name` to the proxy callback name. `callback_type` accepts `success`, `failure`, or `success_and_failure` (the default). `callback_vars_wo` is a write-only JSON object with string values. Use `jsonencode({})` for callbacks without variables. Terraform does not save the value in plans or state. Bump `callback_vars_wo_version` when the values change, since Terraform cannot detect changes to the variables themselves. Use sensitive, ephemeral Terraform variables for secret inputs rather than hardcoding values.
+
+Terraform manages only the team callbacks you declare, matching them by name and type. Refresh does not add other callbacks to the managed blocks, and rotating or removing managed callbacks leaves the others on the team. If you remove every block, Terraform removes only the callbacks it managed.
+
+To migrate, remove `metadata.logging` from your configuration and declare the blocks instead. If you previously stored secret values in metadata, rotate them and review access to old plans, state, and logs.
+
 ## Attribute Reference
 
 In addition to the arguments above, the following attributes are exported:
 
 * `id` - The unique identifier for the team, equal to `team_id`.
+* `server_metadata` - Read-only map of metadata stored by the proxy, including entries not declared in `metadata`. Entries already exposed as their own attributes and `team_member_budget_id` are omitted and non-string values are JSON encoded. Callback variable values and legacy string-valued callback configurations are omitted.
 
 ## Import
 

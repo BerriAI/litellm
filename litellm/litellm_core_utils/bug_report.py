@@ -115,7 +115,7 @@ def _domain(report: BugReport) -> str:
         return "Python SDK: the litellm package itself"
     if report.custom_llm_provider is not None:
         return "LLM translation: a specific provider's request or response"
-    return "Proxy core: startup, config, health checks, endpoints"
+    return "Platform: startup, config, health checks, performance, caching, database, Docker, Helm"
 
 
 def _title(report: BugReport, frames: tuple[str, ...]) -> str:
