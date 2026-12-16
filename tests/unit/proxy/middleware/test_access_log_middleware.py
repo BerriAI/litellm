@@ -275,3 +275,16 @@ async def test_the_otel_trace_id_of_the_active_span_is_logged():
 )
 def test_key_hash_never_returns_a_raw_token(token: str, expected: str):
     assert key_hash(token) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_identity_already_in_the_callers_context_is_not_logged_for_an_unauthenticated_request():
+    logger, lines = _access_logger()
+    stale = REQUEST_AUTH.set(UserAPIKeyAuth(api_key=_RAW_KEY, key_alias="someone-else"))
+    try:
+        async with _client(_app(logger)) as client:
+            await client.get("/key/abc")
+    finally:
+        REQUEST_AUTH.reset(stale)
+
+    assert "key_alias" not in lines.lines[0], lines.lines[0]
