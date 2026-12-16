@@ -2629,9 +2629,24 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 async for recovered_item in recovered_stream:
                     yield recovered_item
         except Exception as stream_error:  # noqa: BLE001  # re-raised, with the walk's outcome on a fallback hop
-            for held_event in held:
-                yield held_event
-            _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            if not _responses_recovers_raised_refusal(stream_error, output_started or response_id_exposed):
+                for held_event in held:
+                    yield held_event
+                _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            async with contextlib.aclosing(
+                _responses_recover_stream_error(
+                    attempt,
+                    _stream_pre_content_error(
+                        stream_error, source_iterator.model or "", source_iterator.custom_llm_provider or ""
+                    ),
+                    source_iterator,
+                    wrapper_ref,
+                    held,
+                    output_started,
+                )
+            ) as recovered_stream:
+                async for recovered_item in recovered_stream:
+                    yield recovered_item
         finally:
             attempt.explain_failure = None  # it holds the walk, which holds this stream
             await _close_responses_source(attempt, source_iterator)
@@ -2713,6 +2728,16 @@ def _responses_continuation_request(
     }
 
 
+_RETRIED_ON_ANOTHER_DEPLOYMENT_STATUSES: Final = frozenset({401, 403})
+_REFUSALS_RECOVERED_AS_A_CALL: Final = frozenset({401, 403, 404, 408})
+
+
+def _responses_recovers_raised_refusal(error: Exception, client_saw_events: bool) -> bool:
+    """A 401, 403, 404 or 408 the stream raised before the client saw an event is retried in its group and
+    falls back as the same call without streaming is."""
+    return not client_saw_events and _stream_raised_error_status(error) in _REFUSALS_RECOVERED_AS_A_CALL
+
+
 def _responses_stream_retries(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
@@ -2721,12 +2746,17 @@ def _responses_stream_retries(
 ) -> bool:
     """Whether a broken Responses stream retries in its own group first: it broke before the client
     received any event and before a tool call, with an error the retry rule takes (408, 409, 429, 5xx,
-    or no status), as a ``/v1/messages`` stream does. After output the continuation fallback takes over
+    or no status, plus 401 and 403, which the router retries only when the group has another
+    deployment), as a ``/v1/messages`` stream does. After output the continuation fallback takes over
     instead."""
     if output_started or not _mid_stream_error_before_output(e) or source_iterator.started_tool_call:
         return False
     status_code: Final = _stream_raised_error_status(_mid_stream_retry_trigger(e))
-    return status_code is None or attempt.should_retry_status(status_code)
+    return (
+        status_code is None
+        or status_code in _RETRIED_ON_ANOTHER_DEPLOYMENT_STATUSES
+        or attempt.should_retry_status(status_code)
+    )
 
 
 async def _close_superseded_responses_source(source_iterator: BaseResponsesAPIStreamingIterator) -> None:
