@@ -5446,14 +5446,14 @@ async def test_a_messages_stream_failure_reported_on_hang_up_estimates_the_input
             messages=history,
             stream=True,
             call_type="anthropic_messages",
-            start_time=real_datetime.datetime.now(),
+            start_time=real_datetime.datetime(2026, 1, 1, 12, 0, 0),
             litellm_call_id="hang-up-report",
             function_id="hang-up-report",
         )
         logging_obj.update_environment_variables(
             model=FAILURE_USAGE_MODEL, user="", optional_params={}, litellm_params={}
         )
-        logging_obj.model_call_details["first_api_call_start_time"] = real_datetime.datetime.now()
+        logging_obj.model_call_details["first_api_call_start_time"] = real_datetime.datetime(2026, 1, 1, 12, 0, 1)
         request_data: Final[dict[str, object]] = {"litellm_logging_obj": logging_obj, "metadata": {}}
         await ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_failure_hook(
             request_data=request_data,

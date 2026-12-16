@@ -7079,7 +7079,7 @@ def test_record_streamed_usage_for_failure_reports_whether_it_recorded_usage(
         messages=[{"role": "user", "content": "Hey"}],
         stream=True,
         call_type="completion",
-        start_time=time.time(),
+        start_time=_MID_STREAM_START_TIME,
         litellm_call_id="partial-usage-recorded",
         function_id="1245",
     )

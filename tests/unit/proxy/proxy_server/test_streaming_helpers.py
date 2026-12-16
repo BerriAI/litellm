@@ -3866,7 +3866,7 @@ async def _a_messages_stream_the_provider_overloads(
         messages=[{"role": "user", "content": "name four trees"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=time.time(),
+        start_time=1_790_000_000.0,
         litellm_call_id="overloaded",
         function_id="overloaded",
     )
