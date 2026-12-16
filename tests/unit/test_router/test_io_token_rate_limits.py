@@ -2434,6 +2434,36 @@ async def test_an_oci_data_uri_sent_without_the_image_input_type_counts_as_the_t
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
+async def _oci_image_deployment_refuses(request_fields: Mapping[str, object]) -> bool:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(512, 512, 60_000)], **request_fields, "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000, "input_type": "image"},
+        "model_info": {"id": f"oci-itpm-{uuid4().hex}"},
+    }
+    try:
+        with itpm_counts_input_media(True):
+            await async_io_token_pre_call_check(_memory_usage(), deployment)
+    except litellm.RateLimitError:
+        return True
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "refused"),
+    [({}, False), ({"input_type": "search_document"}, True)],
+    ids=["configured_image", "request_overrides_it"],
+)
+async def test_an_oci_deployment_configured_for_images_counts_a_data_uri_as_the_input_type_oci_receives(
+    request_fields: Mapping[str, object], refused: bool
+) -> None:
+    assert await _oci_image_deployment_refuses(request_fields) is refused
+
+
 _IMAGE_URL: Final = "https://example.com/cat.jpg"
 
 

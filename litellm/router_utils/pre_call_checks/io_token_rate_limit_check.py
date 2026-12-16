@@ -238,6 +238,11 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
+def _sent_input_type(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> str | None:
+    params: Final = deployment.get("litellm_params")
+    return embedding_input_type({**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs)
+
+
 def _countable_texts(text: object) -> tuple[str, ...] | None:
     items: Final = as_object_list(text)
     if items is None:
@@ -276,7 +281,7 @@ def _estimate_input_tokens(
             split_embedding_input_tokens(
                 request_input,
                 partial(deployment_backend_models, (deployment,)),
-                input_type=embedding_input_type(request_kwargs),
+                input_type=_sent_input_type(request_kwargs, deployment),
                 unmapped_reads_media=True,
             )
             if _itpm_counts_input_media.get()
