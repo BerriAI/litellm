@@ -6482,8 +6482,14 @@ class TestArizeProjectRouting:
 
     @pytest.mark.parametrize(
         ("key_project", "expected"),
-        [("proj-a", "proj-a"), ("  proj-a  ", "proj-a"), ("", "gateway-prod"), ("   ", "gateway-prod")],
-        ids=["set", "padded", "empty", "blank"],
+        [
+            ("proj-a", "proj-a"),
+            ("  proj-a  ", "proj-a"),
+            ("", "gateway-prod"),
+            ("   ", "gateway-prod"),
+            ("None", "gateway-prod"),
+        ],
+        ids=["set", "padded", "empty", "blank", "stringified-null"],
     )
     def test_the_keys_own_project_wins_over_arize_project_name_unless_blank(
         self, monkeypatch: pytest.MonkeyPatch, key_project: str, expected: str

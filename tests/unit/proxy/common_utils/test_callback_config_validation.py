@@ -297,6 +297,14 @@ class TestArizeProjectName:
         assert error is not None and "arize_project_name" in error and "failure" in error
         assert logging_metadata_config_error({"logging": [_arize_project_entry("success")]}) is None
 
+    @pytest.mark.parametrize("value", [None, "", "None"], ids=["json-null", "empty", "stringified-null"])
+    def test_an_unset_project_is_accepted_where_a_set_one_is_rejected(self, value: str | None) -> None:
+        entries: Final = (
+            {"callback_name": "datadog", "callback_type": "success", "callback_vars": {"arize_project_name": value}},
+            {"callback_name": "arize", "callback_type": "failure", "callback_vars": {"arize_project_name": value}},
+        )
+        assert tuple(logging_metadata_config_error({"logging": [entry]}) for entry in entries) == (None, None)
+
     def test_a_second_entry_cannot_move_the_project_another_entry_holds(self) -> None:
         stored: Final = [{"arize_api_key": "k1", "arize_space_id": "s1", "arize_project_name": "proj-a"}]
         assert cross_entry_family_error({"arize_project_name": "proj-b"}, stored) is not None

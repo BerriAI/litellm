@@ -199,7 +199,8 @@ _NO_ATTRS: Final[Mapping[str, str]] = MappingProxyType({})
 def _arize_project(params: StandardCallbackDynamicParams) -> Mapping[str, str]:
     from litellm.integrations.arize.arize import ArizeLogger
 
-    project: Final = (params.get("arize_project_name") or "").strip() or ArizeLogger.get_arize_config().project_name
+    key_project: Final = (params.get("arize_project_name") or "").strip()
+    project: Final = ArizeLogger.get_arize_config().project_name if key_project in ("", "None") else key_project
     return MappingProxyType({"model_id": project} if project else {})
 
 

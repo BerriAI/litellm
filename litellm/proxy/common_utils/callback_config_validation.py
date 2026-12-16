@@ -464,7 +464,8 @@ def _arize_otlp_protocol_error(
 def _arize_project_name_error(
     callback_name: str | None, callback_vars: Mapping[str, str], callback_type: str | None = None
 ) -> str | None:
-    if callback_vars.get(_ARIZE_PROJECT_NAME_VAR) is None:
+    value: Final = callback_vars.get(_ARIZE_PROJECT_NAME_VAR)
+    if value is None or value.strip() in ("", "None"):
         return None
     if callback_name != _ARIZE_CALLBACK:
         return f"{_ARIZE_PROJECT_NAME_VAR} applies to the {_ARIZE_CALLBACK} callback only, not {callback_name!r}"
