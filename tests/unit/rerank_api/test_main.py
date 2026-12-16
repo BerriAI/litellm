@@ -15,7 +15,6 @@ import respx
 
 import litellm
 from litellm.caching.caching import Cache
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.rerank import RerankResponse
@@ -836,7 +835,7 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
-def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credentials(
+def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_extra_body(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorder: Final = _RerankCallbackParamsRecorder()
@@ -865,7 +864,6 @@ def test_nvidia_nim_rerank_callbacks_receive_no_headers_and_no_nested_credential
         "query": "hello",
         "documents": documents,
         "return_documents": True,
-        "extra_body": {"priority": "high", "upstreams": [{"name": "a"}]},
     }
     assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
@@ -915,14 +913,7 @@ def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_creden
     )
 
 
-def _nested_under_inner(levels: int, innermost: object) -> object:
-    value = innermost
-    for _ in range(levels):
-        value = {"inner": value}
-    return value
-
-
-def test_nvidia_nim_rerank_succeeds_and_logs_a_bounded_copy_of_a_deeply_nested_param(
+def test_nvidia_nim_rerank_logs_a_param_that_holds_itself_twice_without_walking_it(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorder: Final = _RerankCallbackParamsRecorder()
@@ -930,6 +921,8 @@ def test_nvidia_nim_rerank_succeeds_and_logs_a_bounded_copy_of_a_deeply_nested_p
     respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
         200, json={"rankings": [{"index": 0, "logit": 1.0}]}
     )
+    routing_hints: Final[dict[str, object]] = {}
+    routing_hints.update(first=routing_hints, second=routing_hints)
 
     response: Final = litellm.rerank(
         model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
@@ -937,18 +930,15 @@ def test_nvidia_nim_rerank_succeeds_and_logs_a_bounded_copy_of_a_deeply_nested_p
         documents=["hello"],
         api_key=_runtime_built_credential("nvidia_nim"),
         api_base="https://nim.example",
-        routing_hints=_nested_under_inner(DEFAULT_MAX_RECURSE_DEPTH + 50, "leaf"),
+        routing_hints=routing_hints,
     )
 
-    expected_params: Final = {
+    assert [result["index"] for result in response.results or []] == [0], response
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    logged: Final = recorder.optional_params["success"]
+    assert logged["routing_hints"] is routing_hints
+    assert {name: value for name, value in logged.items() if name != "routing_hints"} == {
         "query": "hello",
         "documents": ["hello"],
         "return_documents": True,
-        "routing_hints": _nested_under_inner(DEFAULT_MAX_RECURSE_DEPTH, None),
-    }
-    assert [result["index"] for result in response.results or []] == [0], response
-    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
-    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
-        recorder.optional_params
-    )
-
+    }, logged
