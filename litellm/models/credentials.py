@@ -47,6 +47,8 @@ class CreateCredentialItem(CredentialBase):
     @model_validator(mode="before")
     @classmethod
     def check_credential_params(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("credential_values") and not values.get("model_id"):
             raise ValueError("Either credential_values or model_id must be set")
         return values

@@ -29,7 +29,9 @@ class MemberDeleteRequest(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def check_user_info(cls, values: Mapping[str, object]) -> Mapping[str, object]:
+    def check_user_info(cls, values: Mapping[str, object] | bytes) -> Mapping[str, object] | bytes:
+        if isinstance(values, bytes):
+            return values
         if values.get("user_id") is None and values.get("user_email") is None:
             raise ValueError("Either user id or user email must be provided")
         return values

@@ -624,6 +624,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     check_file_size_under_limit,
     decode_form_fallbacks,
     dispatches_url_model,
+    form_labelled_model_body_error,
     get_form_data,
     parse_json_route_body,
     read_json_route_body,
@@ -2887,6 +2888,9 @@ def _dict_update_source(value: object) -> _KeysAndGetItem:
 @app.exception_handler(RequestValidationError)
 async def otel_request_validation_exception_handler(request: Request, exc: RequestValidationError):
     public_errors: Final = public_validation_errors(exc.errors())
+    form_labelled: Final = form_labelled_model_body_error(request, public_errors)
+    if form_labelled is not None:
+        return await openai_exception_handler(request, form_labelled)
     public_exc: Final = RequestValidationError(public_errors).with_traceback(exc.__traceback__)
     if request.url.path.startswith(MANAGEMENT_V1_PREFIX):
         problem: Final = request_validation_problem(public_errors)

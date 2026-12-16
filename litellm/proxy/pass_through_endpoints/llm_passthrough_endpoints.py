@@ -154,6 +154,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_json_content_type,
+    parse_json_route_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -438,7 +439,7 @@ def _string_keyed_mapping(value: object) -> Mapping[str, object] | None:
 
 
 async def _json_request_value(request: Request) -> object:
-    return _DECODED_JSON.validate_python(await request.json())
+    return _DECODED_JSON.validate_python(await parse_json_route_body(request))
 
 
 async def _json_request_body(request: Request) -> SupportsGet:
