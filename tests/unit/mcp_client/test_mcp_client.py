@@ -7567,6 +7567,274 @@ async def test_failed_final_page_retry_preserves_completed_cleanup_state() -> No
 
 
 @pytest.mark.asyncio
+async def test_failed_same_page_retry_inherits_in_flight_completed_generation() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def close() -> None:
+        started.set()
+        await finish.wait()
+
+    assert tracker.try_retain(key, owner, 30, close)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(started.wait(), 1)
+
+    tracker.pause_expiration(key, page=2)
+    assert not tracker.superseded(key, 2)
+    assert tracker.try_retain(key, owner, 30, close, preserve_delay=True)
+    tracker.release_callback(key, page=2)(30)
+    tracker.release_active(key)
+    finish.set()
+    await tracker.drain_cleanups(1)
+
+    assert tracker.superseded(key, 1)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_completed_cleanup_retry_preserves_page_order() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+
+    async def retry() -> None:
+        assert tracker.defer_if_absent(key, owner, 30, retry)
+
+    assert tracker.try_retain(key, owner, 30, retry)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    for _ in range(10):
+        if key in tracker._deferred and key not in tracker._retrying:
+            break
+        await asyncio.sleep(0)
+
+    assert tracker.superseded(key, 1)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_current_page_demotes_completed_cleanup_classification() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=3
+    )
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+    close: Final = AsyncMock()
+    assert tracker.defer_if_absent(key, owner, 30, close, completed=True)
+    tracker.pause_expiration(key, page=2)
+
+    assert not tracker.superseded(key, 2)
+    tracker.mark_unfinished(key, owner)
+    assert not tracker._deferred[key].completed
+    assert tracker.try_retain(("server", "current"), owner, 30, close)
+    assert not tracker.defer_overflow(("server", "extra"), owner, 30, close, True)
+
+    tracker.release_active(key)
+    tracker.discard(key)
+    tracker.discard(("server", "current"))
+
+
+@pytest.mark.asyncio
+async def test_cleanup_generation_survives_classification_replace() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def close() -> None:
+        started.set()
+        await finish.wait()
+
+    assert tracker.try_retain(key, owner, 30, close)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(started.wait(), 1)
+    assert not tracker.superseded(key, 2)
+    tracker.mark_unfinished(key, owner)
+    finish.set()
+    await tracker.drain_cleanups(1)
+
+    assert key not in tracker._retrying
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_unfinished_page_does_not_demote_another_owner() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "completed")
+    owner_a, owner_b = ("A", "server"), ("B", "server")
+    close: Final = AsyncMock()
+    assert tracker.defer_if_absent(key, owner_b, 30, close, completed=True)
+    tracker.release_callback(key, page=2, completed=True)(30)
+
+    assert not tracker.superseded(key, 2)
+    tracker.mark_unfinished(key, owner_a)
+    assert tracker._deferred[key].completed
+    tracker.mark_unfinished(key, owner_b)
+    assert not tracker._deferred[key].completed
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_older_cleanup_does_not_remove_new_generation() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "completed")
+    first_started: Final = asyncio.Event()
+    finish_first: Final = asyncio.Event()
+    second_started: Final = asyncio.Event()
+    finish_second: Final = asyncio.Event()
+
+    async def first() -> None:
+        first_started.set()
+        await finish_first.wait()
+
+    async def second() -> None:
+        second_started.set()
+        await finish_second.wait()
+
+    assert tracker.try_retain(key, owner, 30, first)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(first_started.wait(), 1)
+    assert tracker.defer_if_absent(key, owner, 0, second, completed=False)
+    await asyncio.wait_for(second_started.wait(), 1)
+    second_generation: Final = tracker._retrying[key].generation
+    finish_first.set()
+    await asyncio.sleep(0)
+
+    assert tracker._retrying[key].generation is second_generation
+    finish_second.set()
+    await tracker.drain_cleanups(1)
+    assert key not in tracker._retrying
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_failed_retry_inherits_latest_overlapping_cleanup_state() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    owner: Final = ("caller", "server")
+    key: Final = ("server", "sid")
+    old_started, new_started = asyncio.Event(), asyncio.Event()
+    finish_old, finish_new = asyncio.Event(), asyncio.Event()
+
+    async def old() -> None:
+        old_started.set()
+        await finish_old.wait()
+
+    async def new() -> None:
+        new_started.set()
+        await finish_new.wait()
+
+    assert tracker.try_retain(key, owner, 30, old)
+    tracker.release_callback(key, page=1)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(old_started.wait(), 1)
+    assert tracker.try_retain(key, owner, 30, new)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(new_started.wait(), 1)
+
+    assert tracker.defer_if_absent(key, owner, 30, new)
+    assert (tracker._deferred[key].completed, tracker._deferred[key].page) == (True, 2)
+    tracker.discard(key)
+    tracker.pause_expiration(key, page=2)
+    assert not tracker.superseded(key, 2)
+    assert tracker.try_retain(key, owner, 30, new, preserve_delay=True)
+    assert (tracker._entries[key].completed, tracker._entries[key].page) == (True, 2)
+
+    finish_old.set()
+    finish_new.set()
+    await tracker.drain_cleanups(1)
+    tracker.release_active(key)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_unfinished_page_remains_an_ordering_watermark() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "sid")
+    tracker.release_callback(key, page=2)(30)
+
+    assert tracker.superseded(key, 1)
+    assert not tracker.superseded(key, 2)
+    tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_latest_cleanup_owner_controls_retry_admission() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "sid")
+    owner_a, owner_b = ("A", "server"), ("B", "server")
+    old_started, new_started = asyncio.Event(), asyncio.Event()
+    finish_old, finish_new = asyncio.Event(), asyncio.Event()
+
+    async def old() -> None:
+        old_started.set()
+        await finish_old.wait()
+
+    async def new() -> None:
+        new_started.set()
+        await finish_new.wait()
+
+    assert tracker.try_retain(key, owner_a, 30, old)
+    tracker.release_callback(key, page=1)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(old_started.wait(), 1)
+    assert tracker.try_retain(key, owner_b, 30, new)
+    tracker.release_callback(key, page=2, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(new_started.wait(), 1)
+
+    assert not tracker.defer_if_absent(key, owner_a, 30, old)
+    assert not tracker.try_retain(key, owner_a, 30, old, preserve_delay=True)
+    assert tracker.defer_if_absent(key, owner_b, 30, new)
+    tracker.discard(key)
+    finish_old.set()
+    finish_new.set()
+    await tracker.drain_cleanups(1)
+
+
+@pytest.mark.asyncio
+async def test_latest_cleanup_owner_wins_with_reverse_store_order() -> None:
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    key: Final = ("server", "sid")
+    owner_a, owner_b = ("A", "server"), ("B", "server")
+    old_started, new_started = asyncio.Event(), asyncio.Event()
+    finish_old, finish_new = asyncio.Event(), asyncio.Event()
+
+    async def old() -> None:
+        old_started.set()
+        await finish_old.wait()
+
+    async def new() -> None:
+        new_started.set()
+        await finish_new.wait()
+
+    assert tracker.try_retain(key, owner_a, 30, old)
+    tracker.release_callback(key, page=1, completed=True)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(old_started.wait(), 1)
+    assert tracker.try_retain(key, owner_b, 30, new)
+    tracker.release_callback(key, page=2)(30)
+    tracker.expire_in(key, 0)
+    await asyncio.wait_for(new_started.wait(), 1)
+
+    assert not tracker.defer_if_absent(key, owner_a, 30, old)
+    assert not tracker.try_retain(key, owner_a, 30, old, preserve_delay=True)
+    assert tracker.defer_if_absent(key, owner_b, 30, new)
+    tracker.discard(key)
+    finish_old.set()
+    finish_new.set()
+    await tracker.drain_cleanups(1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("expired", [False, True])
 async def test_global_capacity_reclaims_only_confirmed_expired_listings(expired: bool) -> None:
     tracker: Final = mcp_client_module._ToolListingSessionTracker(
