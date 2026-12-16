@@ -5,6 +5,7 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
+from litellm.caching.caching import request_cache_controls, with_caller_message_count
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -76,6 +77,10 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            completion_kwargs.update(request_cache_controls(extra_kwargs))
+        completion_kwargs.update(
+            with_caller_message_count(extra_kwargs or {}, len(contents) if isinstance(contents, list) else None)
+        )
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj

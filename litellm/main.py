@@ -7152,7 +7152,7 @@ def completion(
                 custom_llm_provider=custom_llm_provider,
                 encoding=_get_encoding(),
                 stream=dispatch_stream,
-                cache=kwargs.get("cache"),
+                **litellm.caching.caching.request_cache_controls(kwargs),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream

@@ -1284,8 +1284,8 @@ async def test_google_generate_content_with_openai():
         passed_fields = passed_fields - set(GenericLiteLLMParams.model_fields.keys())
         # extra_headers is now explicitly passed through for providers that need custom headers
         assert passed_fields == set(
-            ["model", "messages", "extra_headers"]
-        ), f"Expected model, messages, and extra_headers to be passed through, got {passed_fields}"
+            ["model", "messages", "extra_headers", "cache"]
+        ), f"Expected model, messages, extra_headers, and cache to be passed through, got {passed_fields}"
 
 
 def test_validate_environment_sets_x_goog_api_key():
