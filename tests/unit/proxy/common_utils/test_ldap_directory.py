@@ -695,13 +695,13 @@ DOMAIN_ROOT: Final = SETTINGS.model_copy(update={"user_search_base": "dc=example
 CHILD_DOMAIN_USER: Final = "uid=carol,dc=child,dc=example,dc=org"
 
 
-def test_continuation_reference_to_another_partition_does_not_fail_members_the_search_returned():
+def test_reference_to_a_partition_under_the_base_fails_no_member_outside_it():
     connection: Final = Connection(
-        [group(member=[ALICE, BOB])],
+        [group(member=[ALICE, BOB, CAROL])],
         [person("alice"), person("bob")],
         references=["ldap://example.org/DC=DomainDnsZones,DC=example,DC=org"],
     )
-    assert read_directory(DOMAIN_ROOT, connection) == (team("project-a", "alice", "bob"),)
+    assert read_directory(DOMAIN_ROOT, connection) == (team("project-a", "alice", "bob", ignored=(CAROL,)),)
 
 
 @pytest.mark.parametrize(

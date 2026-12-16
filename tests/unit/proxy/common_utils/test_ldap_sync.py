@@ -275,6 +275,38 @@ async def test_bad_group_does_not_prevent_later_healthy_group_from_syncing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_member_behind_a_referral_into_another_namespace_keeps_its_team_membership_and_key(
+    caplog: pytest.LogCaptureFixture,
+):
+    zed: Final = "uid=zed,ou=partner,ou=people,dc=example,dc=org"
+    prisma: Final = _FakePrisma(
+        users=[_user("alice", TEAM), _user("zed", TEAM)],
+        teams=[_team(_member("alice"), _member("zed"))],
+        memberships=[(TEAM, "alice"), (TEAM, "zed")],
+        tokens=[{"token": "zed-team-key", "user_id": "zed", "team_id": TEAM}],
+    )
+    connection: Final = Connection(
+        [group(TEAM, member=[ALICE, zed])],
+        [person("alice")],
+        references=["ldap://partner.invalid/ou=partner,dc=partner,dc=invalid"],
+    )
+    await job_for(prisma, connection, BY_USER_ID).run()
+    assert prisma.transactions == 0
+    assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == [
+        "alice",
+        "zed",
+    ]
+    assert prisma.writer_db.litellm_verificationtoken.rows == [
+        {"token": "zed-team-key", "user_id": "zed", "team_id": TEAM}
+    ]
+    assert (
+        "LDAP sync skipped group_dn=cn=t1,ou=groups,dc=example,dc=org: LDAP member entry is in a referred partition"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
 async def test_failed_snapshot_preserves_every_team_roster():
     prisma: Final = _FakePrisma(users=[_user("bob", TEAM)], teams=[_team(_member("bob"))])
     connection: Final = Connection([group(TEAM, member=[])], result_code=50)

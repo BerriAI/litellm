@@ -341,9 +341,11 @@ def _search_members(
         return DirectoryError(_MEMBER_SEARCH_FAILED)
 
 
-def _referred_dn(uri: str) -> DnKey | None:
+def _referred_dn(uri: str, base: DnKey | None) -> DnKey | None:
     referred: Final = _parse_dn(unquote(urlsplit(uri).path).removeprefix("/"))
-    return referred.key if referred is not None else None
+    if base is None or referred is None or not _under(referred.key, base):
+        return None
+    return referred.key
 
 
 def _in_referral(key: DnKey, referred: Sequence[DnKey | None]) -> bool:
@@ -372,7 +374,9 @@ def _lookup_batch(
             if item.type == "searchResEntry" and (parsed := _parse_dn(item.dn)) is not None and parsed.key in wanted
         }
     )
-    referred: Final = tuple(_referred_dn(uri) for uri in chain.from_iterable(item.uri for item in items))
+    search_base: Final = _parse_dn(base)
+    base_key: Final = search_base.key if search_base is not None else None
+    referred: Final = tuple(_referred_dn(uri, base_key) for uri in chain.from_iterable(item.uri for item in items))
     return MappingProxyType(
         {**{dn.key: _REFERRED for dn in batch if dn.key not in found and _in_referral(dn.key, referred)}, **found}
     )
