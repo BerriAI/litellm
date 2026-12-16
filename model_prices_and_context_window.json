@@ -67523,7 +67523,7 @@
     "gemini-2.5-flash-native-audio-preview-12-2025": {
         "deprecation_date": "2027-03-31",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-4-live",
+        "successor_model": "gemini/gemini-live-1",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "gemini",
@@ -67554,7 +67554,7 @@
         "supports_web_search": true
     },
     "gemini-3.1-flash-live-preview": {
-        "successor_model": "gemini/gemini-4-live",
+        "successor_model": "gemini/gemini-live-1",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_image_token": 1e-06,
         "input_cost_per_token": 7.5e-07,
@@ -67620,7 +67620,7 @@
         "supports_vision": true,
         "supports_web_search": true,
         "gemini_audio_only_live": true,
-        "successor_model": "gemini/gemini-4-live",
+        "successor_model": "gemini/gemini-live-1",
         "supports_response_schema": false
     },
     "gemini-3.8-live-extended-thinking": {
@@ -67654,7 +67654,7 @@
         "supports_vision": true,
         "supports_web_search": true,
         "gemini_audio_only_live": true,
-        "successor_model": "gemini/gemini-4-live",
+        "successor_model": "gemini/gemini-live-1",
         "supports_reasoning": true,
         "supports_response_schema": false
     },
