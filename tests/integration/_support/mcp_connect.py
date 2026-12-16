@@ -7,7 +7,7 @@ import uuid
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -53,10 +53,20 @@ def _disconnect(gateway: Gateway, identity: str, subject: str) -> None:
     assert not gateway.rows('SELECT 1 FROM "LiteLLM_MCPUserCredentials" WHERE server_id = %s', (identity,))
 
 
-def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
+def protected_server(
+    scenario: Scenario,
+    subject: str,
+    *,
+    registration: Literal["preconfigured", "dynamic"] = "preconfigured",
+) -> ProtectedServer:
     alias: Final = "connect" + uuid.uuid4().hex[:10]
     base: Final = str(scenario.gateway.client.base_url).rstrip("/")
-    consent: Final = Consent(alias, f"{base}/callback", subject)
+    dynamic: Final = registration == "dynamic"
+    consent: Final = (
+        Consent(None, f"{base}/callback", subject, secret=None)
+        if dynamic
+        else Consent(alias, f"{base}/callback", subject)
+    )
     executions: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
     service: Final = MCPServer(alias)
 
@@ -73,13 +83,21 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
             scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
             with issuer.lock:
                 grant: Final = issuer.access_tokens.get(token)
+                expected_client_id: Final = (
+                    consent.client_id
+                    if consent.client_id is not None
+                    else next(iter(issuer.clients))
+                    if len(issuer.clients) == 1
+                    else None
+                )
                 allowed: Final = (
                     scheme == "Bearer"
+                    and expected_client_id is not None
                     and len(issuer.access_tokens) == 1
                     and token not in issuer.revoked
                     and grant
                     == {
-                        "client_id": alias,
+                        "client_id": expected_client_id,
                         "subject": subject,
                         "scope": "tools.call",
                         "grant": "authorization_code",
@@ -92,6 +110,16 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
 
     url: Final = scenario.cleanups.enter_context(asgi_server(protected))
     scenario.cleanups.callback(_assert_removed, scenario.gateway, alias)
+    credentials: Final[dict[str, object]] = (
+        {"scopes": ["tools.call"], "token_endpoint_auth_method": consent.auth_method}
+        if dynamic
+        else {
+            "client_id": alias,
+            "client_secret": consent.secret,
+            "scopes": ["tools.call"],
+            "token_endpoint_auth_method": consent.auth_method,
+        }
+    )
     identity: Final = register_mcp(
         scenario,
         McpPeer(url + "/mcp", queue.Queue()),
@@ -99,14 +127,10 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
         issuer=issuer.issuer,
         authorization_url=issuer.issuer + "/authorize",
         token_url=issuer.issuer + "/token",
+        **({"registration_url": issuer.issuer + "/register"} if dynamic else {}),
         auth_type="oauth2",
         oauth2_flow="authorization_code",
-        credentials={
-            "client_id": alias,
-            "client_secret": consent.secret,
-            "scopes": ["tools.call"],
-            "token_endpoint_auth_method": consent.auth_method,
-        },
+        credentials=credentials,
     )
     scenario.cleanups.callback(_disconnect, scenario.gateway, identity, subject)
     return ProtectedServer(url, alias, identity, consent, issuer, executions)
@@ -116,6 +140,7 @@ def protected_server(scenario: Scenario, subject: str) -> ProtectedServer:
 class Authorization:
     client_id: str
     redirect_uri: str
+    client_secret: str | None = field(default=None, repr=False)
     verifier: str = field(default_factory=lambda: secrets.token_urlsafe(48), repr=False)
     state: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
 
@@ -149,16 +174,16 @@ class Authorization:
         assert params["state"] == [self.state]
         (code,) = params["code"]
         assert code
-        return client.post(
-            endpoint,
-            data={
-                "client_id": self.client_id,
-                "redirect_uri": self.redirect_uri,
-                "grant_type": "authorization_code",
-                "code": code,
-                "code_verifier": verifier,
-            },
-        )
+        payload: Final[dict[str, str]] = {
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+        }
+        if self.client_secret is not None:
+            payload["client_secret"] = self.client_secret
+        return client.post(endpoint, data=payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,15 +247,28 @@ async def sdk(base: str, session_token: str) -> AsyncGenerator[ClientSession]:
     assert client.is_closed
 
 
-async def call_add(base: str, session_token: str, tool: str) -> str:
+@dataclass(frozen=True, slots=True)
+class SessionCall:
+    tools: tuple[str, ...]
+    is_error: bool
+    text: str
+
+
+async def invoke_add(base: str, session_token: str, tool: str) -> SessionCall:
     async with sdk(base, session_token) as session:
         listing: Final = await session.list_tools()
-        assert [item.name for item in listing.tools].count(tool) == 1
+        tools: Final = tuple(item.name for item in listing.tools)
         result: Final = await session.call_tool(tool, {"a": 20, "b": 22})
-        assert not result.is_error
         (content,) = result.content
         assert isinstance(content, TextContent)
-        return content.text
+        return SessionCall(tools, bool(result.is_error), content.text)
+
+
+async def call_add(base: str, session_token: str, tool: str) -> str:
+    outcome: Final = await invoke_add(base, session_token, tool)
+    assert outcome.tools.count(tool) == 1
+    assert not outcome.is_error
+    return outcome.text
 
 
 @dataclass(frozen=True, slots=True)

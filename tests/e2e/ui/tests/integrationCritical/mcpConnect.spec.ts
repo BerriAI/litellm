@@ -249,3 +249,188 @@ test("reconnecting the same member requires a new Finish without another provide
     executions: 1,
   });
 });
+
+const serverSwitch = (page: Page, alias: string) =>
+  page.getByRole("switch", {
+    name: `Include ${alias} in this connection`,
+    exact: true,
+  });
+
+async function waitForSelectableAggregate(
+  page: Page,
+  firstAlias: string,
+  secondAlias: string,
+): Promise<void> {
+  await expect(
+    page.getByText("Turn off the ones it should not use", { exact: false }),
+  ).toBeVisible();
+  await expect(serverSwitch(page, firstAlias)).toBeChecked();
+  await expect(serverSwitch(page, secondAlias)).toBeChecked();
+  await expect(finish(page)).toBeEnabled();
+}
+
+async function connectAggregateServer(
+  page: Page,
+  alias: string,
+  issuer: string,
+): Promise<void> {
+  await submit(page.getByText(alias, { exact: true }), `Open ${alias} details`);
+  const connectButton = page.getByRole("button", {
+    name: "Connect",
+    exact: true,
+  });
+  await expect(connectButton).toBeVisible();
+  await submit(connectButton, `Connect ${alias}`);
+  await approveVendor(page, issuer);
+  await browserStep(`return from ${alias} authorization`, () =>
+    page.waitForURL((url) => url.pathname.startsWith("/ui/connect")),
+  );
+  await expect(serverSwitch(page, alias)).toBeVisible();
+}
+
+async function turnOffEveryOtherSwitch(
+  page: Page,
+  excludedAliases: readonly string[],
+): Promise<void> {
+  const excludedLabels = new Set(
+    excludedAliases.map((alias) => `Include ${alias} in this connection`),
+  );
+  const switches = page.getByRole("switch");
+  const count = await switches.count();
+  for (let index = 0; index < count; index += 1) {
+    const toggle = switches.nth(index);
+    const label = (await toggle.getAttribute("aria-label")) ?? "";
+    if (excludedLabels.has(label)) continue;
+    if ((await toggle.getAttribute("aria-checked")) === "true") {
+      await submit(toggle, `Turn off ${label}`);
+      await expect(toggle).not.toBeChecked();
+    }
+  }
+}
+
+async function finishAndCaptureSubmittedServers(
+  page: Page,
+  callbackOrigin: string,
+  label: string,
+): Promise<string[]> {
+  const [request] = await Promise.all([
+    page.waitForRequest(
+      (req) =>
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/authorize/complete",
+    ),
+    waitForCallback(page, callbackOrigin),
+    submit(finish(page), label),
+  ]);
+  return new URLSearchParams(request.postData() ?? "").getAll("server");
+}
+
+test("aggregate Connect narrows the session to the selected server and disables Finish when all are off", async ({
+  page,
+  aggregateConnect,
+}) => {
+  const { command, member } = aggregateConnect;
+  const [firstServer, secondServer] = member.servers;
+  await signIn(page, member.email, member.password);
+
+  const allOnFlow = await command("start");
+  await openAuthorization(page, allOnFlow.authorizationUrl);
+  await waitForSelectableAggregate(page, firstServer.alias, secondServer.alias);
+  await connectAggregateServer(page, firstServer.alias, firstServer.issuer);
+  await connectAggregateServer(page, secondServer.alias, secondServer.issuer);
+  await waitForSelectableAggregate(page, firstServer.alias, secondServer.alias);
+
+  const bothConnected = {
+    grantsReady: [true, true],
+    vendorRegistrations: [0, 0],
+    vendorAuthorizations: [1, 1],
+    vendorApprovals: [1, 1],
+    vendorExchanges: [1, 1],
+    clientRegistrations: 1,
+    callbacks: [],
+    sessionExchangeAttempts: 0,
+    sessionExchanges: 0,
+    executions: [0, 0],
+  };
+  expect(await command("observe")).toEqual(bothConnected);
+
+  const allOnSubmitted = await finishAndCaptureSubmittedServers(
+    page,
+    allOnFlow.callbackOrigin,
+    "Finish connecting all on",
+  );
+  expect(allOnSubmitted).toEqual([]);
+  expect(await command("exchange")).toEqual(exchanged);
+  const allOnSecondCall = await command("call:1");
+  expect(allOnSecondCall.isError).toBe(false);
+  expect(allOnSecondCall.result).toBe(`${secondServer.alias}: 42`);
+  expect(allOnSecondCall.sessionOrdinal).toBe(1);
+  expect(allOnSecondCall.tools).toEqual(
+    expect.arrayContaining([
+      `${firstServer.alias}-add`,
+      `${secondServer.alias}-add`,
+    ]),
+  );
+  expect(await command("observe")).toEqual({
+    ...bothConnected,
+    callbacks: [code],
+    sessionExchangeAttempts: 1,
+    sessionExchanges: 1,
+    executions: [0, 1],
+  });
+
+  const narrowedFlow = await command("start");
+  expect(narrowedFlow.freshState).toBe(true);
+  await openAuthorization(page, narrowedFlow.authorizationUrl);
+  await waitForSelectableAggregate(page, firstServer.alias, secondServer.alias);
+
+  await submit(serverSwitch(page, secondServer.alias), "Turn server B off");
+  await expect(serverSwitch(page, secondServer.alias)).not.toBeChecked();
+  await expect(serverSwitch(page, firstServer.alias)).toBeChecked();
+  await expect(finish(page)).toBeEnabled();
+
+  await turnOffEveryOtherSwitch(page, [firstServer.alias, secondServer.alias]);
+  await submit(serverSwitch(page, firstServer.alias), "Turn server A off");
+  await expect(serverSwitch(page, firstServer.alias)).not.toBeChecked();
+  await expect(finish(page)).toBeDisabled();
+  await expect(
+    page.getByText("Turn on at least one server to finish connecting.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+
+  await submit(serverSwitch(page, firstServer.alias), "Turn server A back on");
+  await expect(serverSwitch(page, firstServer.alias)).toBeChecked();
+  await expect(serverSwitch(page, secondServer.alias)).not.toBeChecked();
+  await expect(finish(page)).toBeEnabled();
+
+  const narrowedSubmitted = await finishAndCaptureSubmittedServers(
+    page,
+    narrowedFlow.callbackOrigin,
+    "Finish connecting narrowed",
+  );
+  expect(narrowedSubmitted).toEqual([firstServer.id]);
+  expect(await command("exchange")).toEqual(exchanged);
+
+  const narrowedFirstCall = await command("call:0");
+  expect(narrowedFirstCall).toEqual({
+    tools: [`${firstServer.alias}-add`],
+    isError: false,
+    result: `${firstServer.alias}: 42`,
+    sessionOrdinal: 2,
+  });
+
+  const narrowedSecondCall = await command("call:1");
+  expect(narrowedSecondCall.tools).toEqual([`${firstServer.alias}-add`]);
+  expect(narrowedSecondCall.isError).toBe(true);
+  expect(narrowedSecondCall.sessionOrdinal).toBe(2);
+
+  expect(await command("observe")).toEqual({
+    ...bothConnected,
+    clientRegistrations: 2,
+    callbacks: [code, code],
+    sessionExchangeAttempts: 2,
+    sessionExchanges: 2,
+    executions: [1, 1],
+  });
+});
