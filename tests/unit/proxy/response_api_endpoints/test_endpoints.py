@@ -5011,7 +5011,9 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @staticmethod
     async def _close_time_failure_of_socket(
-        route_request: object, pre_call_hook: Callable[..., object]
+        route_request: object,
+        pre_call_hook: Callable[..., object],
+        release_slot: Callable[..., object] | None = None,
     ) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
         from unittest.mock import create_autospec
 
@@ -5045,7 +5047,7 @@ class TestResponsesWSFirstFrameModelAuth:
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
         proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=pre_call_hook)
         proxy_logging_obj.post_call_failure_hook = AsyncMock(side_effect=run_failure_hooks)
-        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
+        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(side_effect=release_slot, return_value=None)
 
         with (
             patch.object(litellm, "callbacks", [spend_logger]),
@@ -5116,6 +5118,27 @@ class TestResponsesWSFirstFrameModelAuth:
         assert failure["request_data"]["proxy_server_request"] == {**_HOTEL_CONNECTION_REQUEST, "body": stored_body}
         assert [json.loads(row["proxy_server_request"]) for row in rows] == [stored_body]
         assert [json.loads(row["metadata"])["guardrail_information"] for row in rows] == [[record]]
+
+    @pytest.mark.asyncio
+    async def test_a_socket_refused_before_its_relay_guards_a_frame_holds_its_slot_until_those_guardrails_finish(self):
+        from litellm.exceptions import RateLimitError
+
+        refusal = RateLimitError(message="No deployments available", llm_provider="openai", model="gpt-4o-mini")
+        events = []
+
+        async def run_guardrail(user_api_key_dict, data, call_type, guardrails_only):
+            await asyncio.sleep(0)
+            events.append("guardrails finished")
+            return data
+
+        _, rows = await self._close_time_failure_of_socket(
+            refusal, run_guardrail, release_slot=lambda *args, **kwargs: events.append("slot released")
+        )
+
+        assert events == ["guardrails finished", "slot released"]
+        assert [json.loads(row["proxy_server_request"]) for row in rows] == [
+            {"model": "gpt-4o-mini", "input": "hotel, reach me at qa@example.com", "user": "proxy-set-end-user"}
+        ]
 
     @pytest.mark.asyncio
     async def test_a_relay_crash_after_a_guarded_frame_stores_an_empty_request_on_its_failure_row(self):

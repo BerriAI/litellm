@@ -2913,6 +2913,19 @@ class _FailedTurns:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _SocketFailureRow:
+    """A socket's close-time failure row. Its first frame's guardrail walk runs while the socket still holds its
+    admission slot, as an HTTP request's guardrails do, so the key's parallel-request limit bounds that walk too."""
+
+    first_frame_guarded: asyncio.Task[object]
+    row: asyncio.Task[object]
+
+    async def once_guarded(self) -> asyncio.Task[object]:
+        _ = await asyncio.wait((self.first_frame_guarded,))
+        return self.row
+
+
 def _with_guardrail_information(
     request_data: Mapping[str, object], records: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:
@@ -2950,6 +2963,8 @@ async def _add_first_frame_request(
 ) -> None:
     """A socket that fails before its relay guards the first frame failed on that frame's turn, so its failure row
     stores the turn's request as its guardrails leave it, or as a blocked turn's row stores it when they block it."""
+    if failed_turns.guarded_a_frame:
+        return
     try:
         guarded: Final = await guard(first_message)
     except Exception:  # noqa: BLE001  # the guard's biller already recorded a blocked frame's request
@@ -3089,25 +3104,35 @@ async def _responses_websocket_session(
         **_routing_hints_from_first_ws_frame(first_message),
     )
 
-    async def run_failure_hooks(exception: Exception) -> None:
-        if not refused_turns.guarded_a_frame:
-            first_frame_guard: Final = _responses_ws_frame_guard(
-                data,
-                user_api_key_dict,
-                proxy_logging_obj,
-                _FailedTurns().add,
-                bill_rejected_frame=_first_frame_request_recorder(refused_turns, exception),
-            )
-            await _add_first_frame_request(refused_turns, exception, first_message, first_frame_guard)
+    async def run_failure_hooks(exception: Exception, first_frame_guarded: asyncio.Task[object]) -> None:
+        _ = await asyncio.wait((first_frame_guarded,))
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=exception,
             request_data=dict(refused_turns.failure_hook_data(exception, routed_data)),
         )
 
-    def bill_socket_failure(exception: Exception) -> asyncio.Task[object]:
-        return spawn_logging_task(
-            asyncio.get_running_loop(), run_failure_hooks(exception), task_name="Responses WebSocket failure row"
+    def bill_socket_failure(exception: Exception) -> _SocketFailureRow:
+        running_loop: Final = asyncio.get_running_loop()
+        first_frame_guard: Final = _responses_ws_frame_guard(
+            data,
+            user_api_key_dict,
+            proxy_logging_obj,
+            _FailedTurns().add,
+            bill_rejected_frame=_first_frame_request_recorder(refused_turns, exception),
+        )
+        first_frame_guarded: Final = spawn_logging_task(
+            running_loop,
+            _add_first_frame_request(refused_turns, exception, first_message, first_frame_guard),
+            task_name="Responses WebSocket first frame guardrails",
+        )
+        return _SocketFailureRow(
+            first_frame_guarded,
+            spawn_logging_task(
+                running_loop,
+                run_failure_hooks(exception, first_frame_guarded),
+                task_name="Responses WebSocket failure row",
+            ),
         )
 
     async def relay_and_bill_failure() -> asyncio.Task[object] | None:
@@ -3135,8 +3160,8 @@ async def _responses_websocket_session(
                     if isinstance(e, EndpointNotSupportedByModelError)
                     else "Internal server error",
                 )
-            return crash_row
-        return bill_socket_failure(outcome) if isinstance(outcome, Exception) else None
+            return await crash_row.once_guarded()
+        return await bill_socket_failure(outcome).once_guarded() if isinstance(outcome, Exception) else None
 
     # Phase 2: route to upstream provider
     with collect_socket_logging() as socket_logging:
