@@ -1138,7 +1138,8 @@ async def _release_holds(
     from litellm.proxy.common_request_processing import release_pre_call_hold
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    await release_pre_call_hold(proxy_logging_obj, request_data, failure, user_api_key_auth)
+    with anyio.CancelScope(shield=True):
+        await release_pre_call_hold(proxy_logging_obj, request_data, failure, user_api_key_auth)
 
 
 async def _releasing_holds_on_failure(
@@ -1149,12 +1150,11 @@ async def _releasing_holds_on_failure(
     try:
         return await sampling
     except asyncio.CancelledError:
-        with anyio.CancelScope(shield=True):
-            await _release_holds(
-                request_data,
-                HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
-                user_api_key_auth,
-            )
+        await _release_holds(
+            request_data,
+            HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
+            user_api_key_auth,
+        )
         raise
     except Exception as failure:
         await _release_holds(request_data, failure, user_api_key_auth)

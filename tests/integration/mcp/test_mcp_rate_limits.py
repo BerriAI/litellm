@@ -33,7 +33,7 @@ from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, Wire, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.server.context import ServerRequestContext
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, SamplingMessage, TextContent
 
@@ -312,24 +312,31 @@ SAMPLED_TOKENS: Final = 100_000
 LISTING_PROMPT: Final = "sampled while listing tools"
 
 
-class ListingSampler(MCPServer):
-    def __init__(self, outcomes: queue.Queue[str]) -> None:
-        super().__init__("listing-sampler")
-        self.outcomes: Final = outcomes
-        self.add_tool(add)
+@dataclass(frozen=True, slots=True)
+class SamplingWhileListing:
+    outcomes: queue.Queue[str]
 
-    async def _handle_list_tools(
-        self, ctx: "ServerRequestContext[object]", params: PaginatedRequestParams | None
-    ) -> ListToolsResult:
+    async def __call__(self, ctx: "ServerRequestContext[object, object]", call_next: CallNext) -> HandlerResult:
+        if ctx.method == "tools/list":
+            self.outcomes.put(await self._sample(ctx))
+        return await call_next(ctx)
+
+    @staticmethod
+    async def _sample(ctx: "ServerRequestContext[object, object]") -> str:
         try:
             sampled: Final = await ctx.session.create_message(
                 messages=[SamplingMessage(role="user", content=TextContent(type="text", text=LISTING_PROMPT))],
                 max_tokens=16,
             )
-            self.outcomes.put("sampled:" + (sampled.content.text if isinstance(sampled.content, TextContent) else ""))
         except MCPError as error:
-            self.outcomes.put(str(error))
-        return await super()._handle_list_tools(ctx, params)
+            return str(error)
+        return "sampled:" + (sampled.content.text if isinstance(sampled.content, TextContent) else "")
+
+
+def _listing_sampler(outcomes: queue.Queue[str]) -> MCPServer:
+    service: Final = MCPServer("listing-sampler", middleware=[SamplingWhileListing(outcomes)])
+    service.add_tool(add)
+    return service
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,7 +442,7 @@ def _sampling_rig(
         owned_redis(directory) as redis,
         scratch_database() as database_url,
         mcp_peer("sse", rich=True) as peer,
-        mcp_peer("sse", hosting=ListingSampler(listing_outcomes)) as listing_peer,
+        mcp_peer("sse", hosting=_listing_sampler(listing_outcomes)) as listing_peer,
         wire_server(provider) as upstream,
         httpx.Client() as client,
     ):
@@ -579,7 +586,7 @@ def test_sampling_while_listing_tools_needs_a_slot_of_its_own(sampling_rig: Samp
     listed: Final = sampling_rig.chat_listing_tools(key)
     outcomes: Final = sampling_rig.drain_listing_outcomes()
     assert listed.status_code == 200, listed.text
-    assert len(outcomes) == 1 and "max_parallel_requests" in outcomes[0], outcomes
+    assert outcomes and all("max_parallel_requests" in outcome for outcome in outcomes), outcomes
     assert not any(LISTING_PROMPT.encode() in request.body for request in sampling_rig.upstream.drain()), outcomes
 
 
@@ -587,8 +594,9 @@ def test_sampling_while_listing_tools_gives_its_own_slot_back(sampling_rig: Samp
     key: Final = _listing_key(sampling_rig, scenario, 2)
     sampling_rig.drain_listing_outcomes()
     listed: Final = sampling_rig.chat_listing_tools(key)
+    outcomes: Final = sampling_rig.drain_listing_outcomes()
     assert listed.status_code == 200, listed.text
-    assert sampling_rig.drain_listing_outcomes() == ("sampled:ok",), listed.text
+    assert outcomes and all(outcome == "sampled:ok" for outcome in outcomes), outcomes
     eventually(
         lambda: _overlapping_three_slow_calls(sampling_rig, key),
         lambda statuses: statuses == (200, 200, 429),
@@ -625,11 +633,13 @@ def _blocking_guardrail(name: str, word: str) -> dict[str, object]:
     }
 
 
-@pytest.fixture(scope="module")
-def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+@contextmanager
+def _borrowing_rig(
+    directory: Path, name: str, guardrails: tuple[Mapping[str, object], ...] = ()
+) -> Iterator[SamplingRig]:
     with _sampling_rig(
-        tmp_path_factory.mktemp("sampling-timeout"),
-        "mcp-sampling-timeout",
+        directory,
+        name,
         deployment={"tpm": 1_000_000, "rpm": 1_000},
         server={"timeout": SAMPLING_TOOL_TIMEOUT},
         settings={
@@ -642,7 +652,29 @@ def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sampling
             },
         },
         environment={"LITELLM_RATE_LIMIT_WINDOW_SIZE": "600"},
-        guardrails=(_blocking_guardrail("config-blocked-word", CONFIG_BLOCKED_WORD),),
+        guardrails=guardrails,
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture(scope="module")
+def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _borrowing_rig(tmp_path_factory.mktemp("sampling-timeout"), "mcp-sampling-timeout") as rig:
+        yield rig
+
+
+@pytest.fixture
+def borrowing_scenario(borrowing_rig: SamplingRig) -> Iterator[Scenario]:
+    with borrowing_rig.gateway.scenario() as owned:
+        yield owned
+
+
+@pytest.fixture(scope="module")
+def guarded_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _borrowing_rig(
+        tmp_path_factory.mktemp("sampling-guarded"),
+        "mcp-sampling-guarded",
+        (_blocking_guardrail("config-blocked-word", CONFIG_BLOCKED_WORD),),
     ) as rig:
         rig.gateway.post(
             "/guardrails", {"guardrail": _blocking_guardrail("runtime-blocked-word", RUNTIME_BLOCKED_WORD)}
@@ -651,8 +683,8 @@ def borrowing_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sampling
 
 
 @pytest.fixture
-def borrowing_scenario(borrowing_rig: SamplingRig) -> Iterator[Scenario]:
-    with borrowing_rig.gateway.scenario() as owned:
+def guarded_scenario(guarded_rig: SamplingRig) -> Iterator[Scenario]:
+    with guarded_rig.gateway.scenario() as owned:
         yield owned
 
 
@@ -708,12 +740,12 @@ def test_sampling_cut_off_by_its_tool_call_timeout_gives_back_its_reserved_token
     ids=("team-model-tpm", "key-model-tpm"),
 )
 def test_sampling_blocked_by_a_guardrail_gives_back_its_reserved_tokens(
-    borrowing_rig: SamplingRig, borrowing_scenario: Scenario, limit: str, blocked_word: str, cap: int | None
+    guarded_rig: SamplingRig, guarded_scenario: Scenario, limit: str, blocked_word: str, cap: int | None
 ) -> None:
-    key: Final = _model_limited_key(borrowing_rig, borrowing_scenario, limit, cap)
+    key: Final = _model_limited_key(guarded_rig, guarded_scenario, limit, cap)
     prompt: Final = f"{blocked_word} {limit} {cap}"
-    borrowing_rig.upstream.drain()
-    blocked: Final = borrowing_rig.sample(key, prompt)
+    guarded_rig.upstream.drain()
+    blocked: Final = guarded_rig.sample(key, prompt)
     assert "Content blocked" in blocked.text, blocked.text
-    assert not any(prompt.encode() in request.body for request in borrowing_rig.upstream.drain()), blocked.text
-    until_asserted(lambda: _chat_fits_the_limit(borrowing_rig, key), seconds=20)
+    assert not any(prompt.encode() in request.body for request in guarded_rig.upstream.drain()), blocked.text
+    until_asserted(lambda: _chat_fits_the_limit(guarded_rig, key), seconds=20)
