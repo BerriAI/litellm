@@ -4998,6 +4998,73 @@ async def test_num_retries_per_request_reads_request_retry_count_async(
         assert (await litellm.acompletion(**kwargs)).choices[0].message.content == "ok"
 
 
+def _failing_completion(**kwargs: object) -> object:
+    return litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_responses(**kwargs: object) -> object:
+    return litellm.responses(model="openai/gpt-4o-mini", input="hi", **kwargs)
+
+
+def _failing_aresponses(**kwargs: object) -> object:
+    return asyncio.run(litellm.aresponses(model="openai/gpt-4o-mini", input="hi", **kwargs))
+
+
+def _failing_completion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return litellm.completion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_text_completion(**kwargs: object) -> object:
+    return litellm.text_completion(model="openai/gpt-4o-mini", prompt="hi", **kwargs)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "call",
+    [
+        _failing_completion,
+        _failing_acompletion,
+        _failing_responses,
+        _failing_aresponses,
+        _failing_completion_sent_to_the_responses_api,
+        _failing_acompletion_sent_to_the_responses_api,
+        _failing_text_completion,
+    ],
+)
+def test_failed_call_keeps_global_num_retries_for_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx.post(url__regex=r"https://retries\.test/v1/(chat/completions|responses)").respond(
+        status_code=500, json={"error": {"message": "boom", "type": "server_error"}}
+    )
+
+    def requests_made_by_one_failing_call() -> int:
+        seen_before: Final = upstream.call_count
+        with pytest.raises(litellm.InternalServerError):
+            call(api_base="https://retries.test/v1", api_key="unused", max_retries=0)
+        return upstream.call_count - seen_before
+
+    requests_per_call: Final = (requests_made_by_one_failing_call(), requests_made_by_one_failing_call())
+
+    assert requests_per_call == (3, 3), f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    assert litellm.num_retries == 2
+
+
 class TestValidateAndFixThinkingParam:
     """Tests for validate_and_fix_thinking_param."""
 
@@ -11055,6 +11122,27 @@ def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_share
     assert with_key == dict.fromkeys(shared_bare_ids, {"keys_in_environment": True, "missing_keys": []})
 
 
+@pytest.mark.parametrize(
+    ("model", "primary_key_name", "alternate_key_name"),
+    [
+        ("openrouter/openai/gpt-4o", "OPENROUTER_API_KEY", "OR_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_TOKEN"),
+    ],
+)
+def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyage_authenticate_with(
+    monkeypatch: pytest.MonkeyPatch, model: str, primary_key_name: str, alternate_key_name: str
+) -> None:
+    for name in ("OPENROUTER_API_KEY", "OR_API_KEY", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    without_key: Final = validate_environment(model=model)
+    monkeypatch.setenv(alternate_key_name, "provider-test-key")
+    with_alternate_key: Final = validate_environment(model=model)
+
+    assert without_key == {"keys_in_environment": False, "missing_keys": [primary_key_name]}
+    assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
+
+
 def test_get_supported_openai_params() -> None:
     assert isinstance(get_supported_openai_params("gpt-4"), list)
 
@@ -11842,7 +11930,7 @@ def test_pick_cheapest_chat_model_from_llm_provider():
 def test_get_num_retries(num_retries):
     from litellm.utils import _get_wrapper_num_retries
 
-    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test")) == (
+    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), reads_global=True) == (
         num_retries,
         {
             "num_retries": num_retries,
@@ -13842,3 +13930,13 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
     assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+@pytest.mark.parametrize("model", ("gpt-4o", "gpt-4.1", "o3", "gpt-3.5-turbo"))
+def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str) -> None:
+    text: Final = "anthropomorphization counterrevolutionaries"
+
+    tokens: Final = litellm.encode(model=model, text=text)
+
+    assert len(tokens) == litellm.token_counter(model=model, text=text)
+    assert litellm.decode(model=model, tokens=tokens) == text

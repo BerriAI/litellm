@@ -28,6 +28,7 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._uuid import uuid
@@ -59,6 +60,7 @@ from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -72,6 +74,7 @@ from litellm.proxy.common_request_processing import (
     FirstChunkSseFraming,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
+    ProxyRouteType,
     _anthropic_messages_cache_key_header,
     _bill_partial_streamed_spend_on_disconnect,
     _buffer_first_chunk_honoring_disconnect,
@@ -6234,6 +6237,175 @@ class TestHandleLLMApiExceptionProviderOverload:
         original_exception: Final = recording_hook.original_exception
         assert original_exception is not None
         assert original_exception.status_code == expected_status
+
+
+class TestHandleLLMApiExceptionCreateMayExist:
+    class _ReplacingFailureHook(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> HTTPException:
+            return HTTPException(status_code=503, detail="Video service is busy")
+
+    class _GuardrailThatTimesOut(CustomLogger):
+        async def async_pre_call_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            cache: DualCache,
+            data: dict[str, object],
+            call_type: str,
+        ) -> None:
+            raise httpx.ReadTimeout("guardrail timed out", request=httpx.Request("POST", "https://guardrail.invalid/check"))
+
+    async def _invoke(
+        self,
+        exc: Exception,
+        route_type: ProxyRouteType,
+        monkeypatch: pytest.MonkeyPatch,
+        callbacks: tuple[CustomLogger, ...] = (),
+    ) -> ProxyException:
+        import litellm.proxy.common_request_processing as cpr
+        from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+        async def provider_call() -> object:
+            raise exc
+
+        async def fake_route_request(**_kwargs: object) -> Coroutine[object, object, object]:
+            return provider_call()
+
+        monkeypatch.setattr(cpr, "route_request", fake_route_request)
+        monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+        processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "sora-2", "prompt": "a red ball rolling"})
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="<API_KEY>")
+        request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/videos", "query_string": b"", "headers": []}
+        )
+
+        with pytest.raises((openai.APIError, httpx.TransportError)) as failed:
+            await processor.base_process_llm_request(
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=user_api_key_dict,
+                route_type=route_type,
+                proxy_logging_obj=proxy_logging_obj,
+                general_settings={},
+                proxy_config=RealProxyConfig(),
+                version=None,
+            )
+        with pytest.raises(ProxyException) as raised:
+            await processor.handle_llm_api_exception(
+                e=failed.value, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
+            )
+
+        return raised.value
+
+    async def test_a_failure_hook_that_replaces_the_timeout_still_tells_the_caller_not_to_send_it_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, "avideo_generation", monkeypatch, (self._ReplacingFailureHook(),))
+
+        assert proxy_exc.code == "503"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert "The provider may already have created this video," in proxy_exc.message
+
+    @pytest.mark.parametrize(
+        ("route_type", "created", "where_to_check"),
+        (
+            ("avideo_generation", "video", "check with the provider"),
+            ("avideo_remix", "video", "check with the provider"),
+            ("avideo_edit", "video", "check with the provider"),
+            ("avideo_extension", "video", "check with the provider"),
+            ("avideo_create_character", "character", "check with the provider"),
+            ("acreate_container", "container", "check your newest containers"),
+        ),
+    )
+    async def test_a_create_that_timed_out_tells_the_caller_not_to_send_it_again(
+        self, route_type: ProxyRouteType, created: str, where_to_check: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert (
+            f"The provider may already have created this {created}, so {where_to_check} before you send it again"
+            in proxy_exc.message
+        )
+
+    @staticmethod
+    def _create_whose_answer_a_parser_could_not_read() -> openai.APIError:
+        def parse_a_list_as_an_object() -> str:
+            raise AttributeError("'list' object has no attribute 'get'")
+
+        try:
+            read_create_answer(parse_a_list_as_an_object)
+        except CreatedButUnreadable as unreadable:
+            try:
+                litellm.exception_type(model="sora-2", custom_llm_provider="openai", original_exception=unreadable)
+            except openai.APIError as mapped:
+                return mapped
+        raise AssertionError("an unreadable create answer must map to an openai.APIError")
+
+    @pytest.mark.parametrize(
+        ("route_type", "created", "where_to_check"),
+        (
+            ("avideo_generation", "video", "check with the provider"),
+            ("acreate_container", "container", "check your newest containers"),
+        ),
+    )
+    async def test_a_create_whose_answer_a_parser_could_not_read_is_not_called_an_invalid_request(
+        self, route_type: ProxyRouteType, created: str, where_to_check: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = self._create_whose_answer_a_parser_could_not_read()
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert proxy_exc.code != "400"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert (
+            f"The provider may already have created this {created}, so {where_to_check} before you send it again"
+            in proxy_exc.message
+        )
+
+    @pytest.mark.parametrize(
+        ("route_type", "exc"),
+        (
+            pytest.param(
+                "avideo_status",
+                litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai"),
+                id="read-timeout",
+            ),
+            pytest.param(
+                "avideo_generation",
+                litellm.BadRequestError(message="prompt is required", model="sora-2", llm_provider="openai"),
+                id="create-rejected",
+            ),
+        ),
+    )
+    async def test_a_read_or_a_rejected_create_leaves_retries_to_the_caller(
+        self, route_type: ProxyRouteType, exc: Exception, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert "x-should-retry" not in proxy_exc.headers
+        assert "may already have created" not in proxy_exc.message
+
+    @pytest.mark.parametrize("route_type", ("avideo_generation", "acreate_container"))
+    async def test_a_guardrail_that_times_out_before_the_provider_call_leaves_retries_to_the_caller(
+        self, route_type: ProxyRouteType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch, (self._GuardrailThatTimesOut(),))
+
+        assert "x-should-retry" not in proxy_exc.headers
+        assert "may already have created" not in proxy_exc.message
 
 
 class TestHandleLLMApiExceptionFramingHeaders:
@@ -19617,3 +19789,88 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/vector_stores", "avector_store_create"),
+        ("/v1/vector_stores/vs_1/search", "avector_store_search"),
+        ("/v1/ocr", "aocr"),
+        ("/v1/videos", "avideo_generation"),
+        ("/v1/containers", "acreate_container"),
+    ],
+)
+def test_a_request_rejected_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "content", "call_type"),
+    [
+        ("/v1/embeddings", b'{"model": "tts-1", "input": [[]]}', "aembedding"),
+        ("/v1/completions", b'{"model": "tts-1", "prompt": "hi", "metadata": []}', "atext_completion"),
+    ],
+)
+def test_a_request_that_breaks_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    content: bytes,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, content=content, headers={"Content-Type": "application/json"})
+
+    assert response.status_code == 500, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call_type"),
+    [
+        ("/v1/responses", {"model": "tts-1", "input": "hi", "stream": True, "total_timeout": 30}, "aresponses"),
+        (
+            "/v1/responses",
+            {"model": "tts-1", "input": [{"role": "user", "content": "hi"}], "stream": True, "total_timeout": 30},
+            "aresponses",
+        ),
+        ("/v1/embeddings", {"model": "tts-1", "input": "hi", "total_timeout": 5}, "aembedding"),
+    ],
+)
+def test_a_refused_total_timeout_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    body: dict[str, object],
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_responses_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "polling_via_cache_enabled", "all")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", MagicMock())
+
+    response: Final = admin_proxy_client.post(
+        "/v1/responses", json={"model": "tts-1", "input": "hi", "background": True, "total_timeout": 30}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "aresponses")

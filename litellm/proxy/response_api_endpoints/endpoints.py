@@ -482,7 +482,7 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
-        processor = ProxyBaseLLMRequestProcessing(data=data)
+        processor = ProxyBaseLLMRequestProcessing(data=data, route_type="aresponses")
         try:
             # A background request runs after its polling id is returned, so a total_timeout it
             # cannot apply is refused (or a header one dropped) before the id is handed out.
