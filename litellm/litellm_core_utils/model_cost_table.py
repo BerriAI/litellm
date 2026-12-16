@@ -80,6 +80,7 @@ class _ScheduleCheck:
 
 
 _SCHEDULE_CHECK: Final = _ScheduleCheck()
+_ROW_WRITES: Final = threading.Lock()
 
 
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
@@ -140,6 +141,13 @@ def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
     return name in row if value is None else row.get(name) != value
 
 
+def _with_prices(row: Mapping[str, object], prices: Mapping[str, object]) -> dict[str, object]:
+    fields: Final = {
+        name: value for name, value in {**row, **prices}.items() if name not in prices or prices[name] is not None
+    }
+    return AliasedCostEntry(fields, row.names, row.registered_fields) if isinstance(row, AliasedCostEntry) else fields
+
+
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
     """Once per UTC hour and per table write, moves every due ``scheduled_pricing`` price onto its row."""
     seconds: Final = time.time()
@@ -158,10 +166,16 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
             if isinstance(row, dict) and SCHEDULED_PRICING in row
         }
         moved: Final = tuple((row, prices) for row in scheduled.values() if (prices := _due_prices(row, now)))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # a row is untyped JSON
-        for row, prices in moved:  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
-            row.update({name: value for name, value in prices.items() if value is not None})  # pyright: ignore[reportUnknownMemberType]  # a row is untyped JSON
-            for name in (name for name, value in prices.items() if value is None):
-                del row[name]
+        switched: Final = {id(row): _with_prices(row, prices) for row, prices in moved}  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # a row is untyped JSON
+        if switched and isinstance(table, dict):
+            with _ROW_WRITES:
+                table.update(  # pyright: ignore[reportUnknownMemberType]  # litellm.model_cost is an untyped dict
+                    {
+                        key: switched[id(row)]
+                        for key, row in tuple(table.items())  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
+                        if scheduled.get(id(row)) is row and id(row) in switched  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
+                    }
+                )
         alive: Final = tuple(
             (listener, drop) for listener in _SCHEDULE_CHECK.listeners if (drop := listener()) is not None
         )
@@ -199,7 +213,8 @@ def publish(table: dict[str, object]) -> None:
 
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
-    rows.update(written)
+    with _ROW_WRITES:
+        rows.update(written)
     _WRITES.record()
 
 

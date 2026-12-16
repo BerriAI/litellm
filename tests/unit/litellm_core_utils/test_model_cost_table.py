@@ -262,3 +262,28 @@ def test_a_scheduled_rate_masked_by_a_registered_flat_rate_leaves_the_rate_alrea
         after: Final = litellm.get_model_info(_MODEL)[reasoning]
 
     assert (before, after) == (1.5, 1.5)
+
+
+def test_a_row_read_before_the_switch_never_shows_a_mix_of_old_and_new_prices() -> None:
+    cached: Final = "cache_read_input_token_cost"
+    publish(
+        {
+            **litellm.model_cost,
+            _MODEL: {
+                **_scheduled_row(
+                    {"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": _REGULAR, cached: None}
+                ),
+                cached: 0.5,
+            },
+        }
+    )
+
+    with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
+        _ = litellm.get_model_info(_MODEL)
+        held: Final = litellm.model_cost[_MODEL]
+    with time_machine.travel(_SWITCH, tick=False):
+        _ = litellm.get_model_info(_MODEL)
+        live: Final = litellm.model_cost[_MODEL]
+
+    assert (held["input_cost_per_token"], held.get(cached)) == (_PROMO, 0.5)
+    assert (live["input_cost_per_token"], live.get(cached)) == (_REGULAR, None)
