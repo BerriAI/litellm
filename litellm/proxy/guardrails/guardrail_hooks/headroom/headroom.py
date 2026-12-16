@@ -833,6 +833,7 @@ class HeadroomGuardrail(CustomGuardrail):
         end_time: Final = time.time()
         match outcome:
             case Unsupported(status_code=413):
+                self._gateway_turn_retry_at = 0.0
                 return None
             case Unsupported(status_code=status_code):
                 self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
@@ -987,21 +988,10 @@ class HeadroomGuardrail(CustomGuardrail):
             verbose_proxy_logger.debug("Headroom: background request; skipping compression")
             return inputs
 
-        turned: Final = (
-            await self._apply_gateway_turn(inputs, request_data)
-            if self.gateway_turn and self._clock() >= self._gateway_turn_retry_at
-            else None
-        )
-        if turned is not None and not isinstance(turned, _GatewayTurnFailed):
-            return turned
-
         structured_messages: Final = inputs.get("structured_messages")
-        if not _is_object_list(structured_messages) or not structured_messages:
-            return inputs
-
-        messages: Final = [m for m in structured_messages if _is_str_object_dict(m)]
-        if not messages:
-            return inputs
+        messages: Final = (
+            [m for m in structured_messages if _is_str_object_dict(m)] if _is_object_list(structured_messages) else []
+        )
 
         # The last user message is the instruction the model is being asked to
         # act on, so replacing it with a marker means the model answers a
@@ -1017,6 +1007,17 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         protected_indices: Final = _protected_indices(messages, raw_retrieve_call_ids)
         compressible: Final = [m for i, m in enumerate(messages) if i not in protected_indices]
+        turned: Final = (
+            await self._apply_gateway_turn(inputs, request_data)
+            if self.gateway_turn
+            and (compressible or request_data.get("tools"))
+            and self._clock() >= self._gateway_turn_retry_at
+            else None
+        )
+        if turned is not None and not isinstance(turned, _GatewayTurnFailed):
+            return turned
+        if not messages:
+            return inputs
         if isinstance(turned, _GatewayTurnFailed):
             return self._after_failed_gateway_turn(inputs, request_data, turned, bool(compressible))
         if not compressible:

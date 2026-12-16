@@ -24,6 +24,7 @@ Tests cover:
 import asyncio
 import datetime
 import json
+from collections.abc import Callable
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3308,9 +3309,11 @@ def _caller(session_id: str | None = "conversation-1", api_key: str = "hashed-ke
     }
 
 
-def _headroom(*answers: httpx.Response | Exception, **config: object) -> tuple[HeadroomGuardrail, list[dict]]:
+def _headroom(
+    *answers: httpx.Response | Exception, **config: object
+) -> tuple[HeadroomGuardrail, list[dict[str, object]]]:
     pending: Final = list(answers)
-    received: Final[list[dict]] = []
+    received: Final[list[dict[str, object]]] = []
 
     def reply(request: httpx.Request) -> httpx.Response:
         received.append(json.loads(request.content))
@@ -3345,12 +3348,12 @@ def _row_answer() -> httpx.Response:
     return httpx.Response(200, json={"messages": COMPRESSED_MESSAGES, "tokens_before": 1000, "tokens_after": 100})
 
 
-def _compressed_claude_code_rows(rows: list) -> list:
+def _compressed_claude_code_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return [*rows[:2], {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]}, *rows[3:]]
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_compresses_claude_code_and_forwards_the_request_headroom_returns():
+async def test_gateway_turn_compresses_claude_code_and_forwards_the_request_headroom_returns() -> None:
     from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 
     data: Final = {
@@ -3395,7 +3398,7 @@ async def test_gateway_turn_compresses_claude_code_and_forwards_the_request_head
     ],
     ids=["chat", "responses"],
 )
-async def test_gateway_turn_rewrites_chat_and_responses_requests(handler_path: str, row_key: str):
+async def test_gateway_turn_rewrites_chat_and_responses_requests(handler_path: str, row_key: str) -> None:
     import importlib
 
     module_name, class_name = handler_path.rsplit(".", 1)
@@ -3425,7 +3428,9 @@ async def test_gateway_turn_rewrites_chat_and_responses_requests(handler_path: s
         pytest.param(lambda: _gateway_answer({"model": "gpt-5.5"}), id="answer_without_rows"),
     ],
 )
-async def test_headroom_without_the_gateway_turn_gets_row_compression_and_is_not_asked_again(unsupported):
+async def test_headroom_without_the_gateway_turn_gets_row_compression_and_is_not_asked_again(
+    unsupported: Callable[[], httpx.Response],
+) -> None:
     guardrail, received = _headroom(unsupported(), _row_answer(), _row_answer())
 
     first = await guardrail.apply_guardrail(
@@ -3444,6 +3449,11 @@ async def test_headroom_without_the_gateway_turn_gets_row_compression_and_is_not
     assert [sent["config"]["mode"] for sent in received] == ["lossless", "ccr", "ccr"]
 
 
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+
 _HEADROOM_DOWN: Final = {
     "unreachable": (httpx.ReadError("connection reset"),),
     "server_error": (httpx.Response(500, text="boom"),),
@@ -3453,7 +3463,9 @@ _HEADROOM_DOWN: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
-async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(answers):
+async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(
+    answers: tuple[httpx.Response | Exception, ...],
+) -> None:
     guardrail, received = _headroom(*answers)
 
     with pytest.raises(HTTPException) as raised:
@@ -3469,7 +3481,9 @@ async def test_gateway_turn_failure_blocks_the_request_when_fail_closed(answers)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
-async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_open(answers):
+async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_open(
+    answers: tuple[httpx.Response | Exception, ...],
+) -> None:
     guardrail, _ = _headroom(*answers, unreachable_fallback="fail_open")
     inputs: Final = GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES)
     request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
@@ -3483,17 +3497,36 @@ async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_ope
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
-async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_when_fail_closed(answers):
+async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_when_fail_closed(
+    answers: tuple[httpx.Response | Exception, ...],
+) -> None:
     guardrail, received = _headroom(*answers)
     one_line: Final = [{"role": "user", "content": "what is 2 + 2?"}]
     inputs: Final = GenericGuardrailAPIInputs(texts=["what is 2 + 2?"], structured_messages=one_line)
-    request_data: Final = {"messages": one_line, **_caller()}
+    request_data: Final = {"messages": one_line, "tools": [_WEATHER_TOOL], **_caller()}
 
     result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
 
     assert result is inputs
     assert request_data["messages"] is one_line
     assert [sent["config"]["mode"] for sent in received] == ["lossless"] * len(answers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tools", "modes"), [([], []), ([_WEATHER_TOOL], ["lossless"])], ids=["no_tools", "tools"])
+async def test_gateway_turn_asks_headroom_about_a_one_line_chat_only_when_it_has_tools(
+    tools: list[dict[str, object]], modes: list[str]
+) -> None:
+    one_line: Final = [{"role": "user", "content": "what is 2 + 2?"}]
+    guardrail, received = _headroom(_gateway_answer({"messages": one_line, "tools": tools}))
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(texts=["what is 2 + 2?"], structured_messages=one_line),
+        request_data={"messages": one_line, "tools": tools, **_caller()},
+        input_type="request",
+    )
+
+    assert [sent["config"]["mode"] for sent in received] == modes
 
 
 class _Clock:
@@ -3514,7 +3547,9 @@ async def _compress_conversation(guardrail: HeadroomGuardrail) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers", _HEADROOM_DOWN.values(), ids=_HEADROOM_DOWN.keys())
-async def test_gateway_turn_failure_uses_row_compression_until_the_pause_ends(answers):
+async def test_gateway_turn_failure_uses_row_compression_until_the_pause_ends(
+    answers: tuple[httpx.Response | Exception, ...],
+) -> None:
     clock: Final = _Clock()
     compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
     guardrail, received = _headroom(
@@ -3535,12 +3570,12 @@ async def test_gateway_turn_failure_uses_row_compression_until_the_pause_ends(an
 
 
 @pytest.mark.asyncio
-async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends():
+async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends() -> None:
     clock: Final = _Clock()
     compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
     probing: Final = asyncio.Event()
     release: Final = asyncio.Event()
-    received: Final[list[dict]] = []
+    received: Final[list[dict[str, object]]] = []
 
     async def reply(request: httpx.Request) -> httpx.Response:
         sent = json.loads(request.content)
@@ -3572,7 +3607,7 @@ async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_retries_a_busy_session_once():
+async def test_gateway_turn_retries_a_busy_session_once() -> None:
     compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
     guardrail, received = _headroom(httpx.Response(503, text="busy"), _gateway_answer({"messages": compressed}))
     request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
@@ -3595,7 +3630,9 @@ async def test_gateway_turn_retries_a_busy_session_once():
         pytest.param({}, {}, id="no_caller_such_as_the_auto_router_scratch_request"),
     ],
 )
-async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(config, caller):
+async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(
+    config: dict[str, object], caller: dict[str, object]
+) -> None:
     guardrail, received = _headroom(_row_answer(), **config)
 
     result = await guardrail.apply_guardrail(
@@ -3614,16 +3651,18 @@ async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(config,
     [({}, "lossless"), ({"compression_mode": "lossy_inline"}, "lossy_inline")],
     ids=["default", "lossy_inline"],
 )
-async def test_gateway_turn_sends_headroom_the_configured_compression_mode(monkeypatch, config, mode):
+async def test_gateway_turn_sends_headroom_the_configured_compression_mode(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, object], mode: str
+) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
     from litellm.types.guardrails import LitellmParams
 
     monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
     params = LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn=True, **config)
     guardrail = initialize_guardrail(params, {"guardrail_name": "headroom", "litellm_params": params})
-    sent: Final[list[dict]] = []
+    sent: Final[list[dict[str, object]]] = []
 
-    def _answer(**kwargs):
+    def _answer(**kwargs: object) -> httpx.Response:
         sent.append(kwargs["json"])
         return _gateway_answer({"messages": ORIGINAL_MESSAGES})
 
@@ -3643,7 +3682,7 @@ async def test_gateway_turn_sends_headroom_the_configured_compression_mode(monke
     [{"skip_system_message_in_guardrail": True}, {"skip_tool_message_in_guardrail": True}, {"scan_only_tool_results": True}],
     ids=["skip_system", "skip_tool", "scan_only_tool_results"],
 )
-async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope):
+async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope: dict[str, bool]) -> None:
     from litellm.proxy.guardrails.guardrail_registry import _configure_callback_scoping
     from litellm.types.guardrails import LitellmParams
 
@@ -3663,7 +3702,7 @@ async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_aw
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credential", ["authorization", "headers"])
-async def test_gateway_turn_never_sends_headroom_tool_credentials(credential):
+async def test_gateway_turn_never_sends_headroom_tool_credentials(credential: str) -> None:
     secret: Final = "-".join(("mcp", "secret"))
     tools: Final = [
         {
@@ -3686,10 +3725,10 @@ async def test_gateway_turn_never_sends_headroom_tool_credentials(credential):
     assert secret not in json.dumps(received)
 
 
-def test_gateway_session_follows_the_conversation_not_its_cache_markers():
+def test_gateway_session_follows_the_conversation_not_its_cache_markers() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import gateway_session_id
 
-    def session(request: dict, first_text: str = "Fix the bug", cache_control: bool = False) -> str | None:
+    def session(request: dict[str, object], first_text: str = "Fix the bug", cache_control: bool = False) -> str | None:
         part: Final = {"type": "text", "text": first_text}
         rows: Final = [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}]
         return gateway_session_id(request, rows, "claude-sonnet-4-5", ("key", "hashed-key"))
@@ -3708,7 +3747,7 @@ _COMPRESSION_TIMEOUT: Final = {"error": {"type": "compression_timeout", "message
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_headroom_timed_out_twice_goes_on_uncompressed_even_when_fail_closed():
+async def test_gateway_turn_headroom_timed_out_twice_goes_on_uncompressed_even_when_fail_closed() -> None:
     clock: Final = _Clock()
     guardrail, received = _headroom(
         httpx.Response(503, json=_COMPRESSION_TIMEOUT),
@@ -3731,7 +3770,7 @@ async def test_gateway_turn_headroom_timed_out_twice_goes_on_uncompressed_even_w
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_too_large_for_headroom_uses_row_compression_for_that_request_only():
+async def test_gateway_turn_too_large_for_headroom_uses_row_compression_for_that_request_only() -> None:
     compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
     guardrail, received = _headroom(
         httpx.Response(413, json={"error": {"type": "request_too_large"}}),
@@ -3751,7 +3790,28 @@ async def test_gateway_turn_too_large_for_headroom_uses_row_compression_for_that
 
 
 @pytest.mark.asyncio
-async def test_gateway_turn_keeps_a_system_prompt_headroom_left_out_of_its_answer():
+async def test_gateway_turn_too_large_for_headroom_when_the_pause_ends_lifts_the_pause() -> None:
+    clock: Final = _Clock()
+    compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
+    guardrail, received = _headroom(
+        httpx.ReadError("connection reset"),
+        httpx.Response(413, json={"error": {"type": "request_too_large"}}),
+        _row_answer(),
+        _gateway_answer({"messages": compressed}),
+        unreachable_fallback="fail_open",
+        clock=clock,
+    )
+
+    await _compress_conversation(guardrail)
+    clock.now += 301
+    await _compress_conversation(guardrail)
+    await _compress_conversation(guardrail)
+
+    assert [sent["config"]["mode"] for sent in received] == ["lossless", "lossless", "ccr", "lossless"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_a_system_prompt_headroom_left_out_of_its_answer() -> None:
     compressed: Final = [COMPRESSED_MESSAGES[0], *ORIGINAL_MESSAGES[1:]]
     guardrail, received = _headroom(_gateway_answer({"messages": compressed}))
     request_data: Final = {"messages": ORIGINAL_MESSAGES, "system": "Answer in French", **_caller()}
@@ -3770,8 +3830,8 @@ async def test_gateway_turn_keeps_a_system_prompt_headroom_left_out_of_its_answe
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("configured", "modes"), [({}, ["ccr"]), ({"gateway_turn": True}, ["lossless"])])
 async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
-    monkeypatch: pytest.MonkeyPatch, configured, modes
-):
+    monkeypatch: pytest.MonkeyPatch, configured: dict[str, object], modes: list[str]
+) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
     from litellm.types.guardrails import LitellmParams
 

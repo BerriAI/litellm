@@ -45,20 +45,23 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
     gateway_turn: bool = Field(
         default=False,
         description=(
-            "Off by default. Send Headroom the whole provider request and forward the request it returns, which "
-            "keeps the provider's prompt cache warm and reaches Claude Code and Codex traffic, so it suits routes "
-            "with prompt caching. Every request then calls Headroom, so a hung Headroom delays each worker's "
-            "requests by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom "
-            "is detected and served by per-message compression instead."
+            "Off by default. Send Headroom the whole provider request and forward the request it returns, so the "
+            "provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool "
+            "definitions, so a session's first request cannot reuse a prompt cache written without this option, "
+            "which can make short sessions cost more. Requests with tools or history call Headroom, so a hung "
+            "Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an "
+            "older Headroom is detected and served by per-message compression instead."
         ),
     )
     compression_mode: HeadroomCompressionMode = Field(
         default="lossless",
         description=(
-            "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and "
-            "shrinks tool definitions by removing annotations such as examples, titles and deprecation flags. "
-            "'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way "
-            "for the model to get the original back."
+            "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only "
+            "shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it "
+            "saves little and, unlike per-message compression, leaves tool output at full size. 'lossy_inline' "
+            "also summarizes tool output, saving far more but able to change answers, with no way for the model to "
+            "get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one "
+            "replica by the `x-headroom-affinity` header LiteLLM sends."
         ),
     )
 
