@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
+from litellm.llms.anthropic.chat.transformation import openai_service_tier
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
@@ -807,7 +808,11 @@ def _build_responses_kwargs(
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):
-        responses_kwargs["service_tier"] = explicit_service_tier
+        responses_kwargs["service_tier"] = (
+            openai_service_tier(explicit_service_tier)
+            if isinstance(explicit_service_tier, str)
+            else explicit_service_tier
+        )
 
     deployment_include: Final = forwarded_kwargs.get("include")
     bridge_include: Final = responses_kwargs.get("include")

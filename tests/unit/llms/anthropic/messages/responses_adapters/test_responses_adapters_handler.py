@@ -1816,6 +1816,9 @@ DOCS_SERVER: Final = {"type": "url", "name": "docs", "url": "https://mcp.example
         pytest.param("fast", {**OPENAI_API, "service_tier": "auto"}, "priority", id="fast-wins-over-auto"),
         pytest.param(None, {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier"),
         pytest.param(None, {**OPENAI_API, "service_tier": "auto"}, "auto", id="forwarded-auto"),
+        pytest.param(
+            None, {**OPENAI_API, "service_tier": "standard_only"}, "default", id="anthropic-standard-only-as-default"
+        ),
     ],
 )
 def test_speed_fast_asks_for_the_priority_tier_unless_a_specific_service_tier_is_forwarded(
