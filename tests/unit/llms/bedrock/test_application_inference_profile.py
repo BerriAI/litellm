@@ -1,5 +1,6 @@
 import asyncio
 import binascii
+import contextvars
 import hashlib
 import hmac
 import itertools
@@ -13,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import reduce
+from functools import partial, reduce
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote
@@ -28,7 +29,9 @@ from litellm.llms.bedrock.application_inference_profile import (
     FIRST_LOOKUP_WAIT_SECONDS,
     ApplicationInferenceProfileLookup,
     ProfileLookupCache,
+    await_first_profile_lookup,
     foundation_model_behind_profile,
+    mark_first_lookup_awaited,
     needs_application_profile_lookup,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -754,6 +757,178 @@ def test_slow_first_lookup_does_not_hold_up_a_profile_whose_cache_key_lands_on_t
     assert (same_stripe_while_haiku_waits, haiku.result(timeout=10)) == (SONNET_4_5, HAIKU_5_5)
 
 
+def _held_until_released(
+    release: threading.Event, in_flight: Callable[[], object]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        in_flight()
+        if not release.wait(timeout=30):
+            return httpx.Response(503, json={"message": "the control plane never answered"})
+        profile: Final = next(p for arn, p in PROFILES.items() if _raw_path(request) == _profile_path(arn))
+        return httpx.Response(200, json=profile)
+
+    return answer
+
+
+async def _resolve_after_awaiting_the_first_lookup(
+    aws_params: Mapping[str, object],
+    *,
+    client: HTTPHandler,
+    lookups: ProfileLookupCache,
+    lookup_pool: ThreadPoolExecutor,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+    sync_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+) -> str | None:
+    awaited: Final = await await_first_profile_lookup(
+        HAIKU_PROFILE_ARN,
+        aws_params,
+        client=client,
+        lookups=lookups,
+        lookup_pool=lookup_pool,
+        first_lookup_wait_seconds=first_lookup_wait_seconds,
+    )
+    request_context: Final = contextvars.copy_context()
+    if awaited is not None:
+        request_context.run(mark_first_lookup_awaited, awaited)
+    return await asyncio.get_running_loop().run_in_executor(
+        None,
+        partial(
+            request_context.run,
+            foundation_model_behind_profile,
+            HAIKU_PROFILE_ARN,
+            aws_params,
+            client=client,
+            lookups=lookups,
+            refreshes=lookup_pool,
+            first_lookup_wait_seconds=sync_wait_seconds,
+        ),
+    )
+
+
+def test_async_first_lookups_for_cold_profile_keys_leave_the_default_executor_free_while_they_wait() -> None:
+    release: Final = threading.Event()
+    deployments: Final = tuple({"api_key": f"{BEARER_TOKEN}-{n}"} for n in range(3))
+
+    async def look_up_beside_an_unrelated_job() -> tuple[str, tuple[str | None, ...]]:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        in_flight: Final[asyncio.Queue[None]] = asyncio.Queue()
+        client: Final = _client(
+            _held_until_released(release, partial(loop.call_soon_threadsafe, in_flight.put_nowait, None))
+        )
+        lookups: Final = InMemoryCache()
+        with ThreadPoolExecutor(max_workers=len(deployments)) as lookup_pool:
+            requests: Final = tuple(
+                asyncio.create_task(
+                    _resolve_after_awaiting_the_first_lookup(
+                        aws_params, client=client, lookups=lookups, lookup_pool=lookup_pool
+                    )
+                )
+                for aws_params in deployments
+            )
+            try:
+                for _ in deployments:
+                    await asyncio.wait_for(in_flight.get(), timeout=10)
+                unrelated: Final = await asyncio.wait_for(loop.run_in_executor(None, str, "unrelated"), timeout=5)
+            finally:
+                release.set()
+            return unrelated, tuple(await asyncio.wait_for(asyncio.gather(*requests), timeout=10))
+
+    assert asyncio.run(look_up_beside_an_unrelated_job()) == ("unrelated", (HAIKU_5_5, HAIKU_5_5, HAIKU_5_5))
+
+
+def test_async_request_waiting_on_another_requests_first_lookup_holds_no_thread_and_gets_the_model() -> None:
+    release: Final = threading.Event()
+
+    async def wait_beside_unrelated_jobs() -> tuple[bool, tuple[str, str], tuple[str | None, ...], int]:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        in_flight: Final = asyncio.Event()
+        control_plane: Final = Mock(
+            side_effect=_held_until_released(release, partial(loop.call_soon_threadsafe, in_flight.set))
+        )
+        with ThreadPoolExecutor(max_workers=2) as lookup_pool:
+            resolve: Final = partial(
+                _resolve_after_awaiting_the_first_lookup,
+                STATIC_KEYS,
+                client=_client(control_plane),
+                lookups=InMemoryCache(),
+                lookup_pool=lookup_pool,
+                first_lookup_wait_seconds=60,
+            )
+            owner: Final = asyncio.create_task(resolve())
+            try:
+                await asyncio.wait_for(in_flight.wait(), timeout=10)
+                waiter: Final = asyncio.create_task(resolve())
+                await asyncio.sleep(0)
+                unrelated: Final = (
+                    await asyncio.wait_for(loop.run_in_executor(None, str, "default executor"), timeout=5),
+                    await asyncio.wait_for(asyncio.wrap_future(lookup_pool.submit(str, "lookup pool")), timeout=5),
+                )
+                still_waiting: Final = not waiter.done()
+            finally:
+                release.set()
+            answers: Final = tuple(await asyncio.wait_for(asyncio.gather(owner, waiter), timeout=10))
+        return still_waiting, unrelated, answers, control_plane.call_count
+
+    assert asyncio.run(wait_beside_unrelated_jobs()) == (
+        True,
+        ("default executor", "lookup pool"),
+        (HAIKU_5_5, HAIKU_5_5),
+        1,
+    )
+
+
+def test_sync_step_after_an_async_wait_that_ran_out_answers_at_once_and_the_next_request_gets_the_model() -> None:
+    release: Final = threading.Event()
+    control_plane: Final = Mock(side_effect=_held_until_released(release, lambda: None))
+    client: Final = _client(control_plane)
+    lookups: Final = InMemoryCache()
+
+    async def outwait_the_first_lookup() -> str | None:
+        with ThreadPoolExecutor(max_workers=1) as lookup_pool:
+            try:
+                return await asyncio.wait_for(
+                    _resolve_after_awaiting_the_first_lookup(
+                        STATIC_KEYS,
+                        client=client,
+                        lookups=lookups,
+                        lookup_pool=lookup_pool,
+                        first_lookup_wait_seconds=0.0,
+                        sync_wait_seconds=60,
+                    ),
+                    timeout=5,
+                )
+            finally:
+                release.set()
+
+    assert asyncio.run(outwait_the_first_lookup()) is None
+    assert foundation_model_behind_profile(HAIKU_PROFILE_ARN, STATIC_KEYS, client=client, lookups=lookups) == HAIKU_5_5
+    assert control_plane.call_count == 1
+
+
+def test_async_first_lookup_answers_at_once_once_the_lookup_pool_has_shut_down() -> None:
+    control_plane: Final = Mock(side_effect=_control_plane())
+    shut_down: Final = ThreadPoolExecutor(max_workers=1)
+    shut_down.shutdown()
+
+    resolved: Final = asyncio.run(
+        asyncio.wait_for(
+            _resolve_after_awaiting_the_first_lookup(
+                STATIC_KEYS,
+                client=_client(control_plane),
+                lookups=InMemoryCache(),
+                lookup_pool=shut_down,
+                sync_wait_seconds=60,
+            ),
+            timeout=5,
+        )
+    )
+
+    assert resolved is None
+    assert control_plane.call_count == 0
+
+
 @pytest.mark.parametrize(
     "model",
     [
@@ -771,8 +946,11 @@ def test_anything_but_an_application_profile_arn_resolves_nothing_without_a_requ
     resolved: Final = foundation_model_behind_profile(
         model, STATIC_KEYS, client=_client(control_plane), lookups=InMemoryCache()
     )
+    awaited: Final = asyncio.run(
+        await_first_profile_lookup(model, STATIC_KEYS, client=_client(control_plane), lookups=InMemoryCache())
+    )
 
-    assert resolved is None
+    assert (resolved, awaited) == (None, None)
     assert control_plane.call_count == 0
 
 
@@ -953,11 +1131,65 @@ def test_profile_arn_thinking_shape_holds_sync_async_and_streamed(
     assert bedrock.lookups.call_count == 1
 
 
-def test_second_request_on_a_profile_reuses_the_first_lookup(router: respx.MockRouter) -> None:
+def test_async_completion_looks_up_a_profile_off_the_request_threads_and_sends_the_adaptive_shape(
+    router: respx.MockRouter,
+) -> None:
+    release: Final = threading.Event()
+
+    async def complete_beside_an_unrelated_job() -> _Bedrock:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        in_flight: Final = asyncio.Event()
+        bedrock: Final = _bedrock(
+            router, _held_until_released(release, partial(loop.call_soon_threadsafe, in_flight.set))
+        )
+        completing: Final = asyncio.create_task(
+            litellm.acompletion(
+                model=f"bedrock/{HAIKU_PROFILE_ARN}",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=4096,
+                aws_region_name=PROFILE_REGION,
+                reasoning_effort="high",
+                **STATIC_KEYS,
+            )
+        )
+        try:
+            await asyncio.wait_for(in_flight.wait(), timeout=10)
+            await asyncio.wait_for(loop.run_in_executor(None, release.set), timeout=5)
+        finally:
+            release.set()
+        _ = await asyncio.wait_for(completing, timeout=10)
+        return bedrock
+
+    bedrock: Final = asyncio.run(complete_beside_an_unrelated_job())
+
+    (body,) = bedrock.converse_bodies()
+    assert _thinking_type(body) == "adaptive"
+    assert bedrock.lookups.call_count == 1
+
+
+def test_async_request_with_an_invalid_provider_param_gets_the_sync_error_and_makes_no_lookup(
+    router: respx.MockRouter,
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+    rejected: Final = {"custom_llm_provider": "bedrock", "aws_region_name": 5, "reasoning_effort": "high"}
+
+    with pytest.raises(litellm.BadRequestError) as sync_error:
+        _complete(HAIKU_PROFILE_ARN, **rejected)
+    with pytest.raises(litellm.BadRequestError) as async_error:
+        _complete(HAIKU_PROFILE_ARN, asynchronous=True, **rejected)
+
+    assert str(async_error.value) == str(sync_error.value)
+    assert "aws_region_name" in str(async_error.value)
+    assert bedrock.lookups.call_count == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_second_request_on_a_profile_reuses_the_first_lookup(router: respx.MockRouter, asynchronous: bool) -> None:
     bedrock: Final = _bedrock(router, _control_plane())
 
-    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", reasoning_effort="high")
-    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", thinking={"type": "adaptive"})
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", asynchronous=asynchronous, reasoning_effort="high")
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", asynchronous=asynchronous, thinking={"type": "adaptive"})
 
     assert bedrock.lookups.call_count == 1
     assert [_thinking_type(body) for body in bedrock.converse_bodies()] == ["adaptive", "adaptive"]
