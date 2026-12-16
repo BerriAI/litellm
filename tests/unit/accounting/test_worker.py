@@ -134,6 +134,8 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
         if "set_config('statement_timeout'" in statement:
             return ({"set_config": args[0]},)
+        if statement.startswith("SELECT 1 AS locked") or "AS budget_reset_at" in statement:
+            return ()
         return await ledger.query(statement, *args)
 
     transaction: Final = MagicMock()

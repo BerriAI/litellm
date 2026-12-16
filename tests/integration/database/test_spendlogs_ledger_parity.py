@@ -30,7 +30,7 @@ from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
-from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository
+from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository, DeliveryProjection
 from litellm.repositories.database import Database
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.responses.streaming_iterator import drain_logging_tasks
@@ -580,7 +580,7 @@ async def _assert_legacy_database_parity(
             if results[0][table] != result[table]
         }
         assert not differences, differences
-        prior_spend = 5 if reset_kind is not None and reset_kind != "scheduled" else 0
+        prior_spend = 5 if reset_kind is not None else 0
         assert results[-1]["LiteLLM_UserTable"][0]["spend"] == cost + prior_spend
         daily = results[-1]["LiteLLM_DailyUserSpend"][0]
         assert daily["compression_savings_spend"] > 0, results[-1]["LiteLLM_DailyUserSpend"]
@@ -599,9 +599,9 @@ async def _assert_legacy_database_parity(
         if reset_kind == "window_rollover":
             model_window = next(row for row in windows if row["entity_type"] == "model_max_budget")
             assert model_window["window_start"].startswith("2026-11-04")
-        if reset_kind in ("key", "global", "scheduled"):
+        if reset_kind in ("key", "global"):
             assert results[-1]["LiteLLM_VerificationToken"][0]["spend"] == cost
-        if reset_kind in ("global", "scheduled"):
+        if reset_kind == "global":
             assert results[-1]["LiteLLM_TeamTable"][0]["spend"] == cost
         if reset_kind == "team_member":
             assert results[-1]["LiteLLM_TeamMembership"][0]["spend"] == cost
@@ -637,7 +637,7 @@ async def test_missing_organization_matches_legacy_daily_rollups(parity_database
         assert connection.execute('SELECT count(*) FROM "LiteLLM_DailyOrganizationSpend"').fetchone() == (0,)
 
 
-@pytest.mark.parametrize("reset_kind", ["scheduled", "key", "team_member", "global", "window_rollover"])
+@pytest.mark.parametrize("reset_kind", ["key", "team_member", "global", "window_rollover"])
 @pytest.mark.asyncio
 async def test_pending_delivery_after_reset_matches_queued_legacy_spend(
     parity_database: str, monkeypatch: pytest.MonkeyPatch, reset_kind: str
@@ -649,19 +649,10 @@ def _prime_reset(url: str, reset_kind: str) -> None:
     with psycopg.connect(url, autocommit=True) as connection:
         for table in _ENTITY_TABLES:
             connection.execute(sql.SQL("UPDATE {} SET spend=5").format(sql.Identifier(table)))
-        if reset_kind == "scheduled":
-            for table in ("LiteLLM_VerificationToken", "LiteLLM_UserTable", "LiteLLM_TeamTable", "LiteLLM_BudgetTable"):
-                connection.execute(
-                    sql.SQL("UPDATE {} SET budget_duration='1d', budget_reset_at='2026-11-01'").format(
-                        sql.Identifier(table)
-                    )
-                )
-            connection.execute("UPDATE \"LiteLLM_ModelAccessGroupBudgetTable\" SET budget_id='budget'")
 
 
 async def _apply_reset(reset_kind: str, client: PrismaClient) -> None:
     from litellm.proxy._types import ResetSpendRequest, UserAPIKeyAuth, LitellmUserRoles
-    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
     from litellm.proxy.management_endpoints.key_management_endpoints import reset_key_spend_fn
     from litellm.proxy.management_endpoints.team_endpoints import reset_team_member_spend_fn
     from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
@@ -686,8 +677,115 @@ async def _apply_reset(reset_kind: str, client: PrismaClient) -> None:
         await reset_team_member_spend_fn(
             team_id="team", user_id="user", data=ResetSpendRequest(reset_to=0), user_api_key_dict=admin
         )
-    else:
-        await ResetBudgetJob(proxy_server.proxy_logging_obj, client).reset_budget()
+
+
+_BUDGETED_TABLES: Final = (
+    "LiteLLM_VerificationToken",
+    "LiteLLM_UserTable",
+    "LiteLLM_TeamTable",
+    "LiteLLM_TeamMembership",
+    "LiteLLM_OrganizationTable",
+    "LiteLLM_EndUserTable",
+    "LiteLLM_ProjectTable",
+    "LiteLLM_TagTable",
+    "LiteLLM_ModelAccessGroupBudgetTable",
+)
+
+
+def _delivery_served_at(served: datetime, spend: float) -> DeliveryProjection:
+    return DeliveryProjection(
+        {
+            "request_id": f"served-{served.isoformat()}",
+            "startTime": (served - timedelta(seconds=5)).isoformat(),
+            "endTime": served.isoformat(),
+            "api_key": "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
+            "user": "user",
+            "team_id": "team",
+            "spend": spend,
+            "model": "gpt-test",
+            "model_group": "gpt-test",
+            "custom_llm_provider": "openai",
+            "request_tags": ["tag"],
+            "metadata": {
+                "accounting_entities": {
+                    "api_key": "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
+                    "user": "user",
+                    "team_id": "team",
+                    "organization_id": "org",
+                    "end_user": "end-user",
+                    "project_id": "project",
+                    "agent_id": "agent",
+                },
+                "accounting_model_access_groups": ["group"],
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("key_clock", ["own", "budget_tier"])
+@pytest.mark.asyncio
+async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_lifetime_and_daily_spend(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, key_clock: str
+) -> None:
+    """Every budgeted row's period started at _NOW, so of two deliveries applied together, the request served an
+    hour before belongs to the closed period and the one served an hour after to the current one."""
+    monkeypatch.setenv("DATABASE_URL", parity_database)
+    clock: Final = {"duration": "1d", "reset_at": _NOW + timedelta(days=1)}
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s", clock
+        )
+        for table in ("LiteLLM_UserTable", "LiteLLM_TeamTable"):
+            connection.execute(
+                sql.SQL("UPDATE {} SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s").format(
+                    sql.Identifier(table)
+                ),
+                clock,
+            )
+        key_update: Final = (
+            "UPDATE \"LiteLLM_VerificationToken\" SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s"
+            if key_clock == "own"
+            else "UPDATE \"LiteLLM_VerificationToken\" SET budget_id='budget'"
+        )
+        connection.execute(key_update, clock)
+        for table in (
+            "LiteLLM_TeamMembership",
+            "LiteLLM_EndUserTable",
+            "LiteLLM_ProjectTable",
+            "LiteLLM_TagTable",
+            "LiteLLM_ModelAccessGroupBudgetTable",
+        ):
+            connection.execute(sql.SQL("UPDATE {} SET budget_id='budget'").format(sql.Identifier(table)))
+    client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
+    await client.db.connect()
+    try:
+        async with client.db.tx() as transaction:
+            await apply_deliveries(
+                transaction,
+                (
+                    _delivery_served_at(_NOW - timedelta(hours=1), 0.25),
+                    _delivery_served_at(_NOW + timedelta(hours=1), 0.5),
+                ),
+                prisma_client=client,
+                writer=DBSpendUpdateWriter(),
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+    finally:
+        await client.db.disconnect()
+
+    with psycopg.connect(parity_database) as connection:
+        period_spend: Final = {
+            table: connection.execute(sql.SQL("SELECT spend FROM {}").format(sql.Identifier(table))).fetchall()
+            for table in _BUDGETED_TABLES
+        }
+        assert period_spend == dict.fromkeys(period_spend, [(0.5,)])
+        assert connection.execute('SELECT spend FROM "LiteLLM_AgentsTable"').fetchall() == [(0.75,)]
+        assert connection.execute('SELECT spend FROM "LiteLLM_OrganizationMembership"').fetchall() == [(0.75,)]
+        assert connection.execute('SELECT total_spend FROM "LiteLLM_VerificationToken"').fetchall() == [(0.75,)]
+        assert connection.execute('SELECT total_spend FROM "LiteLLM_TeamMembership"').fetchall() == [(0.75,)]
+        assert connection.execute(
+            'SELECT date, spend FROM "LiteLLM_DailyUserSpend" ORDER BY date'
+        ).fetchall() == [("2026-11-01", 0.25), ("2026-11-02", 0.5)]
 
 
 @pytest.mark.parametrize("correction_order", ["before", "after"])

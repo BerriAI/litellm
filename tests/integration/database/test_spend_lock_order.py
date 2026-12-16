@@ -13,7 +13,7 @@ from prisma import Prisma
 
 from litellm.proxy._types import DBSpendUpdateTransactions
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, charged_team_ids, lock_teams
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
 from litellm.proxy.utils import ProxyLogging
 from litellm.repositories import unit_of_work
@@ -87,6 +87,7 @@ async def ledger(database: str) -> AsyncIterator[Prisma]:
 
 async def _apply_charges(client: Prisma, updates: DBSpendUpdateTransactions = _CHARGES) -> None:
     async with client.tx() as transaction:
+        await lock_teams(transaction, charged_team_ids(updates))
         await DBSpendUpdateWriter().apply_accounting_entities(client, ProxyLogging(UserApiKeyCache()), transaction, updates)
 
 

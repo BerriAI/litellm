@@ -1,12 +1,22 @@
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Final
 
-from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
-from litellm.accounting.projection import Contribution
+from litellm.accounting.budget_periods import (
+    ProjectedDelivery,
+    add_lifetime_spend,
+    current_period_starts,
+    served_at,
+    split_closed_periods,
+)
+from litellm.accounting.delivery_projection import entity_transactions, sum_contributions
+from litellm.accounting.projection import Contribution, project
+from litellm.proxy.common_utils.timezone_utils import get_budget_reset_settings
 from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend, commit_window_spend_updates
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.db_spend_update_writer import charged_team_ids, lock_teams
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     build_window_spend_transaction,
@@ -39,11 +49,17 @@ async def apply_deliveries(
 ) -> AppliedDeliveries:
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
-    contributions: Final = project_deliveries(deliveries)
+    projected: Final = tuple(ProjectedDelivery(served_at(item.row), project(item.row)) for item in deliveries)
+    charged: Final = sum_contributions(chain.from_iterable(item.contributions for item in projected))
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
+    await lock_teams(transaction, charged_team_ids(entity_transactions(charged)))
+    starts: Final = await current_period_starts(transaction, charged, get_budget_reset_settings())
+    charges: Final = split_closed_periods(projected, starts)
+    contributions: Final = sum_contributions(charges.current)
     await writer.apply_accounting_entities(
         prisma_client, proxy_logging_obj, transaction, entity_transactions(contributions)
     )
+    await add_lifetime_spend(transaction, sum_contributions(charges.closed))
     for table in sorted(DAILY_SPEND_TABLES.values(), key=lambda item: item.name):
         rows = tuple(
             {**dict(item.key), **dict(item.values), **dict(item.increments)}
