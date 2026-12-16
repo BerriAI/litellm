@@ -2988,7 +2988,7 @@ def test_proxy_decisions_dispatches_vercel_ai_gateway_deployment(
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/openai/gpt-6-luna-decisions"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -3047,7 +3047,7 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/example/unpriced-decider"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
