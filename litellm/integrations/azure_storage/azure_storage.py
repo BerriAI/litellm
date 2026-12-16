@@ -195,6 +195,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self.use_key_prefix: Final = str_to_bool(os.getenv("AZURE_STORAGE_USE_KEY_PREFIX")) is True
             self._clock: Callable[[], float] = clock
             self._service_client: _DataLakeServiceClient | None = None
+            self._read_service_client: _DataLakeServiceClient | None = None
             # Time that the azure service client expires, in order to reset the connection pool and keep it fresh
             self._service_client_timeout: float | None = None
 
@@ -321,10 +322,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _download_file(self, file_path: str) -> bytes:
         if self.azure_storage_account_key:
-            service_client: Final = await self.get_service_client()
-            file_client: Final = service_client.get_file_system_client(
-                file_system=self.azure_storage_file_system
-            ).get_file_client(file_path)
+            file_client: Final = (
+                self._read_client()
+                .get_file_system_client(file_system=self.azure_storage_file_system)
+                .get_file_client(file_path)
+            )
             return await (await file_client.download_file()).readall()
 
         async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
@@ -546,18 +548,27 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 f"AzureBlobStorageLogger is only available for premium users. {CommonProxyErrors.not_premium_user}"
             )
 
-    async def get_service_client(self) -> _DataLakeServiceClient:
+    def _new_service_client(self) -> _DataLakeServiceClient:
         from azure.storage.filedatalake.aio import DataLakeServiceClient
 
+        return DataLakeServiceClient(
+            account_url=self.azure_storage_dfs_endpoint, credential=self.azure_storage_account_key
+        )
+
+    def _read_client(self) -> _DataLakeServiceClient:
+        """The client Logs page reads share, apart from the one uploads replace every hour"""
+        if self._read_service_client is None:
+            self._read_service_client = self._new_service_client()
+        return self._read_service_client
+
+    async def get_service_client(self) -> _DataLakeServiceClient:
+        """The client uploads share, replaced once it is an hour old"""
         # expire old clients to recover from connection issues
         if self._service_client_timeout and self._service_client and self._service_client_timeout <= self._clock():
             await self._service_client.close()
             self._service_client = None
         if not self._service_client:
-            service_client: Final = DataLakeServiceClient(
-                account_url=self.azure_storage_dfs_endpoint,
-                credential=self.azure_storage_account_key,
-            )
+            service_client: Final = self._new_service_client()
             self._service_client = service_client
             self._service_client_timeout = self._clock() + _DEFAULT_TTL_FOR_HTTPX_CLIENTS
             return service_client
