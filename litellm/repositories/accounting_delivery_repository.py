@@ -349,14 +349,13 @@ class AccountingDeliveryRepository:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def has_due_delivery(self) -> bool:
-        return await self._exists(_DUE_DELIVERY_EXISTS)
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            return _EXISTS_ROWS.validate_python(await transaction.query_raw(_DUE_DELIVERY_EXISTS))[0]["found"]
 
     async def has_expired_applied(self, *, retention_days: int) -> bool:
-        return await self._exists(_EXPIRED_APPLIED_EXISTS, retention_days)
-
-    async def _exists(self, query: str, *args: object) -> bool:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            return _EXISTS_ROWS.validate_python(await transaction.query_raw(query, *args))[0]["found"]
+            rows: Final = await transaction.query_raw(_EXPIRED_APPLIED_EXISTS, retention_days)
+            return _EXISTS_ROWS.validate_python(rows)[0]["found"]
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
