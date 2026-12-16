@@ -11,7 +11,8 @@ attempted, mirroring `fallback_model_access.py`. It deliberately leaves the prim
 a zero-cost model is never blocked by budget, and only the paid fallback is refused. On by default;
 set `general_settings.enforce_fallback_budget: false` to restore the unguarded behaviour.
 
-Scope: the key's and the user's `max_budget`, plus the team member's per-model caps. Not covered yet,
+Scope: the key's and the user's `max_budget`, plus the team member's, organization's, project's, and tags'
+per-model caps. Not covered yet,
 and each needs a read-only evaluation path before it can be: team and team-member overall, end-user,
 org, global and other per-model budgets, whose auth-path functions enforce rather than report (they
 raise), so reusing them would fire threshold alerts and take spend reservations for a target that is
@@ -70,6 +71,59 @@ class _TeamMemberModelBudgetLimiter(Protocol):
     ) -> bool: ...
 
 
+class _ScopeModelBudgetLimiter(Protocol):
+    async def is_organization_within_model_budget(
+        self,
+        organization_id: str,
+        organization_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool: ...
+
+    async def is_project_within_model_budget(
+        self,
+        project_id: str,
+        project_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool: ...
+
+    async def is_tag_within_model_budget(
+        self,
+        tag: str,
+        tag_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool: ...
+
+
+async def _scopes_within_model_budget(
+    limiter: _ScopeModelBudgetLimiter, valid_token: UserAPIKeyAuth, model: str
+) -> bool:
+    try:
+        for organization_id, organization_budget in (valid_token.organization_model_max_budgets or {}).items():
+            await limiter.is_organization_within_model_budget(
+                organization_id=organization_id,
+                organization_model_max_budget=organization_budget,
+                model=model,
+                team_id=valid_token.team_id,
+            )
+        for project_id, project_budget in (valid_token.project_model_max_budgets or {}).items():
+            await limiter.is_project_within_model_budget(
+                project_id=project_id,
+                project_model_max_budget=project_budget,
+                model=model,
+                team_id=valid_token.team_id,
+            )
+        for tag, tag_budget in (valid_token.tag_model_max_budgets or {}).items():
+            await limiter.is_tag_within_model_budget(
+                tag=tag, tag_model_max_budget=tag_budget, model=model, team_id=valid_token.team_id
+            )
+    except litellm.BudgetExceededError:
+        return False
+    return True
+
+
 def _token_in_metadata(metadata: object) -> UserAPIKeyAuth | None:
     try:
         return _RequestMetadata.model_validate(metadata).user_api_key_auth
@@ -124,6 +178,7 @@ async def is_token_within_budget_for_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader,
     team_member_model_budget_limiter: _TeamMemberModelBudgetLimiter | None = None,
+    scope_model_budget_limiter: _ScopeModelBudgetLimiter | None = None,
 ) -> bool:
     """
     True when the key and the user behind it can still pay for `model`.
@@ -177,7 +232,9 @@ async def is_token_within_budget_for_model(
         except litellm.BudgetExceededError:
             return False
 
-    return True
+    return scope_model_budget_limiter is None or await _scopes_within_model_budget(
+        scope_model_budget_limiter, valid_token, model
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +247,7 @@ class RouterFallbackBudgetCheck:
 
     is_enforced: Callable[[], bool]
     team_member_model_budget_limiter: _TeamMemberModelBudgetLimiter | None = None
+    scope_model_budget_limiter: _ScopeModelBudgetLimiter | None = None
 
     async def __call__(self, *, model: str, request_kwargs: Mapping[str, object], ctx: RoutingContext) -> bool:
         if not self.is_enforced():
@@ -205,6 +263,7 @@ class RouterFallbackBudgetCheck:
                     valid_token=valid_token,
                     llm_router=ctx,
                     team_member_model_budget_limiter=self.team_member_model_budget_limiter,
+                    scope_model_budget_limiter=self.scope_model_budget_limiter,
                 ):
                     return False
             except Exception as e:  # noqa: BLE001  # fail closed: a spend lookup failure must not bill the caller

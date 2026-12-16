@@ -4,6 +4,42 @@ Modern Email Templates for LiteLLM Email Service with professional styling
 
 from typing import Final
 
+KEY_ROTATED_MESSAGE: Final = """                <p><strong>Your LiteLLM API key has been rotated</strong> as part of our ongoing commitment to security best practices.</p>"""
+
+KEY_ROTATED_INSTRUCTIONS: Final = """            <p>Update your applications and systems with the new API key. Here's an example:</p>
+            
+            <div class="code-block">
+<span class="code-keyword">import</span> openai<br>
+<br>
+client = openai.OpenAI(<br>
+&nbsp;&nbsp;api_key=<span class="code-string">"{key_token}"</span>,<br>
+&nbsp;&nbsp;base_url=<span class="code-string">"{base_url}"</span><br>
+)<br>
+<br>
+response = client.chat.completions.create(<br>
+&nbsp;&nbsp;model=<span class="code-string">"gpt-3.5-turbo"</span>, <span class="code-comment"># model to send to the proxy</span><br>
+&nbsp;&nbsp;messages = [<br>
+&nbsp;&nbsp;&nbsp;&nbsp;{{<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"role"</span>: <span class="code-string">"user"</span>,<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"content"</span>: <span class="code-string">"this is a test request, write a short poem"</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;}}<br>
+&nbsp;&nbsp;]<br>
+)
+            </div>
+            
+            <div class="separator"></div>
+            
+            <h2>Security Best Practices</h2>
+            <p style="margin-bottom: 12px;">To keep your API key secure:</p>
+            <ul style="margin: 0; padding-left: 20px; color: #333333;">
+                <li style="margin-bottom: 8px;">Never share your API key publicly or commit it to version control</li>
+                <li style="margin-bottom: 8px;">Store it securely using environment variables or secret management systems</li>
+                <li style="margin-bottom: 8px;">Monitor your API usage regularly for any unusual activity</li>
+                <li style="margin-bottom: 8px;">Rotate your keys periodically as a security best practice</li>
+            </ul>
+            
+            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="btn" style="color: #ffffff;">View Documentation</a>"""
+
 KEY_ROTATED_EMAIL_TEMPLATE: Final = """
 <!DOCTYPE html>
 <html lang="en">
@@ -166,7 +202,7 @@ KEY_ROTATED_EMAIL_TEMPLATE: Final = """
             </div>
             
             <div class="message">
-                <p><strong>Your LiteLLM API key has been rotated</strong> as part of our ongoing commitment to security best practices.</p>
+{message}
                 <p style="margin-top: 16px;">Your previous API key has been deactivated and will no longer work. Please update your applications with the new key below.</p>
             </div>
             
@@ -180,39 +216,7 @@ KEY_ROTATED_EMAIL_TEMPLATE: Final = """
             </div>
             
             <h2>Action Required</h2>
-            <p>Update your applications and systems with the new API key. Here's an example:</p>
-            
-            <div class="code-block">
-<span class="code-keyword">import</span> openai<br>
-<br>
-client = openai.OpenAI(<br>
-&nbsp;&nbsp;api_key=<span class="code-string">"{key_token}"</span>,<br>
-&nbsp;&nbsp;base_url=<span class="code-string">"{base_url}"</span><br>
-)<br>
-<br>
-response = client.chat.completions.create(<br>
-&nbsp;&nbsp;model=<span class="code-string">"gpt-3.5-turbo"</span>, <span class="code-comment"># model to send to the proxy</span><br>
-&nbsp;&nbsp;messages = [<br>
-&nbsp;&nbsp;&nbsp;&nbsp;{{<br>
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"role"</span>: <span class="code-string">"user"</span>,<br>
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"content"</span>: <span class="code-string">"this is a test request, write a short poem"</span><br>
-&nbsp;&nbsp;&nbsp;&nbsp;}}<br>
-&nbsp;&nbsp;]<br>
-)
-            </div>
-            
-            <div class="separator"></div>
-            
-            <h2>Security Best Practices</h2>
-            <p style="margin-bottom: 12px;">To keep your API key secure:</p>
-            <ul style="margin: 0; padding-left: 20px; color: #333333;">
-                <li style="margin-bottom: 8px;">Never share your API key publicly or commit it to version control</li>
-                <li style="margin-bottom: 8px;">Store it securely using environment variables or secret management systems</li>
-                <li style="margin-bottom: 8px;">Monitor your API usage regularly for any unusual activity</li>
-                <li style="margin-bottom: 8px;">Rotate your keys periodically as a security best practice</li>
-            </ul>
-            
-            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="btn" style="color: #ffffff;">View Documentation</a>
+{instructions}
             
             <div class="separator"></div>
             
