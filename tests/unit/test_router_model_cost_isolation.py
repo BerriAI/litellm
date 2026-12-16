@@ -1263,7 +1263,7 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
     backend_model: Final = "perplexity/box-isolation-check"
     catalog_row: Final = {
         "litellm_provider": "perplexity",
-        "mode": "evaluation",
+        "mode": "decisions",
         **({} if catalog_flag is None else {"supports_box_questions": catalog_flag}),
     }
     model_keys: Final = {
