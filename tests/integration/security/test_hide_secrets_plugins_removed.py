@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import threading
 import uuid
@@ -33,9 +34,9 @@ OPAQUE_ID: Final = base64.b64encode(hashlib.sha256(b"opaque-id").digest() * 2).d
     ids=("bundled-defaults", "plugins-removed"),
 )
 def test_plugins_removed_drops_only_the_named_detector(
-    tmp_path: Path, detect_secrets_config: dict[str, JsonValue] | None, opaque_id_kept: bool
+    tmp_path: Path, detect_secrets_config: JsonValue, opaque_id_kept: bool
 ) -> None:
-    def configure(configuration: dict[str, JsonValue]) -> None:
+    def configure(configuration: dict[str, JsonValue]) -> None:  # mutable-ok: harness hooks edit the config in place
         guardrails: Final = configuration["guardrails"]
         assert isinstance(guardrails, list) and isinstance(guardrails[0], dict)
         params: Final = guardrails[0]["litellm_params"]
@@ -151,40 +152,41 @@ def _default_on_calls(count: int) -> tuple[Call, ...]:
     )
 
 
-def _guardrail(variant: Variant, *, default_on: bool = False) -> dict[str, JsonValue]:
-    params: Final[dict[str, JsonValue]] = {"guardrail": "hide-secrets", "mode": "pre_call", "default_on": default_on}
+def _guardrail(variant: Variant, *, default_on: bool = False) -> JsonValue:
+    detection: Final[Mapping[str, JsonValue]] = (
+        {} if variant.config is None else {"detect_secrets_config": variant.config}
+    )
     return {
         "guardrail_name": variant.guardrail,
-        "litellm_params": params if variant.config is None else {**params, "detect_secrets_config": variant.config},
+        "litellm_params": {"guardrail": "hide-secrets", "mode": "pre_call", "default_on": default_on, **detection},
     }
 
 
 def _configure(
-    guardrails: Sequence[dict[str, JsonValue]], general: Mapping[str, JsonValue] | None = None
-) -> Callable[[dict[str, JsonValue]], None]:
-    def configure(configuration: dict[str, JsonValue]) -> None:
+    guardrails: Sequence[JsonValue], general: Mapping[str, JsonValue] | None = None
+) -> Callable[[dict[str, JsonValue]], None]:  # mutable-ok: harness hooks edit the config in place
+    def configure(configuration: dict[str, JsonValue]) -> None:  # mutable-ok: harness hooks edit the config in place
         settings: Final = configuration["general_settings"]
         router: Final = configuration["router_settings"]
         assert isinstance(settings, dict) and isinstance(router, dict)
-        configuration["guardrails"] = list(guardrails)
+        configuration["guardrails"] = list(guardrails)  # rebind-ok: harness hooks edit the config in place
         settings.update(general or {})
         router["disable_cooldowns"] = True
 
     return configure
 
 
-def _arguments() -> dict[str, JsonValue]:
+def _arguments() -> JsonValue:
     return {"env": TEXT, "ref": OPAQUE_ID, "beamer": BEAMER_TOKEN, "bittrex": BITTREX_KEY}
 
 
-def _request(call: Call) -> tuple[str, dict[str, JsonValue]]:
+def _request(call: Call) -> tuple[str, Mapping[str, JsonValue]]:
     text: Final = f"{call.marker} check these values\n{CONTENT}" + (f"\n{call.extra}" if call.extra else "")
-    common: Final[dict[str, JsonValue]] = {
+    common: Final[Mapping[str, JsonValue]] = {
         "cache": {"no-cache": True},
         **({"guardrails": list(call.guardrails)} if call.guardrails else {}),
     }
     if call.endpoint == "chat":
-        function: Final[dict[str, JsonValue]] = {"name": "read_env", "arguments": json.dumps(_arguments())}
         return "/v1/chat/completions", {
             **common,
             "model": "gpt",
@@ -194,7 +196,13 @@ def _request(call: Call) -> tuple[str, dict[str, JsonValue]]:
                 {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_env", "arguments": json.dumps(_arguments())},
+                        }
+                    ],
                 },
                 {"role": "tool", "tool_call_id": "call_1", "content": CONTENT},
             ],
@@ -238,11 +246,11 @@ def _burst(proxy: Gateway, calls: Sequence[Call]) -> tuple[httpx.Response, ...]:
         return tuple(pool.map(lambda call: _send(proxy, call), calls))
 
 
-def _attempts(captured: Sequence[Request], marker: str) -> tuple[dict[str, JsonValue], ...]:
+def _attempts(captured: Sequence[Request], marker: str) -> tuple[Mapping[str, JsonValue], ...]:
     return tuple(json.loads(request.body) for request in captured if marker.encode() in request.body)
 
 
-def _placements(endpoint: str, sent: Mapping[str, JsonValue]) -> dict[str, str]:
+def _placements(endpoint: str, sent: Mapping[str, JsonValue]) -> Mapping[str, str]:
     items: Final = sent["input"] if endpoint == "responses" else sent["messages"]
     assert isinstance(items, list) and len(items) == 3, sent
     return {"user text": json.dumps(items[0]), "tool call": json.dumps(items[1]), "tool result": json.dumps(items[2])}
@@ -255,7 +263,7 @@ def _assert_kept(endpoint: str, sent: Mapping[str, JsonValue], kept: frozenset[s
         assert kept == frozenset(TOKENS) or "[REDACTED]" in text, (placement, text)
 
 
-def _spend_row(rig: Rig, call_id: str) -> dict[str, JsonValue]:
+def _spend_row(rig: Rig, call_id: str) -> Mapping[str, JsonValue]:
     rows: Final = eventually(
         lambda: read_rows(
             'SELECT status, metadata FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s OR request_id=%s',
@@ -268,7 +276,7 @@ def _spend_row(rig: Rig, call_id: str) -> dict[str, JsonValue]:
     return rows[0]
 
 
-def _guardrail_runs(row: Mapping[str, JsonValue]) -> dict[str, dict[str, JsonValue]]:
+def _guardrail_runs(row: Mapping[str, JsonValue]) -> Mapping[str, Mapping[str, JsonValue]]:
     metadata: Final = row["metadata"]
     assert isinstance(metadata, dict), row
     information: Final = metadata.get("guardrail_information") or []
@@ -302,7 +310,9 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         yield rig
 
 
-MATRIX_CELLS: Final = tuple((variant, endpoint, stream) for variant in VARIANTS for endpoint, stream in SHAPES)
+MATRIX_CELLS: Final = tuple(
+    (variant, endpoint, stream) for variant, (endpoint, stream) in itertools.product(VARIANTS, SHAPES)
+)
 
 
 @pytest.mark.parametrize(
@@ -425,9 +435,7 @@ def test_guardrails_whose_plugins_share_a_detection_type_redact_in_either_order(
     configure: Final = _configure((_guardrail(leading, default_on=True), _guardrail(trailing)))
     calls: Final = tuple(
         Call(endpoint, guardrails, stream, _marker())
-        for _ in range(3)
-        for endpoint, stream in SHAPES
-        for guardrails in ((), (trailing.guardrail,))
+        for _, (endpoint, stream), guardrails in itertools.product(range(3), SHAPES, ((), (trailing.guardrail,)))
     )
     with tool_rig(tmp_path, _peer, configure=configure) as rig:
         rig.wire.drain()
@@ -454,7 +462,8 @@ def test_custom_plugin_sharing_a_bundled_detection_type_redacts_between_trimmed_
     order: Final = (AWS_ONLY, custom, defaults)
     configure: Final = _configure(tuple(_guardrail(variant, default_on=True) for variant in order))
     calls: Final = tuple(
-        Call(endpoint, (), stream, _marker(), PASSWORD_LINE) for _ in range(2) for endpoint, stream in SHAPES
+        Call(endpoint, (), stream, _marker(), PASSWORD_LINE)
+        for _, (endpoint, stream) in itertools.product(range(2), SHAPES)
     )
     with tool_rig(tmp_path, _peer, configure=configure) as rig:
         rig.wire.drain()
@@ -488,9 +497,7 @@ def test_custom_slack_plugin_leaves_the_default_guardrail_redacting_short_slack_
     configure: Final = _configure((_guardrail(defaults, default_on=True), _guardrail(custom)))
     calls: Final = tuple(
         Call(endpoint, guardrails, stream, _marker(), f"slack {SHORT_SLACK_TOKEN}")
-        for _ in range(3)
-        for endpoint, stream in SHAPES
-        for guardrails in ((), (custom.guardrail,))
+        for _, (endpoint, stream), guardrails in itertools.product(range(3), SHAPES, ((), (custom.guardrail,)))
     )
     with tool_rig(tmp_path, _peer, configure=configure) as rig:
         rig.wire.drain()
@@ -541,9 +548,7 @@ def test_guardrails_whose_plugin_files_share_a_class_name_each_use_their_own_det
     extra: Final = "\n".join(f"team {token}" for token in TEAM_TOKENS.values())
     calls: Final = tuple(
         Call(endpoint, (guardrail,), stream, _marker(), extra)
-        for _ in range(3)
-        for endpoint, stream in SHAPES
-        for guardrail in detects
+        for _, (endpoint, stream), guardrail in itertools.product(range(3), SHAPES, detects)
     )
     with tool_rig(tmp_path, _peer, configure=configure) as rig:
         rig.wire.drain()
@@ -598,7 +603,7 @@ def test_upstream_outage_while_scanning_keeps_values_redacted_and_recovers(tmp_p
         recovered: Final = _default_on_calls(20)
         with rig.owned.replacing_worker(min(workers)) as kill:
             kill()
-            served = _burst(rig.proxy, recovered)
+            served: Final = _burst(rig.proxy, recovered)
         after_replacement: Final = _default_on_calls(10)
         served_after: Final = _burst(rig.proxy, after_replacement)
         recovered_attempts: Final = rig.wire.drain()
@@ -640,7 +645,7 @@ def _kept_on_every_call(rig: Rig, guardrail: str) -> tuple[tuple[int, frozenset[
 
 
 def test_stored_guardrail_rejects_malformed_plugins_removed_and_keeps_the_live_config(tmp_path: Path) -> None:
-    general: Final[dict[str, JsonValue]] = {"store_model_in_db": True, "proxy_config_reload_interval_seconds": 5}
+    general: Final[Mapping[str, JsonValue]] = {"store_model_in_db": True, "proxy_config_reload_interval_seconds": 5}
     stored: Final = Variant(f"hs-stored-{uuid.uuid4().hex[:8]}", NO_BASE64, frozenset({"opaque"}))
     malformed: Final = {"plugins_removed": ["Base64HighEntropyString"]}
     with tool_rig(tmp_path, _peer, configure=_configure((), general)) as rig:
