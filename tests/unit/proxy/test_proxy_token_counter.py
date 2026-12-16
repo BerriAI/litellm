@@ -10437,14 +10437,16 @@ async def _count_on_one_bedrock_deployment(
     request_body: Mapping[str, JsonValue],
     peer_reply: Mapping[str, JsonValue],
     route: str = "messages",
+    model_info: Mapping[str, JsonValue] | None = None,
 ) -> tuple[object, tuple[httpx.Request, ...]]:
     peer: Final = _CountTokensPeer(peer_reply)
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
-    monkeypatch.setattr(
-        litellm.proxy.proxy_server,
-        "llm_router",
-        Router(model_list=[{"model_name": "counted", "litellm_params": dict(litellm_params)}]),
-    )
+    deployment: Final = {
+        "model_name": "counted",
+        "litellm_params": dict(litellm_params),
+        **({} if model_info is None else {"model_info": dict(model_info)}),
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
     with (
         patch.object(bedrock_count_tokens_http, "get_async_httpx_client", return_value=client),
         patch.object(bedrock_mantle_count_tokens_http, "get_async_httpx_client", return_value=client),
@@ -10479,6 +10481,17 @@ async def _count_on_one_bedrock_deployment(
             _MANTLE_US_EAST_1_COUNT_URL,
             "/us-east-1/bedrock/aws4_request",
             "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-haiku-4-5",
         ),
         (
             {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5"},
@@ -10554,6 +10567,7 @@ async def _count_on_one_bedrock_deployment(
     ids=[
         "opus-pinned-sigv4",
         "us-opus",
+        "haiku-in-its-region",
         "us-gov-region-prefix",
         "us-gov-region-name",
         "unlisted-claude-public-host-openai-v1",
@@ -10602,6 +10616,9 @@ async def test_messages_count_on_a_bedrock_mantle_deployment_uses_its_runtime_co
         },
         {"messages": [_PARIS_WEATHER_TURN]},
         {"inputTokens": 27},
+        model_info={
+            "token_count_model": {"model": "anthropic.claude-haiku-4-5-20251001-v1:0", "litellm_provider": "bedrock"}
+        },
     )
 
     assert response == {
