@@ -41,7 +41,7 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
@@ -156,6 +156,7 @@ def cost_per_token(
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
+            response=response,
         )
 
     key: Final = _cost_map_key(model, custom_llm_provider, region_name)
@@ -300,6 +301,7 @@ def _override_row_cost(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    response: object | None,
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
@@ -328,7 +330,7 @@ def _override_row_cost(
             model_info=row,
             custom_llm_provider=custom_llm_provider,
         )
-    return generic_cost_per_token(
+    prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider=custom_llm_provider or "",
@@ -337,6 +339,9 @@ def _override_row_cost(
         vertex_location=vertex_location,
         model_info=row,
     )
+    if custom_llm_provider == "gemini":
+        return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
+    return prompt_cost, completion_cost
 
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
@@ -497,7 +502,9 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
                 model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
             )
         case "gemini":
-            return gemini_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
+            return gemini_pricing.cost_per_token(
+                model=model, usage=usage, service_tier=service_tier, response=call.response
+            )
         case "deepseek":
             return deepseek_pricing.cost_per_token(model=model, usage=usage)
         case "tencent":

@@ -71,6 +71,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
+from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
@@ -11776,17 +11777,12 @@ class TestGetPublicMCPServers:
 
     @pytest.mark.parametrize("registered_in", ("config", "database", "both", "neither"))
     @pytest.mark.parametrize("public_ids", (None, [], ["server-id"], ["server-alias"], ["Server Name"]))
-    @pytest.mark.parametrize(
-        "strict,network_access,implicitly_public",
-        ((True, True, False), (True, False, False), (False, True, True), (False, False, False)),
-    )
+    @pytest.mark.parametrize("network_access", (True, False))
     def test_public_status_agrees_with_hub_membership(
         self,
         registered_in: Literal["config", "database", "both", "neither"],
         public_ids: list[str] | None,
-        strict: bool,
         network_access: bool,
-        implicitly_public: bool,
     ) -> None:
         manager: Final = MCPServerManager()
         server: Final = MCPServer(
@@ -11807,20 +11803,15 @@ class TestGetPublicMCPServers:
         manager.registry = {server.server_id: server} if registered_in in ("database", "both") else {}
         original_server: Final = server.model_dump()
         original_config_server: Final = config_server.model_dump()
-        expected_public: Final = registered_in != "neither" and (public_ids == [server.server_id] or implicitly_public)
+        expected_public: Final = registered_in != "neither" and public_ids == [server.server_id]
 
-        with (
-            patch("litellm.public_mcp_servers", public_ids),
-            patch("litellm.public_mcp_hub_strict_whitelist", strict),
-        ):
+        with patch("litellm.public_mcp_servers", public_ids):
             public_servers: Final = manager.get_public_mcp_servers()
             assert manager.is_mcp_server_public(server.server_id) is expected_public
             assert [item.server_id for item in public_servers] == ([server.server_id] if expected_public else [])
             assert manager.is_mcp_server_public("server-alias") is False
             assert manager.is_mcp_server_public("missing-server") is False
-            assert manager.is_mcp_server_public(server.server_id, public_ids=frozenset()) is (
-                registered_in != "neither" and implicitly_public
-            )
+            assert manager.is_mcp_server_public(server.server_id, public_ids=frozenset()) is False
 
         assert server.model_dump() == original_server
         assert config_server.model_dump() == original_config_server
@@ -11880,58 +11871,6 @@ class TestGetPublicMCPServers:
         """Whitelist references an unknown server_id → no spurious results."""
         manager = self._make_manager([self._make_server("a", available_on_public_internet=True)])
         assert manager.get_public_mcp_servers() == []
-
-
-class TestGetPublicMCPServersLegacyMode:
-    """
-    Legacy migration knob: litellm.public_mcp_hub_strict_whitelist=False
-    preserves the pre-fix OR-with-default semantics for one release so
-    operators that relied on the old behavior have a window to call
-    /v1/mcp/make_public before /public/mcp_hub goes empty.
-    """
-
-    def _make_server(self, server_id, available_on_public_internet=True):
-        return MCPServer(
-            server_id=server_id,
-            name=server_id,
-            server_name=server_id,
-            transport=MCPTransport.http,
-            available_on_public_internet=available_on_public_internet,
-        )
-
-    def _make_manager(self, servers):
-        manager = MCPServerManager()
-        for s in servers:
-            manager.config_mcp_servers[s.server_id] = s
-        return manager
-
-    @patch("litellm.public_mcp_hub_strict_whitelist", False)
-    @patch("litellm.public_mcp_servers", None)
-    def test_legacy_returns_default_flag_servers_when_whitelist_is_none(self):
-        """Legacy mode + no whitelist → every server with the default
-        available_on_public_internet=True appears (old behavior)."""
-        manager = self._make_manager(
-            [
-                self._make_server("a", available_on_public_internet=True),
-                self._make_server("b", available_on_public_internet=False),
-            ]
-        )
-        result = manager.get_public_mcp_servers()
-        assert [s.server_id for s in result] == ["a"]
-
-    @patch("litellm.public_mcp_hub_strict_whitelist", False)
-    @patch("litellm.public_mcp_servers", ["b"])
-    def test_legacy_unions_whitelist_and_default_flag(self):
-        """Legacy mode unions the whitelist with any
-        available_on_public_internet=True server."""
-        manager = self._make_manager(
-            [
-                self._make_server("a", available_on_public_internet=True),
-                self._make_server("b", available_on_public_internet=False),
-            ]
-        )
-        result = manager.get_public_mcp_servers()
-        assert sorted(s.server_id for s in result) == ["a", "b"]
 
 
 class TestCreateMcpClientV2Graft:
@@ -19506,7 +19445,9 @@ async def test_catalog_pins_one_snapshot_and_next_operation_reads_current_rows(m
         read_rows.return_value = [_catalog_row("updated")]
         async with manager.catalog.operation():
             assert await manager.catalog.resolve("initial") is initial
-            assert tuple((await manager.catalog.list()).values()) == (initial,)
+            listed = await manager.catalog.list()
+            assert set(listed) == {"catalog-server", ARTIFACTS_MCP_ID}
+            assert listed["catalog-server"] is initial
         read_rows.assert_awaited_once()
     async with manager.catalog.operation():
         assert manager.get_mcp_server_by_id("catalog-server").name == "updated"
@@ -19527,7 +19468,7 @@ async def test_catalog_database_failure_keeps_registry_but_rejects_operation(mon
             pytest.fail("An unverified database snapshot must not execute")
     assert exc.value.status_code == 503
     assert exc.value.detail == "MCP server configuration could not be refreshed"
-    assert manager.registry == dict(snapshot)
+    assert manager.registry == {"catalog-server": snapshot["catalog-server"]}
     assert manager.catalog.current() is None
 
 
@@ -19562,7 +19503,7 @@ async def test_catalog_coalesces_waiters_only_behind_a_read_started_after_their_
     results = await asyncio.gather(first, *followers, return_exceptions=True)
     if failed:
         assert all(isinstance(result, HTTPException) and result.status_code == 503 for result in results)
-        assert manager.registry == dict(previous)
+        assert manager.registry == {"catalog-server": previous["catalog-server"]}
     else:
         assert results[0]["catalog-server"].name == "initial"
         assert all(result["catalog-server"].name == "updated" for result in results[1:])
@@ -19665,7 +19606,7 @@ async def test_catalog_cancellation_releases_refresh_lock(monkeypatch):
     read_rows.side_effect = None
     read_rows.return_value = [_catalog_row()]
     snapshot = await asyncio.wait_for(manager.catalog.list(), timeout=1)
-    assert tuple(snapshot) == ("catalog-server",)
+    assert set(snapshot) == {"catalog-server", ARTIFACTS_MCP_ID}
     assert manager.catalog.current() is None
 
 
@@ -19717,7 +19658,8 @@ async def test_catalog_delete_drops_derived_tool_mapping(monkeypatch):
     await manager.catalog.list()
     manager.tool_name_to_mcp_server_name_mapping = {"initial-echo": "initial"}
     read_rows.return_value = []
-    assert not await manager.catalog.list()
+    assert set(await manager.catalog.list()) == {ARTIFACTS_MCP_ID}
+    assert "initial-echo" not in manager.tool_name_to_mcp_server_name_mapping
 
 
 @pytest.mark.asyncio

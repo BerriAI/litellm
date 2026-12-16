@@ -43,6 +43,7 @@ from litellm.constants import (
     VLLM_FINISH_CHOICE_FIELDS,
 )
 from litellm.cost.shared.guardrail_cost import object_items
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import (
@@ -73,6 +74,7 @@ from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -652,6 +654,7 @@ class CustomStreamWrapper:
         self.is_mock = is_mock
         self.uses_openai_chat_stream = False
         self.logging_obj: LiteLLMLoggingObject = logging_obj
+        self._usage_recorded_before_this_stream: object = logging_obj.model_call_details.get("combined_usage_object")
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
@@ -1463,6 +1466,7 @@ class CustomStreamWrapper:
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
+            or getattr(model_response.choices[0].delta, "refusal", None)
         ):
             return True
         else:
@@ -3305,6 +3309,15 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
+    def _failure_usage_the_wrapped_stream_recorded(self) -> tuple[Usage, float] | None:
+        """A Responses API stream bridged to chat records the usage its provider reported for a failed response, and
+        its failure callback logs that usage, so a rebuild from the chunks seen here must not replace it."""
+        recorded: Final[object] = self.logging_obj.model_call_details.get("combined_usage_object")
+        if not isinstance(recorded, Usage) or recorded is self._usage_recorded_before_this_stream:
+            return None
+        cost: Final[object] = self.logging_obj.model_call_details.get("response_cost")
+        return recorded, cost if isinstance(cost, float) else 0.0
+
     def _record_partial_usage_for_failure(self) -> None:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
@@ -3315,6 +3328,11 @@ class CustomStreamWrapper:
         so a recovered attempt logs its own usage.
         """
         if self.logging_obj is None or not self.chunks:
+            return
+        recorded: Final = self._failure_usage_the_wrapped_stream_recorded()
+        if recorded is not None:
+            if self._earlier_rounds_spend is not None:
+                self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, *recorded)
             return
         try:
             from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
@@ -3331,11 +3349,12 @@ class CustomStreamWrapper:
             if not isinstance(usage, Usage):
                 return
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+            served_usage: Final = usage_with_service_tier(usage, served_service_tier(partial_response, None))
             if self._earlier_rounds_spend is None:
-                self.logging_obj.model_call_details["combined_usage_object"] = usage
+                self.logging_obj.model_call_details["combined_usage_object"] = served_usage
                 self.logging_obj.model_call_details["response_cost"] = partial_cost
                 return
-            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
+            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, served_usage, partial_cost)
         except Exception as recover_error:
             verbose_logger.debug(
                 "could not recover partial usage for interrupted stream: %s",
@@ -3354,6 +3373,7 @@ class CustomStreamWrapper:
         "audio",
         "images",
         "annotations",
+        "refusal",
     )
 
     @classmethod
@@ -3574,9 +3594,7 @@ def backfill_missing_cache_usage_fields(usage: Usage) -> None:
 _TokenDetails = TypeVar("_TokenDetails", PromptTokensDetailsWrapper, CompletionTokensDetailsWrapper)
 
 
-def _coerce_token_details(
-    usage: dict | BaseModel, field: str, details_type: type[_TokenDetails]
-) -> _TokenDetails | None:
+def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDetails]) -> _TokenDetails | None:
     raw = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
     if raw is None:
         return None
@@ -3608,20 +3626,21 @@ def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream])
     for chunk in chunks:
         if "usage" in chunk and chunk["usage"] is not None:
             usage = chunk["usage"]
+            reported_usage = _DECODED_JSON.validate_python(usage)
             latest_usage_chunk = usage
             if "prompt_tokens" in usage:
                 prompt_tokens = usage.get("prompt_tokens", 0) or 0
             if "completion_tokens" in usage:
                 completion_tokens = usage.get("completion_tokens", 0) or 0
             incoming_prompt_tokens_details = _coerce_token_details(
-                usage, "prompt_tokens_details", PromptTokensDetailsWrapper
+                reported_usage, "prompt_tokens_details", PromptTokensDetailsWrapper
             )
             cache_creation_token_details = capture_cache_creation_token_details(
                 incoming_prompt_tokens_details, cache_creation_token_details
             )
             prompt_tokens_details = incoming_prompt_tokens_details or prompt_tokens_details
             completion_tokens_details = (
-                _coerce_token_details(usage, "completion_tokens_details", CompletionTokensDetailsWrapper)
+                _coerce_token_details(reported_usage, "completion_tokens_details", CompletionTokensDetailsWrapper)
                 or completion_tokens_details
             )
 

@@ -72,6 +72,7 @@ from ...anthropic.chat.transformation import (
     AnthropicConfig,
     tools_without_unsupported_tool_search,
 )
+from ...openai.chat.gpt_transformation import names_claude
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import DATABRICKS_HOSTED_MODEL_PREFIXES, DatabricksBase, DatabricksException
 
@@ -585,6 +586,11 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         # TODO: Think about how to best design the request transformation so that
         # every request doesn't have to be transformed for to OpenAI and Anthropic request formats.
         return messages, tools
+
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return names_claude(model, litellm_params)
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops" if "claude" in model else "forwards"
