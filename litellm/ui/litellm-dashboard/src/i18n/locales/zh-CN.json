@@ -3378,6 +3378,10 @@
       "createUser": "创建用户",
       "searchHelp": "通过邮箱或用户 ID 搜索用户"
     },
+    "sendInviteEmail": {
+      "label": "将密钥通过邮件发送给其所有者",
+      "tooltip": "将新密钥发送到所有者的邮箱地址。需要在代理上配置邮件通知，并且该用户已设置邮箱"
+    },
     "agent": {
       "label": "选择智能体",
       "placeholder": "选择智能体",
@@ -7619,6 +7623,7 @@
       "storage": {
         "inDb": "DB 中",
         "inConfig": "配置文件中",
+        "default": "默认值",
         "notSet": "未设置"
       },
       "resetField": "重置 {{field}}",
@@ -21661,6 +21666,7 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "maxParallelRequestsDescription": "新用户默认的最大并发请求数",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",
         "teams": "默认团队"
@@ -21894,6 +21900,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "请输入不大于 2147483647 的值",
         "rateLimit": "请输入非负整数，留空表示不限制",
         "budgetRequired": "请输入预算或选择不限预算"
       },
@@ -21917,6 +21924,7 @@
         "noChange": "不修改",
         "tpmLimit": "TPM 上限",
         "rpmLimit": "RPM 上限",
+        "maxParallelRequests": "最大并发请求数",
         "rateLimitHint": "适用于此用户拥有的所有密钥，同时仍受团队和密钥的上限约束。",
         "rateLimitPlaceholder": "无限制",
         "modelMaxBudgetHint": "为该用户的各个模型设置费用上限和独立的重置周期，适用于该用户持有的所有密钥。",

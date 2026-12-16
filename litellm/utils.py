@@ -58,9 +58,9 @@ import litellm.litellm_core_utils.json_validation_rule
 from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
-    get_default_encoding,
     get_message_has_media,
     get_messages_reach_token_count,
+    get_openai_tokenizer_encoding,
     get_token_counter_new,
 )
 from litellm._logging import redact_secrets
@@ -3450,7 +3450,7 @@ def _select_tokenizer_helper(model: str) -> SelectTokenizerResponse:
 
 
 def _return_openai_tokenizer(model: str) -> SelectTokenizerResponse:
-    return {"type": "openai_tokenizer", "tokenizer": get_default_encoding()}
+    return {"type": "openai_tokenizer", "tokenizer": get_openai_tokenizer_encoding(model)}
 
 
 def uses_anthropic_tokenizer(model: str) -> bool:
@@ -7397,30 +7397,6 @@ def is_region_allowed(litellm_params: LiteLLM_Params, allowed_model_region: str)
     return False
 
 
-def get_model_region(litellm_params: LiteLLM_Params, mode: str | None) -> str | None:
-    """
-    Pass the litellm params for an azure model, and get back the region
-    """
-    if (
-        "azure" in litellm_params.model
-        and isinstance(litellm_params.api_key, str)
-        and isinstance(litellm_params.api_base, str)
-    ):
-        _model: Final = litellm_params.model.replace("azure/", "")
-        response: Final[dict] = litellm.AzureChatCompletion().get_headers(
-            model=_model,
-            api_key=litellm_params.api_key,
-            api_base=litellm_params.api_base,
-            api_version=litellm_params.api_version or litellm.AZURE_DEFAULT_API_VERSION,
-            timeout=10,
-            mode=mode or "chat",
-        )
-
-        region: Final[str | None] = response.get("x-ms-region", None)
-        return region
-    return None
-
-
 def get_first_chars_messages(kwargs: object) -> str:
     request: Final = as_str_mapping(kwargs)
     messages: Final = None if request is None else request.get("messages")
@@ -7497,7 +7473,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
 
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = getattr(payload, "refusal", None)
+    refusal: Final = attribute_or_none(payload, "refusal")
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
@@ -8932,9 +8908,11 @@ def create_proxy_transport_and_mounts():
 _ALTERNATE_KEY_ENV_VARS: Final = {
     "COHERE_API_KEY": ("CO_API_KEY",),
     "FEATHERLESS_AI_API_KEY": ("FEATHERLESS_API_KEY",),
+    "OPENROUTER_API_KEY": ("OR_API_KEY",),
     "PERPLEXITYAI_API_KEY": ("PERPLEXITY_API_KEY",),
     "REPLICATE_API_KEY": ("REPLICATE_API_TOKEN",),
     "VOLCENGINE_API_KEY": ("ARK_API_KEY",),
+    "VOYAGE_API_KEY": ("VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"),
 }
 
 

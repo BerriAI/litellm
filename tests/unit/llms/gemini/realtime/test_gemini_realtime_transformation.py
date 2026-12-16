@@ -2607,6 +2607,27 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
     )
 
 
+@pytest.mark.parametrize(
+    ("declared_rate", "expected_mime_type"),
+    [
+        (16000, "audio/pcm;rate=16000"),
+        (48000, "audio/pcm;rate=48000"),
+        (None, "audio/pcm;rate=24000"),
+        (0, "audio/pcm;rate=24000"),
+        (96000, "audio/pcm;rate=24000"),
+        ("16000", "audio/pcm;rate=24000"),
+        (True, "audio/pcm;rate=24000"),
+    ],
+)
+def test_input_audio_is_labelled_with_the_declared_input_rate(declared_rate: object, expected_mime_type: str) -> None:
+    config: Final = GeminiRealtimeConfig()
+    config.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}})
+
+    forwarded: Final = config.transform_realtime_request(_input_audio_append_message(4800), "gemini-3.8-live")
+
+    assert json.loads(forwarded[0])["realtimeInput"]["audio"]["mimeType"] == expected_mime_type
+
+
 def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_transcribe_live_cost_map_entry):
     """Gemini Live sends no usageMetadata for transcribe sessions, so LiteLLM bills
     from streamed audio duration at Google's published estimate (25 audio tok/sec in,
