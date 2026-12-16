@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import tempfile
-import uuid
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -87,34 +88,41 @@ class CopilotHarness:
 
     def _run(self, args: tuple[str, ...], cwd: Path) -> CopilotRun:
         _ = self.limiter.acquire(self.setup.rate_bucket)
-        usage_file: Final = self.home / f"usage-{uuid.uuid4().hex}.json"
-        completed: Final = subprocess.run(
-            (self.cli, *base_flags(usage_file), *args),
-            cwd=cwd,
-            env=self._env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_seconds,
-            check=False,
+        completed: Final = run_in_own_process_group(
+            (self.cli, *BASE_FLAGS, *args), cwd=cwd, env=self._env(), timeout_seconds=self.timeout_seconds
         )
-        return copilot_run(
-            exit_code=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
-            usage_json=usage_file.read_text() if usage_file.exists() else None,
-        )
+        return copilot_run(exit_code=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
 
 
-def base_flags(usage_file: Path) -> tuple[str, ...]:
-    return (
-        "--output-format=json",
-        "--allow-all",
-        "--no-ask-user",
-        "--no-auto-update",
-        f"--secret-env-vars={_API_KEY_ENV}",
-        f"--usage-output-file={usage_file}",
-    )
+def run_in_own_process_group(
+    command: tuple[str, ...], *, cwd: Path, env: Mapping[str, str], timeout_seconds: float
+) -> subprocess.CompletedProcess[str]:
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            _ = process.communicate()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+BASE_FLAGS: Final = (
+    "--output-format=json",
+    "--allow-all",
+    "--no-ask-user",
+    "--no-auto-update",
+    f"--secret-env-vars={_API_KEY_ENV}",
+)
 
 
 def gateway_env(gateway: str, setup: ModelSetup, copilot_home: Path) -> Mapping[str, str]:
