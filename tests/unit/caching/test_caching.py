@@ -1588,6 +1588,18 @@ def test_response_cache_keeps_tool_result_block_field_order(role: str) -> None:
     assert cache.get_cache(**{**request, "messages": [{**result, "content": reordered_blocks}]}) is None
 
 
+def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    properties: Final = {"role": {"type": "string", "description": "r" * (128 * 1024)}}
+    tool: Final = {"type": "function", "function": {"name": "assign", "parameters": {"properties": properties}}}
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}], "tools": [tool]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+
+
 @pytest.mark.parametrize(
     "cache_type",
     (

@@ -243,9 +243,10 @@ def _repr_entries_fragments(
         if order_objects and all(type(key) is str for key in value)
         else value.items()
     )
+    role: Final = value.get("role")
     opaque_fields: Final = (
         _OPAQUE_CONVERSATION_FIELDS | {"content"}
-        if value.get("role") in _TOOL_RESULT_ROLES
+        if isinstance(role, str) and role in _TOOL_RESULT_ROLES
         else _OPAQUE_CONVERSATION_FIELDS
     )
     for index, (key, item) in enumerate(entries):
