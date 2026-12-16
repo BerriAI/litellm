@@ -2360,9 +2360,12 @@ def _azure_error_code(body: object) -> str | None:
     error: Final = _json_object(fields.get("error")) or fields
     code: Final = error.get("code")
     inner: Final = _json_object(error.get("inner_error")) or _json_object(error.get("innererror")) or {}
-    if code in _AZURE_CONTENT_POLICY_ERROR_CODES or inner.get("code") in _AZURE_CONTENT_POLICY_INNER_ERROR_CODES:
+    inner_code: Final = inner.get("code")
+    if isinstance(inner_code, str) and inner_code in _AZURE_CONTENT_POLICY_INNER_ERROR_CODES:
         return "content_policy_violation"
-    return code if isinstance(code, str) else None
+    if not isinstance(code, str):
+        return None
+    return "content_policy_violation" if code in _AZURE_CONTENT_POLICY_ERROR_CODES else code
 
 
 def _map_azure_exception(

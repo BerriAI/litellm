@@ -685,6 +685,29 @@ async def test_azure_prompt_filter_block_is_a_content_policy_violation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param({"message": "malformed", "code": ["content_filter"]}, id="list-code"),
+        pytest.param({"message": "malformed", "code": {"value": "content_filter"}}, id="object-code"),
+        pytest.param({"message": "malformed", "code": "bad", "innererror": {"code": ["ContentFiltered"]}}, id="list-inner"),
+    ],
+)
+@respx.mock
+async def test_azure_error_with_a_non_string_code_stays_a_bad_request(
+    monkeypatch: pytest.MonkeyPatch, error: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.post(url__startswith=_AZURE_API_BASE).mock(return_value=_azure_error_response(400, error))
+
+    with pytest.raises(BadRequestError) as exc_info:
+        await _azure_responses(is_async=True)
+
+    assert type(exc_info.value) is BadRequestError
+    assert "malformed" in exc_info.value.message
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_azure_prompt_filter_block_triggers_content_policy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
