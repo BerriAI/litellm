@@ -539,6 +539,7 @@ async def test_async_build_agentic_loop_plan_calls_retrieve_and_builds_messages(
             kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context("b573993006976af767214fac", affinity="original")},
         )
 
+    assert plan.bills_every_round is False
     assert plan.run_agentic_loop is True
     assert plan.request_patch is not None
     assert HEADROOM_REQUEST_CONTEXT_KEY in plan.request_patch.kwargs
@@ -755,6 +756,7 @@ async def test_async_build_agentic_loop_plan_builds_responses_api_function_call_
             kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context("b573993006976af767214fac")},
         )
 
+    assert plan.bills_every_round is True
     follow_up = plan.request_patch.messages  # type: ignore[union-attr]
     assert all("role" not in item for item in follow_up if item not in messages)
 
@@ -890,6 +892,7 @@ async def test_async_build_agentic_loop_plan_builds_anthropic_tool_result_messag
             kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context("b573993006976af767214fac")},
         )
 
+    assert plan.bills_every_round is False
     follow_up = plan.request_patch.messages  # type: ignore[union-attr]
     assert all(m.get("role") != "tool" for m in follow_up)
 
@@ -2567,6 +2570,42 @@ async def test_streaming_chat_completion_resolves_ccr_retrieval_end_to_end(
     assert not followup_body.get("stream")
     assert original_content in json.dumps(followup_body["messages"])
     assert not any(key.startswith("_headroom") for key in followup_body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retrievals", [0, 1, 2])
+async def test_responses_ccr_bills_all_upstream_calls(
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    retrievals: int,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    hashes: Final = (CCR_HASH, "a" * 24)[:retrievals]
+    replies: Final = [httpx.Response(200, json=_openai_responses_retrieve_call_payload(h)) for h in hashes]
+    replies.append(httpx.Response(200, json=_openai_responses_text_payload("done")))
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=replies)
+
+    with patch.object(
+        guardrail.async_handler, "get", new_callable=AsyncMock, return_value=_make_retrieve_response("document")
+    ) as retrieve:
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-4o",
+            input=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_responses_retrieve_tool_definition()],
+            input_cost_per_token=0.000002,
+            output_cost_per_token=0.00001,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(*hashes)},
+        )
+
+    rounds: Final = retrievals + 1
+    assert retrieve.await_count == retrievals
+    assert upstream.call_count == rounds
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (10 * rounds, 5 * rounds)
+    assert response.usage.cost == pytest.approx((10 * 0.000002 + 5 * 0.00001) * rounds)
 
 
 @pytest.mark.asyncio

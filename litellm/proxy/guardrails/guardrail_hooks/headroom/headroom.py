@@ -983,7 +983,8 @@ class HeadroomGuardrail(CustomGuardrail):
             verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
             retrieved.append((tc, content))
 
-        if _is_responses_api_response(response):
+        is_responses: Final = _is_responses_api_response(response)
+        if is_responses:
             follow_up_messages = list(messages) + _build_responses_followup_items(response, retrieved)
         elif _is_anthropic_messages_response(response):
             follow_up_messages = list(messages) + _build_anthropic_followup_messages(response, retrieved)
@@ -1015,6 +1016,7 @@ class HeadroomGuardrail(CustomGuardrail):
 
         return AgenticLoopPlan(
             run_agentic_loop=True,
+            bills_every_round=is_responses,
             request_patch=AgenticLoopRequestPatch(
                 model=full_model_name,
                 messages=follow_up_messages,
