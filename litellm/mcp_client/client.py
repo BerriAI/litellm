@@ -12,9 +12,10 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from importlib.metadata import version
+from itertools import count
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from weakref import ReferenceType, WeakKeyDictionary
@@ -361,6 +362,7 @@ def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> Abstract
 
 _SessionKey: TypeAlias = tuple[str, str]
 _SessionTerminator: TypeAlias = Callable[[], Coroutine[object, object, None]]
+_LISTING_SESSION_GENERATIONS: Final = count()
 
 
 @dataclass(frozen=True)
@@ -370,6 +372,8 @@ class _RetainedListingSession:
     timer: asyncio.TimerHandle | None
     pending_delay: float | None = None
     completed: bool = False
+    page: int = 0
+    generation: int = field(default_factory=lambda: next(_LISTING_SESSION_GENERATIONS), compare=False, repr=False)
 
 
 class _ListingReleases:
@@ -434,6 +438,20 @@ class _ToolListingSessionTracker:
             return rem if entry.pending_delay is None else min(entry.pending_delay, rem)
         return entry.pending_delay
 
+    def _latest_reservation(self, key: _SessionKey) -> _RetainedListingSession | None:
+        return max(
+            filter(None, (self._expiring.get(key), self._retrying.get(key))),
+            key=lambda candidate: (candidate.page, candidate.completed, candidate.generation),
+            default=None,
+        )
+
+    def _latest_state(self, key: _SessionKey) -> _RetainedListingSession | None:
+        return max(
+            filter(None, (self._entries.get(key), self._deferred.get(key), self._latest_reservation(key))),
+            key=lambda candidate: (candidate.page, candidate.completed, candidate.generation),
+            default=None,
+        )
+
     def try_retain(
         self,
         session_key: _SessionKey,
@@ -446,14 +464,22 @@ class _ToolListingSessionTracker:
         if (loop := self._active_loop()) is None:
             return False
         current: Final = self._entries.get(session_key)
+        inherited: Final = current or self._deferred.get(session_key) or self._latest_reservation(session_key)
+        if preserve_delay and inherited is not None and inherited.owner_key != owner_key:
+            return False
         if (current is None or current.owner_key != owner_key) and not self._has_capacity(
             owner_key, replacing=current is not None
         ):
             return False
         existing, deferred = self._pop_cancel(session_key), self._pop_cancel(session_key, deferred=True)
-        carried: Final = self._remaining_delay(prior, loop) if (prior := existing or deferred) is not None else None
+        prior: Final = existing or deferred
+        carried: Final = self._remaining_delay(prior, loop) if prior is not None else None
         delay: Final = carried if preserve_delay and carried is not None else max(0.0, delay_seconds)
-        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay)
+        entry = _RetainedListingSession(owner_key, terminate, None, delay)  # rebind-ok: preserve failed retry state
+        if preserve_delay and inherited is not None:
+            entry = replace(  # rebind-ok: carry prior retry state
+                entry, completed=inherited.completed, page=inherited.page
+            )
         if self._active_counts.get(session_key, 0) > 0:
             self._entries[session_key] = entry
         else:
@@ -532,14 +558,20 @@ class _ToolListingSessionTracker:
                 elif not active and (existing.timer is None or existing.timer.cancelled()):
                     self._arm(session_key, existing, delay, deferred=is_deferred)
                 return True
-        expiring: Final = self._expiring.get(session_key)
-        reservation: Final = expiring or self._retrying.get(session_key)
+        reservation: Final = self._latest_reservation(session_key)
+        if reservation is not None and reservation.owner_key != owner_key:
+            return False
         # DELETE retries inherit their reservation. A new continuation has its own page status.
         finished: Final = bool(reservation and reservation.completed) if completed is None else completed
         deferred: Final = self._can_defer(session_key, owner_key, finished)
+        expiring: Final = self._expiring.get(session_key)
         if not deferred and (expiring is None or expiring.owner_key != owner_key):
             return False
-        entry: Final = _RetainedListingSession(owner_key, terminate, None, delay if active else None, finished)
+        entry = _RetainedListingSession(  # rebind-ok: inherit cleanup page when one reserved this retry
+            owner_key, terminate, None, delay if active else None, finished
+        )
+        if reservation is not None:
+            entry = replace(entry, page=reservation.page)  # rebind-ok: carry cleanup page
         if active:
             pending: Final = self._deferred if deferred else self._entries
             pending[session_key] = entry
@@ -611,7 +643,7 @@ class _ToolListingSessionTracker:
                 continue
             delay: Final = self._remaining_delay(entry, self._active_loop())
             self._pop_cancel(key)
-            self._arm(key, replace(entry, completed=True), delay or 0.0, deferred=True)
+            self._arm(key, replace(entry, completed=True, page=group.page), delay or 0.0, deferred=True)
             return True
         return False
 
@@ -669,7 +701,27 @@ class _ToolListingSessionTracker:
 
     def superseded(self, key: _SessionKey, page: int) -> bool:
         group: Final = self._releases.get(key)
-        return group is not None and 0 < page < group.page
+        states: Final = (
+            group,
+            self._entries.get(key),
+            self._deferred.get(key),
+            self._retrying.get(key),
+            self._expiring.get(key),
+        )
+        latest_page: Final = max((state.page for state in states if state), default=0)
+        return 0 < page < latest_page
+
+    def mark_unfinished(self, key: _SessionKey, owner_key: _SessionKey, page: int, owned: bool = True) -> None:
+        if not owned:
+            return
+        authority: Final = self._latest_state(key)
+        if authority is None or authority.owner_key != owner_key or authority.page > page:
+            return
+        if (group := self._releases.get(key)) is not None and group.page <= page:
+            group.completed = False
+        for reservations in (self._entries, self._deferred, self._retrying, self._expiring):
+            if (entry := reservations.get(key)) is not None and entry.owner_key == owner_key and entry.page <= page:
+                reservations[key] = replace(entry, completed=False)
 
     def has_retained_response(self, key: _SessionKey) -> bool:
         return key in self._releases
@@ -710,14 +762,16 @@ class _ToolListingSessionTracker:
         completed: Final = entry.completed or (group is not None and group.completed)
         room: Final = len(self._deferred) + len(self._retrying) < self._max_total
         reservations: Final = self._retrying if deferred or (completed and room) else self._expiring
+        reservation: Final = replace(entry, completed=completed, page=max(entry.page, group.page if group else 0))
 
         async def retry() -> None:
             try:
                 await entry.terminate()
             finally:
-                reservations.pop(key, None)
+                if (current := reservations.get(key)) is not None and current.generation == reservation.generation:
+                    reservations.pop(key, None)
 
-        reservations[key] = replace(entry, completed=completed)
+        reservations[key] = reservation
         self._spawn_termination(retry)
 
     def spawn_cleanup(self, work: _SessionTerminator) -> None:
@@ -1909,6 +1963,43 @@ class MCPClient:
             tracker.discard(closed_key)
         return bool(closed_keys) or await tracker.reclaim_closed(candidates)
 
+    async def _retain_listing_session_page(
+        self,
+        tracker: _ToolListingSessionTracker,
+        listing_session: ToolListingSession,
+        owner_key: _SessionKey,
+        session_key: _SessionKey,
+        retain: Callable[[], bool],
+    ) -> tuple[bool, bool]:
+        admitted: Final = retain()
+        if admitted or not listing_session.requires_retention:
+            return admitted, False
+        pruned: Final = await self._prune_closed_retained_sessions(
+            tracker, listing_session.lease_coordinator, owner_key
+        )
+        superseded: Final = listing_session.reattaching and tracker.superseded(session_key, listing_session.page)
+        return not superseded and pruned and retain(), superseded
+
+    async def _finish_listing_retention(
+        self,
+        http_client: httpx2.AsyncClient,
+        tracker: _ToolListingSessionTracker,
+        session_key: _SessionKey,
+        listing_session: ToolListingSession,
+        delay: float,
+        admitted: bool,
+        owned: bool,
+        superseded: bool,
+        retry_delete: Callable[[], bool],
+    ) -> MCPError | None:
+        if superseded:
+            tracker.expire_if_abandoned(session_key)
+            await self._release_listing_session_lease(listing_session, 0.0)
+            return None
+        if admitted or listing_session.reattaching:
+            return await self._release_retained_page(tracker, session_key, listing_session, delay, owned)
+        return await self._reject_listing_session(http_client, listing_session, retry_delete)
+
     @staticmethod
     def _defer_delay(remaining: float | None, budget: float, step: float) -> float:
         if remaining is None:
@@ -2009,15 +2100,16 @@ class MCPClient:
             return None
         tracker: Final = listing_session_tracker()
         session_key, reattach = (self.server_url, listing_session.session_id), listing_session.reattaching
+        owner_key: Final = (listing_session.owner_scope, self.server_url)
         if session_key in tracker.closing:
             return None
         release_active: Final = partial(tracker.release_active, session_key) if reattach else int
-        if reattach and tracker.superseded(session_key, listing_session.page):
+        if tracker.superseded(session_key, listing_session.page) and reattach:
             release_active()
             tracker.expire_if_abandoned(session_key)
             await self._release_listing_session_lease(listing_session, 0.0)
             return None
-        owner_key, ttl = (listing_session.owner_scope, self.server_url), max(0.0, listing_session.ttl_seconds)
+        ttl: Final = max(0.0, listing_session.ttl_seconds)
         retry_step: Final = listing_session.final_page_retry_window_seconds or min(ttl, 5.0)
         terminator: Final = partial(
             self._terminate_listing_session,
@@ -2040,33 +2132,47 @@ class MCPClient:
                 terminator,
                 preserve_delay=listing_session.preserve_delay,
             )
+
             try:
-                admitted: Final = retain() or (
-                    listing_session.requires_retention
-                    and await self._prune_closed_retained_sessions(
-                        tracker, listing_session.lease_coordinator, owner_key
-                    )
-                    and retain()
+                admitted, superseded_after_prune = await self._retain_listing_session_page(
+                    tracker, listing_session, owner_key, session_key, retain
                 )
-                owned: Final = admitted or (
-                    reattach
-                    and tracker.defer_overflow(
-                        session_key,
-                        owner_key,
-                        delay,
-                        terminator,
-                        not listing_session.preserve_delay,
-                        completed=not listing_session.requires_retention and not listing_session.preserve_delay,
+                owned: Final = not superseded_after_prune and (
+                    admitted
+                    or (
+                        reattach
+                        and tracker.defer_overflow(
+                            session_key,
+                            owner_key,
+                            delay,
+                            terminator,
+                            not listing_session.preserve_delay,
+                            completed=not listing_session.requires_retention and not listing_session.preserve_delay,
+                        )
                     )
+                )
+                tracker.mark_unfinished(
+                    session_key,
+                    owner_key,
+                    listing_session.page,
+                    owned and listing_session.requires_retention,
                 )
             except asyncio.CancelledError:
                 defer(delay if reattach else 0.0, terminator)
                 raise
             finally:
                 release_active()
-            if admitted or reattach:
-                return await self._release_retained_page(tracker, session_key, listing_session, delay, owned)
-            return await self._reject_listing_session(http_client, listing_session, retry_delete)
+            return await self._finish_listing_retention(
+                http_client,
+                tracker,
+                session_key,
+                listing_session,
+                delay,
+                admitted,
+                owned,
+                superseded_after_prune,
+                retry_delete,
+            )
         release_active()
         if reattach:
             tracker.expire_if_abandoned(session_key)
