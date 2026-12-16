@@ -85,7 +85,7 @@ def test_an_output_past_the_second_ark_tier_cutoff_bills_the_top_tier(size: str,
         "output_cost_per_image": 2.0,
         "output_cost_per_image_1K": 1.0,
         "output_cost_per_image_2K": 2.0,
-        "output_cost_per_image_4K": 4.0,
+        "provider_specific_entry": {"volcengine_image": {"output_cost_per_image_4K": 4.0}},
     }
 
     cost: Final = cost_calculator(

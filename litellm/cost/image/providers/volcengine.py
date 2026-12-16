@@ -68,7 +68,7 @@ def _price_lookups(
 ) -> tuple[tuple[Mapping[str, object], str], ...]:
     entry: Final = _provider_entry(prices)
     layer_lookups: Final = tuple((entry, f"layer_output_cost_per_image_{tier}") for tier in tiers)
-    tier_lookups: Final = tuple((prices, f"output_cost_per_image_{tier}") for tier in tiers)
+    tier_lookups: Final = tuple((table, f"output_cost_per_image_{tier}") for tier in tiers for table in (entry, prices))
     return (*(layer_lookups if layer_decomposition else ()), *tier_lookups, (prices, "output_cost_per_image"))
 
 
