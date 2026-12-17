@@ -7,6 +7,8 @@ transformations for the Responses API.
 Source: litellm/llms/github_copilot/responses/transformation.py
 """
 
+from collections.abc import Callable
+from typing import Final
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
@@ -835,7 +837,7 @@ def test_transform_response_carries_upstream_usage():
     assert result.usage.output_tokens == 4
 
 
-_STORED_RESPONSE: dict[str, object] = {
+_STORED_RESPONSE: Final[dict[str, object]] = {
     "id": "resp_1",
     "object": "response",
     "created_at": 1,
@@ -848,12 +850,12 @@ _STORED_RESPONSE: dict[str, object] = {
 }
 
 
-def _upstream_authorization_values(call, caller_header_name: str) -> list[str]:
+def _upstream_authorization_values(call: Callable[..., object], caller_header_name: str) -> list[str]:
     """Every Authorization value the upstream receives when the caller sends its own bearer header."""
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
 
-    seen: list[httpx.Request] = []
+    seen: Final[list[httpx.Request]] = []
 
     def upstream(request: httpx.Request) -> httpx.Response:
         seen.append(request)
@@ -900,17 +902,19 @@ def _upstream_authorization_values(call, caller_header_name: str) -> list[str]:
         ),
     ],
 )
-def test_caller_authorization_in_extra_headers_never_replaces_the_session_token_upstream(call, caller_header_name):
+def test_caller_authorization_in_extra_headers_never_replaces_the_session_token_upstream(
+    call: Callable[..., object], caller_header_name: str
+) -> None:
     assert _upstream_authorization_values(call, caller_header_name) == ["Bearer user-copilot-token"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller_header_name", ["Authorization", "authorization"])
-async def test_async_create_keeps_the_session_token_over_caller_authorization(caller_header_name):
+async def test_async_create_keeps_the_session_token_over_caller_authorization(caller_header_name: str) -> None:
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
 
-    seen: list[httpx.Request] = []
+    seen: Final[list[httpx.Request]] = []
 
     def upstream(request: httpx.Request) -> httpx.Response:
         seen.append(request)
