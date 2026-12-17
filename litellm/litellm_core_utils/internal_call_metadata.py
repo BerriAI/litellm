@@ -25,6 +25,8 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     NON_INFERENCE_CALL_TYPES,
+    SESSION_ID_GENERATED_METADATA_KEY,
+    SESSION_ID_INHERITED_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
@@ -44,20 +46,22 @@ BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: Final = "_background_cost"
 
 ITPM_RESERVED_KEY: Final = "_litellm_itpm_reserved"
 OTPM_RESERVED_KEY: Final = "_litellm_otpm_reserved"
-ITPM_CACHE_KEY: Final = "_litellm_itpm_cache_key"
-OTPM_CACHE_KEY: Final = "_litellm_otpm_cache_key"
+ITPM_COUNTER_KEY: Final = "_litellm_itpm_counter"
+OTPM_COUNTER_KEY: Final = "_litellm_otpm_counter"
 IO_TOKEN_ATTEMPT_KEY: Final = "_litellm_io_token_attempt"
 IO_TOKEN_RESERVATION_ID_KEY: Final = "_litellm_io_token_reservation_id"
 IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
     {
         ITPM_RESERVED_KEY,
         OTPM_RESERVED_KEY,
-        ITPM_CACHE_KEY,
-        OTPM_CACHE_KEY,
+        ITPM_COUNTER_KEY,
+        OTPM_COUNTER_KEY,
         IO_TOKEN_ATTEMPT_KEY,
         IO_TOKEN_RESERVATION_ID_KEY,
     }
 )
+SOCKET_TURN_TPM_RESERVATION_ID_KEY: Final = "_litellm_socket_turn_tpm_reservation_id"
+SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: Final = "_litellm_socket_turn_capacity_reservation_id"
 
 MODEL_ACCESS_GROUP_METADATA_KEY: Final = "user_api_key_matched_model_access_groups"
 """Where auth records the model access groups that authorized the request, for the spend writer.
@@ -231,6 +235,23 @@ def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mappin
     return MappingProxyType(
         {k: v for k in ("litellm_session_id", "litellm_trace_id") if isinstance(v := kwargs.get(k), str)}
     )
+
+
+def minted_session_metadata(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    session_id: Final = parent_metadata.get("session_id")
+    if parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is not True or not isinstance(session_id, str):
+        return MappingProxyType({})
+    return MappingProxyType({"session_id": session_id, SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+def minted_session_marker(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    minted: Final = parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is True
+    return MappingProxyType({SESSION_ID_GENERATED_METADATA_KEY: True} if minted else {})
+
+
+def inherits_parent_session(params: Mapping[str, object]) -> bool:
+    buckets: Final = (as_str_mapping(params.get("metadata")), as_str_mapping(params.get("litellm_metadata")))
+    return any(bucket.get(SESSION_ID_INHERITED_METADATA_KEY) is True for bucket in buckets if bucket is not None)
 
 
 def effective_turn_off_message_logging(request_kwargs: Mapping[str, object] | None) -> bool | None:
