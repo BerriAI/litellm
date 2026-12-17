@@ -70,23 +70,22 @@ const fakeFetch = (input: RequestInfo | URL) => {
     return uiSettings.respond();
   }
   if (requestUrl(input).includes("/key/list")) {
-    return Promise.resolve(
-      Response.json({
-        keys: [
-          {
-            token: "key-token-dev",
-            key_alias: "alex-dev-local",
-            key_name: "key-...7rTg",
-            spend: 1.25,
-            max_budget: 25,
-            team_id: "team-platform",
-          },
-        ],
-        total_count: 1,
-        current_page: 1,
-        total_pages: 1,
-      }),
-    );
+    const keyListPayload = {
+      keys: [
+        {
+          token: "key-token-dev",
+          key_alias: "alex-dev-local",
+          key_name: "key-...7rTg",
+          spend: 1.25,
+          max_budget: 25,
+          team_id: "team-platform",
+        },
+      ],
+      total_count: 1,
+      current_page: 1,
+      total_pages: 1,
+    };
+    return Promise.resolve(Response.json(keyListPayload));
   }
   if (/\/(organization|team)\/list/.test(requestUrl(input))) {
     return Promise.resolve(

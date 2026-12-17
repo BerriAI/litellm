@@ -60,9 +60,7 @@ describe("nonAdminWorkspace helpers", () => {
   });
 
   it("omits uncallable team access-group names when /models returns expanded callable models", () => {
-    const teams = [
-      makeTeam({ team_id: "t1", team_alias: "Platform", models: ["prod-access-group", "gpt-4o"] }),
-    ];
+    const teams = [makeTeam({ team_id: "t1", team_alias: "Platform", models: ["prod-access-group", "gpt-4o"] })];
 
     const result = deriveAccessibleModels(["gpt-4o", "claude-sonnet-4-5", "claude-haiku-4-5"], teams);
 
@@ -87,10 +85,15 @@ describe("nonAdminWorkspace helpers", () => {
 
   it("resolves team aliases on keys instead of exposing raw team IDs", () => {
     const teams = [makeTeam({ team_id: "uuid-team-1", team_alias: "Platform Engineering" })];
-    const keys = [
-      makeKey({ token: "tok-1", key_alias: "prod-key", key_name: "key-abc", team_id: "uuid-team-1" }),
-      makeKey({ token: "tok-2", key_alias: "", key_name: "key-xyz", team_id: "unknown-uuid", max_budget: null }),
-    ];
+    const prodKeyInput = { token: "tok-1", key_alias: "prod-key", key_name: "key-abc", team_id: "uuid-team-1" };
+    const unnamedKeyInput = {
+      token: "tok-2",
+      key_alias: "",
+      key_name: "key-xyz",
+      team_id: "unknown-uuid",
+      max_budget: null,
+    };
+    const keys = [makeKey(prodKeyInput), makeKey(unnamedKeyInput)];
 
     const summarized = summarizeWorkspaceKeys(keys, teams);
 
@@ -115,20 +118,19 @@ describe("nonAdminWorkspace helpers", () => {
   });
 
   it("identifies Team Admin vs Member role and model counts per team", () => {
-    const teams = [
-      makeTeam({
-        team_id: "t1",
-        team_alias: "Platform Engineering",
-        models: ["gpt-4o", "gpt-4o-mini"],
-        members_with_roles: [{ user_id: "maya", role: "admin", user_email: "maya@example.com" }],
-      }),
-      makeTeam({
-        team_id: "t2",
-        team_alias: "Shared Access",
-        models: ["all-proxy-models"],
-        members_with_roles: [{ user_id: "maya", role: "user", user_email: "maya@example.com" }],
-      }),
-    ];
+    const platformTeamInput = {
+      team_id: "t1",
+      team_alias: "Platform Engineering",
+      models: ["gpt-4o", "gpt-4o-mini"],
+      members_with_roles: [{ user_id: "maya", role: "admin", user_email: "maya@example.com" }],
+    };
+    const sharedTeamInput = {
+      team_id: "t2",
+      team_alias: "Shared Access",
+      models: ["all-proxy-models"],
+      members_with_roles: [{ user_id: "maya", role: "user", user_email: "maya@example.com" }],
+    };
+    const teams = [makeTeam(platformTeamInput), makeTeam(sharedTeamInput)];
 
     expect(summarizeWorkspaceTeams(teams, "maya")).toEqual([
       {

@@ -92,15 +92,7 @@ const usageExample = (model: ModelGroupInfo): string =>
         selectedSdk: "openai",
       });
 
-function PublicHubEmptyState({
-  title,
-  body,
-  actions,
-}: {
-  title: string;
-  body: string;
-  actions?: React.ReactNode;
-}) {
+function PublicHubEmptyState({ title, body, actions }: { title: string; body: string; actions?: React.ReactNode }) {
   return (
     <div className="flex flex-col items-center gap-1.5 py-6 text-center">
       <div className="mb-1 flex size-10 items-center justify-center rounded-lg bg-muted">

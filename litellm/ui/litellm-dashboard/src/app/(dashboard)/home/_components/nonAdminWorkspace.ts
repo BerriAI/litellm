@@ -100,7 +100,7 @@ export function summarizeWorkspaceKeys(
     const masked = key.key_name?.trim() || null;
     const displayName = alias || masked || key.token;
     const showMasked = Boolean(alias && masked && alias !== masked);
-    const teamName = key.team_id ? (teamAliasById.get(key.team_id) ?? null) : null;
+    const teamName = key.team_id ? teamAliasById.get(key.team_id) ?? null : null;
 
     return {
       id: key.token || `${displayName}-${index}`,

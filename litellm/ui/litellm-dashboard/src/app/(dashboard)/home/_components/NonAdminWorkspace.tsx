@@ -347,12 +347,7 @@ export default function NonAdminWorkspace() {
 
   const modelsQuery = useUserModels();
   const teamsQuery = useTeams();
-  const keysQuery = useKeys(
-    1,
-    MAX_WORKSPACE_KEYS,
-    { userID: userId ?? undefined },
-    { enabled: Boolean(userId) },
-  );
+  const keysQuery = useKeys(1, MAX_WORKSPACE_KEYS, { userID: userId ?? undefined }, { enabled: Boolean(userId) });
 
   const accessibleModels = useMemo(
     () => deriveAccessibleModels(modelsQuery.data, teamsQuery.data),
@@ -362,10 +357,7 @@ export default function NonAdminWorkspace() {
     () => summarizeWorkspaceKeys(keysQuery.data?.keys, teamsQuery.data),
     [keysQuery.data?.keys, teamsQuery.data],
   );
-  const workspaceTeams = useMemo(
-    () => summarizeWorkspaceTeams(teamsQuery.data, userId),
-    [teamsQuery.data, userId],
-  );
+  const workspaceTeams = useMemo(() => summarizeWorkspaceTeams(teamsQuery.data, userId), [teamsQuery.data, userId]);
 
   const modelsLoading = modelsQuery.isLoading || teamsQuery.isLoading;
   const modelsError = modelsQuery.isError && accessibleModels.length === 0;
