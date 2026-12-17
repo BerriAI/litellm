@@ -97,6 +97,7 @@ class PartType(GeminiFileInspectionMetadata, total=False):
     thought: bool
     thoughtSignature: str
     video_metadata: ReadOnly[VideoMetadataType]
+    media_processing: ReadOnly[str]
 
 
 class HttpxFunctionCall(TypedDict, total=False):
@@ -246,7 +247,7 @@ class SafetSettingsConfig(TypedDict, total=False):
 class GeminiThinkingConfig(TypedDict, total=False):
     includeThoughts: bool
     thinkingBudget: int
-    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh"]]
+    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh", "max"]]
 
 
 GeminiResponseModalities = Literal["TEXT", "IMAGE", "AUDIO", "VIDEO"]

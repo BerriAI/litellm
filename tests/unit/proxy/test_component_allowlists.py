@@ -55,7 +55,7 @@ if _REPO_ROOT not in sys.path:
 
 from gateway.routes.allowlist import GATEWAY_MOUNT_PATHS
 from litellm.integrations.lens.proxy import tracing_endpoints
-from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
+from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
 from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -355,13 +355,13 @@ def test_backend_serves_metrics_after_startup_when_enabled(enabled: bool) -> Non
     @asynccontextmanager
     async def lifespan(application: Starlette) -> AsyncGenerator[None, None]:
         if enabled:
-            application.mount("/metrics", make_metrics_asgi_app(registry))
+            mount_metrics_app(application, make_metrics_asgi_app(registry))
         yield
 
     application: Final = FastAPI(lifespan=partial(_backend_lifespan, lifespan=lifespan))
-    with TestClient(application) as client:
+    with TestClient(application, follow_redirects=False) as client:
         response: Final = client.get("/metrics")
-        assert response.status_code == (200 if enabled else 404), response.text
+        assert response.status_code == (200 if enabled else 404), f"{response.status_code} {dict(response.headers)}"
         if enabled:
             assert "litellm_postgres_failed_requests_total 2.0\n" in response.text
 

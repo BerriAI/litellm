@@ -4,8 +4,8 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat stream (``CustomStreamWrapper``) has its first chunk read inside the attempt, so a stream
-  that fails before any token fails the attempt and the core retries or falls back as for any error
+- a chat, image or generateContent stream has its first chunk read inside the attempt, so a stream that fails before
+  any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
   over (``RouterCoreHandle.stream_policy`` / ``retry_stream`` / ``fallback_stream``), and the wrapper
@@ -70,6 +70,8 @@ import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
+from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -2412,6 +2414,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
 
+    def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            return self._billing_source.usage_with_missing_counts_filled(usage)
+        return None
+
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
 
@@ -3085,8 +3092,8 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
+    """What an attempt returns once its stream is wrapped: a chat, image or generateContent stream's first chunk is read
+    here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     deadline: Final = first_output.at if first_output is not None else None
@@ -3123,6 +3130,9 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
+    if isinstance(response, (AsyncImageStream, AsyncGoogleGenAIGenerateContentStreamingIterator)):
+        await response.read_first_event()
+        return response
     if attempt.op == "aspeech":
         return _reported_speech_stream(attempt, response)
     if not attempt.kwargs.get("stream"):
@@ -3285,6 +3295,8 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if isinstance(response, ImageStream):
+        response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
         leased_iterator: Final = _hold_sync_stream_lease(attempt, response.stream_iterator)
         return _with_file_iterator(response, leased_iterator)

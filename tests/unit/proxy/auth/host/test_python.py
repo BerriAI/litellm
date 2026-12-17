@@ -810,3 +810,277 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
         return
     projected: Final = await auth_identity.project(outcome, host)
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url_model", "body_model", "expected_denied"),
+    [
+        ("forbidden-url-model", "allowed-model", True),
+        ("allowed-model", "other-body-model", False),
+    ],
+    ids=["forbidden_url_model_rejected", "allowed_url_model_accepted"],
+)
+async def test_jwt_core_outcome_checks_dispatched_url_model_against_allowed_models(
+    monkeypatch: pytest.MonkeyPatch,
+    url_model: str,
+    body_model: str,
+    expected_denied: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.proxy_server import chat_completion
+    from litellm.rust_bridge._rust import RustPlan
+
+    from litellm.proxy._types import ScopeMapping
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=["allowed-model"])],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-url"),
+        value=LiteLLM_UserTable(user_id="u-jwt-url", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-url", "scope": "read"})
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/openai/deployments/{url_model}/chat/completions",
+            "headers": [],
+            "query_string": b"",
+            "path_params": {"model": url_model},
+            "endpoint": chat_completion,
+            "route": SimpleNamespace(param_convertors={"model": object()}),
+        }
+    )
+    host: Final = replace(
+        _host(
+            request_data={"model": body_model},
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=Router(
+            model_list=[
+                {"model_name": "allowed-model", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {"model_name": "forbidden-url-model", "litellm_params": {"model": "openai/gpt-4o"}},
+            ]
+        ),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, f"/openai/deployments/{url_model}/chat/completions", "POST", model=body_model
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        {"model": body_model},
+        None,
+    )
+    if expected_denied:
+        assert outcome.denial is not None
+    else:
+        assert outcome.denial is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted_models", "request_data", "expected_denied"),
+    [
+        (["opus-pinned"], {"model": "opus-latest"}, True),
+        (["opus-latest"], {"model": "opus-latest", "user_config": {"model_list": []}}, False),
+    ],
+    ids=["denies_pinned_only_grant_when_dispatch_uses_url_group", "allows_url_model_with_user_config"],
+)
+async def test_jwt_core_outcome_checks_unrewritten_url_group_not_shared_latest_target(
+    monkeypatch: pytest.MonkeyPatch,
+    granted_models: list[str],
+    request_data: dict[str, object],
+    expected_denied: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ScopeMapping
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+    from litellm.rust_bridge._rust import RustPlan
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "opus-latest", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "opus-pinned", "litellm_params": {"model": "openai/gpt-4o-2024-08-06"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        "litellm.proxy.auth.user_api_key_auth.latest_alias_versioned_models",
+        lambda requested, _router, _team_id: ("opus-pinned",) if requested == "opus-latest" else (),
+    )
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=granted_models)],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-latest"),
+        value=LiteLLM_UserTable(user_id="u-jwt-latest", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-latest", "scope": "read"})
+    async def _json_body_receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b'{"model":"opus-latest"}', "more_body": False}
+
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai/deployments/opus-latest/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model": "opus-latest"},
+            "endpoint": proxy_server.chat_completion,
+            "route": SimpleNamespace(param_convertors={"model": object()}),
+        },
+        receive=_json_body_receive,
+    )
+    safe_set_request_parsed_body(http_request, dict(request_data))
+    host: Final = replace(
+        _host(
+            request_data=request_data,
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=router,
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, "/openai/deployments/opus-latest/chat/completions", "POST", model="opus-latest"
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        dict(request_data),
+        None,
+    )
+    assert (outcome.denial is not None) is expected_denied
+
+
+@pytest.mark.asyncio
+async def test_jwt_core_outcome_keeps_rewritten_google_native_latest_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ScopeMapping
+    from litellm.proxy.auth.user_api_key_auth import _core_outcome
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+    from litellm.proxy.google_endpoints.endpoints import google_generate_content
+    from litellm.rust_bridge._rust import RustPlan
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gemini-latest", "litellm_params": {"model": "gemini/gemini-2.5-pro"}},
+            {"model_name": "gemini-2.5-pro", "litellm_params": {"model": "gemini/gemini-2.5-pro"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        "litellm.proxy.auth.user_api_key_auth.latest_alias_versioned_models",
+        lambda requested, _router, _team_id: ("gemini-2.5-pro",) if requested == "gemini-latest" else (),
+    )
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        enforce_scope_based_access=True,
+        scope_mappings=[ScopeMapping(scope="read", models=["gemini-2.5-pro"])],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u-jwt-google"),
+        value=LiteLLM_UserTable(user_id="u-jwt-google", user_role="internal_user"),
+        model_type=LiteLLM_UserTable,
+    )
+    token: Final = _token({"sub": "u-jwt-google", "scope": "read"})
+    async def _empty_json_receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    http_request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/models/gemini-latest:generateContent",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model_name": "gemini-latest"},
+            "endpoint": google_generate_content,
+            "route": SimpleNamespace(param_convertors={"model_name": object()}),
+        },
+        receive=_empty_json_receive,
+    )
+    safe_set_request_parsed_body(http_request, {})
+    host: Final = replace(
+        _host(
+            request_data={},
+            cache=cache,
+            prisma_client=MagicMock(spec=PrismaClient),
+            http_handler=_Jwks(),  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            api_key=token,
+        ),
+        litellm_jwtauth=jwt_auth,
+        llm_router=router,
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    auth_req: Final = core.request(
+        token, "/models/gemini-latest:generateContent", "POST", model="gemini-latest"
+    )
+    outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        auth_req,
+        token,
+        settings,
+        host,
+        http_request,
+        {},
+        None,
+    )
+    assert outcome.denial is None
+    assert http_request.path_params["model_name"] == "gemini-2.5-pro"

@@ -905,10 +905,11 @@ class _SdkFile:
 
 
 @pytest.fixture(params=["entra", "account-key"])
-def cold_storage(request, mock_env_vars, monkeypatch):
-    """The store behind a logger named as the cold storage logger, once per auth mode"""
+def data_lake(request, mock_env_vars, monkeypatch):
+    """The store behind the logger, once per auth mode"""
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
-    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
     if request.param == "entra":
         rest: Final = _DataLakeOverRest()
         monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: rest)
@@ -920,6 +921,13 @@ def cold_storage(request, mock_env_vars, monkeypatch):
         sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lambda **_: sdk)}
     ):
         yield sdk
+
+
+@pytest.fixture
+def cold_storage(data_lake, monkeypatch):
+    """The store behind a logger named as the cold storage logger, once per auth mode"""
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    return data_lake
 
 
 def _logger_holding_a_token() -> AzureBlobStorageLogger:
@@ -1008,6 +1016,71 @@ async def test_background_cost_event_does_not_overwrite_the_cold_storage_file_of
     assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) == create
 
 
+def _request_from_a_key(team_alias: object, key_alias: object) -> StandardLoggingPayload:
+    return StandardLoggingPayload(
+        id="chatcmpl-folders",
+        call_type="acompletion",
+        metadata={"user_api_key_team_alias": team_alias, "user_api_key_alias": key_alias},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "team_alias", "key_alias", "folders"),
+    [
+        pytest.param(("TEAM", "KEY"), "analytics", "svc", "analytics/svc/", id="team-and-key"),
+        pytest.param(("TEAM",), "analytics", "svc", "analytics/", id="team-only"),
+        pytest.param(("KEY",), "analytics", "svc", "svc/", id="key-only"),
+        pytest.param(("TEAM", "KEY"), None, None, "", id="no-team-or-alias"),
+        pytest.param(
+            ("TEAM", "KEY"), "Data Science=EU/West", "svc/prod", "Data ScienceEU_West/svc_prod/", id="cleaned"
+        ),
+        pytest.param(("TEAM", "KEY"), "R&D #1?", "svc", "R&D #1?/svc/", id="url-separators-stay-in-the-name"),
+        pytest.param(("TEAM", "KEY"), "ops\\eu", "svc\tprod\n", "ops_eu/svc_prod_/", id="backslash-and-control-chars"),
+        pytest.param(
+            ("TEAM", "KEY"), "Ops\x81EU\x9f", "svc\x7fprod", "Ops_EU_/svc_prod/", id="c1-controls-azure-rejects"
+        ),
+        pytest.param(("TEAM", "KEY"), "ops\ud800eu", "svc", "ops?eu/svc/", id="lone-surrogate"),
+        pytest.param(("TEAM", "KEY"), "é" * 200, "svc", f"{'é' * 127}/svc/", id="cut-to-255-bytes-on-a-character"),
+        pytest.param(("TEAM", "KEY"), "..", "=", "", id="dot-or-empty-once-cleaned"),
+        pytest.param(("TEAM", "KEY"), "Eng.", "svc. ..", "Eng/svc. /", id="trailing-dots-the-service-drops"),
+        pytest.param(("TEAM", "KEY"), "...", "svc", "svc/", id="only-dots"),
+        pytest.param(("TEAM", "KEY"), "  ", "\u3000", "", id="only-whitespace-the-service-rejects"),
+        pytest.param(("TEAM", "KEY"), " ops ", "svc", " ops /svc/", id="inner-and-edge-spaces-kept"),
+        pytest.param(("TEAM", "KEY"), 42, ["svc"], "", id="not-text"),
+    ],
+)
+async def test_log_goes_in_its_team_and_key_folders_then_a_date_folder_in_both_auth_modes(
+    data_lake, monkeypatch, settings, team_alias, key_alias, folders
+):
+    """With either setting on, both auth modes write `<team>/<key>/<YYYY-MM-DD>/<file>` as S3 logging does. A folder
+    whose alias is unset, or names no folder once `=` is dropped and `/` becomes `_`, is left out"""
+    for setting in settings:
+        monkeypatch.setenv(f"AZURE_STORAGE_USE_{setting}_PREFIX", "true")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key(team_alias, key_alias)),))
+
+    assert sorted(store.files) == [f"{folders}2026-09-29/chatcmpl-folders.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [None, "false", "yes"])
+async def test_without_a_folder_setting_on_each_auth_mode_keeps_its_path(data_lake, monkeypatch, setting):
+    if setting is not None:
+        monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", setting)
+        monkeypatch.setenv("AZURE_STORAGE_USE_KEY_PREFIX", setting)
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key("analytics", "svc")),))
+
+    assert sorted(store.files) == [
+        "chatcmpl-folders.json" if isinstance(store, _DataLakeOverRest) else "2026-09-29/chatcmpl-folders.json"
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("separator", ["#", "?"])
 async def test_request_id_with_a_url_separator_keeps_its_own_cold_storage_file(cold_storage, separator):
@@ -1058,6 +1131,111 @@ async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(m
     )
 
     assert (found, store.asked_for) == (None, ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"])
+
+
+class _MovableClock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _AgingDataLake:
+    """The SDK surface the account key paths use, one client per `DataLakeServiceClient(...)`. A closed client fails
+    every later call the way the SDK's closed transport does, and an append waits until `append_released` is set"""
+
+    def __init__(self) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+        self.clients: Final[list[_AgingClient]] = []
+        self.append_started: Final = asyncio.Event()
+        self.append_released: Final = asyncio.Event()
+
+    def __call__(self, **_: object) -> "_AgingClient":
+        client: Final = _AgingClient(self)
+        self.clients.append(client)
+        return client
+
+
+class _AgingClient:
+    def __init__(self, lake: _AgingDataLake) -> None:
+        self.lake: Final = lake
+        self.closed = False
+        self.appended = b""
+
+    def get_file_system_client(self, *, file_system: str) -> "_AgingClient":
+        return self
+
+    def get_file_client(self, file_path: str) -> "_AgingFile":
+        return _AgingFile(self, file_path)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _AgingFile:
+    def __init__(self, client: _AgingClient, file_path: str) -> None:
+        self.client: Final = client
+        self.file_path: Final = file_path
+
+    def _open_transport(self) -> None:
+        if self.client.closed:
+            raise ValueError("HTTP transport has already been closed")
+
+    async def create_file(self) -> None:
+        self._open_transport()
+
+    async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
+        self._open_transport()
+        self.client.lake.append_started.set()
+        await self.client.lake.append_released.wait()
+        self._open_transport()
+        self.client.appended = data
+
+    async def flush_data(self, *, position: int, offset: int) -> None:
+        self._open_transport()
+        self.client.lake.files[self.file_path] = self.client.appended
+
+    async def download_file(self) -> "_AgingFile":
+        self._open_transport()
+        return self
+
+    async def readall(self) -> bytes:
+        self._open_transport()
+        return self.client.lake.files[self.file_path]
+
+
+@pytest.mark.asyncio
+async def test_a_read_once_the_client_is_an_hour_old_leaves_the_upload_in_flight_to_land(mock_env_vars, monkeypatch):
+    """The uploader replaces its client once the client is an hour old. A Logs page read at that moment, while an
+    upload is still using the old client, gets its log, the upload still lands, and later reads reuse one client"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    lake: Final = _AgingDataLake()
+    earlier: Final = _logged_request(payload_id="resp_earlier")
+    lake.files["2026-12-01/earlier.json"] = json.dumps(earlier).encode()
+    clock: Final = _MovableClock()
+    uploading: Final = _logged_request()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lake)}):
+        logger: Final = AzureBlobStorageLogger(clock=clock)
+        upload: Final = asyncio.create_task(_log_and_flush(logger, (_success_event(uploading),)))
+        await asyncio.wait_for(lake.append_started.wait(), timeout=5)
+        clock.now += _DEFAULT_TTL_FOR_HTTPX_CLIENTS + 1
+        read: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key("2026-12-01/earlier.json")
+        lake.append_released.set()
+        await asyncio.wait_for(upload, timeout=5)
+        read_again: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(
+            "2026-12-01/earlier.json"
+        )
+
+    assert read == read_again == earlier
+    assert json.loads(lake.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"]) == uploading
+    assert len(lake.clients) == 2, "reads reuse one client of their own rather than opening one per read"
+    assert not any(client.closed for client in lake.clients), "a read closed a client still in use"
 
 
 class _LockThatSeesEveryReadArrive(asyncio.Lock):

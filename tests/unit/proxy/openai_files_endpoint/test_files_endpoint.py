@@ -8289,3 +8289,36 @@ def test_require_managed_files_pages_an_anthropic_list_at_the_anthropic_default_
 
     assert response.status_code == 200, response.text
     assert (len(response.json()["data"]), response.json()["has_more"]) == (expected_count, has_more)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/files",
+            {"files": {"file": ("a.jsonl", b"{}", "application/jsonl")}, "data": {"purpose": "not-a-purpose"}},
+            "acreate_file",
+        ),
+        ("GET", "/v1/files/file-raw/content", {}, "afile_content"),
+        ("GET", "/v1/files/file-raw", {}, "afile_retrieve"),
+        ("DELETE", "/v1/files/file-raw", {}, "afile_delete"),
+        ("GET", "/v1/files?limit=0", {}, "afile_list"),
+        ("GET", "/v1/files?target_model_names=tts-1", {}, "afile_list"),
+    ],
+)
+def test_a_rejected_files_request_logs_the_files_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    request_kwargs: dict[str, dict[str, object]],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "require_managed_files", True)
+
+    response: Final = admin_proxy_client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

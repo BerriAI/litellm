@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from typing import Final
@@ -13,6 +14,7 @@ from pydantic import BaseModel
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import (
+    BlockUsers,
     BudgetWriteRequest,
     LiteLLM_BudgetTable,
     LiteLLM_EndUserTable,
@@ -21,7 +23,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import check_end_user_budget
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
-from litellm.proxy.management_endpoints.customer_endpoints import _should_update_field, router
+from litellm.proxy.management_endpoints.customer_endpoints import _should_update_field, router, unblock_user
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -115,11 +117,16 @@ def mock_user_api_key_auth():
 
 @pytest.mark.parametrize("path", ("/customer/new", "/customer/update"))
 def test_customer_rejects_an_attached_budget_with_windows(
-    mock_prisma_client: MagicMock, mock_user_api_key_auth: object, path: str,
+    mock_prisma_client: MagicMock,
+    mock_user_api_key_auth: object,
+    path: str,
 ) -> None:
-    mock_prisma_client.db.litellm_budgettable.find_unique.return_value = BudgetWriteRequest.model_validate({
-        "budget_id": "combined", "budget_limits": [{"budget_duration": "1mo", "max_budget": 0}],
-    })
+    mock_prisma_client.db.litellm_budgettable.find_unique.return_value = BudgetWriteRequest.model_validate(
+        {
+            "budget_id": "combined",
+            "budget_limits": [{"budget_duration": "1mo", "max_budget": 0}],
+        }
+    )
     response: Final = client.post(path, json={"user_id": "customer", "budget_id": "combined"})
     assert response.status_code == 400, response.text
 
@@ -732,6 +739,26 @@ def test_block_customer_success_serializes_through_response_model(mock_prisma_cl
     body = response.json()
     assert body["blocked_users"][0]["user_id"] == "blocked-1"
     assert body["blocked_users"][0]["blocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_unblocks_each_remove_their_own_listed_id(
+    mock_prisma_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def update_many(**_: object) -> int:
+        await asyncio.sleep(0)
+        return 0
+
+    mock_prisma_client.db.litellm_endusertable.update_many = update_many
+    monkeypatch.setattr(litellm, "blocked_user_list", ["first", "second", "third"])
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+
+    _ = await asyncio.gather(
+        unblock_user(BlockUsers(user_ids=["first"])),
+        unblock_user(BlockUsers(user_ids=["second"])),
+    )
+
+    assert litellm.blocked_user_list == ["third"]
 
 
 def test_delete_customer_success_serializes_through_response_model(mock_prisma_client, mock_user_api_key_auth):
