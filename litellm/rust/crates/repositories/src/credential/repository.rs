@@ -1,4 +1,4 @@
-//! The credential repository: every named credential stored in `LiteLLM_CredentialsTable`.
+//! The credential repository: gateway credentials stored in `LiteLLM_CredentialsTable`.
 
 use litellm_db::Call;
 
@@ -22,7 +22,7 @@ impl CredentialRepository {
         Self { database }
     }
 
-    /// Every stored credential, in no particular order, read from the writer unless it is down, like Python's
+    /// Every gateway credential, in no particular order, read from the writer unless it is down, like Python's
     /// `get_credentials`.
     pub async fn find_all(&self) -> Result<Vec<Credential>, litellm_db::Error> {
         self.database

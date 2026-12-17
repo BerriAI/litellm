@@ -66,19 +66,19 @@ class CredentialsRepository:
         )
 
     async def find_all(self) -> Sequence["prisma_models.LiteLLM_CredentialsTable"]:
-        return await self.table.find_many()
+        return await self.table.find_many(where={"kind": "gateway"})
 
     async def create(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_CredentialsTable":
-        return await self.table.create(data=data)
+        return await self.table.create(data={**data, "kind": "gateway"})
 
     async def find_by_name(self, credential_name: str) -> CredentialItem | None:
-        record: Final = await self.table.find_unique(where={"credential_name": credential_name})
+        record: Final = await self.table.find_unique(where={"credential_name": credential_name, "kind": "gateway"})
         return self._to_model(record)
 
     async def update_by_name(
         self, credential_name: str, data: Mapping[str, object]
     ) -> "prisma_models.LiteLLM_CredentialsTable | None":
-        return await self.table.update(where={"credential_name": credential_name}, data=data)
+        return await self.table.update(where={"credential_name": credential_name, "kind": "gateway"}, data=data)
 
     async def delete_by_name(self, credential_name: str) -> "prisma_models.LiteLLM_CredentialsTable | None":
-        return await self.table.delete(where={"credential_name": credential_name})
+        return await self.table.delete(where={"credential_name": credential_name, "kind": "gateway"})

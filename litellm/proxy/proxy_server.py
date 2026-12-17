@@ -738,6 +738,8 @@ from litellm.proxy.config_resolvers.settings_rules import (
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
+from litellm.proxy.credential_endpoints.scoped import expire_scoped_credentials
+from litellm.proxy.credential_endpoints.scoped import router as scoped_credential_router
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
     rust_connections,
@@ -11664,6 +11666,12 @@ class ProxyStartupEvent:
             replace_existing=True,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
+
+        if os.environ.get("LITELLM_CREDENTIAL_INSTALLATION"):
+            scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+                traced_background_job("expire_scoped_credentials", expire_scoped_credentials),
+                "interval", seconds=60, id="expire_scoped_credentials", replace_existing=True,
+            )
 
         ### RESET BUDGET ###
         if general_settings.get("disable_reset_budget", False) is False:
@@ -23222,6 +23230,7 @@ include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
 include_router(app, image_router, RouteCategory.INFERENCE)
 include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
 include_router(app, credential_router, RouteCategory.MANAGEMENT)
+include_router(app, scoped_credential_router, RouteCategory.MANAGEMENT)
 include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
 include_router(app, batches_router, RouteCategory.INFERENCE)
 include_router(app, openai_files_router, RouteCategory.INFERENCE)
