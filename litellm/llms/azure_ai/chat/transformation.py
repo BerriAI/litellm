@@ -177,6 +177,7 @@ def _deployment_reads_breakpoints(model: str, litellm_params: Mapping[str, objec
 
 
 _REASONING_CONTENT_MODEL_PREFIXES: Final = (AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX.casefold(), "kimi-")
+_MISTRAL_MODEL_PREFIXES: Final = ("mistral", "ministral", "codestral", "pixtral", "magistral", "devstral")
 
 
 def _capability_models(model: str, base_model: str | None) -> tuple[str, ...]:
@@ -230,6 +231,35 @@ def _catalog_row(key: str) -> Mapping[str, object] | None:
     if catalog_row is None or registered_row is None:
         return registered_row if catalog_row is None else catalog_row
     return {**catalog_row, **registered_row}
+
+
+def _lacks_capability(model: str, base_model: str | None, capability: str) -> bool:
+    name: Final = (base_model or model).removeprefix("azure_ai/").removeprefix("azure/")
+    row: Final = _catalog_row(f"azure_ai/{name}")
+    declared: Final = row.get(capability) if row is not None else None
+    if isinstance(declared, bool):
+        return not declared
+    return not name.startswith("model_router/") and name.rsplit("/", 1)[-1].casefold().startswith(
+        _MISTRAL_MODEL_PREFIXES
+    )
+
+
+def _without_rejected_params(
+    mapped_params: Mapping[str, object], model: str, base_model: str | None
+) -> dict[str, object]:  # mutable-ok: returned as required by OpenAIConfig
+    sendable: Final = {
+        param: value
+        for param, value in mapped_params.items()
+        if param != "stream_options" or not _lacks_capability(model, base_model, "supports_stream_options")
+    }
+    if "max_completion_tokens" not in sendable or not _lacks_capability(
+        model, base_model, "supports_max_completion_tokens"
+    ):
+        return sendable
+    return {
+        **{param: value for param, value in sendable.items() if param != "max_completion_tokens"},
+        "max_tokens": sendable["max_completion_tokens"],
+    }
 
 
 def _catalog_levels(model: str) -> tuple[str, ...] | None:
@@ -449,7 +479,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             level_check_waived=bool(declared_reasoning_efforts) or _REASONING_EFFORT in allowed_openai_params,
             drop_params=drop_params or litellm.drop_params is True,
         )
-        mapped_params: Final[dict[str, object]] = {  # mutable-ok: returned as required by OpenAIConfig
+        openai_params: Final[dict[str, object]] = {  # mutable-ok: OpenAIConfig.map_openai_params returns a dict
             **super().map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -461,7 +491,12 @@ class AzureAIStudioConfig(OpenAIConfig):
             ),
             **foundry_effort,
         }
-        if "max_tokens" not in mapped_params or not self._renames_max_tokens(model, base_model):
+        mapped_params: Final = _without_rejected_params(openai_params, model, base_model)
+        if (
+            "max_tokens" not in mapped_params
+            or not self._renames_max_tokens(model, base_model)
+            or _lacks_capability(model, base_model, "supports_max_completion_tokens")
+        ):
             return mapped_params
         return {
             **{param: value for param, value in mapped_params.items() if param != "max_tokens"},

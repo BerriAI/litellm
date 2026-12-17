@@ -2,7 +2,8 @@
 Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
-from typing import List, Optional, Tuple
+from collections.abc import Mapping
+from typing import Final, List, Optional, Tuple
 
 import pytest
 
@@ -175,3 +176,24 @@ class TestPIIMaskingScenario:
         assert "John Doe" not in result["prompt"]
         assert "[EMAIL_REDACTED]" in result["prompt"]
         assert "[NAME_REDACTED]" in result["prompt"]
+
+
+class _BlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        if any("forbidden" in text for text in inputs["texts"]):
+            raise ValueError("blocked")
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", [CallTypes.image_edit, CallTypes.aimage_edit])
+async def test_image_edit_prompt_is_scanned_even_when_the_caller_sends_benign_messages(call_type: CallTypes) -> None:
+    handler: Final = get_guardrail_translation_mapping(call_type)()
+
+    with pytest.raises(ValueError, match="blocked"):
+        await handler.process_input_messages(
+            {"prompt": "a forbidden scene", "messages": [{"role": "user", "content": "a harmless scene"}]},
+            _BlockingGuardrail(guardrail_name="block-forbidden"),
+        )
