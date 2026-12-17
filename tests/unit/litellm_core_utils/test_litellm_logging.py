@@ -7158,12 +7158,13 @@ def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_
         "input": messages,
         "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
         "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
+        "retried_request_body": {"model": "gpt-4o", "messages": messages},
     }
 
     getattr(logging_obj, moment)("sentry", None)
 
     logged: Final = breadcrumb.call_args.kwargs["message"]
-    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((4, 0) if strip else (4, 4))
+    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((3, 0) if strip else (5, 5))
     assert logging_obj.model_call_details["messages"][0]["content"][1]["type"] == "image_url"
 
 

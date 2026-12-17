@@ -1,5 +1,6 @@
 
 
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -94,8 +95,9 @@ def test_lunary_input_drops_attachments_only_when_strip_base64_files_from_logs_i
     monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
     question: Final = {"type": "text", "text": "What is in this scan?"}
     image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    track_event: Final = MagicMock()
     logger: Final = LunaryLogger.__new__(LunaryLogger)
-    logger.lunary_client = MagicMock()
+    monkeypatch.setattr(logger, "lunary_client", SimpleNamespace(track_event=track_event), raising=False)
 
     logger.log_event(
         kwargs={},
@@ -107,5 +109,5 @@ def test_lunary_input_drops_attachments_only_when_strip_base64_files_from_logs_i
         input=[{"role": "user", "content": [image, question]}],
     )
 
-    start: Final = logger.lunary_client.track_event.call_args_list[0]
+    start: Final = track_event.call_args_list[0]
     assert start.kwargs["input"] == {"role": "user", "content": [question] if strip else [image, question]}

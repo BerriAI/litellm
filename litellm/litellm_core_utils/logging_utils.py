@@ -222,6 +222,7 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
 _PART_LIST_KEYS: Final = ("content", "output", "outputs", "images")
 _IMAGE_LIST_KEY: Final = "images"
 _REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
+_PROVIDER_REQUEST_KEYS: Final = ("complete_input_dict", "retried_request_body", "raw_request_typed_dict")
 
 
 _LoggedValue = TypeVar("_LoggedValue")
@@ -300,17 +301,15 @@ def logged_request_messages(messages: _LoggedValue) -> _LoggedValue:
 
 def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        **source,
-        **{key: logged_request_messages(source[key]) for key in _REQUEST_MESSAGE_KEYS if key in source},
+        key: logged_request_messages(value) if key in _REQUEST_MESSAGE_KEYS else value
+        for key, value in source.items()
+        if key not in _PROVIDER_REQUEST_KEYS
     }
 
 
 def _logged_provider_args(details: Mapping[str, object]) -> Mapping[str, object]:
     additional_args: Final = as_str_mapping(details.get("additional_args"))
-    complete_input: Final = as_str_mapping(additional_args.get("complete_input_dict")) if additional_args else None
-    if additional_args is None or complete_input is None:
-        return {}
-    return {"additional_args": {**additional_args, "complete_input_dict": _with_logged_messages(complete_input)}}
+    return {} if additional_args is None else {"additional_args": _with_logged_messages(additional_args)}
 
 
 def _logged_client_request(details: Mapping[str, object]) -> Mapping[str, object]:
@@ -330,8 +329,9 @@ def _logged_client_request(details: Mapping[str, object]) -> Mapping[str, object
 def logged_call_details(
     details: dict[str, object],  # mutable-ok: callbacks take the call details as a dict
 ) -> dict[str, object]:  # mutable-ok: callbacks take the call details as a dict
-    """Return *details* for a logger that records them whole, with every copy of the request messages in them passed
-    through ``logged_request_messages``."""
+    """Return *details* for a logger that records them whole. Under ``litellm.strip_base64_files_from_logs`` each copy of
+    the request messages goes through ``logged_request_messages``, and the copies of the request body in the provider's
+    own format are left out."""
     if litellm.strip_base64_files_from_logs is not True:
         return details
     return {**_with_logged_messages(details), **_logged_provider_args(details), **_logged_client_request(details)}

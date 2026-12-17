@@ -98,7 +98,7 @@ def test_wandb_trace_drops_attachments_only_when_strip_base64_files_from_logs_is
     monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
     weights_biases: Final = _weights_biases_with_stub_trace_tree(monkeypatch)
     run: Final = MagicMock()
-    sys.modules["wandb"].init = lambda: run
+    monkeypatch.setattr(sys.modules["wandb"], "init", lambda: run, raising=False)
     question: Final = {"type": "text", "text": "What is in this scan?"}
     image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
     logged_content: Final = [question] if strip else [image, question]

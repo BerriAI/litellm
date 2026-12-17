@@ -241,12 +241,15 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
     )
     logged: Final[list[str]] = []
     messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
+    provider_body: Final = {"contents": [{"role": "user", "parts": [{"inline_data": {"data": "iVBORw0KGgo"}}]}]}
     kwargs: Final = {
         "model": "gpt-4o",
         "messages": messages,
         "input": messages,
         "stream": False,
-        "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
+        "additional_args": {"api_base": "https://provider.example", "complete_input_dict": provider_body},
+        "retried_request_body": provider_body,
+        "raw_request_typed_dict": {"raw_request_body": provider_body},
         "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
     }
 
@@ -259,7 +262,15 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
     assert body["prompt"] == expected
     assert request["messages"] == expected
     assert request["input"] == expected
-    assert request["additional_args"]["complete_input_dict"] == {"model": "gpt-4o", "messages": expected}
+    assert request["additional_args"] == {
+        "api_base": "https://provider.example",
+        **({} if strip_files else {"complete_input_dict": provider_body}),
+    }
+    assert {key: request[key] for key in ("retried_request_body", "raw_request_typed_dict") if key in request} == (
+        {}
+        if strip_files
+        else {"retried_request_body": provider_body, "raw_request_typed_dict": {"raw_request_body": provider_body}}
+    )
     assert request["litellm_params"]["proxy_server_request"] == {
         "url": "/v1/chat/completions",
         "body": {"messages": expected},
