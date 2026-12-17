@@ -254,6 +254,7 @@ class OllamaChatConfig(BaseConfig):
             "temperature",
             "seed",
             "frequency_penalty",
+            "presence_penalty",
             "stop",
             "tools",
             "tool_choice",
@@ -290,8 +291,8 @@ class OllamaChatConfig(BaseConfig):
                 optional_params["seed"] = value
             if param == "top_p":
                 optional_params["top_p"] = value
-            if param == "frequency_penalty":
-                optional_params["repeat_penalty"] = value
+            if param in {"frequency_penalty", "presence_penalty"}:
+                optional_params[param] = value
             if param == "stop":
                 optional_params["stop"] = value
             if param == "response_format" and isinstance(value, dict) and value.get("type") == "json_object":

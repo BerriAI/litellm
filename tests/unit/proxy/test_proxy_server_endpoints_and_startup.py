@@ -14,18 +14,20 @@ import time
 import types
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open, patch
+from zoneinfo import ZoneInfo
 
 import fastapi.routing
 import httpx
 import pytest
 import redis
 import redis.asyncio
+import tzlocal
 import yaml
 from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeConnection
@@ -42,6 +44,8 @@ from litellm._logging import turn_on_json, verbose_proxy_logger
 from litellm.caching.caching import RedisCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
+from litellm.constants import MONTHLY_SPEND_REPORT_JOB_ID
+from litellm.integrations.focus.focus_logger import FocusLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -1054,6 +1058,103 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         scheduler.shutdown(wait=False)
 
 
+@contextlib.asynccontextmanager
+async def _proxy_scheduler_on_a_host_in(monkeypatch: pytest.MonkeyPatch, zone: str) -> AsyncIterator[object]:
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setenv("TZ", zone)
+    tzlocal.reload_localzone()
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=MagicMock(),
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+        yield proxy_server_module.scheduler
+    finally:
+        proxy_server_module.scheduler.shutdown(wait=False)
+        monkeypatch.undo()
+        tzlocal.reload_localzone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "just_before_the_change",
+    [
+        datetime(2026, 3, 29, 1, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 10, 25, 2, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+    ],
+    ids=["spring_forward", "fall_back"],
+)
+async def test_background_jobs_on_a_dst_host_sleep_exactly_until_their_next_fire(
+    monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
+) -> None:
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "Europe/Paris") as scheduler:
+        now: Final = just_before_the_change.astimezone(scheduler.timezone)
+        next_fires: Final = {job.id: job.trigger.get_next_fire_time(now, now) for job in scheduler.get_jobs()}
+
+    sleeps: Final = {job_id: fire.astimezone(scheduler.timezone) - now for job_id, fire in next_fires.items() if fire}
+    real_waits: Final = {
+        job_id: fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+        for job_id, fire in next_fires.items()
+        if fire
+    }
+    assert sleeps
+    assert sleeps == real_waits
+
+
+@pytest.mark.asyncio
+async def test_monthly_spend_report_still_fires_at_host_midnight_on_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    host_zone: Final = ZoneInfo("America/Los_Angeles")
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "America/Los_Angeles") as scheduler:
+        fire: Final = scheduler.get_job(MONTHLY_SPEND_REPORT_JOB_ID).trigger.get_next_fire_time(
+            None, datetime(2026, 11, 20, tzinfo=host_zone)
+        )
+
+    local_fire: Final = fire.astimezone(host_zone)
+    assert (local_fire.date(), local_fire.hour) == (date(2026, 12, 1), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host_zone", "frequency", "cron_offset_minute", "expected_local_fire"),
+    [
+        pytest.param("America/Los_Angeles", "daily", 90, datetime(2026, 11, 21, 1, 30), id="daily"),
+        pytest.param("Asia/Kolkata", "hourly", 5, datetime(2026, 11, 20, 11, 5), id="hourly"),
+    ],
+)
+async def test_focus_exports_still_fire_at_their_configured_host_local_time(
+    monkeypatch: pytest.MonkeyPatch,
+    host_zone: str,
+    frequency: str,
+    cron_offset_minute: int,
+    expected_local_fire: datetime,
+) -> None:
+    focus_logger: Final = FocusLogger(
+        frequency=frequency,
+        cron_offset_minute=cron_offset_minute,
+        destination_config={"bucket_name": "focus-exports"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [focus_logger])
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, host_zone) as scheduler:
+        (export_job,) = [job for job in scheduler.get_jobs() if job.func == focus_logger.initialize_focus_export_job]
+        now: Final = datetime(2026, 11, 20, 10, 40, tzinfo=ZoneInfo(host_zone))
+        fire: Final = export_job.trigger.get_next_fire_time(None, now)
+
+    assert fire.astimezone(ZoneInfo(host_zone)).replace(tzinfo=None) == expected_local_fire
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_batch_write_at", [10, 60])
 async def test_committed_spend_twins_outlive_the_slowest_spend_write_to_the_db(
@@ -1140,6 +1241,60 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
         assert scheduler.get_job("add_deployment_job") is None
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_in_db(monkeypatch):
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from types import SimpleNamespace
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent, ui_settings_cache
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, get_ui_settings_cached
+    from litellm.proxy.utils import ProxyLogging
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    ui_settings_cache.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, {"enable_new_chat_ui": False})
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    live_general_settings: Final[dict[str, object]] = {}
+    scheduler: Final = AsyncIOScheduler()
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+            patch("litellm.proxy.proxy_server.general_settings", live_general_settings),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=mock_prisma_client,
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+            mock_prisma_client.db.litellm_uisettings.find_unique.return_value = SimpleNamespace(
+                ui_settings={"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+            )
+            for job in scheduler.get_jobs():
+                if job.id == "sync_ui_settings_job":
+                    await job.func(*job.args, **job.kwargs)
+            cached_ui_settings: Final = await get_ui_settings_cached()
+
+        assert live_general_settings.get("disable_model_add_for_internal_users") is True
+        assert cached_ui_settings == {"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+    finally:
+        scheduler.shutdown(wait=False)
+        ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
 
 
 @pytest.mark.asyncio
@@ -12775,14 +12930,14 @@ def test_db_config_sync_keeps_callbacks_it_did_not_register(monkeypatch: pytest.
     pc = ps.ProxyConfig()
 
     pc._add_callbacks_from_db_config(
-        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "supabase"]}}
+        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "promptlayer"]}}
     )
-    assert {"humanloop", "supabase"} <= _runtime_callback_names()
+    assert {"humanloop", "promptlayer"} <= _runtime_callback_names()
 
     pc._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
     remaining: Final = _runtime_callback_names()
     assert {"langfuse_otel", "helicone"} <= remaining
-    assert not {"humanloop", "supabase"} & remaining
+    assert not {"humanloop", "promptlayer"} & remaining
 
 
 def test_db_config_sync_restores_a_code_callback_it_replaced(monkeypatch: pytest.MonkeyPatch):

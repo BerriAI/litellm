@@ -81,6 +81,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _get_spend_logs_metadata,
     _is_configured_model_group,
     _is_non_secret_key_value,
+    _map_nested_error_strings,
     _masked_ip_text,
     _model_group_provider,
     _sanitize_request_body_for_spend_logs_payload,
@@ -204,9 +205,16 @@ def _scrub_raw_model_from_error_information(
     return cast(
         StandardLoggingPayloadErrorInformation,
         {
-            key: _scrub_raw_model_from_error_text(value, spellings)
-            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
-            else value
+            key: (
+                _scrub_raw_model_from_error_text(value, spellings)
+                if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+                else _map_nested_error_strings(
+                    _OBJECT_MAPPING.validate_python(value),
+                    lambda text: _scrub_raw_model_from_error_text(text, spellings),
+                )
+                if key == "provider_specific_fields" and isinstance(value, Mapping)
+                else value
+            )
             for key, value in error_information.items()
         },
     )

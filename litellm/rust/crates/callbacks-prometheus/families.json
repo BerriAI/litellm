@@ -633,7 +633,7 @@
     },
     {
       "declared": "litellm_overhead_latency_metric",
-      "documentation": "Latency overhead (milliseconds) added by LiteLLM processing",
+      "documentation": "Latency overhead (seconds) added by LiteLLM processing",
       "kind": "histogram",
       "labelnames": [
         "model_group",
