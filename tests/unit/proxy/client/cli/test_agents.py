@@ -2829,6 +2829,15 @@ class TestOpencodeServiceRestart:
         events = _launch_recording_order(["opencode", project, *prompt], _OpencodeService(), fingerprint[1])
         assert [event[3] for event in events if event[:2] == ("run", _MODELS)] == [project]
 
+    @pytest.mark.parametrize("user_args", [["run", "x"], ["mini"], ["models"]], ids=["run", "mini", "models"])
+    def test_a_subcommand_named_like_a_folder_here_loads_this_directorys_config(
+        self, user_args, fingerprint, tmp_path, monkeypatch
+    ):
+        os.mkdir(tmp_path / user_args[0])
+        monkeypatch.chdir(tmp_path)
+        events = _launch_recording_order(["opencode", *user_args], _OpencodeService(), fingerprint[1])
+        assert [event[3] for event in events if event[:2] == ("run", _MODELS)] == [None]
+
     @pytest.mark.parametrize(
         "outcome",
         [1, OSError("not a directory"), subprocess.TimeoutExpired("opencode", 30)],

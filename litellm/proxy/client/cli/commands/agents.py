@@ -1130,6 +1130,24 @@ _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
     {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
 )
 _OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "serve", "service", "uninstall", "update", "upgrade"})
+_OPENCODE_SUBCOMMANDS: Final = frozenset(
+    {
+        *_OPENCODE_SERVERLESS_COMMANDS,
+        "api",
+        "auth",
+        "debug",
+        "machine",
+        "mcp",
+        "mini",
+        "models",
+        "pair",
+        "plugin",
+        "reload",
+        "run",
+        "session",
+        "stats",
+    }
+)
 _OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
 _OPENCODE_VALUE_FLAGS: Final = frozenset(
     {*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level", "--port", "--hostname", "--model", "-m", "--agent"}
@@ -1177,7 +1195,7 @@ def _opencode_subcommand(args: Sequence[str]) -> str | None:
 
 def _opencode_project_dir(args: Sequence[str]) -> str | None:
     target: Final = _opencode_subcommand(args)
-    return target if target is not None and Path(target).is_dir() else None
+    return target if target is not None and target not in _OPENCODE_SUBCOMMANDS and Path(target).is_dir() else None
 
 
 def _uses_opencode_service(args: Sequence[str]) -> bool:
