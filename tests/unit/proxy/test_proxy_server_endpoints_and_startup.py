@@ -994,6 +994,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
     return MagicMock(
         spec=proxy_server_module.ProxyConfig,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
+        refresh_cached_skills_when_due=create_autospec(config.refresh_cached_skills_when_due),
         get_credentials=create_autospec(config.get_credentials),
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
@@ -1238,6 +1239,7 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
             )
 
         assert scheduler.get_job("periodic_reload_job") is not None
+        assert scheduler.get_job("skill_hub_refresh_job") is not None
         assert scheduler.get_job("add_deployment_job") is None
     finally:
         scheduler.shutdown(wait=False)
@@ -10818,8 +10820,10 @@ def test_update_config_environment_variables_encrypted_before_write(
         restore()
 
 
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
     _update_config_setup,
+    flag: str,
 ):
     """Sending {"drop_params": False} when the row holds drop_params: True
     must persist False (request wins). Untouched keys preserved."""
@@ -10829,7 +10833,7 @@ def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
         }
     )
     try:
-        resp = client.post("/config/update", json={"litellm_settings": {"drop_params": False}})
+        resp = client.post("/config/update", json={"litellm_settings": {flag: False}})
         assert resp.status_code == 200
         stored = prisma.db.litellm_config.rows["litellm_settings"]
         assert stored["drop_params"] is False
