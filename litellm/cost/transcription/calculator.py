@@ -3,6 +3,7 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS, TRANSCRIPTION_ADDON_PRICING_MODELS_KEY
+from litellm.cost.shared.duration import has_token_or_tiered_pricing
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import raw_cost_map_entry as _raw_cost_map_entry
 from litellm.cost.shared.response_usage import get_transcription_usage_duration as _get_transcription_usage_duration
@@ -13,7 +14,7 @@ from litellm.cost.transcription.pricing import declared_transcription_rate as _d
 from litellm.cost.transcription.providers.groq import transcription_billed_duration
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+from litellm.types.utils import ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.utils import cached_get_model_info_helper
 
 
@@ -44,6 +45,10 @@ def _transcription_uses_token_pricing(
     ):
         return False
 
+    return _reports_tokens(usage_block)
+
+
+def _reports_tokens(usage_block: Usage) -> bool:
     prompt_tokens_val: Final = getattr(usage_block, "prompt_tokens", 0) or 0
     completion_tokens_val: Final = getattr(usage_block, "completion_tokens", 0) or 0
     prompt_details: Final[PromptTokensDetailsWrapper | None] = getattr(usage_block, "prompt_tokens_details", None)
@@ -87,6 +92,25 @@ def _transcription_addon_cost(response: object, custom_llm_provider: str | None,
         ),
         0.0,
     )
+
+
+def deployment_row_transcription_cost(
+    row: ModelInfo, *, model: str, custom_llm_provider: str, usage: Usage, response: object | None, duration: float
+) -> tuple[float, float] | None:
+    """Price the audio seconds from the deployment's own row, with the provider's minimum duration and add-on charges.
+    None means the row has no per-second price, or has token prices and the call reports tokens."""
+    from litellm.cost.shared.audio import cost_per_second as openai_cost_per_second
+
+    model_without_prefix: Final = model.removeprefix(f"{custom_llm_provider}/")
+    if row.get("input_cost_per_second") is None and row.get("output_cost_per_second") is None:
+        return None
+    if has_token_or_tiered_pricing(row) and _reports_tokens(usage):
+        return None
+    billed_duration: Final = transcription_billed_duration(model_without_prefix, custom_llm_provider, duration)
+    prompt_cost, completion_cost = openai_cost_per_second(
+        model=model_without_prefix, custom_llm_provider=custom_llm_provider, duration=billed_duration, row=row
+    )
+    return prompt_cost + _transcription_addon_cost(response, custom_llm_provider, billed_duration), completion_cost
 
 
 def transcription_cost(model: str, custom_llm_provider: str | None, duration: float) -> tuple[float, float]:

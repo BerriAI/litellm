@@ -19,9 +19,9 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     cached_cost_map_key,
     cost_map_entry_foreign_provider,
-    lookup_catalog_model_info,
     mapped_model_fill_missing,
     pricing_with_overrides,
+    registered_row_model_info,
     runtime_model_cost_registrations,
     unmapped_model_generalization,
 )
@@ -597,18 +597,25 @@ def serving_provider(completion_response: object, model: str | None) -> str | No
 def foreign_deployment_model_info(
     router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
 ) -> ModelInfo | None:
+    """The deployment's registered row, when looking its id up by name under ``request_provider`` would miss that row:
+    the row names another provider, or the catalog has a ``<request_provider>/<id>`` row that is found first."""
     if custom_pricing is not True or router_model_id is None:
         return None
     entry: Final = raw_cost_map_entry(router_model_id)
     if entry is None or not cost_map_entry_prices_anything(entry):
         return None
-    declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
-    if declared_provider is None and cached_cost_map_key(router_model_id, request_provider) == router_model_id:
+    names_request_provider: Final = cost_map_entry_foreign_provider(entry, request_provider) is None
+    if names_request_provider and cached_cost_map_key(router_model_id, request_provider) == router_model_id:
         return None
-    info: Final = lookup_catalog_model_info(router_model_id, declared_provider)
-    if isinstance(info, ModelInfoLookupMiss) or (declared_provider is None and info["key"] != router_model_id):
+    info: Final = registered_row_model_info(router_model_id, request_provider)
+    if isinstance(info, ModelInfoLookupMiss):
         return None
     return ModelInfo(**info, supported_openai_params=None)
+
+
+def own_provider_row(row: ModelInfo | None, request_provider: str | None) -> ModelInfo | None:
+    """``row`` when it belongs to the call's provider, so that provider's own pricing rules apply to it."""
+    return row if row is not None and cost_map_entry_foreign_provider(row, request_provider) is None else None
 
 
 def pricing_entry_for_cost_calc(
