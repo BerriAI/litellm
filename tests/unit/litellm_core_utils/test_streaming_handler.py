@@ -2736,6 +2736,39 @@ async def test_async_streaming_read_timeout_after_first_chunk_surfaces_timeout(
     assert excinfo.value.original_exception.status_code == 408
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("applied_timeout", "silence"),
+    [(35, " for 35s"), (httpx.Timeout(600, read=2.5), " for 2.5s"), (None, "")],
+    ids=["seconds", "httpx_timeout", "not_recorded"],
+)
+async def test_a_stalled_stream_timeout_names_the_deployment_and_the_silence_it_allowed(
+    logging_obj: Logging, applied_timeout: float | httpx.Timeout | None, silence: str
+):
+    async def _one_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    if applied_timeout is not None:
+        logging_obj.record_applied_timeout(applied_timeout)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_one_chunk_then_stall(),
+        model="z-ai/glm-5.3-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="nvidia_nim",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        f"The stream from nvidia_nim/z-ai/glm-5.3-flash sent no data{silence}, the longest silence this request "
+        "allows. Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
 def _stall_before_the_answer(request: httpx.Request) -> NoReturn:
     raise httpx.ReadTimeout("no answer in time", request=request)
 
