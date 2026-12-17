@@ -448,6 +448,14 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "uttapen": {
+    "base_url": "https://api.uttapen.ir/v1",
+    "api_key_env": "UTTAPEN_API_KEY",
+    "api_base_env": "UTTAPEN_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
