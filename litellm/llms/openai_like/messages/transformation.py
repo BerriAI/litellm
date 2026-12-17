@@ -4,7 +4,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
 from litellm.llms.anthropic.messages.native.transformation import (
@@ -236,10 +236,15 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
-        thinking: Final = as_str_mapping(request.get("thinking"))
-        if self._accepts_thinking_display_updates or thinking is None or thinking.get("display") != "updates":
-            return request
-        return {**request, "thinking": {key: value for key, value in thinking.items() if key != "display"}}
+        return dict(
+            strip_beta_gated_request_body(
+                request,
+                headers,
+                drop_params=getattr(litellm_params, "drop_params", None),
+                model=model,
+                provider=self._provider.slug,
+            )
+        )
 
     def get_complete_url(
         self,

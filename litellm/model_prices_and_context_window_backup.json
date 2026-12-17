@@ -136238,7 +136238,8 @@
         "litellm_provider": "0g",
         "mode": "chat",
         "output_cost_per_token": 3.2e-06,
-        "source": "https://pc.0g.ai/models"
+        "source": "https://pc.0g.ai/models",
+        "supports_function_calling": false
     },
     "0g/glm-5-turbo": {
         "cache_read_input_token_cost": 2.4e-07,
@@ -136623,6 +136624,7 @@
         "mode": "chat",
         "output_cost_per_token": 5e-07,
         "source": "https://pc.0g.ai/models",
+        "supports_function_calling": false,
         "supports_reasoning": true,
         "supports_vision": true,
         "tiered_pricing": [

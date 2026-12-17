@@ -29,7 +29,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import set_extra_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.openai import AllMessageValues, OpenAIChatCompletionFinishReason
@@ -1400,7 +1400,7 @@ def billed_usage_cost(response: object, custom_llm_provider: str | None) -> floa
     event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         return None
-    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
+    hidden: Final = get_hidden_params(response)
     cost: Final = (
         _numeric(hidden[UPSTREAM_USAGE_COST])
         if hidden is not None and UPSTREAM_USAGE_COST in hidden

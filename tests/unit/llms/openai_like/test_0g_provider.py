@@ -217,8 +217,13 @@ def _message(trace: Mapping[str, object] | None, usage: Mapping[str, object]) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    (_MESSAGES_MODEL, "0g/claude-sonnet-9.1-preview", "0g/glm-5.3-flash"),
+    ids=("listed_claude", "claude_released_after_the_json", "listed_non_claude"),
+)
 async def test_0g_anthropic_messages_for_a_claude_model_reach_0g_messages_with_their_cache_hints(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
@@ -227,7 +232,7 @@ async def test_0g_anthropic_messages_for_a_claude_model_reach_0g_messages_with_t
     with respx.mock() as upstream:
         route: Final = upstream.post(_MESSAGES_URL).respond(200, json=_message(None, usage))
         response: Final = await litellm.anthropic.messages.acreate(
-            model=_MESSAGES_MODEL,
+            model=model,
             system=system,
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
@@ -238,7 +243,7 @@ async def test_0g_anthropic_messages_for_a_claude_model_reach_0g_messages_with_t
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer 0g-test-key"
-    assert body["model"] == _MESSAGES_MODEL.removeprefix("0g/")
+    assert body["model"] == model.removeprefix("0g/")
     assert body["system"] == system
     assert response["usage"]["cache_read_input_tokens"] == 4096
 
@@ -258,11 +263,25 @@ async def _sent_and_received(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
-async def test_0g_claude_code_default_request_reaches_0g_without_the_fields_0g_rejects(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
+@pytest.mark.parametrize(
+    ("global_drop_params", "request_drop_params", "sent_thinking"),
+    [
+        pytest.param(False, None, {"type": "adaptive", "display": "updates"}, id="without_drop_params"),
+        pytest.param(False, False, {"type": "adaptive", "display": "updates"}, id="request_turns_drop_params_off"),
+        pytest.param(False, True, {"type": "adaptive"}, id="request_drop_params"),
+        pytest.param(True, None, {"type": "adaptive"}, id="global_drop_params"),
+    ],
+)
+async def test_0g_claude_code_default_request_drops_display_updates_only_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    global_drop_params: bool,
+    request_drop_params: bool | None,
+    sent_thinking: Mapping[str, object],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
 
     request, _ = await _sent_and_received(
         stream,
@@ -272,11 +291,12 @@ async def test_0g_claude_code_default_request_reaches_0g_without_the_fields_0g_r
         extra_headers={
             "anthropic-beta": "claude-code-20250219,context-management-2025-06-27,thinking-display-updates-2026-08-18"
         },
+        **({} if request_drop_params is None else {"drop_params": request_drop_params}),
     )
 
     body: Final = json.loads(request.content)
     assert "context_management" not in body
-    assert body["thinking"] == {"type": "adaptive"}
+    assert body["thinking"] == sent_thinking
     assert request.headers["anthropic-beta"] == "claude-code-20250219"
 
 
@@ -473,25 +493,43 @@ def test_0g_row_without_a_reasoning_flag_still_sends_reasoning_effort(model: str
     assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "high"
 
 
-@pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("model", ["0g/glm-5", "0g/gemini-3.1-pro-preview", "0g/glm-5.3-flash"])
-def test_0g_row_sends_tools(model: str):
-    tools: Final = [
-        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}
-    ]
+_TOOLS: Final = (
+    {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}},
+)
+
+
+def _sent_with_tools(model: str, **request: object) -> Mapping[str, object]:
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "Say hello"}],
-            tools=tools,
+            tools=list(_TOOLS),
             tool_choice="auto",
             api_key="0g-test-key",
+            **request,
         )
+    return json.loads(route.calls.last.request.content)
 
-    body: Final = json.loads(route.calls.last.request.content)
-    assert body["tools"] == tools
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["0g/gemini-3.1-pro-preview", "0g/glm-5.3-flash"])
+def test_0g_row_sends_tools(model: str):
+    body: Final = _sent_with_tools(model)
+
+    assert body["tools"] == list(_TOOLS)
     assert body["tool_choice"] == "auto"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["0g/glm-5", "0g/gpt-6-luna"])
+def test_0g_model_without_tools_drops_them_under_drop_params_and_refuses_them_otherwise(model: str):
+    body: Final = _sent_with_tools(model, drop_params=True)
+
+    assert "tools" not in body
+    assert "tool_choice" not in body
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _sent_with_tools(model)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -587,6 +625,12 @@ async def _spend(recorder: _CostRecorder, path: str, stream: bool, trace: Mappin
             )
             if stream:
                 _ = [chunk async for chunk in chat]
+        elif path == "text_completion":
+            completion: Final = await litellm.atext_completion(
+                model="0g/glm-5.3-flash", prompt="hi", stream=stream, api_key="k"
+            )
+            if stream:
+                _ = [chunk async for chunk in completion]
         elif path == "responses":
             reply: Final = await litellm.aresponses(model="0g/glm-5.3-flash", input="hi", stream=stream, api_key="k")
             if stream:
@@ -607,7 +651,7 @@ async def _spend(recorder: _CostRecorder, path: str, stream: bool, trace: Mappin
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
-@pytest.mark.parametrize("path", ("chat", "responses", "messages_through_chat", "messages"))
+@pytest.mark.parametrize("path", ("chat", "text_completion", "responses", "messages_through_chat", "messages"))
 async def test_0g_spend_is_the_charge_0g_reports_for_the_provider_that_served_it(
     monkeypatch: pytest.MonkeyPatch, path: str, stream: bool
 ):
@@ -624,11 +668,41 @@ async def test_0g_spend_is_the_charge_0g_reports_for_the_provider_that_served_it
     )
 
 
+async def _returned(path: str) -> object:
+    if path == "chat":
+        return await litellm.acompletion(
+            model="0g/glm-5.3-flash", messages=[{"role": "user", "content": "hi"}], api_key="k"
+        )
+    if path == "text_completion":
+        return await litellm.atext_completion(model="0g/glm-5.3-flash", prompt="hi", api_key="k")
+    return await litellm.aresponses(model="0g/glm-5.3-flash", input="hi", api_key="k")
+
+
+async def _returned_cost(path: str, trace: Mapping[str, object] | None) -> float:
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).mock(return_value=_chat_reply(trace, stream=False))
+        returned: Final = await _returned(path)
+    return litellm.completion_cost(completion_response=returned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("path", ("chat", "text_completion", "responses"))
+async def test_0g_returned_response_is_priced_at_the_charge_0g_reports(monkeypatch: pytest.MonkeyPatch, path: str):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    row_price: Final = await _returned_cost(path, trace=None)
+    assert row_price > 0
+    charge_micro: Final = round(row_price * 1_000_000) + 250
+
+    assert await _returned_cost(path, trace=_trace(str(charge_micro))) == pytest.approx(charge_micro / 1_000_000)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("total_cost_usd_micro", ("not-a-number", "-40", "nan", "inf", True, None))
 @pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
-@pytest.mark.parametrize("path", ("chat", "messages"))
+@pytest.mark.parametrize("path", ("chat", "text_completion", "messages"))
 async def test_0g_unusable_charge_falls_back_to_the_cost_map_row(
     monkeypatch: pytest.MonkeyPatch, path: str, stream: bool, total_cost_usd_micro: object
 ):

@@ -488,20 +488,27 @@ def test_json_provider_constraint_opts_into_cache_control_ttl():
 _REJECTED_BETAS: Final = "context-management-2025-06-27,other-beta-2026-01-01,thinking-display-updates-2026-08-18"
 
 
+_UPDATES_THINKING: Final = {"type": "enabled", "budget_tokens": 1024, "display": "updates"}
+_REJECTING_CONSTRAINTS: Final = {"context_management": False, "thinking_display_updates": False}
+
+
 @pytest.mark.parametrize(
-    "constraints, expected_betas, expected_thinking",
+    "constraints, drop_params, expected_betas, expected_thinking",
     [
-        ({}, _REJECTED_BETAS, {"type": "enabled", "budget_tokens": 1024, "display": "updates"}),
-        (
-            {"context_management": False, "thinking_display_updates": False},
-            "other-beta-2026-01-01",
-            {"type": "enabled", "budget_tokens": 1024},
-        ),
+        ({}, None, _REJECTED_BETAS, _UPDATES_THINKING),
+        ({}, True, _REJECTED_BETAS, _UPDATES_THINKING),
+        (_REJECTING_CONSTRAINTS, None, "other-beta-2026-01-01", _UPDATES_THINKING),
+        (_REJECTING_CONSTRAINTS, True, "other-beta-2026-01-01", {"type": "enabled", "budget_tokens": 1024}),
     ],
-    ids=["provider-accepts-them", "provider-rejects-them"],
+    ids=[
+        "provider-accepts-them",
+        "provider-accepts-them-under-drop-params",
+        "provider-rejects-them",
+        "provider-rejects-them-under-drop-params",
+    ],
 )
-def test_json_provider_constraints_keep_rejected_betas_and_thinking_display_off_the_request(
-    constraints: dict[str, bool], expected_betas: str, expected_thinking: dict[str, object]
+def test_json_provider_constraints_withhold_rejected_betas_and_drop_display_updates_only_under_drop_params(
+    constraints: dict[str, bool], drop_params: bool | None, expected_betas: str, expected_thinking: dict[str, object]
 ):
     from litellm.llms.openai_like.json_loader import SimpleProviderConfig
     from litellm.llms.openai_like.messages.transformation import (
@@ -536,7 +543,7 @@ def test_json_provider_constraints_keep_rejected_betas_and_thinking_display_off_
         model="some-model",
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_optional_request_params=dict(optional_params),
-        litellm_params=GenericLiteLLMParams(),
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
         headers=headers,
     )
 

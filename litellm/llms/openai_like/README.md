@@ -67,9 +67,11 @@ That's it! The provider will be automatically loaded and available.
       // so LiteLLM applies its edits itself and sends neither the field nor
       // its betas
       "context_management": false,
-      // /v1/messages providers only: the provider rejects
-      // thinking.display "updates", so LiteLLM drops that display value and
-      // its beta and the provider uses its default display
+      // /v1/messages providers only: the provider rejects thinking.display
+      // "updates", so LiteLLM never forwards its thinking-display-updates
+      // beta. Like every field whose beta does not reach the provider, the
+      // display value is then dropped only under drop_params and otherwise
+      // sent as is for the provider to reject
       "thinking_display_updates": false
     },
     
@@ -155,7 +157,8 @@ When only some models serve an endpoint natively, list them under `model_support
     "supported_endpoints": ["/v1/chat/completions"],
     "model_supported_endpoints": {
       "model-a": ["/v1/messages"],
-      "model-b": ["/v1/responses"]
+      "model-b": ["/v1/responses"],
+      "claude-*": ["/v1/messages"]
     }
   }
 }
@@ -187,7 +190,7 @@ When only some models need a `special_handling` flag, set it under `model_specia
 }
 ```
 
-A key ending in `/*` covers every model whose name starts with that prefix, including models added after the JSON was written. An exact model key wins over a prefix key
+In `model_supported_endpoints`, `model_special_handling`, and `model_unrestricted_params`, a key ending in `*` covers every model whose name starts with the text before the `*`, including models added after the JSON was written. An exact model key wins over a prefix key, and among prefix keys the longest one wins, so `claude-*` sends every Claude model to `/v1/messages` while an exact `claude-legacy` entry still sets the endpoints of that one model
 
 ### How It Works
 

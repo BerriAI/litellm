@@ -22,7 +22,14 @@ from litellm.constants import (
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    iter_items,
+    json_contains,
+    provider_reported_body_cost,
+    require_attributes,
+    subscript,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
@@ -807,7 +814,15 @@ class LiteLLMResponseObjectHandler:
 
         text_completion_response["choices"] = choices_list
         text_completion_response["usage"] = response.get("usage", None)
-        response_hidden_params: Final = get_hidden_params(response) or {}
+        chat_hidden_params: Final = get_hidden_params(response) or {}
+        body_cost: Final = provider_reported_body_cost(
+            response, custom_llm_provider or chat_hidden_params.get("custom_llm_provider")
+        )
+        response_hidden_params: Final = (
+            chat_hidden_params
+            if body_cost is None or UPSTREAM_USAGE_COST in chat_hidden_params
+            else {**chat_hidden_params, UPSTREAM_USAGE_COST: body_cost}
+        )
         generated_audio_outputs: Final = sum(
             1
             for choice in iter_items(subscript(response, "choices"))
