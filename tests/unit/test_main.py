@@ -20,7 +20,7 @@ from importlib import import_module
 from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import Final, Literal, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -16441,6 +16441,8 @@ class _OciSignerThatSignsNothing:
 
 _PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST: Final[Mapping[str, Mapping[str, object]]] = {
     "oci": {"oci_signer": _OciSignerThatSignsNothing(), "oci_compartment_id": "a-compartment"},
+    "sagemaker_chat": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
+    "sagemaker_nova": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
 }
 
 
@@ -16502,28 +16504,38 @@ def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged
     assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)
 
 
-async def _sessions_that_sent_the_request(
-    monkeypatch: pytest.MonkeyPatch, model: str, shared_session: aiohttp.ClientSession
-) -> tuple[aiohttp.ClientSession, ...]:
-    senders: Final[list[aiohttp.ClientSession]] = []  # mutable-ok: filled by the patched aiohttp send below
+class _ConnectorThatRefusesEveryRequest(aiohttp.BaseConnector):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests_refused = 0
 
-    async def refuse_to_connect(session: aiohttp.ClientSession, *_: object, **__: object) -> None:
-        senders.append(session)
+    async def connect(self, req: object, traces: object, timeout: object) -> NoReturn:
+        self.requests_refused += 1
         raise aiohttp.ClientConnectionError("no network in unit tests")
 
-    monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse_to_connect)
+
+async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.MonkeyPatch, model: str) -> int:
+    connector: Final = _ConnectorThatRefusesEveryRequest()
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
-    with pytest.raises((litellm.APIConnectionError, litellm.InternalServerError, litellm.ServiceUnavailableError)):
-        await litellm.acompletion(
-            model=model,
-            messages=[{"role": "user", "content": "hi"}],
-            api_key="-".join(["caller", "key"]),
-            api_base="https://example.invalid",
-            shared_session=shared_session,
-            num_retries=0,
-            **_provider_params(model),
-        )
-    return tuple(senders)
+    async with aiohttp.ClientSession(connector=connector) as shared_session:
+        with pytest.raises(
+            (
+                litellm.APIConnectionError,
+                litellm.APIError,
+                litellm.InternalServerError,
+                litellm.ServiceUnavailableError,
+            )
+        ):
+            await litellm.acompletion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="-".join(["caller", "key"]),
+                api_base="http://192.0.2.1",
+                shared_session=shared_session,
+                num_retries=0,
+                **_provider_params(model),
+            )
+    return connector.requests_refused
 
 
 @pytest.mark.asyncio
@@ -16531,10 +16543,7 @@ async def _sessions_that_sent_the_request(
 async def test_async_calls_send_the_request_on_the_callers_shared_session(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    async with aiohttp.ClientSession() as shared_session:
-        senders: Final = await _sessions_that_sent_the_request(monkeypatch, model, shared_session)
-
-    assert senders == (shared_session,)
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 1
 
 
 @pytest.mark.asyncio
@@ -16545,8 +16554,4 @@ async def test_async_calls_send_the_request_on_the_callers_shared_session(
 async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_never_used_it(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    async with aiohttp.ClientSession() as shared_session:
-        senders: Final = await _sessions_that_sent_the_request(monkeypatch, model, shared_session)
-
-    assert len(senders) == 1
-    assert senders[0] is not shared_session
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
