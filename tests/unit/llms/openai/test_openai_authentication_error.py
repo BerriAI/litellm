@@ -103,3 +103,39 @@ async def test_openai_non_ascii_api_key_maps_to_authentication_error(
     assert "api_key contains a non-ASCII character at position 17" in str(error.value)
     assert api_key not in str(error.value)
     assert not route.called
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_openai_non_ascii_api_key_is_unused_when_authorization_header_is_overridden(
+    sync_mode: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-override",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "non-ascii-key-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    authorization: Final = " ".join(("Bearer", "override-value"))
+
+    await _complete(
+        sync_mode,
+        {
+            "model": "openai/non-ascii-key-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "api_key": "pasted-text-with-\u00f6-in-it",
+            "extra_headers": {"Authorization": authorization},
+            "max_retries": 0,
+        },
+    )
+
+    assert route.calls.last.request.headers["authorization"] == authorization

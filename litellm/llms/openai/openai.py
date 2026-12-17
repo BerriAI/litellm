@@ -453,7 +453,9 @@ _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 
 
-def _non_ascii_api_key_error(api_key: str) -> OpenAIError:
+def _non_ascii_api_key_error(error: UnicodeEncodeError, api_key: str | None) -> OpenAIError | None:
+    if not api_key or api_key.isascii() or api_key not in error.object:
+        return None
     position: Final = next(index for index, char in enumerate(api_key) if not char.isascii())
     return OpenAIError(
         status_code=401,
@@ -596,9 +598,6 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if cached_client:
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
                     return cached_client
-            static_api_key: Final = None if workload_identity_config is not None else openai_static_api_key(api_key)
-            if static_api_key is not None and not static_api_key.isascii():
-                raise _non_ascii_api_key_error(static_api_key)
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
@@ -743,6 +742,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=True,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             raise e
 
@@ -795,6 +799,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=False,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
