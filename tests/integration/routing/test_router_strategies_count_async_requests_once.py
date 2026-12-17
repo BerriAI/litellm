@@ -147,7 +147,7 @@ def _redis() -> Redis:
 
 def _in_flight(rig: _Rig) -> int:
     with _redis() as cache:
-        keys: Final = tuple(cache.scan_iter(match=f"{_MODEL}_request_count:{rig.deployment_id}:*"))
+        keys: Final = tuple(cache.scan_iter(match=f"{_MODEL}_request_count:{rig.deployment_id}*"))
         return sum(int(stored) for stored in cache.mget(keys) if stored is not None) if keys else 0
 
 

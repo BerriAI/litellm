@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router_strategy.least_busy import (
+    IN_FLIGHT_BUCKET_SECONDS,
     IN_FLIGHT_COUNT_TTL_SECONDS,
     SELECTION_RESERVATION_TTL_SECONDS,
     LeastBusyLoggingHandler,
@@ -61,11 +62,11 @@ class SharedRedisCounters:
 
     def in_flight(self, deployment_id: str) -> int:
         self._drop_expired()
-        prefix: Final = f"{GROUP}_request_count:{deployment_id}:"
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
         return sum(count for key, count in self.counts.items() if key.startswith(prefix))
 
     def expire(self, deployment_id: str) -> None:
-        prefix: Final = f"{GROUP}_request_count:{deployment_id}:"
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
         for key in tuple(key for key in self.counts if key.startswith(prefix)):
             self._drop(key)
 
@@ -325,6 +326,37 @@ def test_requests_that_outlive_their_counter_do_not_hide_the_ones_started_since(
 
     assert shared.in_flight("dep-a") == 3
     assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_request_started_by_a_worker_whose_clock_runs_ahead_still_counts() -> None:
+    ahead: Final = _ManualClock()
+    ahead.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    shared: Final = SharedRedisCounters()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker_ahead: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=ahead)
+    reader: Final = LeastBusyLoggingHandler(
+        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        wall_clock=lambda: IN_FLIGHT_BUCKET_SECONDS - 1,
+    )
+
+    worker_ahead.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
+
+    assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_call_without_an_id_that_runs_into_the_next_half_hour_settles_what_it_counted() -> None:
+    wall: Final = _ManualClock()
+    shared: Final = SharedRedisCounters(clock=wall)
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+    unidentified: Final = {"litellm_params": {"metadata": {"model_group": GROUP}, "model_info": {"id": "dep-a"}}}
+
+    worker.log_pre_api_call(model="m", messages=[], kwargs=unidentified)
+    wall.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", "newer"))
+    worker.log_success_event(unidentified, None, None, None)
+
+    assert shared.in_flight("dep-a") == 1
 
 
 def test_a_shared_counter_that_expired_mid_request_cannot_go_negative() -> None:

@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 
 IN_FLIGHT_COUNT_TTL_SECONDS: Final = 60 * 60
 IN_FLIGHT_BUCKET_SECONDS: Final = IN_FLIGHT_COUNT_TTL_SECONDS // 2
-_LIVE_BUCKET_COUNT: Final = 2 + IN_FLIGHT_COUNT_TTL_SECONDS // IN_FLIGHT_BUCKET_SECONDS
+_LIVE_BUCKETS_BEHIND: Final = 1 + IN_FLIGHT_COUNT_TTL_SECONDS // IN_FLIGHT_BUCKET_SECONDS
+_SHARED_KEYS_PER_DEPLOYMENT: Final = _LIVE_BUCKETS_BEHIND + 3
 SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 SELECTION_RESERVATION_MAX_KEYS: Final = 20_000
 _RESERVATIONS_LOCK: Final = threading.Lock()
@@ -108,21 +109,25 @@ def _request_count_key(model_group: str, deployment_id: str) -> str:
     return f"{model_group}_request_count:{deployment_id}"
 
 
-def _shared_count_key(ref: tuple[str, str], bucket: int) -> str:
+def _shared_count_key(ref: tuple[str, str], bucket: int | None) -> str:
     """A request adds to and later subtracts from the counter of the time bucket it started in.
 
     Each counter still expires a fixed time after it was created, so a count a dead worker never
     subtracted cannot outlive it. A request that finishes after its counter expired can then only
-    touch that expired counter, never one holding the requests that started since."""
-    return f"{_request_count_key(*ref)}:{bucket}"
+    touch that expired counter, never one holding the requests that started since.
+
+    A call with no id cannot be matched to its start, so it counts in the one counter without a
+    bucket, which is also where workers from before the buckets count."""
+    return _request_count_key(*ref) if bucket is None else f"{_request_count_key(*ref)}:{bucket}"
 
 
 def _bucket_keys(ref: tuple[str, str], buckets: tuple[int, ...]) -> tuple[str, ...]:
-    return tuple(_shared_count_key(ref, bucket) for bucket in buckets)
+    return (_shared_count_key(ref, None), *(_shared_count_key(ref, bucket) for bucket in buckets))
 
 
 def _live_buckets(bucket: int) -> tuple[int, ...]:
-    return tuple(range(bucket, bucket - _LIVE_BUCKET_COUNT, -1))
+    """Every bucket whose counter can still exist, and the next one for a worker whose clock runs ahead."""
+    return tuple(range(bucket + 1, bucket - _LIVE_BUCKETS_BEHIND - 1, -1))
 
 
 def _model_group(metadata: _Metadata | None) -> str | None:
@@ -220,8 +225,8 @@ def _as_counts(values: Sequence[float | None]) -> tuple[int, ...]:
 def _deployment_totals(values: Sequence[float | None], deployments: int) -> tuple[int, ...]:
     counts: Final = _as_counts(values)
     return tuple(
-        sum(counts[index : index + _LIVE_BUCKET_COUNT])
-        for index in range(0, deployments * _LIVE_BUCKET_COUNT, _LIVE_BUCKET_COUNT)
+        sum(counts[index : index + _SHARED_KEYS_PER_DEPLOYMENT])
+        for index in range(0, deployments * _SHARED_KEYS_PER_DEPLOYMENT, _SHARED_KEYS_PER_DEPLOYMENT)
     )
 
 
@@ -490,7 +495,7 @@ class LeastBusyLoggingHandler(CustomLogger):
         if call_id is None:
             with _RESERVATIONS_LOCK:
                 _count_locally(self.router_cache, _request_count_key(*ref), -1)
-            return _shared_count_key(ref, self._bucket())
+            return _shared_count_key(ref, None)
         attempt_id: Final = current_attempt_id()
         if attempt_id is not None:
             with _RESERVATIONS_LOCK:
@@ -511,9 +516,10 @@ class LeastBusyLoggingHandler(CustomLogger):
         ref: Final = _deployment_ref(kwargs)
         if ref is None:
             return
+        call_id: Final = call_id_of(kwargs)
         bucket: Final = self._bucket()
-        self._start_attempt(ref, call_id_of(kwargs), kwargs.get("call_type") == CallTypes.pass_through.value, bucket)
-        self._count_shared(_shared_count_key(ref, bucket), 1)
+        self._start_attempt(ref, call_id, kwargs.get("call_type") == CallTypes.pass_through.value, bucket)
+        self._count_shared(_shared_count_key(ref, None if call_id is None else bucket), 1)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(
