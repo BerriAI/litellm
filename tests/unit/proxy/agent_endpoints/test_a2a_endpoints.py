@@ -360,6 +360,49 @@ def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a2a/agent-1",
+        "/a2a/agent-1/message/send",
+        "/v1/a2a/agent-1/message/send",
+        "/a2a/agent-1/message/stream",
+        "/v1/a2a/agent-1/message/stream",
+    ],
+)
+def test_a_form_labelled_jsonrpc_body_auth_already_read_answers_a_415_naming_the_json_header(path: str) -> None:
+    from fastapi import FastAPI, Request
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = TestClient(app, raise_server_exceptions=False).post(
+        path,
+        content=json.dumps({"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32000,
+            "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+            "data": {"type": "invalid_request_error", "param": "content-type", "code": "415"},
+        },
+    }
+
+
 def _jsonrpc_refusal_to(raised: ProxyException) -> httpx.Response:
     from fastapi import APIRouter, FastAPI
 

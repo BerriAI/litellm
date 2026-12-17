@@ -707,7 +707,12 @@ class _FakeModelTable:
 
     async def find_many(self, where=None, **kwargs):
         model_names = (where or {}).get("model_name", {}).get("in")
-        return [d for d in self.deployments if model_names is None or d.model_name in model_names]
+        model_ids = (where or {}).get("model_id", {}).get("in")
+        return [
+            d
+            for d in self.deployments
+            if (model_names is None or d.model_name in model_names) and (model_ids is None or d.model_id in model_ids)
+        ]
 
     def lock_group(self, wait):
         if not self.group_locked_by_another_session:
@@ -2108,3 +2113,83 @@ def test_slash_access_group_routes_dispatch_raw_and_percent_encoded_names():
         deleted = client.delete("/access_group/team%2Fprod/delete")
         assert deleted.status_code == 200, deleted.text
         assert deleted.json()["access_group"] == "team/prod"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_model_names", [None, ["gpt-b", "gpt-skipped"], ["does-not-exist"]])
+async def test_creating_an_access_group_by_model_ids_reports_the_model_names_it_tagged(sent_model_names):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import create_model_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import NewModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="b-1", model_name="gpt-b", access_groups=()),
+            _deployment(model_id="a-1", model_name="gpt-a", access_groups=()),
+            _deployment(model_id="a-2", model_name="gpt-a", access_groups=()),
+            _deployment(model_id="skipped", model_name="gpt-skipped", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        response = await create_model_group(
+            data=NewModelGroupRequest(
+                access_group="prod-models", model_ids=["b-1", "a-1", "a-2"], model_names=sent_model_names
+            ),
+            user_api_key_dict=_admin(),
+        )
+
+    assert sorted(where["model_id"] for where, _ in prisma.model_table.updates) == ["a-1", "a-2", "b-1"]
+    assert response.model_names == ["gpt-a", "gpt-b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_model_names", [None, ["gpt-stays", "gpt-skipped"], ["does-not-exist"]])
+async def test_updating_an_access_group_by_model_ids_reports_the_model_names_it_holds(sent_model_names):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import update_access_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import UpdateModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="stays", model_name="gpt-stays"),
+            _deployment(model_id="leaves", model_name="gpt-leaves"),
+            _deployment(model_id="joins", model_name="gpt-joins", access_groups=()),
+            _deployment(model_id="skipped", model_name="gpt-skipped", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        response = await update_access_group(
+            access_group="prod-models",
+            data=UpdateModelGroupRequest(model_ids=["stays", "joins"], model_names=sent_model_names),
+            user_api_key_dict=_admin(),
+        )
+
+    assert response.model_names == ["gpt-joins", "gpt-stays"]
+
+
+@pytest.mark.asyncio
+async def test_an_access_group_set_by_model_names_alone_reports_those_names_in_the_order_sent():
+    import litellm.proxy.proxy_server as proxy_server
+
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import update_access_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import UpdateModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="stays", model_name="gpt-stays"),
+            _deployment(model_id="joins", model_name="gpt-joins", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        _serve_model_groups(proxy_server.llm_router, ["gpt-stays", "gpt-joins"])
+        response = await update_access_group(
+            access_group="prod-models",
+            data=UpdateModelGroupRequest(model_names=["gpt-stays", "gpt-joins"]),
+            user_api_key_dict=_admin(),
+        )
+
+    assert response.model_names == ["gpt-stays", "gpt-joins"]
