@@ -124,7 +124,7 @@ def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(alias: str, 
 
 @pytest.mark.asyncio
 async def test_auth_keeps_a_latest_name_the_model_group_alias_maps(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = await _model_auth_sees(monkeypatch, _aliased_router(ALIAS), ALIAS, UserAPIKeyAuth(token="t"))
+    seen: Final = await _model_auth_sees(monkeypatch, _aliased_router(ALIAS), ALIAS, UserAPIKeyAuth(token="t"))
     assert seen == ALIAS
 
 
