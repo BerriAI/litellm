@@ -9,6 +9,7 @@ from litellm.cost.shared.image_token_cost import resolve_image_model_info
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 _LOW_TIER_MAX_PIXELS: Final = 1536 * 1536 * 1.05 * 1.05
+_MID_TIER_MAX_PIXELS: Final = 2048 * 2048 * 1.05 * 1.05
 _PROVIDER_ENTRY_KEY: Final = "volcengine_image"
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 
@@ -35,10 +36,14 @@ def _pixels(size: object) -> int | None:
     return int(width) * int(height)
 
 
-def _tier(pixels: int | None) -> str | None:
+def _tiers(pixels: int | None) -> tuple[str, ...]:
     if pixels is None:
-        return None
-    return "1K" if pixels <= _LOW_TIER_MAX_PIXELS else "2K"
+        return ()
+    if pixels <= _LOW_TIER_MAX_PIXELS:
+        return ("1K",)
+    if pixels <= _MID_TIER_MAX_PIXELS:
+        return ("2K",)
+    return ("4K", "2K")
 
 
 def _image_fields(image: OpenAIImage) -> Mapping[str, object]:
@@ -59,9 +64,13 @@ def _provider_entry(prices: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _price_lookups(
-    prices: Mapping[str, object], tier_key: str | None, layer_key: str | None
-) -> tuple[tuple[Mapping[str, object], str | None], ...]:
-    return ((_provider_entry(prices), layer_key), (prices, tier_key), (prices, "output_cost_per_image"))
+    prices: Mapping[str, object], tiers: tuple[str, ...], layer_decomposition: bool
+) -> tuple[tuple[Mapping[str, object], str], ...]:
+    entry: Final = _provider_entry(prices)
+    layer_lookups: Final = tuple((entry, f"layer_output_cost_per_image_{tier}") for tier in tiers)
+    tier_keys: Final = tuple(f"output_cost_per_image_{tier}" for tier in tiers)
+    tier_lookups: Final = tuple(chain.from_iterable(((entry, key), (prices, key)) for key in tier_keys))
+    return (*(layer_lookups if layer_decomposition else ()), *tier_lookups, (prices, "output_cost_per_image"))
 
 
 def _output_price(
@@ -69,11 +78,9 @@ def _output_price(
     fields: Mapping[str, object],
     layer_decomposition: bool,
 ) -> float:
-    tier: Final = _tier(_pixels(fields.get("size")))
-    tier_key: Final = f"output_cost_per_image_{tier}" if tier is not None else None
-    layer_key: Final = f"layer_output_cost_per_image_{tier}" if tier is not None and layer_decomposition else None
-    lookups: Final = chain.from_iterable(_price_lookups(prices, tier_key, layer_key) for prices in sources)
-    prices: Final = (_number(table, key) for table, key in lookups if key is not None)
+    tiers: Final = _tiers(_pixels(fields.get("size")))
+    lookups: Final = chain.from_iterable(_price_lookups(prices, tiers, layer_decomposition) for prices in sources)
+    prices: Final = (_number(table, key) for table, key in lookups)
     return next((price for price in prices if price is not None), 0.0)
 
 

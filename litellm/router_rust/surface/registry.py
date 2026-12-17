@@ -95,7 +95,6 @@ from litellm.litellm_core_utils.ptu_pricing import (
     ptu_config_error,
     ptu_identity_error,
     ptu_terms,
-    zeroed_ptu_pricing,
 )
 from litellm.litellm_core_utils.ptu_shares import ptu_capacity_warning
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -103,6 +102,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
+    warn_on_ignored_nested_model_info,
     warn_on_provider_credential_mismatch,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
@@ -153,6 +153,7 @@ from litellm.utils import (
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
+    deployment_row_registered_alone,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -366,8 +367,6 @@ def _inherited_service_tier_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
     """The service-tier rates a custom-priced entry inherits (``_inherit_builtin_service_tier_pricing``)."""
-    if ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled():
-        return {}
     if all(model_info.get(field) is None for field in ("input_cost_per_token", "output_cost_per_token")):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -655,6 +654,21 @@ def _catalog_backend_keys(
     )
 
 
+def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
+    """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
+    is not billed. ``register_model`` only adds to the row it finds.
+
+    An id that names a catalog row shares the catalog's row, which keeps its fields."""
+    rows: Final = model_cost_table.published()
+    row: Final = rows.get(model_id)
+    if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
+        return
+    alone: Final = deployment_row_registered_alone(model_id, registered)
+    model_cost_table.write(
+        rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
+    )
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -673,6 +687,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
+        row_before: Final = model_cost_table.published().get(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -680,6 +695,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
+        if row_before is not None and model_cost_table.published().get(model_id) is not row_before:
+            _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
@@ -1508,14 +1525,11 @@ class HostRegistry(HostModelInfo):
         )
         if capacity_warning is not None:
             verbose_router_logger.warning(capacity_warning)
-        zeroed_pricing: Final = zeroed_ptu_pricing(model_info, litellm_params) if config_sourced else None
-        merged_params: Final[Mapping[str, object]] = (
-            litellm_params if zeroed_pricing is None else MappingProxyType({**litellm_params, **zeroed_pricing})
-        )
-        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**merged_params))
+        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**litellm_params))
         declared_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(litellm_params)
         warn_on_provider_credential_mismatch(model_name=model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(model_name=model_name, model_info=model_info)
         deployment: Final = without_model_capability_flags(
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
@@ -1554,6 +1568,7 @@ class HostRegistry(HostModelInfo):
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )

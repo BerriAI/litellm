@@ -24,7 +24,7 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
@@ -81,6 +81,16 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
+_UNLINK_TEAM_MEMBER_BUDGET: Final = """UPDATE "LiteLLM_TeamTable" SET metadata = metadata - 'team_member_budget_id'
+WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id, team_alias"""
+
+
+class _UnlinkedTeam(BaseModel, frozen=True):
+    team_id: str
+    team_alias: str | None
+
+
+_UNLINKED_TEAM_ROWS: Final = TypeAdapter(tuple[_UnlinkedTeam, ...])
 _MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
 
 
@@ -601,7 +611,7 @@ async def delete_budget(
     Parameters:
     - id: str - The budget id to delete
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -635,11 +645,24 @@ async def delete_budget(
             },
         )
 
-    response: Final = await delete_unattached_customer_budget(BudgetRepository(prisma_client).table, data.id)
-    if isinstance(response, Failure):
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "Budget is attached to a customer or app. Remove it through the owning entity."},
+    async with prisma_client.tx() as tx_ctx:
+        tx: Final = cast("_BudgetUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        response: Final = await delete_unattached_customer_budget(tx.litellm_budgettable, data.id)
+        if isinstance(response, Failure):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "Budget is attached to a customer or app. Remove it through the owning entity."},
+            )
+        unlinked_teams: Final = _UNLINKED_TEAM_ROWS.validate_python(
+            await tx.query_raw(_UNLINK_TEAM_MEMBER_BUDGET, data.id)
         )
+    await evict_and_broadcast(
+        (
+            *(AuthObject.team(team.team_id).key for team in unlinked_teams),
+            *(AuthObject.team_alias(team.team_alias).key for team in unlinked_teams if team.team_alias),
+            AuthObject.team_member_default_budget(data.id).key,
+        ),
+        user_api_key_cache,
+    )
 
     return _budget_response(response)
