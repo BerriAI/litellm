@@ -129,9 +129,21 @@ def _request_data_rewrites(
     )
 
 
-def _anthropic_betas_with(body_betas: object, extra_headers: object) -> tuple[str, ...] | None:
-    """Bedrock invoke reads Anthropic betas from the body, so a beta a guardrail adds as a header goes there"""
-    added: Final = tuple(beta for beta in get_anthropic_beta_from_headers(as_str_mapping(extra_headers) or {}) if beta)
+def _client_header_betas(request_data: Mapping[str, object]) -> frozenset[str]:
+    proxy_request: Final = as_str_mapping(request_data.get("proxy_server_request")) or {}
+    return frozenset(get_anthropic_beta_from_headers(as_str_mapping(proxy_request.get("headers")) or {}))
+
+
+def _anthropic_betas_with(
+    body_betas: object, extra_headers: object, client_header_betas: frozenset[str]
+) -> tuple[str, ...] | None:
+    """Bedrock invoke reads Anthropic betas from the body, so a beta a guardrail adds as a header goes there.
+    A beta the client sent only as a header never reached Bedrock, so an echo of it stays out"""
+    added: Final = tuple(
+        beta
+        for beta in get_anthropic_beta_from_headers(as_str_mapping(extra_headers) or {})
+        if beta and beta not in client_header_betas
+    )
     if not added:
         return None
     existing: Final = (beta for beta in as_object_list(body_betas) or () if isinstance(beta, str))
@@ -1446,7 +1458,11 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
                 )
                 rewrites, dropped = _request_data_rewrites(body_as_sent, request_data)
                 betas: Final = (
-                    _anthropic_betas_with(anthropic_body.get("anthropic_beta"), request_data.get("extra_headers"))
+                    _anthropic_betas_with(
+                        anthropic_body.get("anthropic_beta"),
+                        request_data.get("extra_headers"),
+                        _client_header_betas(request_data),
+                    )
                     if request_data.get("extra_headers") is not headers_as_sent
                     else None
                 )
