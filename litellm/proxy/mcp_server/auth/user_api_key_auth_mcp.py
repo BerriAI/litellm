@@ -2325,12 +2325,6 @@ class MCPRequestHandler:
             team_set: Final = set(allowed_mcp_servers_for_team)
             grants_set: Final = set(key_access_group_grants)
 
-            # A DECLARED toolset restricts even when it resolves to no servers: the org
-            # ceiling below may only cap it, never substitute the org's full server list.
-            has_lower_level_mcp_restrictions = bool(key_set or team_set or grants_set) or (
-                await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
-            )
-
             # 1. Key/team ceiling. An empty set means "this level does not restrict".
             if not team_set:
                 base = key_set  # no team restriction
@@ -2357,31 +2351,14 @@ class MCPRequestHandler:
             # 2. Add the key's access-group grants on top. These are additive:
             # attaching a group to the key grants its servers regardless of the
             # team ceiling.
-            allowed_mcp_servers: list[str] = list(base | grants_set)
+            jwt_user_grants: Final = await MCPRequestHandler._direct_jwt_user_grants(user_api_key_auth)
+            allowed_mcp_servers: list[str] = list((base | grants_set) if jwt_user_grants is None else jwt_user_grants)
 
-            user_is_grant_source: Final = (
-                not keyless_source
-                and user_api_key_auth is not None
-                and user_api_key_auth.jwt_claims is not None
-                and bool(user_api_key_auth.user_id)
-                and user_api_key_auth.api_key is None
-                and user_api_key_auth.token is None
-                and not user_api_key_auth.via_virtual_key
-                and not user_api_key_auth.via_oauth2_introspection
-                and not user_api_key_auth.authenticated_by_custom_auth
-                and not user_api_key_auth.is_session_token
-                and user_api_key_auth.team_id is None
-                and user_api_key_auth.agent_id is None
-                and key_object_permission is None
-                and user_api_key_auth.object_permission_id is None
-                and not user_api_key_auth.access_group_ids
+            # A DECLARED toolset restricts even when it resolves to no servers: the org
+            # ceiling below may only cap it, never substitute the org's full server list.
+            has_lower_level_mcp_restrictions = bool(key_set or team_set or grants_set or jwt_user_grants) or (
+                await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
             )
-            if user_is_grant_source:
-                user_grants: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
-                if user_grants is None:
-                    return MCPServerAccess(server_ids=(), scope="unresolved")
-                allowed_mcp_servers = list(user_grants)
-                has_lower_level_mcp_restrictions = bool(user_grants)
 
             #########################################################
             # Check end_user permissions if end_user_id is set
@@ -2445,7 +2422,7 @@ class MCPRequestHandler:
             # Apply the internal user's own ceiling (the entitlement attached to the human)
             #########################################################
             capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
-                caller_capped, user_api_key_auth, keyless_source=keyless_source or user_is_grant_source
+                caller_capped, user_api_key_auth, keyless_source=keyless_source or jwt_user_grants is not None
             )
             allowed_mcp_servers = list(capped)
             has_lower_level_mcp_restrictions = has_lower_level_mcp_restrictions or caller_restricts or user_restricts
@@ -2475,6 +2452,30 @@ class MCPRequestHandler:
                 key_object_permission,
                 require_readable_team_policy=require_readable_team_policy,
             )
+
+    @staticmethod
+    async def _direct_jwt_user_grants(auth: UserAPIKeyAuth | None) -> Sequence[str] | None:
+        if not (
+            auth is not None
+            and auth.jwt_claims is not None
+            and auth.user_id
+            and auth.api_key is None
+            and auth.token is None
+            and not auth.via_virtual_key
+            and not auth.via_oauth2_introspection
+            and not auth.authenticated_by_custom_auth
+            and not auth.is_session_token
+            and auth.team_id is None
+            and auth.agent_id is None
+            and auth.object_permission is None
+            and auth.object_permission_id is None
+            and not auth.access_group_ids
+        ):
+            return None
+        grants: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(auth)
+        if grants is None:
+            raise UnloadableEntitlementError(f"MCP user grant unresolvable for user_id={auth.user_id!r}")
+        return grants
 
     @staticmethod
     async def _apply_primary_org_ceiling(
