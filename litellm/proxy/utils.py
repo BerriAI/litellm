@@ -238,6 +238,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     registered_model_info,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.ptu_pricing import is_covered_by_ptu
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -1861,6 +1862,8 @@ def _estimated_input_cost(
     """A rerank model the provider prices per query bills the one query sent, the way the success path
     bills one search unit per query; every other estimate is priced per token, at the routed deployment's
     model or, when the cost map cannot price that, at the logged model."""
+    if _failed_attempt_is_covered_by_ptu(deployment_id):
+        return 0.0
     priced_base_model: Final = base_model_for_pricing(base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
     query_rate: Final = (
@@ -1875,6 +1878,17 @@ def _estimated_input_cost(
         for details in (pricing_details, model_call_details)
     )
     return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _failed_attempt_is_covered_by_ptu(deployment_id: str | None) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    if deployment is None:
+        return False
+    return is_covered_by_ptu(_as_str_mapping(deployment.get("model_info")), None, None)
 
 
 def _routed_deployment_pricing_details(

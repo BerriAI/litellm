@@ -4940,6 +4940,32 @@ def _ptu_router(model_info=None, litellm_params=None, ptu_enabled=True):
 
 @pytest.mark.parametrize(
     ("ptu_enabled", "expected_cost"),
+    [(True, 0.0), (False, 1000 * 5e-06)],
+    ids=["reserved-capacity-covers-it", "attribution-off-bills-per-token"],
+)
+def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_without_attribution(
+    monkeypatch, ptu_enabled, expected_cost
+):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True" if ptu_enabled else "")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=ptu_enabled)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+
+    cost = _estimated_input_cost(
+        {
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o-ptu"}},
+        },
+        1000,
+        deployment_id=_PTU_MODEL_INFO["id"],
+        base_model=None,
+    )
+
+    assert cost == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    ("ptu_enabled", "expected_cost"),
     [(True, 0.0), (False, 1000 * 5e-06 + 100 * 1.5e-05)],
     ids=["reserved-capacity-covers-it", "attribution-off-bills-per-token"],
 )
