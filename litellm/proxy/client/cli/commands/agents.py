@@ -1191,10 +1191,7 @@ def _served_config(env: Mapping[str, str], args: Sequence[str]) -> str | None:
 
 
 def _json_object(value: JsonValue) -> Mapping[str, JsonValue] | None:
-    try:
-        return _JSON_OBJECT_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
+    return value if isinstance(value, dict) else None
 
 
 def _without_model_group_info(model: JsonValue) -> JsonValue:
