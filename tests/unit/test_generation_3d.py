@@ -28,7 +28,12 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.llms.volcengine import generation_3d
 from litellm.proxy import generation_3d_endpoints, proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.generation_3d_endpoints import dispatch_3d, get_generation_content
+from litellm.proxy.generation_3d_endpoints import (
+    Create3DRequest,
+    create_generation,
+    dispatch_3d,
+    get_generation_content,
+)
 from litellm.proxy.route_llm_request import request_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.router import Router
@@ -1145,6 +1150,22 @@ async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.Monk
     assert rejected.value.code == "400"
     monkeypatch.setattr(litellm, "callbacks", [])
     assert (await download()).body == b"model bytes"
+
+
+@pytest.mark.asyncio
+async def test_create_answers_400_when_a_guardrail_rewrite_cannot_be_applied(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Unappliable(CustomLogger):
+        async def async_pre_call_hook(self, *_: object, **__: object) -> None:
+            raise UnappliableRequestRewrite("redactor")
+
+    monkeypatch.setattr(proxy_server, "llm_router", _deployment_router(output_cost_per_token=0.003))
+    monkeypatch.setattr(litellm, "callbacks", [_Unappliable()])
+    scope: Final = {"type": "http", "method": "POST", "path": "/v1/3d/generations", "headers": [], "query_string": b""}
+    with pytest.raises(ProxyException) as rejected:
+        await create_generation(
+            Create3DRequest(model="seed3d", image=_IMAGE), Request(scope), Response(), UserAPIKeyAuth(token="a-key")
+        )
+    assert rejected.value.code == "400"
 
 
 def _cancel_download(_: httpx.Request) -> httpx.Response:

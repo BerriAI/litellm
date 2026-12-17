@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -436,7 +437,7 @@ async def _process(
         )
     except Exception as exc:  # noqa: BLE001  # proxy failure hooks translate all provider errors
         await processor.handle_llm_api_exception(
-            e=exc,
+            e=HTTPException(status_code=400, detail=str(exc)) if isinstance(exc, UnappliableRequestRewrite) else exc,
             user_api_key_dict=auth,
             proxy_logging_obj=proxy_server.proxy_logging_obj,
             version=proxy_server.version,

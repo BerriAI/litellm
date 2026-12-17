@@ -14,7 +14,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
-from litellm.proxy.mcp_server.utils import json_string_leaves, with_json_string_leaves
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -136,6 +135,8 @@ class ImageTo3DGuardrailHandler(BaseTranslation):
         prompt: Final = data.get("prompt")
         image: Final = data.get("image")
         model: Final = data.get("model")
+        from litellm.proxy.mcp_server.utils import json_string_leaves, with_json_string_leaves
+
         options: Final = data.get("extra_body")
         leaves: Final = json_string_leaves(options)
         if leaves is None:
