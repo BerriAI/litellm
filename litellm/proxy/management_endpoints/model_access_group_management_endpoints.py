@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
@@ -913,6 +914,12 @@ async def create_model_group(
                 },
             )
 
+        applied_model_names: Final = (
+            list(_model_names_of(await find_many_in(_model_table(prisma_client), "model_id", data.model_ids)))
+            if data.model_ids
+            else data.model_names
+        )
+
         # Update deployments using the appropriate method
         if use_model_ids:
             assert data.model_ids is not None
@@ -929,13 +936,6 @@ async def create_model_group(
                 prisma_client=prisma_client,
             )
         models_updated: Final = len(updated_pairs)
-        applied_model_names: Final = (
-            list(
-                _model_names_of(await _model_table(prisma_client).find_many(where={"model_id": {"in": data.model_ids}}))
-            )
-            if data.model_ids
-            else data.model_names
-        )
 
         live_before_reload: Final = live_model_ids_snapshot()
 
