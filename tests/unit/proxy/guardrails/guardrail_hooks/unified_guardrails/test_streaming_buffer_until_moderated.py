@@ -678,7 +678,24 @@ class _ScanRecordingGuardrail(_PassingGuardrail):
         return inputs
 
 
+class _OwnStreamHookGuardrail(_ScanRecordingGuardrail):
+    """Runs the shared stream loop from its own hook, as Bedrock does when it streams live."""
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: Any, request_data: dict
+    ) -> AsyncGenerator[Any, None]:
+        async for chunk in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user_api_key_dict,
+            response=response,
+            request_data=request_data,
+            guardrail_to_apply=self,
+            buffer_until_moderated_default=False,
+        ):
+            yield chunk
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_class", [_ScanRecordingGuardrail, _OwnStreamHookGuardrail])
 @pytest.mark.parametrize("in_pipeline", [False, True], ids=["stacked", "policy_pipeline"])
 @pytest.mark.parametrize(
     "second_settings",
@@ -690,10 +707,13 @@ class _ScanRecordingGuardrail(_PassingGuardrail):
     ids=["live", "buffered", "release_on_scan"],
 )
 async def test_guardrail_after_a_live_one_scans_and_releases_the_original_text(
-    monkeypatch: pytest.MonkeyPatch, second_settings: Mapping[str, bool], in_pipeline: bool
+    monkeypatch: pytest.MonkeyPatch,
+    second_settings: Mapping[str, bool],
+    in_pipeline: bool,
+    first_class: type[_ScanRecordingGuardrail],
 ) -> None:
     words: Final = [f"w{position} " for position in range(12)]
-    first: Final = _ScanRecordingGuardrail("first-live", {})
+    first: Final = first_class("first-live", {})
     second: Final = _ScanRecordingGuardrail("second", second_settings)
     monkeypatch.setattr(litellm, "callbacks", [first, second])
     pipelines: Final = [*_detect_only_pipeline(second)] if in_pipeline else []

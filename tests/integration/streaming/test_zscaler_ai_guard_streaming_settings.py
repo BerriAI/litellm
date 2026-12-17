@@ -40,6 +40,8 @@ MODELS: Final[Mapping[Endpoint, str]] = {
     "responses": "zscaler-responses",
 }
 GUARD_PATH: Final = "/v1/detection/execute-policy"
+BEDROCK_PATH: Final = "/guardrail/"
+BEDROCK_SCANS: Final = 0
 SECRET: Final = "jane@example.com"
 BLOCKED: Final = "Content blocked by Zscaler AI Guard"
 UNREACHABLE: Final = "Zscaler AI Guard Error"
@@ -215,7 +217,19 @@ class AIGuardDouble:
     holds: dict[str, threading.Event] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
+    def _allow_as_bedrock(self, request: Request) -> Reply:
+        now: Final = time.monotonic()
+        body: Final = JSON_OBJECT.validate_json(request.body)
+        text: Final = "".join(
+            string_value(object_value(object_value(item)["text"])["text"]) for item in list_value(body["content"])
+        )
+        with self.lock:
+            self.scans.append(Scan(BEDROCK_SCANS, "OUT" if body["source"] == "OUTPUT" else "IN", text, now, now))
+        return Reply(body=json.dumps({"action": "NONE", "outputs": [], "assessments": []}).encode())
+
     def respond(self, request: Request) -> Reply:
+        if request.target.startswith(BEDROCK_PATH):
+            return self._allow_as_bedrock(request)
         started_at: Final = time.monotonic()
         assert request.target == GUARD_PATH, request.target
         body: Final = JSON_OBJECT.validate_json(request.body)
@@ -254,6 +268,7 @@ class Rig:
     guard_url: str
     names: Mapping[tuple[Source, Variant], str]
     stored: Mapping[Variant, str]
+    live_bedrock: str
 
     @property
     def gateway(self) -> Gateway:
@@ -293,14 +308,37 @@ def _store_until(created: ExitStack, gateway: Gateway, guard_url: str, name: str
     return identity
 
 
-def _config(provider_url: str, guard_url: str, names: Mapping[tuple[Source, Variant], str]) -> dict[str, JsonValue]:
+def _live_bedrock(guard_url: str, name: str) -> dict[str, JsonValue]:
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "bedrock",
+            "mode": "post_call",
+            "default_on": False,
+            "guardrailIdentifier": name,
+            "guardrailVersion": "1",
+            "aws_region_name": "us-east-1",
+            "aws_access_key_id": "AKIASYNTHETICGUARDRAIL",
+            "aws_secret_access_key": "synthetic-guardrail-secret",
+            "aws_bedrock_runtime_endpoint": guard_url,
+            "streaming_buffer_until_moderated": False,
+        },
+    }
+
+
+def _config(
+    provider_url: str, guard_url: str, names: Mapping[tuple[Source, Variant], str], live_bedrock: str
+) -> dict[str, JsonValue]:
     base: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     return {
         **base,
         "guardrails": [
-            {"guardrail_name": name, "litellm_params": _guardrail_params(guard_url, POLICIES[key], key[1])}
-            for key, name in names.items()
-            if key[0] == "yaml"
+            _live_bedrock(guard_url, live_bedrock),
+            *(
+                {"guardrail_name": name, "litellm_params": _guardrail_params(guard_url, POLICIES[key], key[1])}
+                for key, name in names.items()
+                if key[0] == "yaml"
+            ),
         ],
         "model_list": [
             {
@@ -340,6 +378,7 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
         for source in SOURCES
         for variant in SETTINGS
     }
+    live_bedrock: Final = f"bedrock-live-{run}"
     with (
         wire_server(_provider) as provider,
         wire_server(guard.respond) as guard_wire,
@@ -352,7 +391,7 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
         }
         directory: Final = tmp_path_factory.mktemp("zscaler-streaming")
         config_path: Final = directory / "zscaler-streaming.yaml"
-        config_path.write_text(yaml.safe_dump(_config(provider.url, guard_wire.url, names)))
+        config_path.write_text(yaml.safe_dump(_config(provider.url, guard_wire.url, names, live_bedrock)))
         with owned_proxy_process(
             session_gateway,
             directory,
@@ -361,7 +400,7 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
             workers=2,
             healthcheck=WorkerHealthcheck.LENIENT,
         ) as proxy:
-            yield Rig(proxy, guard, guard_wire.url, names, stored)
+            yield Rig(proxy, guard, guard_wire.url, names, stored, live_bedrock)
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,18 +544,31 @@ def test_release_on_scan_releases_only_scanned_windows(rig: Rig, endpoint: Endpo
     assert len(held.scans) == 1, held.scans
 
 
+@pytest.mark.parametrize("live", ["zscaler", "bedrock"])
 @pytest.mark.parametrize("variant", ["buffered", "release"])
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
 def test_buffering_after_a_live_guardrail_delivers_the_reply_unchanged(
-    rig: Rig, endpoint: Endpoint, variant: Variant
+    rig: Rig, endpoint: Endpoint, variant: Variant, live: Literal["zscaler", "bedrock"]
 ) -> None:
-    live, held = rig.names[("yaml", "unset")], rig.names[("yaml", variant)]
-    streamed: Final = _send(rig, endpoint, "pass", live, held)
+    first, first_scans = (
+        (rig.live_bedrock, BEDROCK_SCANS)
+        if live == "bedrock"
+        else (rig.names[("yaml", "unset")], POLICIES[("yaml", "unset")])
+    )
+    streamed: Final = _send(rig, endpoint, "pass", first, rig.names[("yaml", variant)])
     full_text: Final = _full_text(streamed.marker)
     assert streamed.response.status_code == 200, streamed.response.text
     assert streamed.content == full_text, streamed.response.text
-    assert {scan.policy for scan in streamed.scans} == {POLICIES[("yaml", "unset")], POLICIES[("yaml", variant)]}
+    assert {scan.policy for scan in streamed.scans} == {first_scans, POLICIES[("yaml", variant)]}
     assert all(full_text.startswith(scan.text) for scan in streamed.scans), streamed.scans
+
+
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_buffering_after_a_live_guardrail_still_holds_flagged_text(rig: Rig, endpoint: Endpoint) -> None:
+    streamed: Final = _send(rig, endpoint, "block", rig.names[("yaml", "unset")], rig.names[("yaml", "buffered")])
+    assert streamed.content == "", streamed.response.text
+    assert SECRET not in streamed.response.text, streamed.response.text
+    assert BLOCKED in streamed.response.text, streamed.response.text
 
 
 @pytest.mark.parametrize("source", SOURCES)
