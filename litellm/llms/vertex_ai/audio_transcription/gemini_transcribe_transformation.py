@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from httpx import Headers, Response
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
@@ -52,6 +52,7 @@ AUDIO_MODALITY: Final = "AUDIO"
 VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
+_KEYWORDS: Final = TypeAdapter(tuple[str, ...])
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -62,7 +63,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: BaseAudioTranscriptionConfig signature
-        return ["language", "response_format", "timestamp_granularities"]
+        return ["language", "keywords", "response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
@@ -175,7 +176,9 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
-                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                    optional_params.get("language"),
+                    optional_params.get("timestamp_granularities"),
+                    optional_params.get("keywords"),
                 )
             ),
         )
@@ -234,18 +237,35 @@ def _audio_mime_type(content_type: str) -> str:
     )
 
 
+def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
+    if keywords is None:
+        return ()
+    try:
+        terms: Final = _KEYWORDS.validate_python([keywords] if isinstance(keywords, str) else keywords)
+    except ValidationError:
+        raise VertexAIError(
+            status_code=400,
+            message="Vertex AI Gemini transcription `keywords` must be a string or a list of strings.",
+        )
+    return tuple(term for term in terms if term.strip())
+
+
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object
+    language: object, timestamp_granularities: object, keywords: object
 ) -> VertexGeminiTranscriptionAudioConfig:
+    custom_vocabulary: Final = _custom_vocabulary(keywords)
     language_config: Final = (
         VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
         if isinstance(language, str) and language
         else VertexGeminiTranscriptionAudioConfig()
     )
+    vocabulary_config: Final[VertexGeminiTranscriptionAudioConfig] = (
+        {**language_config, "customVocabulary": custom_vocabulary} if custom_vocabulary else language_config
+    )
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
-        return language_config
+        return vocabulary_config
     word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **language_config,
+        **vocabulary_config,
         "wordTimestamp": True,
         "diarization": True,
     }
