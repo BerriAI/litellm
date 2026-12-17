@@ -379,12 +379,14 @@ def _build_scim_metadata(
     enterprise: SCIMEnterpriseUser | None = None,
     entitlements: list[SCIMMultiValuedAttribute] | None = None,
     roles: list[SCIMMultiValuedAttribute] | None = None,
+    user_name: str | None = None,
 ) -> dict[str, object]:
     """Build metadata dictionary with SCIM data."""
     metadata: Final[dict[str, object]] = {
         "scim_metadata": LiteLLM_UserScimMetadata(
             givenName=given_name,
             familyName=family_name,
+            userName=user_name,
         ).model_dump()
     }
 
@@ -1803,6 +1805,23 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
             )
 
 
+async def _remember_scim_user_name(
+    prisma_client: PrismaClient, user: LiteLLM_UserTable, user_name: str
+) -> LiteLLM_UserTable:
+    stored_metadata: Final[object] = TypeAdapter(object).validate_python(user.model_dump().get("metadata"))
+    metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(stored_metadata) if isinstance(stored_metadata, dict) else {}
+    stored_scim_metadata: Final = metadata.get("scim_metadata")
+    scim_metadata: Final = (
+        _JSON_OBJECT_ADAPTER.validate_python(stored_scim_metadata) if isinstance(stored_scim_metadata, dict) else {}
+    )
+    if scim_metadata.get("userName") == user_name:
+        return user
+    return await _table(UserRepository(prisma_client)).update(
+        where={"user_id": user.user_id},
+        data={"metadata": safe_dumps({**metadata, "scim_metadata": {**scim_metadata, "userName": user_name}})},
+    )
+
+
 # User Endpoints
 @scim_router.get(
     "/Users",
@@ -1839,15 +1858,16 @@ async def get_users(
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
-        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
+        matched_users: Final = (
+            (await _remember_scim_user_name(prisma_client, users[0], matched_user_name),)
+            if matched_user_name is not None and total_count == 1 and len(users) == 1
+            else users
+        )
 
         # Convert to SCIM format
-        scim_users: Final[list[SCIMUser]] = []
-        for user in users:
-            scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
-            scim_users.append(
-                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
-            )
+        scim_users: Final = [
+            await ScimTransformations.transform_litellm_user_to_scim_user(user=user) for user in matched_users
+        ]
 
         return SCIMListResponse(
             totalResults=total_count,
@@ -1920,6 +1940,7 @@ async def create_user(
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
         )
 
         default_role: Final = _default_scim_user_role()
@@ -2001,6 +2022,7 @@ async def update_user(
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
         )
 
         # SCIM User.groups is readOnly (RFC 7643 4.1.2): IdPs sync membership via /Groups and send
@@ -2291,18 +2313,20 @@ def _handle_active_update(op_type: str, value: object, metadata: dict[str, objec
         metadata["scim_active"] = bool_val
 
 
+_SCIM_NAME_METADATA_KEYS: Final = MappingProxyType(
+    {"name.givenname": "givenName", "name.familyname": "familyName", "username": "userName"}
+)
+
+
 def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: dict[str, object]) -> None:
-    """Handle name field updates (givenName, familyName)."""
-    if path == "name.givenname":
-        if op_type == "remove":
-            scim_metadata.pop("givenName", None)
-        else:
-            scim_metadata["givenName"] = str(value)
-    elif path == "name.familyname":
-        if op_type == "remove":
-            scim_metadata.pop("familyName", None)
-        else:
-            scim_metadata["familyName"] = str(value)
+    """Handle updates of the names kept in SCIM metadata (givenName, familyName, userName)."""
+    key: Final = _SCIM_NAME_METADATA_KEYS.get(path)
+    if key is None:
+        return
+    if op_type == "remove":
+        scim_metadata.pop(key, None)
+    else:
+        scim_metadata[key] = str(value)
 
 
 def _is_group_path(path: str | None) -> bool:
@@ -2638,6 +2662,8 @@ def _apply_patch_ops(
                     _handle_displayname_update(op_type, val, update_data)
                 elif key_lower == "externalid":
                     _handle_externalid_update(op_type, val, update_data)
+                elif key_lower == "username":
+                    _handle_name_update("username", op_type, val, scim_metadata)
                 elif key_lower in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
                     _handle_multi_valued_attribute_update(key_lower, op_type, val, metadata)
                 elif key_lower == "name" and isinstance(val, dict):
@@ -2658,7 +2684,7 @@ def _apply_patch_ops(
             _handle_externalid_update(op_type, value, update_data)
         elif path == "active":
             _handle_active_update(op_type, value, metadata)
-        elif path in ("name.givenname", "name.familyname"):
+        elif path in _SCIM_NAME_METADATA_KEYS:
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
             _handle_multi_valued_attribute_update(path, op_type, value, metadata)

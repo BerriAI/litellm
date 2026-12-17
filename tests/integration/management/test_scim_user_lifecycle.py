@@ -719,6 +719,44 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
         ), absent_text
 
 
+def test_entra_reads_users_back_with_the_username_it_matched_or_created(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        suffix: Final = uuid.uuid4().hex
+        signed_in: Final = scenario.user(user_email=f"signed-in-{suffix}@example.com", user_role="internal_user")
+        provisioned: Final = f"object-id-{suffix}"
+        created: Final = _scim_request(
+            gateway,
+            "POST",
+            "/scim/v2/Users",
+            {
+                "schemas": [SCIM_CORE_USER_SCHEMA],
+                "userName": provisioned,
+                "emails": [{"value": f"provisioned-{suffix}@example.com", "primary": True, "type": "work"}],
+            },
+        )
+        scenario.cleanups.callback(_delete_user_if_present, gateway, provisioned)
+        assert created.status_code == 201, created.text
+        lookup: Final = gateway.request(
+            "GET",
+            "/scim/v2/Users",
+            params={"filter": f'userName eq "{signed_in}"'},
+            headers={"Accept": "application/scim+json"},
+        )
+        assert lookup.status_code == 200, lookup.text
+
+        def read_back(user_id: str) -> str:
+            response: Final = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_id}")
+            assert response.status_code == 200, response.text
+            return ScimUserResponse.model_validate(response.json()).userName
+
+        assert (
+            [resource.userName for resource in ScimListResponse.model_validate(lookup.json()).Resources],
+            ScimUserResponse.model_validate(created.json()).userName,
+            read_back(signed_in),
+            read_back(provisioned),
+        ) == ([signed_in], provisioned, signed_in, provisioned), (lookup.text, created.text)
+
+
 @pytest.mark.parametrize(
     "filter_value",
     ('emails[type eq "work"].value eq "user@example.com"', 'externalId eq "example"', "userName eq Jane Doe"),
