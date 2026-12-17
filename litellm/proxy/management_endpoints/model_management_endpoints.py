@@ -14,7 +14,7 @@ import asyncio
 import datetime
 import itertools
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -1398,38 +1398,6 @@ def _raise_if_ptu_cost_attribution_disabled(incoming_model_info: Mapping[str, ob
     )
 
 
-def _raise_if_model_info_sets_pricing(
-    incoming_model_info: Mapping[str, object],
-    *accepted: Mapping[str, object],
-) -> None:
-    """Refuse a price the caller put on ``model_info``, where it is never stored or billed.
-
-    Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that
-    response sent back by a client, whose prices are display values nobody typed and may be stale by
-    the time of the save. Those stay silently dropped. ``accepted`` holds the deployment's own pricing,
-    which ``Deployment`` mirrors onto ``model_info``, so a price equal to it is not a new one.
-    """
-    if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
-        return
-    refused: Final = sorted(
-        k
-        for k, v in incoming_model_info.items()
-        if v is not None
-        and is_server_derived_pricing_key(k)
-        and not any(k in source and source[k] == v for source in accepted)
-    )
-    if not refused:
-        return
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Pricing cannot be set in model_info: {', '.join(refused)}. "
-            "Set these fields in litellm_params instead, which is where a deployment's custom pricing is "
-            "stored and billed from."
-        ),
-    )
-
-
 _ACCESS_GROUPS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 
 
@@ -1720,6 +1688,33 @@ def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapp
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
 
 
+def _prices_typed_on_model_info(
+    incoming_model_info: Mapping[str, object],
+    cost_map_entries: Sequence[Mapping[str, object]],
+    sent_litellm_params: Collection[str],
+) -> Mapping[str, int | float]:
+    """Prices a caller set on ``model_info``, to be stored on ``litellm_params`` where a deployment bills from.
+
+    Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
+    sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
+    same display value from a client that dropped the markers. Storing either would freeze the deployment at
+    that day's price. A price the same request also sets on ``litellm_params`` wins.
+    """
+    if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            k: v
+            for k, v in incoming_model_info.items()
+            if is_server_derived_pricing_key(k)
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and k not in sent_litellm_params
+            and not any(k in entry and entry[k] == v for entry in cost_map_entries)
+        }
+    )
+
+
 def _loaded_catalog_entry(
     incoming_model_info: Mapping[str, object], loaded_catalog: LoadedCatalog
 ) -> Mapping[str, object]:
@@ -1749,12 +1744,41 @@ _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
 )
 
 
+def _requested_legacy_model_info(incoming_model_info: ModelInfo) -> Mapping[str, object]:
+    return _STR_OBJECT_DICT.validate_python(incoming_model_info.model_dump(exclude_unset=True, exclude_none=True))
+
+
+def _legacy_update_cost_map_entries(
+    db_model: Deployment, requested: Mapping[str, object], loaded_catalog: LoadedCatalog, listed_row: _ListedRow
+) -> tuple[Mapping[str, object], ...]:
+    stored: Final = db_model.model_info.model_dump(exclude_none=True)
+    sent: Final = {k: v for k, v in requested.items() if k not in _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS and v != ""}
+    return (
+        _cost_map_entry(db_model, {**stored, **sent}, listed_row),
+        _routed_cost_map_entry(db_model, listed_row),
+        _loaded_catalog_entry(requested, loaded_catalog),
+        *_discovered_limits(db_model, requested, listed_row),
+    )
+
+
+def legacy_update_model_info_prices(
+    db_model: Deployment,
+    incoming_model_info: ModelInfo,
+    sent_litellm_params: Collection[str],
+    loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
+    listed_row: _ListedRow = _NO_LISTED_ROW,
+) -> Mapping[str, int | float]:
+    requested: Final = _requested_legacy_model_info(incoming_model_info)
+    return _prices_typed_on_model_info(
+        requested, _legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row), sent_litellm_params
+    )
+
+
 def legacy_update_model_info_changes(
     db_model: Deployment,
     incoming_model_info: ModelInfo,
     loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
     listed_row: _ListedRow = _NO_LISTED_ROW,
-    incoming_litellm_params: Mapping[str, object] = _EMPTY_MODEL_INFO,
 ) -> Mapping[str, object]:
     """The ``model_info`` fields ``POST /model/update`` persists from its request.
 
@@ -1767,24 +1791,12 @@ def legacy_update_model_info_changes(
     value that differs from the stored override resets that override (``None``).
     """
     stored: Final = db_model.model_info.model_dump(exclude_none=True)
-    requested: Final = _STR_OBJECT_DICT.validate_python(
-        incoming_model_info.model_dump(exclude_unset=True, exclude_none=True)
-    )
+    requested: Final = _requested_legacy_model_info(incoming_model_info)
     sent: Final = {k: v for k, v in requested.items() if k not in _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS and v != ""}
     echoed: Final = frozenset(
         echoed_cost_map_fields(
-            requested,
-            _cost_map_entry(db_model, {**stored, **sent}, listed_row),
-            _routed_cost_map_entry(db_model, listed_row),
-            _loaded_catalog_entry(requested, loaded_catalog),
-            *_discovered_limits(db_model, requested, listed_row),
+            requested, *_legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row)
         )
-    )
-    _raise_if_model_info_sets_pricing(
-        requested,
-        incoming_litellm_params,
-        db_model.litellm_params.model_dump(exclude_none=True),
-        stored,
     )
     kept: Final[Mapping[str, object]] = without_server_derived_pricing(sent)
     return MappingProxyType(
@@ -1800,12 +1812,9 @@ def _legacy_update_model_info_writes(
     incoming_model_info: ModelInfo,
     member_marker: bool | None,
     listed_row: _ListedRow,
-    incoming_litellm_params: Mapping[str, object] = _EMPTY_MODEL_INFO,
 ) -> Mapping[str, object]:
     changes: Final = {
-        **legacy_update_model_info_changes(
-            current, incoming_model_info, listed_row=listed_row, incoming_litellm_params=incoming_litellm_params
-        ),
+        **legacy_update_model_info_changes(current, incoming_model_info, listed_row=listed_row),
         **({"member_auto_router": member_marker} if member_marker is not None else {}),
     }
     return MappingProxyType({k: v for k, v in changes.items() if getattr(current.model_info, k, None) != v})
@@ -1817,15 +1826,12 @@ async def _locked_legacy_update_model_info_json(
     incoming_model_info: ModelInfo,
     member_marker: bool | None,
     listed_row: _ListedRow,
-    incoming_litellm_params: Mapping[str, object] = _EMPTY_MODEL_INFO,
 ) -> str | None:
     row: Final = await table.find_unique(where={"model_id": model_id})
     if row is None:
         return None
     dumped: Final = _dump_model_row(row)
-    writes: Final = _legacy_update_model_info_writes(
-        dumped.deployment, incoming_model_info, member_marker, listed_row, incoming_litellm_params
-    )
+    writes: Final = _legacy_update_model_info_writes(dumped.deployment, incoming_model_info, member_marker, listed_row)
     if not writes:
         return None
     stored_model_info: Final[object] = dumped.fields.get("model_info")
@@ -1890,19 +1896,13 @@ def update_db_model(
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
-        echoed_fields: Final = echoed_cost_map_fields(
-            incoming_model_info,
+        cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *_discovered_limits(db_model, incoming_model_info, listed_row),
         )
-        _raise_if_model_info_sets_pricing(
-            incoming_model_info,
-            updated_patch.litellm_params.model_dump(exclude_none=True) if updated_patch.litellm_params else {},
-            stored_litellm_params,
-            stored_model_info,
-        )
+        echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
             MappingProxyType(dict((k, v) for k, v in stored_model_info_fields.items() if k not in echoed_fields))
@@ -1910,6 +1910,13 @@ def update_db_model(
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
                 del merged_model_info[k]
+        merged_litellm_params.update(
+            _prices_typed_on_model_info(
+                incoming_model_info,
+                cost_map_entries,
+                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else (),
+            )
+        )
 
     # Honor explicit-null clears LAST, after both merges, so a model_info blob a client
     # passes through cannot silently undo a litellm_params clear via .update().
@@ -3755,7 +3762,15 @@ async def add_new_model(
         )
 
         new_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
-        _raise_if_model_info_sets_pricing(new_model_info, model_params.litellm_params.model_dump(exclude_none=True))
+        for price_field, price in _prices_typed_on_model_info(
+            new_model_info,
+            (
+                _cost_map_entry(model_params, new_model_info),
+                _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
+            ),
+            model_params.litellm_params.model_dump(exclude_none=True),
+        ).items():
+            setattr(model_params.litellm_params, price_field, price)
         clean_model_info: Final = ModelInfo.model_validate(dict(without_server_derived_pricing(new_model_info)))
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
@@ -3991,7 +4006,16 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
+            listed_row: Final = _ListedRow(
+                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
+            )
             _new_litellm_params_dict: Final = {
+                **legacy_update_model_info_prices(
+                    deployment,
+                    _model_info,
+                    model_params.litellm_params.model_dump(exclude_unset=True),
+                    listed_row=listed_row,
+                ),
                 **_defaults_for_declared_nulls(model_params.litellm_params),
                 **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
             }
@@ -4021,11 +4045,8 @@ async def update_model(
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
                 {**base_update, "model_name": renamed_to} if renamed_to is not None else base_update
             )
-            listed_row: Final = _ListedRow(
-                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
-            )
             requested_model_info: Final = _legacy_update_model_info_writes(
-                deployment, _model_info, member_marker, listed_row, _new_litellm_params_dict
+                deployment, _model_info, member_marker, listed_row
             )
             _raise_if_access_groups_malformed(requested_model_info)
             async with _auto_router_capability_slot(
@@ -4040,7 +4061,7 @@ async def update_model(
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(
-                        table, _model_id, _model_info, member_marker, listed_row, _new_litellm_params_dict
+                        table, _model_id, _model_info, member_marker, listed_row
                     )
                     if requested_model_info
                     else None

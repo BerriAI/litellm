@@ -1952,12 +1952,7 @@ class TestUpdateModel:
         db: Final = await self._update_model(
             {"id": "m1"},
             ModelInfo(
-                id="m1",
-                base_model="test-provider/test-model",
-                ptu_count=5,
-                blocked=True,
-                input_cost_per_token=0.5,
-                pricing_overrides=[],
+                id="m1", base_model="test-provider/test-model", ptu_count=5, blocked=True, input_cost_per_token=0.5
             ),
         )
 
@@ -1965,35 +1960,6 @@ class TestUpdateModel:
         assert persisted is not None
         assert persisted["base_model"] == "test-provider/test-model"
         assert not {"ptu_count", "blocked", "input_cost_per_token"} & persisted.keys()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
-    async def test_update_model_refuses_a_price_sent_only_in_model_info(self, field: str):
-        with pytest.raises(ProxyException) as refused:
-            await self._update_model(
-                {"id": "m1"}, ModelInfo.model_validate({"id": "m1", "base_model": "test-provider/test-model", field: 0.5})
-            )
-
-        assert refused.value.code == "400"
-        assert field in refused.value.message
-        assert "litellm_params" in refused.value.message
-
-    @pytest.mark.asyncio
-    async def test_update_model_stores_a_price_sent_in_litellm_params_and_repeated_in_model_info(self):
-        db: Final = await self._update_model(
-            {"id": "m1"},
-            ModelInfo(id="m1", base_model="test-provider/test-model", input_cost_per_token=0.5),
-            incoming_params={"input_cost_per_token": 0.5, "input_cost_per_token_above_50k_tokens": 0.75},
-        )
-
-        stored_params: Final = db.row.litellm_params
-        assert stored_params is not None
-        assert (stored_params["input_cost_per_token"], stored_params["input_cost_per_token_above_50k_tokens"]) == (
-            0.5,
-            0.75,
-        )
-        assert db.row.model_info is not None
-        assert db.row.model_info["base_model"] == "test-provider/test-model"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("access_groups", [5, "group-a", ["group-a", 5], {"group": "group-a"}])
@@ -4930,13 +4896,15 @@ class TestModelInfoServerDerivedPricingFilter:
         result = update_db_model(
             db_model=db_model,
             updated_patch=updateDeployment(
-                model_info=ModelInfo(
-                    id="dep-unpriced-0",
-                    access_groups=["prod"],
-                    input_cost_per_token=0.0000008,
-                    output_cost_per_token=0.000004,
-                    cache_read_input_token_cost=0.00000008,
-                    pricing_overrides=[],
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": "dep-unpriced-0",
+                        "key": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                        "access_groups": ["prod"],
+                        "input_cost_per_token": 0.0000008,
+                        "output_cost_per_token": 0.000004,
+                        "cache_read_input_token_cost": 0.00000008,
+                    }
                 )
             ),
         )
@@ -5054,7 +5022,6 @@ class TestModelInfoServerDerivedPricingFilter:
                     id="dep-tiered-0",
                     input_cost_per_token_above_200k_tokens=0.000006,
                     cache_creation_input_token_cost_above_1hr_above_200k_tokens=0.000012,
-                    pricing_overrides=[],
                 )
             ),
         )
@@ -5062,6 +5029,107 @@ class TestModelInfoServerDerivedPricingFilter:
         info = json.loads(result["model_info"])
         assert "input_cost_per_token_above_200k_tokens" not in info
         assert "cache_creation_input_token_cost_above_1hr_above_200k_tokens" not in info
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
+    def test_patch_stores_a_price_sent_only_in_model_info_on_litellm_params(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model", output_cost_per_token=2e-06),
+            model_info=ModelInfo(id="dep-typed-0"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-typed-0", "access_groups": ["prod"], field: 0.5})
+            ),
+        )
+
+        params = json.loads(result["litellm_params"])
+        assert params[field] == 0.5
+        assert params["output_cost_per_token"] == 2e-06
+        assert json.loads(result["model_info"])["access_groups"] == ["prod"]
+
+    def test_patch_prefers_the_litellm_params_price_over_the_model_info_price(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo(id="dep-typed-1"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                litellm_params=updateLiteLLMParams(input_cost_per_token=0.25),
+                model_info=ModelInfo.model_validate({"id": "dep-typed-1", "input_cost_per_token": 0.5}),
+            ),
+        )
+
+        assert json.loads(result["litellm_params"])["input_cost_per_token"] == 0.25
+
+    @pytest.mark.parametrize("marker", [{"key": "gpt-5.6"}, {"pricing_overrides": []}])
+    def test_patch_does_not_store_a_price_from_a_model_info_response_sent_back(self, marker: dict[str, object]):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="gpt-5.6",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            model_info=ModelInfo(id="dep-echo-price-0"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-echo-price-0", **marker, "input_cost_per_token": 0.5})
+            ),
+        )
+
+        assert "input_cost_per_token" not in json.loads(result["litellm_params"])
+        assert "input_cost_per_token" not in json.loads(result["model_info"])
+
+    def test_patch_does_not_store_a_cost_map_price_sent_without_the_response_markers(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model = Deployment(
+            model_name="gpt-5.6",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            model_info=ModelInfo(id="dep-echo-price-1"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-echo-price-1", "input_cost_per_token": shown})
+            ),
+        )
+
+        assert "input_cost_per_token" not in json.loads(result["litellm_params"])
+
+    def test_legacy_update_stores_a_price_sent_only_in_model_info_unless_litellm_params_sets_it(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import legacy_update_model_info_prices
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo(id="dep-legacy-price-0"),
+        )
+        sent: Final = ModelInfo.model_validate(
+            {"id": "dep-legacy-price-0", "input_cost_per_token": 0.5, "output_cost_per_token_above_200k_tokens": 0.75}
+        )
+
+        assert legacy_update_model_info_prices(db_model, sent, ()) == {
+            "input_cost_per_token": 0.5,
+            "output_cost_per_token_above_200k_tokens": 0.75,
+        }
+        assert legacy_update_model_info_prices(db_model, sent, ("input_cost_per_token",)) == {
+            "output_cost_per_token_above_200k_tokens": 0.75
+        }
 
     def test_output_vector_size_and_client_owned_fields_survive(self):
         """`output_vector_size` sits on the pricing model but is an embedding dimension,
@@ -5122,27 +5190,27 @@ class TestModelInfoServerDerivedPricingFilter:
             db_model=db_model,
             updated_patch=updateDeployment(
                 litellm_params=updateLiteLLMParams(input_cost_per_token=0.00000123),
-                model_info=ModelInfo(id="dep-priced-0", input_cost_per_token=0.0000008, pricing_overrides=[]),
+                model_info=ModelInfo(id="dep-priced-0", input_cost_per_token=0.0000008),
             ),
         )
 
         params = json.loads(result["litellm_params"])
         assert params["input_cost_per_token"] == 0.00000123
 
-    @staticmethod
-    async def _model_info_written_by_add_new_model(
-        model_info: Mapping[str, object], litellm_params: Mapping[str, object] = MappingProxyType({})
-    ) -> Mapping[str, object]:
+    @pytest.mark.asyncio
+    async def test_add_new_model_stores_a_model_info_price_on_litellm_params_and_keeps_identity(self):
+        """A price typed on `model_info` is stored where the deployment bills from, and rebuilding
+        the blob must not mint a fresh id or flip `db_model`, which would detach the row from its
+        router deployment."""
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_new_model,
         )
 
         model_id = "dep-create-0"
-        model = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
         db_row = LiteLLM_ProxyModelTable(
             model_id=model_id,
             model_name="haiku",
-            litellm_params={"model": model},
+            litellm_params={"model": "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"},
             model_info={"id": model_id},
             created_by="test-admin",
             updated_by="test-admin",
@@ -5174,96 +5242,21 @@ class TestModelInfoServerDerivedPricingFilter:
             await add_new_model(
                 model_params=Deployment(
                     model_name="haiku",
-                    litellm_params=LiteLLM_Params(model=model, **litellm_params),
-                    model_info={"id": model_id, **model_info},
+                    litellm_params=LiteLLM_Params(model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+                    model_info={
+                        "id": model_id,
+                        "access_groups": ["prod"],
+                        "input_cost_per_token": 0.0000008,
+                    },
                 ),
                 user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
             )
 
-        return json.loads(mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]["model_info"])
-
-    @pytest.mark.asyncio
-    async def test_add_new_model_drops_echoed_pricing_and_keeps_identity(self):
-        """The create path filters too, and rebuilding the blob must not mint a fresh id
-        or flip `db_model`, which would detach the row from its router deployment."""
-        written = await self._model_info_written_by_add_new_model(
-            {"access_groups": ["prod"], "input_cost_per_token": 0.0000008, "pricing_overrides": []}
-        )
-
-        assert "input_cost_per_token" not in written
-        assert written["id"] == "dep-create-0", "filtering must not mint a fresh deployment id"
+        created: Final = mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]
+        assert json.loads(created["litellm_params"])["input_cost_per_token"] == 0.0000008
+        written = json.loads(created["model_info"])
+        assert written["id"] == model_id, "filtering must not mint a fresh deployment id"
         assert written["access_groups"] == ["prod"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("field", ["input_cost_per_token", "output_cost_per_token_above_200k_tokens"])
-    async def test_add_new_model_refuses_a_price_sent_only_in_model_info(self, field: str):
-        with pytest.raises(ProxyException) as refused:
-            await self._model_info_written_by_add_new_model({"access_groups": ["prod"], field: 0.5})
-
-        assert refused.value.code == "400"
-        assert field in refused.value.message
-        assert "litellm_params" in refused.value.message
-
-    @pytest.mark.asyncio
-    async def test_add_new_model_accepts_a_price_sent_in_litellm_params(self):
-        """`Deployment` copies the per-token prices of `litellm_params` onto `model_info`, and that
-        copy must not read as the caller pricing `model_info`."""
-        written = await self._model_info_written_by_add_new_model(
-            {"access_groups": ["prod"]},
-            {"input_cost_per_token": 0.5, "input_cost_per_token_above_200k_tokens": 0.75},
-        )
-
-        assert written["access_groups"] == ["prod"]
-
-    @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
-    def test_patch_refuses_a_price_sent_only_in_model_info(self, field: str):
-        from litellm.proxy.management_endpoints.model_management_endpoints import (
-            update_db_model,
-        )
-
-        db_model = Deployment(
-            model_name="my-model",
-            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
-            model_info=ModelInfo(id="dep-refused-0"),
-        )
-
-        with pytest.raises(HTTPException) as refused:
-            update_db_model(
-                db_model=db_model,
-                updated_patch=updateDeployment(
-                    model_info=ModelInfo.model_validate({"id": "dep-refused-0", "access_groups": ["prod"], field: 0.5})
-                ),
-            )
-
-        assert refused.value.status_code == 400
-        assert field in refused.value.detail
-        assert "litellm_params" in refused.value.detail
-
-    def test_patch_stores_a_long_context_price_sent_in_litellm_params_beside_model_info_fields(self):
-        from litellm.proxy.management_endpoints.model_management_endpoints import (
-            update_db_model,
-        )
-        from litellm.types.router import updateLiteLLMParams
-
-        db_model = Deployment(
-            model_name="my-model",
-            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
-            model_info=ModelInfo(id="dep-tier-0"),
-        )
-
-        result = update_db_model(
-            db_model=db_model,
-            updated_patch=updateDeployment(
-                litellm_params=updateLiteLLMParams.model_validate(
-                    {"input_cost_per_token": 0.25, "input_cost_per_token_above_50k_tokens": 0.5}
-                ),
-                model_info=ModelInfo(id="dep-tier-0", access_groups=["prod"], input_cost_per_token=0.25),
-            ),
-        )
-
-        params = json.loads(result["litellm_params"])
-        assert (params["input_cost_per_token"], params["input_cost_per_token_above_50k_tokens"]) == (0.25, 0.5)
-        assert json.loads(result["model_info"])["access_groups"] == ["prod"]
 
 
 class TestModelInfoCostMapEchoFilter:

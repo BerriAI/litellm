@@ -1296,7 +1296,7 @@ class TestPtuDeploymentsAreNotBilledPerToken:
         )
         patch: Final = PatchModelRequest(
             litellm_params_to_remove=(field,),
-            model_info=incoming_info.model_copy(update={price_field: rate, "pricing_overrides": [price_field]}),
+            model_info=incoming_info.model_copy(update={price_field: rate}),
         )
         written: Final = update_db_model(db_model=configured, updated_patch=patch)
         assert json.loads(written["model_info"]).get("ptu_count") == (None if mode in ("cleared", "ordinary") else 15)
@@ -1311,7 +1311,7 @@ class TestPtuDeploymentsAreNotBilledPerToken:
             db_model=reloaded,
             updated_patch=updateDeployment(
                 model_name="renamed",
-                model_info=ModelInfo.model_validate({price_field: rate, "pricing_overrides": [price_field]}),
+                model_info=ModelInfo.model_validate({"key": "gpt-4o", price_field: rate}),
             ),
         )
         retried: Final = update_db_model(db_model=reloaded, updated_patch=patch)
@@ -1341,7 +1341,6 @@ class TestPtuDeploymentsAreNotBilledPerToken:
                     team_id="t",
                     input_cost_per_token=3e-07,
                     output_cost_per_token=2.5e-06,
-                    pricing_overrides=[],
                     ptu_effective_from=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
                     **self.PTU,
                 )
