@@ -2340,18 +2340,30 @@ def test_as_system_content_blocks_handles_each_shape():
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize(
-    ("model", "expected_effort"),
-    (("us.anthropic.claude-fable-5", "xhigh"), ("us.anthropic.claude-sonnet-4-6", "high")),
-)
-def test_clear_thinking_effort_stays_within_the_model_effort_levels(model: str, expected_effort: str):
-    request: Final[dict[str, object]] = {}
+@pytest.mark.parametrize(("supports_xhigh", "expected_effort"), ((True, "xhigh"), (False, "high")))
+def test_clear_thinking_effort_stays_within_the_model_effort_levels(
+    monkeypatch: pytest.MonkeyPatch, supports_xhigh: bool, expected_effort: str
+):
+    from litellm.types.router import GenericLiteLLMParams
 
-    AmazonAnthropicClaudeMessagesConfig()._inject_adaptive_thinking_for_clear_thinking(
-        request, budget_tokens=DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, model=model, drop_params=False
+    model: Final = "us.anthropic.claude-fable-5"
+    monkeypatch.setitem(litellm.model_cost[model], "supports_xhigh_reasoning_effort", supports_xhigh)
+    litellm.get_model_info.cache_clear()
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
     )
 
-    assert request["output_config"] == {"effort": expected_effort}
+    assert result.get("thinking") == {"type": "adaptive"}
+    assert result.get("output_config") == {"effort": expected_effort}
 
 
 def test_inject_adaptive_thinking_preserves_existing_effort():
