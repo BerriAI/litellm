@@ -7,7 +7,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.exceptions import ModifyResponseException
+from litellm.exceptions import APIConnectionError, ModifyResponseException, Timeout
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_VIOLATION_MESSAGE: Final = "I'm sorry, that request was blocked by the content filter."
 _GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "I'm sorry, the content filter could not check that request, so it was blocked."
+_GUARDRAIL_SERVICE_FAILURES: Final = (httpx.HTTPError, APIConnectionError, Timeout)
 BLOCKED_TOOL_OUTPUT: Final = json.dumps({"error": "Tool output blocked by content policy"})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
@@ -145,8 +146,6 @@ def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -
 
 
 def _violation_text(error: Exception) -> str:
-    if isinstance(error, httpx.HTTPError):
-        return _GUARDRAIL_UNAVAILABLE_MESSAGE
     detail: Final[object] = getattr(error, "detail", None)
     detail_object: Final = _json_object(detail)
     if detail_object is not None:
@@ -274,16 +273,17 @@ async def _guardrail_outcome(
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
     try:
         screened: Final = await _screened_by(guardrail, texts, request_data, role, tool_call_id)
+    except _GUARDRAIL_SERVICE_FAILURES as error:
+        verbose_logger.warning(
+            "[realtime guardrail] %s got no answer from its service, so the turn is blocked: %s",
+            guardrail.guardrail_name,
+            error,
+        )
+        return _block(guardrail, _GUARDRAIL_UNAVAILABLE_MESSAGE)
     except Exception as error:
         if not _is_guardrail_block(error):
             verbose_logger.exception("[realtime guardrail] unexpected error in %s: %s", guardrail.guardrail_name, error)
             raise
-        if isinstance(error, httpx.HTTPError):
-            verbose_logger.warning(
-                "[realtime guardrail] %s got an HTTP error from its service, so the turn is blocked: %s",
-                guardrail.guardrail_name,
-                error,
-            )
         return _block(guardrail, _violation_text(error))
     return screened
 

@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -274,10 +275,36 @@ async def test_a_hook_guardrail_scoped_to_streaming_requests_screens_realtime_te
     assert isinstance(verdict, RealtimeGuardrailBlock)
 
 
+_GUARDRAIL_SERVICE_REQUEST: Final = httpx.Request("POST", "https://content-safety.example.test/analyze")
+
+
 def _guardrail_service_failure() -> MaskedHTTPStatusError:
-    request: Final = httpx.Request("POST", "https://content-safety.example.test/analyze")
-    failure: Final = httpx.HTTPStatusError("401 Unauthorized", request=request, response=httpx.Response(401, request=request))
+    failure: Final = httpx.HTTPStatusError(
+        "401 Unauthorized",
+        request=_GUARDRAIL_SERVICE_REQUEST,
+        response=httpx.Response(401, request=_GUARDRAIL_SERVICE_REQUEST),
+    )
     return MaskedHTTPStatusError(failure, message="401 Unauthorized", text="401 Unauthorized")
+
+
+_GUARDRAIL_SERVICE_FAILURES: Final = (
+    pytest.param(_guardrail_service_failure(), "401 Unauthorized", id="http-error"),
+    pytest.param(
+        httpx.ConnectError("All connection attempts failed", request=_GUARDRAIL_SERVICE_REQUEST),
+        "All connection attempts failed",
+        id="refused-connection",
+    ),
+    pytest.param(
+        litellm.Timeout(message="content-safety.example.test took too long", model=None, llm_provider=None),
+        "took too long",
+        id="timeout",
+    ),
+    pytest.param(
+        litellm.APIConnectionError(message="content-safety.example.test reset", llm_provider=None, model=None),
+        "reset",
+        id="dropped-connection",
+    ),
+)
 
 
 @pytest.fixture
@@ -292,25 +319,33 @@ def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureF
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_type", [RaisingGuardrail, RaisingHookGuardrail])
-async def test_a_guardrail_whose_own_service_call_fails_blocks_the_turn_without_repeating_the_http_error(
+@pytest.mark.parametrize(("failure", "failure_text"), _GUARDRAIL_SERVICE_FAILURES)
+async def test_a_guardrail_whose_own_service_call_fails_blocks_the_turn_without_repeating_the_service_error(
     guardrail_type: type[RaisingGuardrail] | type[RaisingHookGuardrail],
+    failure: Exception,
+    failure_text: str,
     litellm_log: pytest.LogCaptureFixture,
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
-        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(_guardrail_service_failure()),)
+        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(failure),)
     )
 
+    http_error_block: Final = await realtime_guardrail_verdict(
+        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(_guardrail_service_failure()),)
+    )
     content_block: Final = await realtime_guardrail_verdict(
         ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (AnsweringHookGuardrail(lambda text: []),)
     )
 
     assert isinstance(verdict, RealtimeGuardrailBlock)
+    assert isinstance(http_error_block, RealtimeGuardrailBlock)
     assert isinstance(content_block, RealtimeGuardrailBlock)
+    assert verdict.message == http_error_block.message
     assert verdict.message != content_block.message
     assert "content-safety.example.test" not in verdict.message
-    assert "401" not in verdict.message
+    assert failure_text not in verdict.message
     logged: Final = [record.getMessage() for record in dict.fromkeys(litellm_log.records)]
-    assert any("raising" in message and "401 Unauthorized" in message for message in logged), logged
+    assert any("raising" in message and failure_text in message for message in logged), logged
 
 
 @pytest.mark.asyncio
