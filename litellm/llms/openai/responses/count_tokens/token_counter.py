@@ -500,9 +500,12 @@ class OpenAITokenCounter(BaseTokenCounter):
         if not request_parts[0]:
             return None
         sent_params: Final = {**generation_kwargs, **chat_params}
+        generate_content_sends_no_deployment_reasoning: Final = contents is not None
         (input_items, instructions, counted_tools, text), reasoning = _with_sent_persistent_reasoning(
             request_parts,
-            _persistent_reasoning_inference_sends(sent_params, model_to_use, drop_policy(sent_params)),
+            None
+            if generate_content_sends_no_deployment_reasoning
+            else _persistent_reasoning_inference_sends(sent_params, model_to_use, drop_policy(sent_params)),
         )
 
         return await self._counted(
@@ -541,11 +544,10 @@ class OpenAITokenCounter(BaseTokenCounter):
             None
             if extra_body_sets_reasoning(request)
             else _persistent_reasoning_inference_sends(
-                (
-                    {**generation_kwargs, "reasoning_effort": request.get("reasoning_effort")}
-                    if "reasoning_effort" in request
-                    else generation_kwargs
-                ),
+                {
+                    **generation_kwargs,
+                    **{name: request[name] for name in ("reasoning_effort", "extra_body") if name in request},
+                },
                 model_to_use,
                 policy,
             )

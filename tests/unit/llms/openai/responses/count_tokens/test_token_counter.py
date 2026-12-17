@@ -1495,6 +1495,18 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
             {"model": "astra", "input": [FIRST_QUESTION], "reasoning_effort": None},
             id="persistent-cleared-by-a-null-reasoning-effort",
         ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "extra_body": {"reasoning": {"effort": "low"}}},
+            _KEEP_ALL,
+            {"model": "astra", "input": [FIRST_QUESTION], "extra_body": {"prompt_cache_key": "count-cache"}},
+            id="client-extra-body-replaces-the-deployments-reasoning",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "extra_body": {"reasoning": None}},
+            _KEEP_ALL,
+            {"model": "astra", "input": [FIRST_QUESTION], "extra_body": {}},
+            id="client-extra-body-replaces-the-deployments-null-reasoning",
+        ),
     ],
 )
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(
