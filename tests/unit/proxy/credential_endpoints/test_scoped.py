@@ -6,11 +6,13 @@ from collections.abc import Mapping
 from typing import Final
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 from litellm.proxy.credential_endpoints.exchange import Destination, Exchange, Outbound, check_destination
-from litellm.proxy.credential_endpoints.scoped import verify
+from litellm.proxy.credential_endpoints.pairing import PublicKey, derive_connection
+from litellm.proxy.credential_endpoints.scoped import resolver_endpoint, verify
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets
 from litellm.proxy.mcp_server.scoped_assignment import connector
 from litellm.types.mcp import MCPAuth, MCPTransport
@@ -137,3 +139,32 @@ def test_reject_overlapping_bindings(monkeypatch: pytest.MonkeyPatch, path: str)
     with pytest.raises(HTTPException) as failure:
         registered_targets()
     assert failure.value.status_code == 503
+
+
+def test_pairing_binds_assertions_to_the_connected_installation() -> None:
+    peer: Final = PublicKey(publicKey=X25519PrivateKey.generate().public_key().public_bytes_raw().hex())
+    url: Final = "https://moyai.example.com"
+    connection: Final = derive_connection(url, peer, _KEY)
+    assert derive_connection(url, peer, _KEY) == connection
+    assert connection.signing_key not in repr(connection)
+    changed: Final = derive_connection("https://other.example.com", peer, _KEY)
+    assert changed.installation != connection.installation
+    assert changed.signing_key != connection.signing_key
+    rotated: Final = derive_connection(url, peer, "another-gateway")
+    assert rotated.public_key != connection.public_key
+    assert rotated.signing_key != connection.signing_key
+    with pytest.raises(ValueError):
+        derive_connection(url, PublicKey(publicKey="0" * 64), _KEY)
+
+
+def test_exchange_uses_the_gateway_base_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", raising=False)
+    monkeypatch.delenv("LITELLM_CREDENTIAL_JWKS", raising=False)
+    monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example.com/")
+    assert resolver_endpoint() is None
+    monkeypatch.setenv("LITELLM_CREDENTIAL_JWKS", "https://sandbox.example.com/v1/credential-vault")
+    assert resolver_endpoint() == "https://gateway.example.com"
+    monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "https://exchange.example.com")
+    assert resolver_endpoint() == "https://exchange.example.com"
+    monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "http://exchange.example.com")
+    assert resolver_endpoint() is None

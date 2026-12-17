@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
 from starlette.requests import Request
 
 from litellm.proxy.credential_endpoints.exchange import active_grant
-from litellm.proxy.credential_endpoints.scoped import Principal, repository, resolve, verify
+from litellm.proxy.credential_endpoints.scoped import Principal, authenticate, resolve
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
@@ -65,23 +65,14 @@ def connector(server: MCPServer) -> Target | None:
 
 
 async def admit_assertion(header: str, body: bytes) -> ToolGrant:
-    actor: Final = verify(
-        header,
-        body,
-        "tool",
-        os.getenv("LITELLM_CREDENTIAL_SIGNING_KEY", ""),
-        os.getenv("LITELLM_CREDENTIAL_INSTALLATION", ""),
-        int(time.time()),
-    )
+    actor: Final = await authenticate(header, body, "tool")
     try:
         name: Final = ToolMessage.model_validate_json(body).params.name
     except ValidationError:
         raise HTTPException(403, "Invalid credential operation") from None
     if not actor.credential or not actor.version or not actor.run or not actor.session:
         raise HTTPException(403, "Missing scoped credential context")
-    if not any(name in target.tools for target in registered_targets().values()) or not await repository().consume(
-        actor.nonce
-    ):
+    if not any(name in target.tools for target in registered_targets().values()):
         raise HTTPException(403, "Invalid credential assertion")
     return ToolGrant(actor, name)
 
@@ -106,11 +97,10 @@ async def take_assignment(server: MCPServer, name: str) -> SecretStr:
         actor.sandbox,
         actor.run,
         f"tool-{actor.credential}",
-        os.environ["LITELLM_CREDENTIAL_SIGNING_KEY"],
-        actor.installation,
     )
     if (
-        current.session != actor.session
+        current.installation != actor.installation
+        or current.session != actor.session
         or current.user != actor.user
         or current.version != actor.version
         or current.credential != actor.credential

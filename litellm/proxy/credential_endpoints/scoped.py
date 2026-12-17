@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.credential_endpoints.pairing import connection
 from litellm.proxy.credential_endpoints.targets import registered_targets, require_target
 from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
 
@@ -74,16 +75,19 @@ def verify(header: str, body: bytes, purpose: str, key: str, installation: str, 
     return actor
 
 
-async def authenticate(request: Request, purpose: str) -> Principal:
-    body: Final = await request.body()
-    actor: Final = verify(
-        request.headers.get("x-scoped-assertion", ""),
-        body,
-        purpose,
-        os.environ.get("LITELLM_CREDENTIAL_SIGNING_KEY", ""),
-        os.environ.get("LITELLM_CREDENTIAL_INSTALLATION", ""),
-        int(time.time()),
+@router.get("/credentials/public-key", include_in_schema=False)
+async def public_key() -> JSONResponse:
+    peer: Final = await connection()
+    return JSONResponse(
+        {"installation": peer.installation, "publicKey": peer.public_key}, headers={"Cache-Control": "no-store"}
     )
+
+
+async def authenticate(header: str, body: bytes, purpose: str) -> Principal:
+    if not header:
+        raise HTTPException(403, "Missing credential assertion")
+    peer: Final = await connection()
+    actor: Final = verify(header, body, purpose, peer.signing_key, peer.installation, int(time.time()))
     if not await repository().consume(actor.nonce):
         raise HTTPException(403, "Credential assertion already used")
     return actor
@@ -156,7 +160,9 @@ def encrypt(op: Operation) -> str:
 
 @router.post("/credentials/scoped", include_in_schema=False)
 async def scoped_credentials(request: Request) -> JSONResponse:
-    actor: Final = await authenticate(request, "credentials")
+    actor: Final = await authenticate(
+        request.headers.get("x-scoped-assertion", ""), await request.body(), "credentials"
+    )
     try:
         op: Final = Operation.model_validate_json(await request.body())
     except ValidationError:
@@ -165,12 +171,22 @@ async def scoped_credentials(request: Request) -> JSONResponse:
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+def resolver_endpoint() -> str | None:
+    # Only advertise Exchange to a paired caller. Use the same trusted audience
+    # for discovery and verification, independent of request Host headers.
+    if not os.getenv("LITELLM_CREDENTIAL_JWKS"):
+        return None
+    endpoint: Final = os.getenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT") or os.getenv("PROXY_BASE_URL", "")
+    return endpoint.rstrip("/") if endpoint.startswith("https://") else None
+
+
 async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op: Operation) -> Mapping[str, object]:
     if op.action == "targets":
         return {
+            "resolver": resolver_endpoint(),
             "targets": [
                 dict(t.model_dump(), host=t.authority, policy=t.revision) for t in registered_targets().values()
-            ]
+            ],
         }
     if op.action == "create":
         if not actor.session:

@@ -11675,11 +11675,13 @@ class ProxyStartupEvent:
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
 
-        if os.environ.get("LITELLM_CREDENTIAL_INSTALLATION"):
-            scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
-                traced_background_job("expire_scoped_credentials", expire_scoped_credentials),
-                "interval", seconds=60, id="expire_scoped_credentials", replace_existing=True,
-            )
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler has no type stubs
+            traced_background_job("expire_scoped_credentials", expire_scoped_credentials),
+            "interval",
+            seconds=60,
+            id="expire_scoped_credentials",
+            replace_existing=True,
+        )
 
         ### RESET BUDGET ###
         if general_settings.get("disable_reset_budget", False) is False:

@@ -10,7 +10,6 @@ import time
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Final, Protocol
-from urllib.parse import urlsplit
 
 import httpx2
 from fastapi import HTTPException, Request
@@ -18,7 +17,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.credential_endpoints.scoped import Principal, resolve, router
+from litellm.proxy.credential_endpoints.pairing import connection
+from litellm.proxy.credential_endpoints.scoped import Principal, resolve, resolver_endpoint, router
 from litellm.proxy.credential_endpoints.targets import Target, require_target
 
 
@@ -103,21 +103,9 @@ def check_destination(target: Target, resource: str | None, exchange: Exchange) 
             raise HTTPException(403, "Unexpected identity")
 
 
-async def active_grant(subject: str, run: str, binding: str, key: str, installation: str) -> tuple[Principal, Grant]:
-    url: Final = os.getenv("LITELLM_CREDENTIAL_MOYAI_URL", "").rstrip("/")
-    parsed: Final = urlsplit(url)
-    if (
-        not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or not (
-            parsed.scheme == "https"
-            or (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"})
-        )
-    ):
-        raise HTTPException(503, "Secure run authority required")
+async def active_grant(subject: str, run: str, binding: str) -> tuple[Principal, Grant]:
+    peer: Final = await connection()
+    installation: Final = peer.installation
     now: Final = int(time.time())
     nonce: Final = secrets.token_hex(16)
     body: Final = json.dumps(
@@ -133,10 +121,10 @@ async def active_grant(subject: str, run: str, binding: str, key: str, installat
         ensure_ascii=False,
     )
     digest: Final = hashlib.sha256(body.encode()).hexdigest()
-    signature: Final = hmac.digest(key.encode(), f"active.{digest}".encode(), "sha256").hex()
+    signature: Final = hmac.digest(peer.signing_key.encode(), f"active.{digest}".encode(), "sha256").hex()
     async with httpx2.AsyncClient(timeout=1.0, trust_env=False) as client:
         response: Final = await client.post(
-            f"{url}/api/internal/credentials/active",
+            f"{peer.url}/api/internal/credentials/active",
             content=body,
             headers={"content-type": "application/json", "x-scoped-signature": signature},
         )
@@ -160,11 +148,9 @@ async def active_grant(subject: str, run: str, binding: str, key: str, installat
 
 @router.post("/resolve", include_in_schema=False)
 async def exchange_headers(request: Request) -> JSONResponse:
-    endpoint: Final = os.getenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "")
+    endpoint: Final = resolver_endpoint()
     jwks: Final = os.getenv("LITELLM_CREDENTIAL_JWKS", "")
-    key: Final = os.getenv("LITELLM_CREDENTIAL_SIGNING_KEY", "")
-    installation: Final = os.getenv("LITELLM_CREDENTIAL_INSTALLATION", "")
-    if not endpoint or not jwks or len(key) < 32 or not installation:
+    if not endpoint or not jwks:
         raise HTTPException(404, "Unavailable")
     try:
         exchange: Final = Exchange.model_validate_json(await request.body())
@@ -191,7 +177,7 @@ async def exchange_headers(request: Request) -> JSONResponse:
     if subject != exchange.subject:
         raise HTTPException(403, "Wrong sandbox")
     try:
-        actor, grant = await active_grant(exchange.subject, exchange.credential, exchange.binding, key, installation)
+        actor, grant = await active_grant(exchange.subject, exchange.credential, exchange.binding)
         target: Final = require_target("shell", grant.target)
         check_destination(target, grant.resource, exchange)
         value: Final = await resolve(actor, "shell", target.id)
