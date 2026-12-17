@@ -21358,7 +21358,7 @@
     "title": "运行时定价",
     "description": "此代理为该模型的调用计费所用的价格，读取自其正在运行的成本计算。",
     "billedFromDeployment": "此模型设置了自己的价格。未设置的字段取自 {{row}} 的成本表条目，此表中缺失的费率按 $0 计费。",
-    "billedFromPtu": "此模型按其预置吞吐量（PTU）收取固定的每小时费用，因此按 Token 计的价格不适用。",
+    "billedFromPtu": "此模型按其预置吞吐量（PTU）收取固定的每小时费用，因此按 Token 计的价格不适用。Azure 溢出到即用即付容量的调用仍按 token 计费。",
     "ptuHourlyRate": "每 PTU 每小时 {{cost}} 美元",
     "ptuNotBilled": "此模型设置了 PTU 字段，但它们不参与计费：PTU 成本归属已关闭或 PTU 配置不完整。以下按 Token 计的价格适用。",
     "billedFromCostMap": "按成本表条目 {{row}} 计费。",

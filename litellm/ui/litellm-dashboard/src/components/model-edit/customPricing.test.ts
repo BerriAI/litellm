@@ -6,6 +6,7 @@ import {
   editedModelInfoBox,
   pricesDeletedFromModelInfoBox,
   pricesRemovedBySave,
+  pricesTypedInModelInfoBox,
   longContextTiers,
   newLongContextParams,
   withoutPricingOverrides,
@@ -269,5 +270,33 @@ describe("pricesRemovedBySave", () => {
     expect(
       pricesRemovedBySave(stored, { mode: "chat" }, { set: {}, remove: ["input_cost_per_token_above_200k_tokens"] }),
     ).toEqual(["input_cost_per_token_above_200k_tokens", "output_cost_per_token"]);
+  });
+});
+
+describe("pricesTypedInModelInfoBox", () => {
+  const stored = {
+    litellm_params: {},
+    model_info: { input_cost_per_token: 0.0000025, output_cost_per_token: 0.00001 },
+  };
+  const noPatch = { set: {}, remove: [] };
+
+  it("picks up a price changed in the Model Info box and leaves the ones still showing the cost map value", () => {
+    const box = { input_cost_per_token: 0.0000025, output_cost_per_token: 0.000026, mode: "chat" };
+    expect(pricesTypedInModelInfoBox(stored, box, noPatch, [])).toEqual({ output_cost_per_token: 0.000026 });
+  });
+
+  it("lets a price set in the pricing boxes win over the same price typed in the Model Info box", () => {
+    const patch = { set: { output_cost_per_token: 0.00004 }, remove: [] };
+    expect(pricesTypedInModelInfoBox(stored, { output_cost_per_token: 0.000026 }, patch, [])).toEqual({});
+  });
+
+  it("does not bring back a price the same save removes", () => {
+    expect(
+      pricesTypedInModelInfoBox(stored, { output_cost_per_token: 0.000026 }, noPatch, ["output_cost_per_token"]),
+    ).toEqual({});
+  });
+
+  it("ignores a changed field that is not a price", () => {
+    expect(pricesTypedInModelInfoBox(stored, { max_tokens: 4096 }, noPatch, [])).toEqual({});
   });
 });

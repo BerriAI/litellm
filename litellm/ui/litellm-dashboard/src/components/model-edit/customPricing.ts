@@ -129,6 +129,37 @@ export const pricesRemovedBySave = (
   ]),
 ];
 
+/**
+ * Prices the operator typed into the Model Info box: a price the boxes also cover whose value differs from the
+ * one `/model/info` showed. They are saved on `litellm_params`, because the proxy stores no model_info price
+ * from a save that also sets a price there.
+ */
+export const pricesTypedInModelInfoBox = (
+  stored: PricedModel,
+  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
+  patch: PricingPatch,
+  removed: readonly string[],
+): Record<string, number> =>
+  Object.fromEntries(
+    Object.entries(modelInfoBox ?? {}).filter(
+      (entry): entry is [string, number] =>
+        isFormPricingParam(entry[0]) &&
+        typeof entry[1] === "number" &&
+        entry[1] !== stored.model_info?.[entry[0]] &&
+        !(entry[0] in patch.set) &&
+        !removed.includes(entry[0]),
+    ),
+  );
+
+export const modelInfoBoxPriceEdits = (
+  stored: PricedModel,
+  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
+  patch: PricingPatch,
+): { removedPrices: string[]; typedPrices: Record<string, number> } => {
+  const removedPrices = pricesRemovedBySave(stored, modelInfoBox, patch);
+  return { removedPrices, typedPrices: pricesTypedInModelInfoBox(stored, modelInfoBox, patch, removedPrices) };
+};
+
 const MODEL_INFO_RESPONSE_ONLY_KEYS: ReadonlySet<string> = new Set(["key", "pricing_overrides"]);
 
 /**

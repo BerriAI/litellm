@@ -2,7 +2,13 @@ import React from "react";
 import { describe, it, expect } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import type { RuntimePricing } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
-import { ModelRuntimePricing, formatRuntimePrice, headlineFirst, runtimePricingSummary } from "./ModelRuntimePricing";
+import {
+  ModelRuntimePricing,
+  formatRuntimePrice,
+  headlineFirst,
+  pricingCardModel,
+  runtimePricingSummary,
+} from "./ModelRuntimePricing";
 
 const deploymentPriced: RuntimePricing = {
   model_id: "mixed",
@@ -102,6 +108,32 @@ describe("runtimePricingSummary", () => {
         prices: [{ field: "input_cost_per_token", value: 0.001, source: "litellm_params" }],
       }),
     ).toEqual({ input_cost: "1000", output_cost: null, output_cost_per_second: null });
+  });
+});
+
+describe("pricingCardModel", () => {
+  const tiers = [{ resolution: "1080p", cost: 0.4 }];
+  const model = { input_cost: "2.5", output_cost: "10", output_cost_per_second_tiers: tiers };
+
+  it("names the custom priced fields and keeps the per-resolution prices", () => {
+    expect(pricingCardModel(deploymentPriced, model)).toMatchObject({
+      input_cost: "1000",
+      output_cost_per_second_tiers: tiers,
+      model_info: { pricing_overrides: ["input_cost_per_token", "output_cost_per_token"] },
+    });
+  });
+
+  it("reports no custom prices for a model billed from the cost map", () => {
+    expect(pricingCardModel(costMapPriced, model).model_info).toEqual({ pricing_overrides: [] });
+  });
+
+  it("shows no prices or source for a deployment billing a flat PTU cost", () => {
+    const flat = { ...costMapPriced, ptu: { ...ptuConfig, bills_flat_cost: true } };
+    expect(pricingCardModel(flat, model)).toEqual({
+      input_cost: null,
+      output_cost: null,
+      output_cost_per_second: null,
+    });
   });
 });
 

@@ -22,7 +22,7 @@ import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
 import {
   buildPricingPatch,
   editedModelInfoBox,
-  pricesRemovedBySave,
+  modelInfoBoxPriceEdits,
   newLongContextParams,
   withoutPricingOverrides,
 } from "./model-edit/customPricing";
@@ -344,8 +344,9 @@ export default function ModelInfoView({
         toast.fromError(t("modelInfoView.toasts.invalidModelInfo"));
         return;
       }
-      const removedPrices = pricesRemovedBySave(pricingEdit.stored, modelInfoBox, pricingPatch);
+      const { removedPrices, typedPrices } = modelInfoBoxPriceEdits(pricingEdit.stored, modelInfoBox, pricingPatch);
       for (const param of removedPrices) delete updatedLitellmParams[param];
+      Object.assign(updatedLitellmParams, typedPrices);
       const editedModelInfo = modelInfoBox ? editedModelInfoBox(modelInfoBox, removedPrices) : modelData?.model_info;
       const formModelInfo: Record<string, unknown> = {
         ...editedModelInfo,
@@ -354,15 +355,13 @@ export default function ModelInfoView({
         ...(values.team_id && { team_id: values.team_id }),
       };
       const updatedModelInfo = applyPtuModelInfo(formModelInfo, values, ptuCostAttributionEnabled);
-
       const paramsToRemove = [
         ...Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
           (key) => !Object.prototype.hasOwnProperty.call(parsedExtraParams, key),
         ),
         ...removedPrices,
       ];
-      // Final guard: never PATCH a redacted secret. The /model/info snapshot that
-      // seeds this form masks secrets;
+      // Final guard: never PATCH a redacted secret. The /model/info snapshot that seeds this form masks secrets;
       // without this strip a masked value would be re-encrypted over the real secret.
       // Credential rotation has its own dedicated path (UpdateModelCredentialsModal).
       const safeLitellmParams = stripMaskedSecrets(updatedLitellmParams);
@@ -382,7 +381,6 @@ export default function ModelInfoView({
       await modelPatchUpdateCall(accessToken, updateData, modelId);
       const refreshed = await refetchModel?.();
       const savedModelInfo: Record<string, unknown> | undefined = refreshed?.data?.data?.[0]?.model_info;
-
       const updatedModelData = {
         ...localModelData,
         model_name: values.model_name,
@@ -395,7 +393,6 @@ export default function ModelInfoView({
       };
 
       setLocalModelData(updatedModelData);
-
       queryClient.invalidateQueries({ queryKey: modelRuntimePricingKeys.detail(modelId) });
       if (onModelUpdate) {
         onModelUpdate(updatedModelData);

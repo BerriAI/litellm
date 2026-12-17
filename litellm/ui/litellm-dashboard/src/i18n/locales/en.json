@@ -21768,7 +21768,7 @@
     "title": "Runtime pricing",
     "description": "The prices this proxy bills this model's calls from, read from its running cost calculation.",
     "billedFromDeployment": "This model sets its own prices. Fields it leaves unset come from the cost map row for {{row}}, and a rate missing from this table bills at $0.",
-    "billedFromPtu": "This model bills a flat hourly cost for its provisioned throughput (PTU), so per-token prices do not apply.",
+    "billedFromPtu": "This model bills a flat hourly cost for its provisioned throughput (PTU), so per-token prices do not apply. A call Azure spills over to pay-as-you-go capacity is still billed per token.",
     "ptuHourlyRate": "${{cost}} per PTU per hour",
     "ptuNotBilled": "This model sets PTU fields, but they do not bill: PTU cost attribution is off or the PTU configuration is incomplete. The per-token prices below apply.",
     "billedFromCostMap": "Billed from the cost map row {{row}}.",

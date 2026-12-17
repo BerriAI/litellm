@@ -166,13 +166,27 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
 
 type SummaryModel = Parameters<typeof ModelPricingSummary>[0]["model"];
 
+/** The card's headline prices and source line come from what bills; per-resolution tiers stay as the model lists them. */
+export const pricingCardModel = (pricing: RuntimePricing, model: SummaryModel): SummaryModel => {
+  if (billsFlatCost(pricing)) return runtimePricingSummary(pricing);
+  return {
+    ...runtimePricingSummary(pricing),
+    output_cost_per_second_tiers: model.output_cost_per_second_tiers,
+    model_info: {
+      pricing_overrides: pricing.prices
+        .filter((price) => price.source === "litellm_params" || price.source === "model_info")
+        .map((price) => price.field),
+    },
+  };
+};
+
 export function ModelPricingCard({ modelId, model }: { modelId: string; model: SummaryModel }) {
   const { t } = useTranslation();
   const { data } = useModelRuntimePricing(modelId);
   return (
     <Card className="block p-6">
       <p className="text-sm">{t("modelInfoView.overview.pricing")}</p>
-      <ModelPricingSummary model={data ? runtimePricingSummary(data) : model} />
+      <ModelPricingSummary model={data ? pricingCardModel(data, model) : model} />
     </Card>
   );
 }
