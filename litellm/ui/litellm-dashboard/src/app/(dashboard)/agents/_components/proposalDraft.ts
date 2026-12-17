@@ -1,0 +1,138 @@
+import { z } from "zod";
+import type { Agent } from "@/components/agents/types";
+import type { ChangeDetail, Proposal } from "./changeRequests";
+import { isRawJSON, parseChangeJson, stringifyChangeJson } from "./changeJson";
+
+const object = z.custom<Record<string, unknown>>((value) => {
+  const isObject = value !== null && typeof value === "object" && !Array.isArray(value);
+  return isObject && !isRawJSON(value);
+});
+const record = (value: unknown) => object.safeParse(value).data ?? {};
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+const pretty = (value: unknown) => (value === undefined ? "" : stringifyChangeJson(value, null, 2));
+const amount = z
+  .union([z.number(), z.custom(isRawJSON)])
+  .refine((value) => Number(isRawJSON(value) ? value.rawJSON : value) >= 0);
+
+export type ManagedAgent = Agent & { version: number };
+export function managed(agent: Agent): agent is ManagedAgent {
+  return agent.version != null && Number.isInteger(agent.version) && agent.version >= 0;
+}
+
+export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
+  const patch = earlier?.suggested_change;
+  const card = record(patch?.agent_card_params);
+  const { model, cost_per_query, ...options } = record(patch?.litellm_params);
+  const cost = cost_per_query === undefined ? agent?.litellm_params?.cost_per_query : cost_per_query;
+  return {
+    name: text(patch?.agent_name),
+    description: text(card.description ?? agent?.agent_card_params.description),
+    // Members see the proxy URL, not the upstream. Send a URL only when explicitly entered.
+    url: text(card.url),
+    skills: pretty(card.skills ?? agent?.agent_card_params.skills),
+    model: text(model === undefined ? agent?.litellm_params?.model : model),
+    cost: cost == null ? "" : pretty(cost),
+    options: Object.keys(options).length ? pretty(options) : "",
+    headers: "",
+    forward: pretty(patch?.extra_headers),
+  };
+}
+
+type Draft = ReturnType<typeof proposalDraft>;
+type Invalid = { invalid: keyof Draft | "empty" };
+type Section = { fields: Record<string, unknown> } | Invalid;
+
+function parse<T>(input: string, schema: z.ZodType<T>) {
+  try {
+    return schema.safeParse(parseChangeJson(input)).data;
+  } catch {
+    return undefined;
+  }
+}
+
+function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested: unknown): Section {
+  const card = record(suggested);
+  const skillsChanged = draft.skills !== original.skills || "skills" in card;
+  const skills = skillsChanged ? parse(draft.skills, z.array(object)) : undefined;
+  if (skillsChanged && !skills) return { invalid: "skills" };
+  const descriptionChanged = draft.description !== original.description || "description" in card;
+  const needsCard = descriptionChanged || skillsChanged || draft.url !== "";
+  if (!needsCard) return { fields: {} };
+  if (creating && !draft.url.trim()) return { invalid: "url" };
+  const agent_card_params = {
+    ...(creating && {
+      name: draft.name,
+      version: "1.0.0",
+      description: draft.description,
+      capabilities: {},
+      defaultInputModes: ["text"],
+      defaultOutputModes: ["text"],
+      skills: [],
+      ...card,
+    }),
+    ...(descriptionChanged && { description: draft.description }),
+    ...(draft.url && { url: draft.url }),
+    ...(skillsChanged && { skills }),
+  };
+  return { fields: { agent_card_params } };
+}
+
+function parameterChanges(draft: Draft, original: Draft, suggested: unknown): Section {
+  const params = record(suggested);
+  const options = draft.options.trim() ? parse(draft.options, object) : {};
+  if (!options || ["identity", "make_public", "is_public", "cost_per_query", "model"].some((key) => key in options)) {
+    return { invalid: "options" };
+  }
+  const cost = draft.cost === "" ? null : parse(draft.cost, amount);
+  if (cost === undefined) return { invalid: "cost" };
+  const litellm_params = {
+    ...options,
+    ...((draft.model !== original.model || "model" in params) && { model: draft.model || null }),
+    ...((draft.cost !== original.cost || "cost_per_query" in params) && { cost_per_query: cost }),
+  };
+  return { fields: Object.keys(litellm_params).length ? { litellm_params } : {} };
+}
+
+function headerChanges(draft: Draft): Section {
+  const headers = draft.headers.trim() ? parse(draft.headers, z.record(z.string(), z.string().nullable())) : undefined;
+  if (draft.headers.trim() && !headers) return { invalid: "headers" };
+  const forward = draft.forward.trim() ? parse(draft.forward, z.array(z.string()).nullable()) : undefined;
+  if (draft.forward.trim() && forward === undefined) return { invalid: "forward" };
+  const fields = {
+    ...(headers && { static_headers: headers }),
+    ...(forward !== undefined && { extra_headers: forward }),
+  };
+  return { fields };
+}
+
+export function buildProposal(
+  draft: Draft,
+  team: string,
+  agent?: ManagedAgent,
+  earlier?: ChangeDetail,
+): { body: Proposal } | Invalid {
+  if (!agent && !draft.name.trim()) return { invalid: "name" };
+  const original = proposalDraft(agent);
+  const suggestion = earlier?.suggested_change;
+  const card = cardChanges(draft, original, !agent, suggestion?.agent_card_params);
+  if ("invalid" in card) return card;
+  const params = parameterChanges(draft, original, suggestion?.litellm_params);
+  if ("invalid" in params) return params;
+  const headers = headerChanges(draft);
+  if ("invalid" in headers) return headers;
+  const change = {
+    ...(!agent && { agent_name: draft.name }),
+    ...card.fields,
+    ...params.fields,
+    ...headers.fields,
+  };
+  if (!Object.keys(change).length) return { invalid: "empty" };
+  return {
+    body: {
+      resource_type: "agent",
+      team_id: team,
+      ...(agent && { resource_id: agent.agent_id, made_from: agent.version }),
+      change,
+    },
+  };
+}
