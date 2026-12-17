@@ -18,7 +18,7 @@ from backend.launch import BACKEND_APP, _remove_directory_created_by, main
 
 
 def _without_a_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV):
+    for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV, "WEB_CONCURRENCY", "UVICORN_WORKERS"):
         monkeypatch.setenv(var, "")
         monkeypatch.delenv(var)
 
@@ -29,17 +29,41 @@ def _served(argv: Sequence[str]) -> list[tuple[tuple[str, ...], LastGoodBucketCo
     return served
 
 
-def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("argv", "worker_env"),
+    [
+        (("--workers", "2"), {}),
+        (("--reload",), {}),
+        ((), {"WEB_CONCURRENCY": "2"}),
+        ((), {"UVICORN_WORKERS": "2"}),
+    ],
+)
+def test_workers_a_supervisor_can_restart_inherit_a_last_good_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: tuple[str, ...], worker_env: dict[str, str]
+) -> None:
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+    _without_a_store(monkeypatch)
+    for name, value in worker_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    [(served_argv, store)] = _served(argv)
+
+    assert served_argv == (BACKEND_APP, *argv)
+    assert store is not None and os.path.dirname(store.directory) == str(tmp_path)
+    assert os.path.isdir(store.directory)
+
+
+@pytest.mark.parametrize("argv", [(), ("--workers", "1")])
+def test_a_backend_served_by_one_process_leaves_no_store_on_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: tuple[str, ...]
 ) -> None:
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
     _without_a_store(monkeypatch)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    [(argv, store)] = _served(("--workers", "2"))
-
-    assert argv == (BACKEND_APP, "--workers", "2")
-    assert store is not None and os.path.isdir(store.directory)
+    assert _served(argv) == [((BACKEND_APP, *argv), None)]
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_backend_without_a_bucket_config_starts_without_a_store(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,7 +102,7 @@ def test_the_launcher_exports_the_store_without_loading_litellm(tmp_path: Path) 
             "-I",
             "-c",
             "import os, sys; sys.path.insert(0, sys.argv[1]); from backend.launch import main; "
-            'main((), serve=lambda argv: print("litellm" in sys.modules, '
+            'main(("--workers", "2"), serve=lambda argv: print("litellm" in sys.modules, '
             'directory := os.environ["LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"], os.path.isdir(directory)))',
             str(Path(__file__).resolve().parents[2] / "litellm" / "runtime"),
         ],

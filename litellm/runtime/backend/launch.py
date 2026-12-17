@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Final
 
 from uvicorn.main import main as uvicorn_main
@@ -51,13 +51,30 @@ def export_last_good_bucket_config_store(
     environ[LAST_GOOD_CONFIG_KEY_ENV] = base64.urlsafe_b64encode(os.urandom(32)).decode()  # rebind-ok: same
 
 
+def _uvicorn_workers(params: Mapping[str, object]) -> int:
+    workers: Final = params.get("workers")
+    if isinstance(workers, int):
+        return workers
+    web_concurrency: Final = os.environ.get("WEB_CONCURRENCY", "")
+    return int(web_concurrency) if web_concurrency.isdigit() else 1
+
+
+def serves_in_one_process(uvicorn_args: Sequence[str]) -> bool:
+    params: Final[Mapping[str, object]] = uvicorn_main.make_context(
+        "uvicorn", list(uvicorn_args), resilient_parsing=True
+    ).params
+    return params.get("reload") is not True and _uvicorn_workers(params) <= 1
+
+
 def _serve(argv: Sequence[str]) -> None:
     uvicorn_main(tuple(argv), prog_name="uvicorn")
 
 
 def main(argv: Sequence[str], serve: Callable[[Sequence[str]], None] = _serve) -> None:
-    export_last_good_bucket_config_store(os.environ)
-    serve((BACKEND_APP, *argv))
+    uvicorn_args: Final = (BACKEND_APP, *argv)
+    if not serves_in_one_process(uvicorn_args):
+        export_last_good_bucket_config_store(os.environ)
+    serve(uvicorn_args)
 
 
 if __name__ == "__main__":

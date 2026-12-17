@@ -5,6 +5,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import urllib.parse
 from collections.abc import Iterator
@@ -384,20 +385,39 @@ class TestMain:
         assert _uvicorn_params(served[0])["uds"] == "/tmp/gateway.sock"
         assert capsys.readouterr().err == warning
 
-    def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
-        self, password_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("argv", "web_concurrency", "gets_a_store"),
+        [
+            (("--workers", "4"), None, True),
+            ((), "3", True),
+            (("--workers", "1", "--reload"), None, True),
+            (("--workers", "1"), None, False),
+            ((), None, False),
+        ],
+    )
+    def test_only_workers_a_supervisor_can_restart_inherit_a_last_good_store(
+        self,
+        password_env: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        argv: tuple[str, ...],
+        web_concurrency: str | None,
+        gets_a_store: bool,
     ) -> None:
         monkeypatch.setenv("LITELLM_RUST_FIRST", "false")
         monkeypatch.delenv("_LITELLM_GATEWAY_SUPERVISED", raising=False)
         monkeypatch.delenv("LITELLM_PGBOUNCER_ENABLED", raising=False)
         monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
-        for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV):
+        for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV, "WEB_CONCURRENCY", "UVICORN_WORKERS"):
             monkeypatch.setenv(var, "")
             monkeypatch.delenv(var)
+        if web_concurrency is not None:
+            monkeypatch.setenv("WEB_CONCURRENCY", web_concurrency)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         stores: Final[list[LastGoodBucketConfigStore | None]] = []
-        main(("--workers", "4"), serve=lambda argv: stores.append(last_good_bucket_config_store(os.environ)))
-        assert len(stores) == 1 and stores[0] is not None
-        assert os.path.isdir(stores[0].directory)
+        main(argv, serve=lambda served: stores.append(last_good_bucket_config_store(os.environ)))
+        assert [store is not None and os.path.isdir(store.directory) for store in stores] == [gets_a_store]
+        assert len(list(tmp_path.iterdir())) == int(gets_a_store)
 
     def test_a_gateway_without_a_bucket_config_never_loads_the_last_good_store_code(
         self, password_env: dict[str, str]
