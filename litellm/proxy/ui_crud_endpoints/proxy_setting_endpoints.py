@@ -36,7 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import UI_THEME_ASSET_MAX_SIZE_BYTES
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
-from litellm.proxy.artifacts.domains import DOMAIN_KEYS, domain_updates
+from litellm.proxy.artifacts.domains import domain_updates
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -2282,7 +2282,6 @@ async def update_ui_settings(
         create_config_audit_log,
         prisma_client,
         proxy_config,
-        store_model_in_db,
     )
 
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -2292,14 +2291,6 @@ async def update_ui_settings(
         raise HTTPException(
             status_code=500,
             detail={"error": "Database not connected. Please connect a database."},
-        )
-
-    if store_model_in_db is not True and (
-        not settings_body or not settings_body.keys() <= DOMAIN_KEYS | {"artifacts_enabled"}
-    ):
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
         )
 
     conflicting_keys: Final = sorted(
