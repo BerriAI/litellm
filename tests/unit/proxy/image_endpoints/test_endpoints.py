@@ -1648,3 +1648,86 @@ def test_content_policy_violation_relays_provider_specific_fields_on_image_endpo
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["provider_specific_fields"] == details
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-email", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [text.replace("jane@example.com", "<EMAIL_ADDRESS>") for text in inputs["texts"]]}
+
+
+class _SsnMaskingMessagesGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-ssn", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, data: dict[str, Any], **_: object
+    ) -> dict[str, Any]:
+        for message in data["messages"]:
+            message["content"] = message["content"].replace("536-90-4399", "<US_SSN>")
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrails", "expected_prompt"),
+    [
+        pytest.param(
+            (_EmailMaskingGuardrail,),
+            "card for <EMAIL_ADDRESS> with SSN 536-90-4399",
+            id="prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_SsnMaskingMessagesGuardrail, _EmailMaskingGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="messages_masking_guardrail_then_prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_EmailMaskingGuardrail, _SsnMaskingMessagesGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="prompt_masking_guardrail_then_messages_masking_guardrail",
+        ),
+    ],
+)
+async def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
+    monkeypatch: pytest.MonkeyPatch, guardrails: tuple[type[CustomGuardrail], ...], expected_prompt: str
+) -> None:
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    sent_to_provider: Final[dict[str, object]] = {}
+
+    async def capturing_route_request(*, data: dict[str, object], **_: object) -> object:
+        sent_to_provider.update(data)
+
+        async def respond() -> ImageResponse:
+            return ImageResponse(data=[ImageObject(url="https://example.com/img.png")])
+
+        return respond()
+
+    monkeypatch.setattr(litellm, "callbacks", [guardrail() for guardrail in guardrails])
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
+    monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", capturing_route_request)
+
+    body: Final = meteorjson.dumps({"model": "dall-e-3", "prompt": "card for jane@example.com with SSN 536-90-4399"})
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/images/generations", "headers": []}, receive
+    )
+
+    await endpoints.image_generation(request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth())
+
+    assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider

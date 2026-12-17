@@ -8,8 +8,12 @@ The handler processes the 'prompt' parameter for guardrails.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
+
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -17,6 +21,8 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import ImageResponse
+
+_PROMPT_MESSAGES: Final = TypeAdapter(list[AllMessageValues] | None)
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -33,7 +39,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
 
     async def process_input_messages(
         self,
-        data: dict,
+        data: dict[str, object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
@@ -52,12 +58,12 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             verbose_proxy_logger.debug("OpenAI Image Generation: No prompt found in request data")
             return data
 
-        # Apply guardrail to the prompt
         if isinstance(prompt, str):
-            inputs: Final = GenericGuardrailAPIInputs(texts=[prompt])
-            # Include model information if available
+            messages: Final = _PROMPT_MESSAGES.validate_python(data.get("messages"))
+            text: Final = get_str_from_messages(messages) if messages else prompt
+            inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
-            if model:
+            if isinstance(model, str) and model:
                 inputs["model"] = model
             guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                 inputs=inputs,
@@ -66,12 +72,16 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            data["prompt"] = guardrailed_texts[0] if guardrailed_texts else prompt
+            guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
+            mirrored_messages: Final = (
+                {"messages": [{"role": "user", "content": guardrailed_prompt}]} if messages else {}
+            )
+            data.update({"prompt": guardrailed_prompt} | mirrored_messages)
 
             verbose_proxy_logger.debug(
                 "OpenAI Image Generation: Applied guardrail to prompt. Original length: %d, New length: %d",
-                len(prompt),
-                len(data["prompt"]),
+                len(text),
+                len(guardrailed_prompt),
             )
         else:
             verbose_proxy_logger.debug(
