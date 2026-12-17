@@ -1,6 +1,6 @@
 SET LOCAL lock_timeout = '10s';
 
-CREATE TABLE "LiteLLM_ScopedCredentials" (
+CREATE TABLE IF NOT EXISTS "LiteLLM_ScopedCredentials" (
     "id" TEXT PRIMARY KEY,
     "display_name" TEXT NOT NULL,
     "credential_b64" TEXT NOT NULL,
@@ -12,7 +12,7 @@ CREATE TABLE "LiteLLM_ScopedCredentials" (
     "updated_at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE "LiteLLM_CredentialAssignment" (
+CREATE TABLE IF NOT EXISTS "LiteLLM_CredentialAssignment" (
     "credential_id" TEXT PRIMARY KEY REFERENCES "LiteLLM_ScopedCredentials"("id") ON DELETE CASCADE ON UPDATE CASCADE,
     "installation" TEXT NOT NULL,
     "user_id" TEXT,
@@ -28,11 +28,11 @@ CREATE TABLE "LiteLLM_CredentialAssignment" (
     CHECK (num_nonnulls("user_id", "team_id", "organization_id") = 1),
     CHECK (("session_id" IS NULL) = ("expires_at" IS NULL))
 );
-CREATE INDEX "LiteLLM_CredentialAssignment_installation_session_id_idx" ON "LiteLLM_CredentialAssignment"("installation", "session_id");
-CREATE INDEX "LiteLLM_CredentialAssignment_expires_at_idx" ON "LiteLLM_CredentialAssignment"("expires_at");
+CREATE INDEX IF NOT EXISTS "LiteLLM_CredentialAssignment_installation_session_id_idx" ON "LiteLLM_CredentialAssignment"("installation", "session_id");
+CREATE INDEX IF NOT EXISTS "LiteLLM_CredentialAssignment_expires_at_idx" ON "LiteLLM_CredentialAssignment"("expires_at");
 
-CREATE TABLE "LiteLLM_CredentialNonce" (
+CREATE TABLE IF NOT EXISTS "LiteLLM_CredentialNonce" (
     "nonce" TEXT PRIMARY KEY,
     "expires_at" TIMESTAMPTZ(3) NOT NULL
 );
-CREATE INDEX "LiteLLM_CredentialNonce_expires_at_idx" ON "LiteLLM_CredentialNonce"("expires_at");
+CREATE INDEX IF NOT EXISTS "LiteLLM_CredentialNonce_expires_at_idx" ON "LiteLLM_CredentialNonce"("expires_at");
