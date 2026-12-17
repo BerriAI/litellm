@@ -258,6 +258,7 @@ async def test_custom_request_metadata_is_redacted_before_clickhouse_logging(
                 "user_api_key_auth": {"api_key": "internal-api-key"},
                 "user_api_key_budget_reservation": {"token": "internal-token"},
                 "proxy_server_request": {"headers": {"authorization": "internal-auth"}},
+                "_otel_internal": {"spans_logged": {}},
                 "parent_otel_span": object(),
                 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: 35,
                 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: 35,
@@ -290,6 +291,7 @@ async def test_custom_request_metadata_is_redacted_before_clickhouse_logging(
     assert "user_api_key_auth" not in metadata
     assert "user_api_key_budget_reservation" not in metadata
     assert "proxy_server_request" not in metadata
+    assert "_otel_internal" not in metadata
     assert ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY not in metadata
     assert USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY not in metadata
     litellm_params: Final = cast(Mapping[str, object], kwargs["litellm_params"])

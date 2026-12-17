@@ -14,7 +14,8 @@ SESSION_KEY_EXPR: Final = "COALESCE(NULLIF(session_id, ''), request_id)"
 SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
     f"(call_type = {AGENT_CALL_TYPE_SQL}) DESC, "
     f'CASE WHEN call_type = {AGENT_CALL_TYPE_SQL} THEN "endTime" END DESC NULLS LAST, '
-    f'call_type IN {MCP_CALL_TYPES_SQL}, "startTime" DESC, request_id'
+    f'call_type IN {MCP_CALL_TYPES_SQL}, "startTime" DESC, '
+    "(COALESCE(status, 'success') = 'failure') DESC, request_id"
 )
 
 

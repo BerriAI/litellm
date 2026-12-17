@@ -22,6 +22,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import enqueue_tracked_stream_success_log
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import ANTHROPIC_ERROR_STATUS_CODE_MAP
 from litellm.llms.anthropic.messages.native.detached_stream_reader import (
@@ -654,7 +655,7 @@ class BaseAnthropicMessagesStreamingIterator:
         # Enqueue on the rooted logging worker rather than asyncio.create_task:
         # this also runs during generator teardown after a client disconnect,
         # where an unrooted task could be garbage-collected before it bills.
-        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
+        enqueue_tracked_stream_success_log(GLOBAL_LOGGING_WORKER, self.litellm_logging_obj, logging_coroutine)
 
     def get_async_streaming_response_iterator(
         self,
@@ -790,7 +791,7 @@ class BaseAnthropicMessagesStreamingIterator:
             return
         self.litellm_logging_obj._on_deferred_stream_complete = None
         self.litellm_logging_obj._deferred_stream_complete_args = None
-        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=deferred_cb(*deferred_args))
+        enqueue_tracked_stream_success_log(GLOBAL_LOGGING_WORKER, self.litellm_logging_obj, deferred_cb(*deferred_args))
 
     async def _bill_collected_chunks(
         self,

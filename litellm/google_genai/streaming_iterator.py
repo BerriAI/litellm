@@ -124,6 +124,7 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
                 ),
                 task_name="Google GenAI stream success log",
             )
+            self.litellm_logging_obj.track_stream_success_log(self._stream_logging_task)
         return self._stream_logging_task
 
     async def log_collected_stream(self) -> bool:

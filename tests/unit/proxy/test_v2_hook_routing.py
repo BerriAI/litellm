@@ -126,6 +126,9 @@ class _SuccessDispatch:
     async def dispatch_success_handlers(self, result: object, **kwargs: object) -> None:
         self.dispatched.append(result)
 
+    def track_stream_success_log(self, success_log: "asyncio.Future[object]") -> None:
+        pass
+
 
 async def test_pre_call_passthrough_hands_the_request_to_legacy_once_and_returns_its_reply(
     monkeypatch: pytest.MonkeyPatch, proxy_logging: ProxyLogging

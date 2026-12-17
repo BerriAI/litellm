@@ -751,6 +751,7 @@ class DataDogLogger(
                     "endpoint",
                     "caching_groups",
                     "previous_models",
+                    "_otel_internal",
                 ]:
                     continue
                 else:

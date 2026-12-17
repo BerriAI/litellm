@@ -14,7 +14,7 @@ REQUEST_KWARGS: Final = {
     "model": "gpt-4o",
     "messages": [{"role": "user", "content": "hi"}],
     "optional_params": {"temperature": 0.2},
-    "litellm_params": {"metadata": {"pl_tags": ["prod"], "team": "search"}},
+    "litellm_params": {"metadata": {"pl_tags": ["prod"], "team": "search", "_otel_internal": {"spans_logged": {}}}},
 }
 
 

@@ -7887,7 +7887,7 @@ def _enter_upstream_usage_mocks(stack, parsed_body):
         patch.object(
             GLOBAL_LOGGING_WORKER,
             "ensure_initialized_and_enqueue",
-            new=MagicMock(side_effect=lambda async_coroutine: enqueued.append(async_coroutine)),
+            new=MagicMock(side_effect=lambda async_coroutine, on_discard=None: enqueued.append(async_coroutine)),
         )
     )
     return mock_proxy_logging, enqueued

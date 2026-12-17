@@ -85,6 +85,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     runs_on_no_log_requests: ClassVar[bool] = False
     """Proxy accounting hooks that must see every request, ``no-log`` ones included. A class named ``_PROXY_*``
     counts as one without setting this."""
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = False
 
     enforces_request_content: bool = False
     """

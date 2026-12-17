@@ -30,7 +30,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.litellm_logging import Logging, TrackedStreamSuccessLog
     from litellm.rust_bridge._rust import RustReceipt
 
 
@@ -221,7 +221,9 @@ if TYPE_CHECKING:
 
 
 class LoggingWorker(Protocol):
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, object, None]) -> None: ...
+    def ensure_initialized_and_enqueue(
+        self, async_coroutine: Coroutine[object, object, None], on_discard: Callable[[], None] | None = None
+    ) -> None: ...
 
 
 class StreamingLogBuilder(Protocol):
@@ -543,6 +545,15 @@ def enqueue_logging(coroutine: Coroutine[object, object, None]) -> None:
     contextvars.copy_context().run(worker.ensure_initialized_and_enqueue, coroutine)
 
 
+def enqueue_tracked_logging(tracked: TrackedStreamSuccessLog) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    worker: Final = cast(  # cast-ok: bounded adapter for the untyped logging worker
+        LoggingWorker, GLOBAL_LOGGING_WORKER
+    )
+    contextvars.copy_context().run(worker.ensure_initialized_and_enqueue, tracked.coroutine, tracked.on_discard)
+
+
 def restore_context(logger: LoggingSurface) -> None:
     from litellm.utils import (
         _restore_correlation_context_if_supported,  # pyright: ignore[reportPrivateUsage]  # the @client wrapper restores the same correlation context
@@ -678,6 +689,7 @@ def stream_success(
     first_chunk: datetime.datetime | None,
     stream_teardown: bool,
 ) -> None:
+    from litellm.litellm_core_utils.litellm_logging import tracked_stream_success_log
     from litellm.llms.anthropic.messages.native.streaming_iterator import (
         GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ,
     )
@@ -727,12 +739,13 @@ def stream_success(
 
         executor.submit(contextvars.copy_context().run, asyncio.run, coroutine)
         return
+    tracked: Final = tracked_stream_success_log(logger, coroutine)
     cancelled: Final = asyncio.current_task()
     if stream_teardown and cancelled is not None and _cancelling(cancelled) and _proxy_request(logger):
         # the proxy's disconnect cleanup runs later in this task and stamps the 499 error_information this row carries
-        cancelled.add_done_callback(lambda _: enqueue_logging(coroutine))
+        cancelled.add_done_callback(lambda _: enqueue_tracked_logging(tracked))
         return
-    enqueue_logging(coroutine)
+    enqueue_tracked_logging(tracked)
 
 
 def _log_superseded_stream_failure(
