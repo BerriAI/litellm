@@ -10705,6 +10705,31 @@ async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout_params", "expected_read_timeout"),
+    [({}, 30.0), ({"timeout": 5}, 5.0)],
+    ids=["no-deployment-timeout", "shorter-deployment-timeout"],
+)
+async def test_a_bedrock_mantle_claude_count_waits_on_mantle_no_longer_than_30_seconds_or_the_deployment_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_params: Mapping[str, JsonValue], expected_read_timeout: float
+) -> None:
+    _, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            **timeout_params,
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"input_tokens": 27},
+    )
+
+    assert [request.extensions["timeout"]["read"] for request in sent] == [expected_read_timeout]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
 async def test_messages_count_on_a_bedrock_mantle_deployment_uses_its_runtime_count_model_on_bedrock_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

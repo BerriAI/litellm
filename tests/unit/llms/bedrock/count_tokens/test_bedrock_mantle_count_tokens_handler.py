@@ -315,10 +315,10 @@ async def test_bedrock_deployments_mantle_count_keeps_the_public_host_and_its_si
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("timeout_params", "expected_read_timeout"),
-    [({}, 30.0), ({"timeout": 20}, 20.0), ({"timeout": 120.5}, 120.5)],
-    ids=["no-deployment-timeout", "shorter-deployment-timeout", "longer-deployment-timeout"],
+    [({}, 30.0), ({"timeout": 20}, 20.0), ({"timeout": 6000}, 30.0)],
+    ids=["no-deployment-timeout", "shorter-deployment-timeout", "proxy-default-timeout"],
 )
-async def test_a_mantle_count_waits_as_long_as_the_deployment_timeout_allows(
+async def test_a_mantle_count_waits_the_deployment_timeout_up_to_30_seconds(
     timeout_params: dict[str, object], expected_read_timeout: float
 ) -> None:
     mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})

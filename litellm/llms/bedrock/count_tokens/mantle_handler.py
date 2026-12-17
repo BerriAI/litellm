@@ -24,7 +24,7 @@ from litellm.llms.bedrock_mantle.common_utils import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 
 MANTLE_COUNT_TOKENS_SUFFIX: Final = "/count_tokens"
-MANTLE_COUNT_TOKENS_DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS: Final = 30.0
 MANTLE_ANTHROPIC_VERSION: Final = "2023-06-01"
 
 
@@ -44,6 +44,13 @@ _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 def _count_request_problem(error: ValidationError) -> str:
     first: Final = error.errors()[0]
     return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
+
+
+def _count_timeout(litellm_params: Mapping[str, object]) -> float | httpx.Timeout:
+    configured: Final = deployment_timeout(litellm_params)
+    if isinstance(configured, float):
+        return min(configured, MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS)
+    return configured or MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,14 +168,8 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 api_key=target.bearer,
             )
             async_client: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.BEDROCK)
-            configured_timeout: Final = deployment_timeout(litellm_params)
             response: Final = await async_client.post(
-                endpoint_url,
-                headers=signed_headers,
-                data=signed_body,
-                timeout=MANTLE_COUNT_TOKENS_DEFAULT_TIMEOUT_SECONDS
-                if configured_timeout is None
-                else configured_timeout,
+                endpoint_url, headers=signed_headers, data=signed_body, timeout=_count_timeout(litellm_params)
             )
             if response.status_code != 200:
                 raise BedrockError(
