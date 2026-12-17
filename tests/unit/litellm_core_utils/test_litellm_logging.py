@@ -7049,6 +7049,13 @@ def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_
         pytest.param("chat.completion", (16, 28, 44), (16, 0), (16, 28, 44), id="zero-output-placeholder"),
         pytest.param("chat.completion", (16, 28, 44), (0, 28), (16, 28, 44), id="zero-input-placeholder"),
         pytest.param("chat.completion", (16, 28, 44), (16, 30), (16, 30, 46), id="nonzero-disagreement-unchanged"),
+        pytest.param(
+            "chat.completion", (16, 28, 44), (0, 30), (0, 30, 30), id="output-disagreement-next-to-zero-input-unchanged"
+        ),
+        pytest.param(
+            "chat.completion", (16, 28, 44), (20, 0), (20, 0, 20), id="input-disagreement-next-to-zero-output-unchanged"
+        ),
+        pytest.param("chat.completion", (16, 28, 44), (0, 0), (16, 28, 44), id="both-zero-placeholders"),
         pytest.param("chat.completion", (16, 0, 16), (16, 8), (16, 8, 24), id="zero-chat-completion-unchanged"),
         pytest.param("chat.completion", (0, 0, 0), (16, 8), (16, 8, 24), id="zero-filled-chat-counts-unchanged"),
         pytest.param("chat.completion", (16, 28, 16), (16, 0), (16, 0, 16), id="chat-counts-not-adding-up-unchanged"),

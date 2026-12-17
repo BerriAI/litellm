@@ -9060,7 +9060,8 @@ def _responses_counts_are_zero_placeholders(usage: Mapping[str, object]) -> bool
         return False
     if prompt < 0 or completion < 0 or prompt + completion != total:
         return False
-    return (prompt > 0 and usage.get("input_tokens") == 0) or (completion > 0 and usage.get("output_tokens") == 0)
+    reported: Final = (usage.get("input_tokens"), usage.get("output_tokens"))
+    return reported != (prompt, completion) and reported[0] in (0, prompt) and reported[1] in (0, completion)
 
 
 class StandardLoggingPayloadSetup:
