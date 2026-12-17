@@ -837,6 +837,9 @@ def test_transform_response_carries_upstream_usage():
     assert result.usage.output_tokens == 4
 
 
+_SESSION_TOKEN: Final = "user-copilot-token"
+_SESSION_AUTHORIZATION: Final = f"Bearer {_SESSION_TOKEN}"
+_CALLER_AUTHORIZATION: Final = " ".join(("Bearer", "caller-token"))
 _STORED_RESPONSE: Final[dict[str, object]] = {
     "id": "resp_1",
     "object": "response",
@@ -866,9 +869,9 @@ def _upstream_authorization_values(call: Callable[..., object], caller_header_na
         return httpx.Response(200, json=_STORED_RESPONSE)
 
     call(
-        extra_headers={caller_header_name: "Bearer caller-token"},
+        extra_headers={caller_header_name: _CALLER_AUTHORIZATION},
         github_copilot_user_session=GithubCopilotUserSession(
-            token="user-copilot-token", api_base="https://api.githubcopilot.com"
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
         ),
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
     )
@@ -905,7 +908,7 @@ def _upstream_authorization_values(call: Callable[..., object], caller_header_na
 def test_caller_authorization_in_extra_headers_never_replaces_the_session_token_upstream(
     call: Callable[..., object], caller_header_name: str
 ) -> None:
-    assert _upstream_authorization_values(call, caller_header_name) == ["Bearer user-copilot-token"]
+    assert _upstream_authorization_values(call, caller_header_name) == [_SESSION_AUTHORIZATION]
 
 
 @pytest.mark.asyncio
@@ -923,13 +926,13 @@ async def test_async_create_keeps_the_session_token_over_caller_authorization(ca
     await litellm.aresponses(
         model="github_copilot/gpt-6-luna",
         input="hi",
-        extra_headers={caller_header_name: "Bearer caller-token"},
+        extra_headers={caller_header_name: _CALLER_AUTHORIZATION},
         github_copilot_user_session=GithubCopilotUserSession(
-            token="user-copilot-token", api_base="https://api.githubcopilot.com"
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
         ),
         client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
     )
-    assert [request.headers.get_list("authorization") for request in seen] == [["Bearer user-copilot-token"]]
+    assert [request.headers.get_list("authorization") for request in seen] == [[_SESSION_AUTHORIZATION]]
 
 
 def test_pinning_the_session_token_leaves_other_caller_header_values_untouched() -> None:
@@ -945,12 +948,12 @@ def test_pinning_the_session_token_leaves_other_caller_header_values_untouched()
     litellm.responses(
         model="github_copilot/gpt-6-luna",
         input="hi",
-        extra_headers={"authorization": "Bearer caller-token", "x-caller-bytes": b"raw"},
+        extra_headers={"authorization": _CALLER_AUTHORIZATION, "x-caller-bytes": b"raw"},
         github_copilot_user_session=GithubCopilotUserSession(
-            token="user-copilot-token", api_base="https://api.githubcopilot.com"
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
         ),
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
     )
     assert [(r.headers.get_list("authorization"), r.headers["x-caller-bytes"]) for r in seen] == [
-        (["Bearer user-copilot-token"], "raw")
+        ([_SESSION_AUTHORIZATION], "raw")
     ]
