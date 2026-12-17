@@ -1,9 +1,12 @@
 import asyncio
+import functools
 import gzip
 import importlib
 import io
 import json
+import math
 import os
+import sys
 import tracemalloc
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, get_type_hints
@@ -117,6 +120,80 @@ async def test_read_request_body_rejects_non_objects_from_json_fallback(body: by
         await read_request_body(_starlette_request(body, "application/json"))
     assert exc_info.value.code == "400"
     assert exc_info.value.message == "Invalid JSON payload: expected an object"
+
+
+def _json_body_nested(depth: int, fallback_only_token: bytes = b"") -> bytes:
+    inner_depth: Final = depth - 1
+    return b'{"model":"m",' + fallback_only_token + b'"x":' + b"[" * inner_depth + b"]" * inner_depth + b"}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "depth, fallback_only_token",
+    [
+        pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b"", id="just-past-the-limit"),
+        pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b'"n":NaN,', id="past-the-limit-with-nan"),
+        pytest.param(3 * http_parsing_utils.MAX_JSON_NESTING, b"", id="far-past-the-limit"),
+        pytest.param(2500, b'"n":NaN,', id="where-the-native-bridge-runs-out-of-stack"),
+        pytest.param(50_000, b"", id="past-the-stdlib-recursion-limit"),
+    ],
+)
+async def test_json_body_nested_past_the_limit_is_rejected_by_the_fallback_parser_too(
+    depth: int, fallback_only_token: bytes
+) -> None:
+    """A body nested deeper than the limit must never come back parsed, since request handling walks it recursively
+    and the native bridge's stack overflow kills the worker on one such request."""
+    request: Final = _starlette_request(_json_body_nested(depth, fallback_only_token), "application/json")
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(request)
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/x-protobuf", "application/protobuf"])
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
+async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejected(depth: int, content_type: str) -> None:
+    """Routes that decode the raw body themselves would otherwise get the deep body the binary path reads as empty."""
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_starlette_request(_json_body_nested(depth), content_type))
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+async def test_form_data_metadata_holding_a_number_python_cannot_convert_is_rejected() -> None:
+    mock_request = MagicMock()
+    mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" + "7" * 5000 + "]"}))
+    mock_request.headers = {"content-type": "multipart/form-data"}
+    mock_request.scope = {}
+    mock_request.state._cached_headers = None
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(mock_request)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "metadata"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",
+)
+async def test_json_body_at_the_nesting_limit_still_parses_through_the_fallback() -> None:
+    depth: Final = http_parsing_utils.MAX_JSON_NESTING
+    request: Final = _starlette_request(_json_body_nested(depth, b'"n":NaN,'), "application/json")
+    parsed: Final = await read_request_body(request)
+    assert parsed["model"] == "m"
+    assert math.isnan(parsed["n"])
+    innermost: Final = functools.reduce(lambda level, _: level[0], range(depth - 2), parsed["x"])
+    assert innermost == []
 
 
 @pytest.mark.asyncio
@@ -967,6 +1044,12 @@ def test_get_tags_from_request_body_with_metadata_tags():
     result = get_tags_from_request_body(request_body=request_body)
 
     assert result == ["tag1", "tag2", "tag3"]
+
+
+def test_get_tags_from_request_body_reads_no_tags_from_a_metadata_string_nested_too_deep():
+    deep_metadata = '{"tags":["litellm:probe","ok"],"a":' + '{"a":' * 1099 + "1" + "}" * 1099 + "}"
+
+    assert get_tags_from_request_body(request_body={"model": "gpt-4", "metadata": deep_metadata}) == []
 
 
 def test_get_tags_from_request_body_with_litellm_metadata_tags():
@@ -1883,6 +1966,26 @@ async def test_form_data_metadata_with_lone_surrogate_escape_is_rejected_like_a_
 
     assert exc_info.value.code == "400"
     assert "metadata" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
+async def test_form_data_metadata_nested_past_the_limit_is_rejected(depth: int) -> None:
+    mock_request = MagicMock()
+    mock_request.form = AsyncMock(
+        return_value=FormData({"model": "whisper-1", "metadata": "[" * depth + "]" * depth})
+    )
+    mock_request.headers = {"content-type": "multipart/form-data"}
+    mock_request.scope = {}
+    mock_request.state._cached_headers = None
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(mock_request)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid form payload: metadata nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
 
 
 @pytest.mark.asyncio
