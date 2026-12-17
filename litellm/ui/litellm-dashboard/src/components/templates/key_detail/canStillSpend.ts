@@ -1,4 +1,8 @@
-import type { AppliedBudget } from "@/components/shared/appliedBudgets";
+import {
+  budgetUsagePercent,
+  NEAR_LIMIT_THRESHOLD_PERCENT,
+  type AppliedBudget,
+} from "@/components/shared/appliedBudgets";
 
 export type CanStillSpend =
   | { readonly kind: "noBudget" }
@@ -10,6 +14,14 @@ export type CanStillSpend =
       readonly remaining: number;
       readonly throttles: boolean;
     };
+
+export interface NearLimitBudget {
+  readonly budget: AppliedBudget;
+  readonly spend: number;
+  readonly remaining: number;
+  readonly percent: number;
+  readonly throttles: boolean;
+}
 
 export const budgetThrottles = (budget: AppliedBudget, keyThrottlesOnBudget: boolean): boolean =>
   budget.scope === "Key" && keyThrottlesOnBudget;
@@ -31,3 +43,27 @@ export const usedUpBudget = (budgets: readonly AppliedBudget[], keyThrottlesOnBu
     (budget) =>
       budget.spend != null && budget.spend >= budget.maxBudget && !budgetThrottles(budget, keyThrottlesOnBudget),
   ) ?? null;
+
+export const nearLimitBudget = (
+  budgets: readonly AppliedBudget[],
+  keyThrottlesOnBudget: boolean,
+  thresholdPercent: number = NEAR_LIMIT_THRESHOLD_PERCENT,
+): NearLimitBudget | null => {
+  if (usedUpBudget(budgets, keyThrottlesOnBudget) !== null) return null;
+  const candidates = budgets.flatMap((budget) => {
+    const percent = budgetUsagePercent(budget);
+    const isNearLimit = percent !== null && percent >= thresholdPercent && percent < 100;
+    if (budget.spend == null || !isNearLimit) return [];
+    return [
+      {
+        budget,
+        spend: budget.spend,
+        remaining: Math.max(0, budget.maxBudget - budget.spend),
+        percent,
+        throttles: budgetThrottles(budget, keyThrottlesOnBudget),
+      },
+    ];
+  });
+  if (candidates.length === 0) return null;
+  return candidates.reduce((tightest, next) => (next.remaining < tightest.remaining ? next : tightest));
+};

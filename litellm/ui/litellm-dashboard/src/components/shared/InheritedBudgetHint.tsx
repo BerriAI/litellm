@@ -16,6 +16,7 @@ export interface InheritedBudgetGate {
   alias: string;
   maxBudget: number;
   budgetDuration: string | null;
+  budgetResetAt?: string | null;
   spend?: number | null;
 }
 
@@ -23,6 +24,7 @@ export type MemberBudgetRow =
   | {
       max_budget?: number | null;
       budget_duration?: string | null;
+      budget_reset_at?: string | null;
       temp_budget_increase?: number | null;
       temp_budget_expiry?: string | null;
     }
@@ -47,6 +49,7 @@ export interface TeamMemberBudgetSource {
 
 type TeamBudgetSource = Pick<Team, "team_id" | "team_alias" | "max_budget" | "budget_duration"> & {
   spend?: number | null;
+  budget_reset_at?: string | null;
 };
 type OrganizationBudgetSource = Pick<
   Organization,
@@ -61,6 +64,7 @@ export interface UserBudgetSource {
   user_email?: string | null;
   max_budget?: number | null;
   budget_duration?: string | null;
+  budget_reset_at?: string | null;
   spend?: number | null;
 }
 
@@ -71,19 +75,23 @@ const teamGate = (team: TeamBudgetSource | null | undefined): InheritedBudgetGat
         alias: team.team_alias || team.team_id,
         maxBudget: team.max_budget,
         budgetDuration: team.budget_duration ?? null,
+        ...(team.budget_reset_at ? { budgetResetAt: team.budget_reset_at } : {}),
         spend: team.spend,
       }
     : null;
 
 const organizationGate = (organization: OrganizationBudgetSource | null | undefined): InheritedBudgetGate | null => {
-  const budgetTable: { max_budget?: number | null; budget_duration?: string | null } | null | undefined =
-    organization?.litellm_budget_table;
+  const budgetTable:
+    | { max_budget?: number | null; budget_duration?: string | null; budget_reset_at?: string | null }
+    | null
+    | undefined = organization?.litellm_budget_table;
   return organization && budgetTable?.max_budget != null
     ? {
         scope: "Organization",
         alias: organization.organization_alias || organization.organization_id,
         maxBudget: budgetTable.max_budget,
         budgetDuration: budgetTable.budget_duration ?? null,
+        ...(budgetTable.budget_reset_at ? { budgetResetAt: budgetTable.budget_reset_at } : {}),
         spend: organization.spend,
       }
     : null;
@@ -96,6 +104,7 @@ const userGate = (user: UserBudgetSource | null | undefined): InheritedBudgetGat
         alias: user.user_alias || user.user_email || user.user_id,
         maxBudget: user.max_budget,
         budgetDuration: user.budget_duration ?? null,
+        ...(user.budget_reset_at ? { budgetResetAt: user.budget_reset_at } : {}),
         spend: user.spend,
       }
     : null;
@@ -140,6 +149,7 @@ export const teamMemberBudgetGate = (
     }),
     maxBudget: budgetRow.max_budget + activeIncrease(membershipBudget, now),
     budgetDuration: budgetRow.budget_duration ?? null,
+    ...(budgetRow.budget_reset_at ? { budgetResetAt: budgetRow.budget_reset_at } : {}),
     spend: membership?.spend ?? 0,
   };
 };

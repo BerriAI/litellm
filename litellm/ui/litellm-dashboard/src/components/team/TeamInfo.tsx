@@ -70,6 +70,7 @@ import {
   type TeamAdminSettingsChanges,
 } from "./teamAdminEditAccess";
 import TeamAdminSettingsForm from "./TeamAdminSettingsForm";
+import { TeamBudgetAlert, TeamBudgetStatusCard } from "./TeamBudgetStatusCard";
 import { copyToClipboard as utilCopyToClipboard } from "../../utils/dataUtils";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown, { NEVER_RESETS_BUDGET_DURATION } from "../common_components/budget_duration_dropdown";
@@ -162,7 +163,6 @@ import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memb
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
-import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 const UI_MANAGED_METADATA_KEYS: ReadonlySet<string> = new Set([
@@ -1753,48 +1753,37 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       </TooltipProvider>
     );
 
+  const isTeamAdminWithBudgetEdit =
+    teamEditAccess.kind === "team_admin" && teamEditAccess.editableFields.has("max_budget");
+  const canAdjustTeamBudget =
+    canEditAsProxyAdmin || teamEditAccess.kind === "unrestricted" || isTeamAdminWithBudgetEdit;
+  const openBudgetSettings = () => {
+    handleTabChange(TEAM_INFO_TAB_KEYS.SETTINGS);
+    openSettingsEditor(info.litellm_model_table?.model_aliases ?? {});
+  };
+
   const tabItems = [
     {
       key: TEAM_INFO_TAB_KEYS.OVERVIEW,
       label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.OVERVIEW]),
       children: (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          <Card className="block p-6">
-            <p>
-              {t("teams.teamInfo.overview.budgetStatus")}
-              <BudgetPeriodTooltip
-                spend={info.spend}
-                maxBudget={info.max_budget}
-                budgetDuration={info.budget_duration}
-                budgetResetAt={info.budget_reset_at}
-              />
-            </p>
-            <div className="mt-2">
-              <h3 className="text-lg font-medium">${formatNumberWithCommas(info.spend, 2)}</h3>
-              <p>
-                {t("teams.teamInfo.overview.budgetOf", {
-                  budget:
-                    info.max_budget === null
-                      ? t("teams.teamInfo.overview.unlimitedBudget")
-                      : `$${formatNumberWithCommas(info.max_budget, 2)}`,
-                })}
-              </p>
-              {info.budget_duration && (
-                <p className="text-muted-foreground">
-                  {t("teams.teamInfo.overview.reset")}
-                  {info.budget_duration}
-                </p>
-              )}
-              <br />
-              {info.team_member_budget_table && (
-                <p className="text-muted-foreground">
-                  {t("teams.teamInfo.overview.teamMemberBudget", {
-                    amount: formatNumberWithCommas(info.team_member_budget_table.max_budget, 2),
-                  })}
-                </p>
-              )}
-            </div>
-          </Card>
+        <div className="flex flex-col gap-4">
+          <TeamBudgetAlert
+            spend={info.spend}
+            maxBudget={info.max_budget}
+            budgetDuration={info.budget_duration}
+            budgetResetAt={info.budget_reset_at}
+            canAdjustBudget={canAdjustTeamBudget}
+            onAdjustBudget={openBudgetSettings}
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            <TeamBudgetStatusCard
+              spend={info.spend}
+              maxBudget={info.max_budget}
+              budgetDuration={info.budget_duration}
+              budgetResetAt={info.budget_reset_at}
+              teamMemberMaxBudget={info.team_member_budget_table?.max_budget}
+            />
 
           <Card className="block p-6">
             <p>{t("teams.teamInfo.overview.rateLimitsTitle")}</p>
@@ -1961,6 +1950,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           </Card>
 
           <LoggingSettingsView loggingConfigs={info.metadata?.logging || []} variant="card" />
+          </div>
         </div>
       ),
     },
