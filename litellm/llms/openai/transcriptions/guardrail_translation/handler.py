@@ -12,6 +12,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import accumulate, chain, groupby, islice, pairwise, product, takewhile
 from types import MappingProxyType
@@ -51,6 +52,7 @@ _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
 _MASK_TOKEN: Final = "\0"
 _BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
+_OPENING_BRACKETS: Final = "".join(pair[0] for pair in _BRACKET_PAIRS)
 _INNERMOST_BRACKETED: Final = re.compile(
     "|".join(
         f"{re.escape(opening)}[^{re.escape(''.join(_BRACKET_PAIRS))}]*{re.escape(closing)}"
@@ -67,6 +69,28 @@ _ONE_SIDED_OPENING_SPACE: Final = re.compile(
 _SPACE_BEFORE_MARK: Final = re.compile(r" +(?=[,.](?:\s|$))")
 _SPACE_BEFORE_FULLWIDTH_END: Final = re.compile(f" +(?=[{_FULLWIDTH_ENDS}])")
 _SPACED_FULLWIDTH_END: Final = re.compile(f"\\s[{_FULLWIDTH_ENDS}]")
+_UNSPACED_MARK: Final = f"[{re.escape(''.join(filter(_UNSPACED.match, ''.join(_BRACKET_PAIRS))))}]"
+_SPACED_LETTER: Final = f"[^\\W_{_UNSPACED_SCRIPTS}]"
+_MARK_BEFORE_LETTER: Final = re.compile(f"(?P<mark>{_UNSPACED_MARK})(?P<gap> *)(?={_SPACED_LETTER})")
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplySpacing:
+    spaces_fullwidth_ends: bool
+    marks_spaced_before_letters: frozenset[str]
+
+
+def _marks_spaced_before_letters(texts: tuple[str, ...]) -> frozenset[str]:
+    found: Final = tuple(chain.from_iterable(map(_MARK_BEFORE_LETTER.finditer, texts)))
+    spaced: Final = frozenset(match["mark"] for match in found if match["gap"])
+    return spaced.difference(match["mark"] for match in found if not match["gap"])
+
+
+def _reply_spacing(returned_texts: tuple[str, ...]) -> _ReplySpacing:
+    return _ReplySpacing(
+        spaces_fullwidth_ends=any(map(_SPACED_FULLWIDTH_END.search, returned_texts)),
+        marks_spaced_before_letters=_marks_spaced_before_letters(returned_texts),
+    )
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -137,12 +161,16 @@ def _word_start(ends: tuple[int, ...], index: int) -> int:
     return ends[index - 1] if index else 0
 
 
+def _first_letter(original: str, start: int, end: int) -> int:
+    return next((index for index in range(start, end) if original[index].isalnum()), start)
+
+
 def _owned_pieces(
-    opcode: tuple[str, int, int, int, int], glued: str, ends: tuple[int, ...]
+    opcode: tuple[str, int, int, int, int], glued: str, ends: tuple[int, ...], original: str
 ) -> Iterator[tuple[int, str]]:
     tag, glued_start, glued_end, start, end = opcode
     if tag != "equal":
-        owner: Final = bisect_right(ends, start if end > start else max(start - 1, 0))
+        owner: Final = bisect_right(ends, _first_letter(original, start, end) if end > start else max(start - 1, 0))
         return iter(((owner, glued[glued_start:glued_end]),))
     return (
         (
@@ -177,9 +205,17 @@ def _holds_a_whole_word(opcode: tuple[str, int, int, int, int], word: tuple[int,
     return not before.isalnum() and not after.isalnum()
 
 
-def _keeps_a_whole_word(opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], glued: str) -> bool:
+def _unmarked_word(original: str, word: tuple[int, int]) -> tuple[int, int]:
+    start, end = word
+    return start, start + (len(original[start:end].rstrip(_WORD_END_MARKS)) or end - start)
+
+
+def _keeps_a_whole_word(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], glued: str, original: str
+) -> bool:
     kept: Final = tuple(opcode for opcode in opcodes if opcode[0] == "equal")
-    return any(_holds_a_whole_word(opcode, word, glued) for opcode, word in product(kept, pairwise((0, *ends))))
+    words: Final = tuple(_unmarked_word(original, word) for word in pairwise((0, *ends)))
+    return any(_holds_a_whole_word(opcode, word, glued) for opcode, word in product(kept, words))
 
 
 def _stray(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...], original: str) -> bool:
@@ -243,10 +279,10 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     if (
         not any(_spans_words(opcode, ends) for opcode in opcodes)
         and not _keeps_a_piece_of_each(opcodes, ends, original)
-        and not _keeps_a_whole_word(opcodes, ends, glued)
+        and not _keeps_a_whole_word(opcodes, ends, glued, original)
     ):
         return _merged_into_first(originals, guardrailed)
-    pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
+    pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends, original) for opcode in opcodes)
     owned: Final = MappingProxyType(
         {index: "".join(piece for _, piece in group) for index, group in groupby(pieces, key=lambda piece: piece[0])}
     )
@@ -998,11 +1034,15 @@ def _overlaps(sent: tuple[Mapping[str, int], ...], returned: Mapping[str, int]) 
     return tuple(_shared(counts, returned) for counts in sent)
 
 
+def _spaces_apart(gap: str) -> bool:
+    return gap.rstrip(_OPENING_BRACKETS)[-1:].isspace()
+
+
 def _spaced_units(text: str) -> Mapping[str, int]:
     units: Final = tuple(_SPACED_UNIT.finditer(text))
     ends: Final = (0, *(unit.end() for unit in units))
     return Counter(
-        f" {unit.group()}" if any(map(str.isspace, text[end : unit.start()])) else unit.group()
+        f" {unit.group()}" if _spaces_apart(text[end : unit.start()]) else unit.group()
         for end, unit in zip(ends, units)
     )
 
@@ -1219,18 +1259,27 @@ def _rebuilt_space(original: str, match: re.Match[str]) -> str:
     return match.group() if kept or opening not in original else ""
 
 
-def _snug_marks(text: str, reply_spaces_fullwidth: bool) -> str:
+def _snug_marks(text: str, spaces_fullwidth_ends: bool) -> str:
     snug: Final = _SPACE_BEFORE_MARK.sub("", text)
-    return snug if reply_spaces_fullwidth else _SPACE_BEFORE_FULLWIDTH_END.sub("", snug)
+    return snug if spaces_fullwidth_ends else _SPACE_BEFORE_FULLWIDTH_END.sub("", snug)
 
 
-def _tidied(original: str, text: str, punctuated: bool, reply_spaces_fullwidth: bool) -> str:
+def _spaced_before_letters(text: str, spaced_marks: frozenset[str]) -> str:
+    return _MARK_BEFORE_LETTER.sub(
+        lambda match: f"{match['mark']} " if match["mark"] in spaced_marks else match.group(), text
+    )
+
+
+def _tidied(original: str, text: str, punctuated: bool, spacing: _ReplySpacing) -> str:
     if text == original or not original.strip():
         return text
-    collapsed: Final = _snug_marks(re.sub(" {2,}", " ", text), reply_spaces_fullwidth)
+    collapsed: Final = _snug_marks(re.sub(" {2,}", " ", text), spacing.spaces_fullwidth_ends)
     unspaced: Final = _UNSPACED.search(original) and not _SPACE_BY_UNSPACED.search(original)
     spaced: Final = _SPACE_BY_UNSPACED.sub("", collapsed) if unspaced else collapsed
-    opened: Final = _ONE_SIDED_OPENING_SPACE.sub(lambda match: _rebuilt_space(original, match), spaced)
+    opened: Final = _spaced_before_letters(
+        _ONE_SIDED_OPENING_SPACE.sub(lambda match: _rebuilt_space(original, match), spaced),
+        spacing.marks_spaced_before_letters,
+    )
     trimmed: Final = opened if original[-1].isspace() else opened.rstrip()
     if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
         return trimmed
@@ -1244,15 +1293,13 @@ def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Itera
 
 
 def _entry_replacements(
-    texts: tuple[str, ...], joined: str, separator: str, derived: bool, reply_spaces_fullwidth: bool
+    texts: tuple[str, ...], joined: str, separator: str, derived: bool, spacing: _ReplySpacing
 ) -> Iterator[str]:
     replacements: Final = _regrouped_entry_texts(texts, joined, separator)
     if not derived and not _lines_lost(texts, joined, separator):
         return replacements
     punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
-    return (
-        _tidied(text, replacement, punctuated, reply_spaces_fullwidth) for text, replacement in zip(texts, replacements)
-    )
+    return (_tidied(text, replacement, punctuated, spacing) for text, replacement in zip(texts, replacements))
 
 
 def _guardrailed_entries(
@@ -1261,37 +1308,37 @@ def _guardrailed_entries(
     key: str,
     separator: str,
     guardrailed: Iterator[tuple[str, bool]],
-    reply_spaces_fullwidth: bool,
+    spacing: _ReplySpacing,
 ) -> tuple[tuple[str, object], ...]:
     texts: Final = _field_texts(response, field, key)
     applied: Final = next(guardrailed, None) if texts else None
     if applied is None:
         return ()
     joined, derived = applied
-    replacements: Final = _entry_replacements(texts, joined, separator, derived, reply_spaces_fullwidth)
+    replacements: Final = _entry_replacements(texts, joined, separator, derived, spacing)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
 
-def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]], reply_spaces_fullwidth: bool) -> str:
+def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]], spacing: _ReplySpacing) -> str:
     text, derived = next(guardrailed, (original, False))
-    return _tidied(original, text, False, reply_spaces_fullwidth) if derived else text
+    return _tidied(original, text, False, spacing) if derived else text
 
 
 def _guardrailed_fields(
     response: "TranscriptionResponse",
     original_text: str,
     guardrailed: Iterator[tuple[str, bool]],
-    reply_spaces_fullwidth: bool,
+    spacing: _ReplySpacing,
 ) -> tuple[tuple[str, object], ...]:
     polished: Final = _polished_text(response)
-    text: Final = (("text", _guardrailed_text(original_text, guardrailed, reply_spaces_fullwidth)),)
+    text: Final = (("text", _guardrailed_text(original_text, guardrailed, spacing)),)
     polished_field: Final = (
-        (("polished_text", _guardrailed_text(polished[0], guardrailed, reply_spaces_fullwidth)),) if polished else ()
+        (("polished_text", _guardrailed_text(polished[0], guardrailed, spacing)),) if polished else ()
     )
     entry_fields: Final = tuple(
         chain.from_iterable(
-            _guardrailed_entries(response, field, key, separator, guardrailed, reply_spaces_fullwidth)
+            _guardrailed_entries(response, field, key, separator, guardrailed, spacing)
             for field, key, separator in _ENTRY_TEXT_KEYS
         )
     )
@@ -1301,14 +1348,14 @@ def _guardrailed_fields(
 def _guardrailed_response_fields(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, object], ...]:
-    reply_spaces_fullwidth: Final = any(map(_SPACED_FULLWIDTH_END.search, returned_texts))
+    spacing: Final = _reply_spacing(returned_texts)
     if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
         filled: Final = iter(returned_texts)
         return _guardrailed_fields(
             response,
             sent_texts[0],
             ((next(filled) if text else text, False) for text in sent_texts),
-            reply_spaces_fullwidth,
+            spacing,
         )
     source: Final = _source_index(sent_texts, returned_texts)
     applied: Final = _applied_texts(sent_texts, returned_texts, source)
@@ -1317,7 +1364,7 @@ def _guardrailed_response_fields(
         response,
         sent_texts[0],
         ((text, index not in written) for index, text in enumerate(applied)),
-        reply_spaces_fullwidth,
+        spacing,
     )
 
 
