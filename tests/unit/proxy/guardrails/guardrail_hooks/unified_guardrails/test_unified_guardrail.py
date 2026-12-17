@@ -1155,7 +1155,8 @@ class TestStreamingTransform:
         frame = out[-1]
         assert isinstance(frame, bytes)
         payload = _json.loads(frame.decode()[len("data: ") :])
-        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["provider_specific_fields"]["error"] == "stream_transform_underflow"
+        assert payload["error"]["message"] == payload["error"]["provider_specific_fields"]["message"]
         assert payload["error"]["code"] == "400"
 
     @pytest.mark.asyncio

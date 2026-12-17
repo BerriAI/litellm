@@ -1173,7 +1173,6 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "decisions",
                     "image_edit",
                     "embedding",
-                    "evaluation",
                     "extraction",
                     "guardrail",
                     "image_generation",
@@ -11122,6 +11121,27 @@ def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_share
     assert with_key == dict.fromkeys(shared_bare_ids, {"keys_in_environment": True, "missing_keys": []})
 
 
+@pytest.mark.parametrize(
+    ("model", "primary_key_name", "alternate_key_name"),
+    [
+        ("openrouter/openai/gpt-4o", "OPENROUTER_API_KEY", "OR_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY"),
+        ("voyage/voyage-3", "VOYAGE_API_KEY", "VOYAGE_AI_TOKEN"),
+    ],
+)
+def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyage_authenticate_with(
+    monkeypatch: pytest.MonkeyPatch, model: str, primary_key_name: str, alternate_key_name: str
+) -> None:
+    for name in ("OPENROUTER_API_KEY", "OR_API_KEY", "VOYAGE_API_KEY", "VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    without_key: Final = validate_environment(model=model)
+    monkeypatch.setenv(alternate_key_name, "provider-test-key")
+    with_alternate_key: Final = validate_environment(model=model)
+
+    assert without_key == {"keys_in_environment": False, "missing_keys": [primary_key_name]}
+    assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
+
+
 def test_get_supported_openai_params() -> None:
     assert isinstance(get_supported_openai_params("gpt-4"), list)
 
@@ -11684,7 +11704,7 @@ def test_models_by_provider():
             continue
         elif v["litellm_provider"] == "sagemaker" or v["litellm_provider"] == "bedrock_converse":
             continue
-        elif v.get("mode") in ("search", "decisions", "evaluation", "extraction"):
+        elif v.get("mode") in ("search", "decisions", "extraction"):
             continue
         else:
             providers.add(v["litellm_provider"])
@@ -13919,3 +13939,13 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
     assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+@pytest.mark.parametrize("model", ("gpt-4o", "gpt-4.1", "o3", "gpt-3.5-turbo"))
+def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str) -> None:
+    text: Final = "anthropomorphization counterrevolutionaries"
+
+    tokens: Final = litellm.encode(model=model, text=text)
+
+    assert len(tokens) == litellm.token_counter(model=model, text=text)
+    assert litellm.decode(model=model, tokens=tokens) == text

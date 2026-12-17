@@ -664,6 +664,7 @@ def test_renaming_a_subpath_endpoint_moves_both_routes_keeps_stored_fields_and_n
             "cost_per_request": 0.0,
             "timeout": None,
             "preserve_trace_context": False,
+            "strip_litellm_params": True,
             "auth": True,
             "guardrails": None,
             "is_from_config": False,

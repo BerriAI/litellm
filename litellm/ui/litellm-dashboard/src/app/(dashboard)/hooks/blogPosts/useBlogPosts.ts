@@ -1,5 +1,6 @@
 import { getProxyBaseUrl } from "@/components/networking";
 import { useQuery } from "@tanstack/react-query";
+import { useBlogPostsHidden } from "./useBlogPostsHidden";
 
 export interface BlogPost {
   title: string;
@@ -23,11 +24,14 @@ async function fetchBlogPosts(): Promise<BlogPostsResponse> {
 }
 
 export const useBlogPosts = () => {
-  return useQuery<BlogPostsResponse>({
+  const hidden = useBlogPostsHidden();
+  const queryOptions = {
     queryKey: ["blogPosts"],
     queryFn: fetchBlogPosts,
+    enabled: !hidden,
     staleTime: 60 * 60 * 1000,
     retry: 1,
     retryDelay: 0,
-  });
+  };
+  return useQuery<BlogPostsResponse>(queryOptions);
 };
