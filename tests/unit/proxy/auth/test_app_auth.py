@@ -15,11 +15,13 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.app_auth import app_scope, resolve_app_hierarchy
 from litellm.proxy.auth.customer_hierarchy_auth import CustomerBudgetExceededError, check_customer_hierarchy_budget
 from litellm.proxy.auth.customer_spend import customer_spend_counter
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.management_helpers.app_groups import AppGroupStore
 from litellm.proxy.management_helpers.apps import AppStore
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
 from litellm.proxy.spend_tracking.customer_cost_margin import key_customer_cost_margin, request_customer_cost_margin
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerScopeAuth,
@@ -568,19 +570,25 @@ async def test_app_lookup_outage_admits_the_request_only_with_the_db_unavailable
 
 
 @pytest.mark.asyncio
-async def test_outage_after_the_app_is_known_keeps_its_identity_and_surcharge(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("expired", ("customer organization", "app budget"))
+async def test_outage_after_the_app_is_known_keeps_its_identity_and_surcharge(
+    expired: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from litellm.proxy import proxy_server
 
     database: Final = AppDatabase()
     await seed_resources(database)
     writer: Final = AppStore(database, NOW)
     await writer.put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
-    app: Final = await writer.create(AppCreate(resource_id="chat", customer_margin=0.05), "admin")
-    assert isinstance(app, App)
+    app: Final = await writer.create(
+        AppCreate(resource_id="chat", customer_margin=0.05, budget=Budget(max_budget=10)), "admin"
+    )
+    assert isinstance(app, App) and app.budget_id is not None
     cache, _ = shared_cache()
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
     hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+    warmed: Final = None if expired == "customer organization" else hierarchy
 
     async def resolve(db: object, customer: CustomerHierarchyAuth | None) -> CustomerHierarchyAuth | None:
         return await resolve_app_hierarchy(
@@ -594,7 +602,9 @@ async def test_outage_after_the_app_is_known_keeps_its_identity_and_surcharge(mo
             UserAPIKeyAuth(team_id="chat", team_alias="Chat"),
         )
 
-    await resolve(database, None)
+    await resolve(database, warmed)
+    if expired == "app budget":
+        await evict_and_broadcast((AuthObject.customer_app_budget(app.budget_id).key,), cache)
     offline: Final = await resolve(_FailingAppDatabase(_unreachable_database_error()), hierarchy)
 
     assert offline == hierarchy.model_copy(

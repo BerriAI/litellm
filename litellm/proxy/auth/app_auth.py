@@ -161,29 +161,30 @@ async def _resolve_app_hierarchy(
                 )
             )
         return hierarchy
-    app: Final = await store.by_resource(
+    bound: Final = await store.bound_to_resource(
         definition.resource_type,
         resource_id,
         authenticated_resource_alias(definition.resource_type, resource_id, authenticated),
     )
-    if app is None:
+    if bound is None:
         if assertion is not None and assertion != resource_id:
             resource: Final = await store.resource(definition.resource_type, resource_id)
             if isinstance(resource, AppFailure) or assertion != resource.alias:
                 raise_app_failure(AppFailure(403, "The app header does not match the authenticated resource."))
         return hierarchy
     if assertion is not None and assertion not in (
-        app.app_id,
-        app.resource_id,
-        app.alias,
+        bound.app_id,
+        bound.resource_id,
+        bound.alias,
     ):
         raise_app_failure(AppFailure(403, "The app header does not match the authenticated resource."))
     try:
+        app: Final = await store.response(bound, bound.alias)
         return await _app_scoped_hierarchy(app, store, hierarchy, metadata, llm_router, request_model, route)
     except Exception as error:
         if not _served_through_database_outage(error):
             raise
-        return _with_app(hierarchy or CustomerHierarchyAuth(scopes=()), app, ())
+        return _with_app(hierarchy or CustomerHierarchyAuth(scopes=()), bound, ())
 
 
 def _with_app(base: CustomerHierarchyAuth, app: App, app_scopes: Sequence[CustomerScopeAuth]) -> CustomerHierarchyAuth:
