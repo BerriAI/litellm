@@ -2691,27 +2691,21 @@ if MCP_AVAILABLE:
                 client_application_type=client_application_type,
             )
 
-    def _identifiers_no_surviving_server_answers_to(
-        server_id: str, deleted: LiteLLM_MCPServerTable | None
-    ) -> tuple[str, ...]:
-        """Access groups may list a server by id, alias or name, and a name shared with a live server stays.
-
-        A retry finds no row, so the copy this worker has not reloaded yet stands in for it. Only a
-        config server outlives its row, and it keeps every identifier it answers to.
-        """
-        registry: Final = global_mcp_server_manager.get_registry()
-        config_server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
-        survivors: Final = (
-            *(server for key, server in registry.items() if key != server_id),
-            *((config_server,) if config_server is not None else ()),
+    def _identifiers_only_this_server_answers_to(server: LiteLLM_MCPServerTable) -> tuple[str, ...]:
+        """Access groups may list a server by id, alias or name, and a name shared with another server stays."""
+        manager: Final = global_mcp_server_manager
+        others: Final = manager.with_artifacts_fallback(
+            manager.with_lens_fallback(
+                manager.config_mcp_servers
+                | {key: other for key, other in manager.registry.items() if key != server.server_id}
+            )
         )
         claimed: Final = frozenset(
             chain.from_iterable(
-                (server.server_id, server.alias, server.server_name, server.name) for server in survivors
+                (other.server_id, other.alias, other.server_name, other.name) for other in others.values()
             )
         )
-        gone: Final = deleted or registry.get(server_id)
-        candidates: Final = (server_id, *((gone.alias, gone.server_name) if gone is not None else ()))
+        candidates: Final = (server.server_id, server.alias, server.server_name)
         return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
 
     @router.delete(
@@ -2765,22 +2759,24 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
+        # Groups are cleaned while the row still exists, so a delete that fails partway is finished by
+        # sending it again. A crash in between leaves the server ungranted, never a stale grant.
+        existing: Final = await get_mcp_server(prisma_client, server_id, use_writer=True)
+        if existing is not None:
+            await invalidate_access_group_caches(
+                await drop_mcp_server_from_access_groups(
+                    prisma_client, _identifiers_only_this_server_answers_to(existing)
+                )
+            )
+
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
 
-        if mcp_server_record_deleted is not None:
-            global_mcp_server_manager.remove_server(mcp_server_record_deleted)
-        # Also runs when the row is already gone, so a delete whose cleanup failed finishes it on retry.
-        await invalidate_access_group_caches(
-            await drop_mcp_server_from_access_groups(
-                prisma_client, _identifiers_no_surviving_server_answers_to(server_id, mcp_server_record_deleted)
-            )
-        )
         if mcp_server_record_deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP Server not found, passed server_id={server_id}"},
             )
+        global_mcp_server_manager.remove_server(mcp_server_record_deleted)
 
         # Ensure registry is up to date by reloading from database
         await global_mcp_server_manager.reload_servers_from_database()

@@ -12159,7 +12159,7 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
 
 
-def test_deleted_server_names_shared_with_a_surviving_server_stay_in_access_groups(monkeypatch):
+def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(monkeypatch):
     from types import SimpleNamespace
 
     from litellm.proxy.management_endpoints import mcp_management_endpoints
@@ -12167,20 +12167,20 @@ def test_deleted_server_names_shared_with_a_surviving_server_stay_in_access_grou
     def server(server_id: str, alias: str | None, server_name: str | None) -> SimpleNamespace:
         return SimpleNamespace(server_id=server_id, alias=alias, server_name=server_name, name=server_name)
 
-    deleted: Final = server("deleted-id", "deleted-alias", "shared-name")
-    config_server: Final = server("config-id", "config-alias", "config-name")
-    registry: Final = {
-        "deleted-id": deleted,
-        "survivor-id": server("survivor-id", "survivor-alias", "shared-name"),
-        "config-id": config_server,
-    }
     manager: Final = mcp_management_endpoints.global_mcp_server_manager
-    monkeypatch.setattr(manager, "get_registry", lambda: registry)
-    monkeypatch.setattr(manager, "config_mcp_servers", {"config-id": config_server})
-    stale: Final = mcp_management_endpoints._identifiers_no_surviving_server_answers_to
+    monkeypatch.setattr(
+        manager,
+        "registry",
+        {
+            "deleted-id": server("deleted-id", "deleted-alias", "shared-name"),
+            "survivor-id": server("survivor-id", "survivor-alias", "shared-name"),
+            "shadowing-id": server("shadowing-id", "shadowing-alias", "config-name"),
+        },
+    )
+    monkeypatch.setattr(
+        manager, "config_mcp_servers", {"shadowing-id": server("shadowing-id", "config-alias", "config-name")}
+    )
+    only_answered_by: Final = mcp_management_endpoints._identifiers_only_this_server_answers_to
 
-    assert stale("deleted-id", deleted) == ("deleted-id", "deleted-alias")
-    assert stale("deleted-id", None) == ("deleted-id", "deleted-alias")
-    assert stale("gone-id", None) == ("gone-id",)
-    assert stale("config-id", None) == ()
-    assert stale("survivor-alias", None) == ()
+    assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
+    assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)
