@@ -18,14 +18,18 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    ChunkProcessor,
+    _ThinkingChunk,  # pyright: ignore[reportPrivateUsage]  # the chunk shape get_combined_thinking_content reads
+    should_skip_partial_stream_rebuild,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_call_fields,
     anthropic_server_tool_calls,
     is_signed_or_visible_thinking_block,
 )
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
-from litellm.llms.custom_httpx.stream_close import first_output_arrived
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -35,7 +39,10 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
     is_custom_tool_call,
     serialize_tool_call_arguments,
 )
-from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
@@ -47,6 +54,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    echoed_reasoning,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -223,6 +231,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         compaction_summary: CompactionSummaryStream | None = None,
     ):
         self.model: str = model
+        self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
@@ -294,10 +303,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
 
     def close(self) -> None:
-        self.litellm_custom_stream_wrapper.close()
+        if self.async_stream_cleanup.has_callback:
+            close_async_stream(self.aclose)
+        else:
+            self.litellm_custom_stream_wrapper.close()
 
     async def aclose(self) -> None:
-        await self.litellm_custom_stream_wrapper.aclose()
+        try:
+            await self.litellm_custom_stream_wrapper.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
     def outlive_consumer_until_settled(self) -> None:
         """A bridged stream has no provider Responses stream to read on; its cut is billed from what already arrived."""
@@ -890,7 +905,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 "output": [],
                 "parallel_tool_calls": True,
                 "previous_response_id": None,
-                "reasoning": {"effort": None, "summary": None},
+                "reasoning": echoed_reasoning(self.responses_api_request) or {"effort": None, "summary": None},
                 "store": True,
             }
         )
@@ -1209,6 +1224,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             ),
         )
 
+    def _streamed_encrypted_reasoning(self) -> str | None:
+        chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
+            "list[_ThinkingChunk]", [chunk for chunk in self.collected_chat_completion_chunks if chunk.get("choices")]
+        )
+        if not chunks:
+            return None
+        return encode_thinking_blocks(ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ())
+
     def create_reasoning_output_item_done_event(
         self,
         reasoning_item_id: str,
@@ -1229,10 +1252,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         "type": "summary_text",
                         "text": "**Clarifying the first humans**..."
                     }
-                ]
+                ],
+                "encrypted_content": "[{\"type\":\"thinking\",...}]"
             }
         }
         """
+        encrypted_content: Final = self._streamed_encrypted_reasoning()
         return OutputItemDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
             output_index=self._reasoning_index(),
@@ -1246,6 +1271,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "text": reasoning_content,
                         }
                     ],
+                    **({"encrypted_content": encrypted_content} if encrypted_content else {}),
                 }
             ),
         )
@@ -1443,7 +1469,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     async def __anext__(
         self,
     ) -> ResponsesAPIStreamingResponse | ResponseCompletedEvent | BaseLiteLLMOpenAIResponseObject:
-        return self._stamp_sequence_number(await self._anext_unstamped_event())
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return self._stamp_sequence_number(await self._anext_unstamped_event())
 
     async def _anext_unstamped_event(
         self,

@@ -187,8 +187,8 @@ func buildProjectData(d *schema.ResourceData) map[string]interface{} {
 		}
 	}
 
-	if blocked, ok := configuredBool(d, "blocked"); ok {
-		projectData["blocked"] = blocked
+	if configured, _ := attrConfigured(d, "blocked"); configured {
+		projectData["blocked"] = d.Get("blocked")
 	}
 
 	return projectData

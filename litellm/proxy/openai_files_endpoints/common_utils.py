@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
-from litellm.constants import MAX_FILE_LIST_LIMIT
+from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
@@ -2188,13 +2188,15 @@ async def update_batch_in_database(
         # Normalize status for database storage
         db_status: Final = response.status if response.status != "completed" else "complete"
 
+        poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
+        keep_stored_status: Final = poller_owns and db_status in UNPOLLED_BATCH_STATUSES
+
         update_data: Final[dict[str, object]] = {
-            "status": db_status,
+            **({} if keep_stored_status else {"status": db_status}),
             "file_object": response.model_dump_json(),
             "updated_at": litellm.utils.get_utc_datetime(),
         }
 
-        poller_owns: Final = batch_cost_poller_is_active() if poller_owns_accounting is None else poller_owns_accounting
         if db_status == "complete" and not poller_owns and _completed_batch_safe_to_retire(response):
             update_data["batch_processed"] = True
 

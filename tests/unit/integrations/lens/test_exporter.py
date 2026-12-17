@@ -735,6 +735,80 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("lens_settings", "capture_env", "keeps_content"),
+    (
+        ({"turn_off_message_logging": True}, None, False),
+        ({"message_logging": False}, None, False),
+        ({}, "false", False),
+        ({}, "NO_CONTENT", False),
+        ({}, "SPAN_ONLY", True),
+        ({}, None, True),
+    ),
+    ids=(
+        "lens-setting-off",
+        "lens-message-logging-off",
+        "environment-false",
+        "environment-no-content",
+        "environment-on",
+        "nothing-set",
+    ),
+)
+async def test_a_gateway_with_no_database_leaves_quoted_content_out_of_request_records_when_its_config_turns_capture_off(
+    lens_settings: dict[str, object],
+    capture_env: str | None,
+    keeps_content: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", None, raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": lens_settings})
+    if capture_env is None:
+        monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture_env)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-without-a-database",
+                    "call_type": "acompletion",
+                    "metadata": {
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                        }
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert (exporter.rows_written, b"routed-model-name" in body, b"private-routing-keyword" in body) == (
+        1,
+        True,
+        keeps_content,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("saved", "rows"),
     (
         (CollectionSettings(), 0),

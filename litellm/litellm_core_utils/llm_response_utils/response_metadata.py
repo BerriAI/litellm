@@ -330,7 +330,7 @@ _RESPONSES_CALL_TYPES: Final = frozenset(
 )
 
 
-def _stamp_responses_usage_cost(result: object) -> None:
+def _stamp_responses_usage_cost(result: object, custom_llm_provider: str | None) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
     the streamed terminal event does."""
     if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
@@ -340,7 +340,7 @@ def _stamp_responses_usage_cost(result: object) -> None:
     if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
         return
     if bill > 0 or isinstance(usage.cost, (int, float)):
-        stamp_litellm_bill_on_usage(result, usage, float(bill))
+        stamp_litellm_bill_on_usage(result, usage, float(bill), custom_llm_provider)
 
 
 def update_response_metadata(
@@ -379,7 +379,7 @@ def update_response_metadata(
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
     if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
-        _stamp_responses_usage_cost(result)
+        _stamp_responses_usage_cost(result, logging_obj.model_call_details.get("custom_llm_provider"))
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object

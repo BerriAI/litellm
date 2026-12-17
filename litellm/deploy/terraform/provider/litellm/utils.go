@@ -343,10 +343,13 @@ func writeOnlyString(d *schema.ResourceData, attr string) string {
 	return v
 }
 
-func configuredBool(d *schema.ResourceData, attr string) (bool, bool) {
+func attrConfigured(d *schema.ResourceData, attr string) (configured bool, hasRaw bool) {
 	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(attr))
-	if diags.HasError() || !raw.IsKnown() || raw.IsNull() || raw.Type() != cty.Bool {
+	if diags.HasError() || raw == cty.NilVal {
 		return false, false
 	}
-	return raw.True(), true
+	if !raw.IsKnown() {
+		return false, true
+	}
+	return !raw.IsNull(), true
 }

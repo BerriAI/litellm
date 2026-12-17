@@ -843,6 +843,8 @@ impl MessagesPythonHost {
         let shaping = MessagesShaping {
             capabilities,
             vertex,
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             settings: MessagesSettings {
                 whole_sse_frames: settings.stream_cost_model.is_some(),
                 inject_stream_cost: settings.stream_cost_model.is_some()
@@ -1273,6 +1275,18 @@ impl MessagesPythonHost {
     }
 }
 
+/// Whether a Messages stream may be piped to its reader, on unless `LITELLM_RUST_STREAM_PIPE`
+/// turns it off.
+fn stream_pipe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LITELLM_RUST_STREAM_PIPE")
+            .ok()
+            .and_then(|text| litellm_python_compat::flags::lax_bool(&text.as_str().into()))
+            .unwrap_or(true)
+    })
+}
+
 impl PythonBinding for MessagesPythonHost {
     type Protocol = Messages;
     type Failure = PyErr;
@@ -1373,6 +1387,11 @@ impl PythonBinding for MessagesPythonHost {
                 .call1((&head, arguments))?;
         }
         Ok(head.unbind())
+    }
+
+    fn chunk_bytes(&self) -> Option<fn(&Bytes) -> Bytes> {
+        (self.stream_cost_model.is_none() && stream_pipe_enabled())
+            .then_some(Bytes::clone as fn(&Bytes) -> Bytes)
     }
 
     fn encode_chunk(&mut self, py: Python<'_>, chunk: Bytes) -> PyResult<Py<PyAny>> {
