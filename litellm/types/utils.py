@@ -5633,3 +5633,7 @@ class DeploymentExtraBody(dict[str, object]):
 def with_deployment_extra_body(params: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = as_str_mapping(params.get("extra_body"))
     return {**params} if extra_body is None else {**params, "extra_body": DeploymentExtraBody(extra_body)}
+
+
+def keep_extra_body_origin(original: object, rebuilt: Mapping[str, object]) -> Mapping[str, object]:
+    return DeploymentExtraBody(rebuilt) if isinstance(original, DeploymentExtraBody) else rebuilt

@@ -106,8 +106,14 @@ async def test_databricks_agent_message_send_through_the_bridge(httpx_transport:
     assert result["parts"] == [{"kind": "text", "text": "pong"}]
 
 
+@pytest.mark.parametrize(
+    ("message_metadata", "forwarded"),
+    [(None, {}), ({"run_id": "run-1"}, {"metadata": {"run_id": "run-1"}})],
+)
 @respx.mock
-async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(httpx_transport: None) -> None:
+async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(
+    httpx_transport: None, message_metadata: dict[str, object] | None, forwarded: dict[str, object]
+) -> None:
     route = respx.post("https://gateway.internal/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
@@ -123,9 +129,15 @@ async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(htt
             },
         )
     )
+    message: Final = {
+        "role": "user",
+        "parts": [{"kind": "text", "text": "ping"}],
+        "messageId": "m-1",
+        **({} if message_metadata is None else {"metadata": message_metadata}),
+    }
     response = await A2ACompletionBridgeHandler.handle_non_streaming(
         request_id="req-1",
-        params=_a2a_params(),
+        params={"message": message},
         litellm_params={
             "model": "custom_openai/served-model",
             "api_base": "https://gateway.internal/v1",
@@ -138,6 +150,7 @@ async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(htt
         "model": "configured-model",
         "messages": [{"role": "user", "content": "ping"}],
         "top_k": 5,
+        **forwarded,
     }
     assert response["result"]["parts"] == [{"kind": "text", "text": "pong"}]
 
