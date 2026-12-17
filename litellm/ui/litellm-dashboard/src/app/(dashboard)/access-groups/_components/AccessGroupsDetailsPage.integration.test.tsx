@@ -1,6 +1,7 @@
 import { useAccessGroupDetails } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroupDetails";
 import { AccessGroupResponse } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
 import { useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
+import { NO_MCP_SERVERS_SENTINEL } from "@/components/mcp_tools/constants";
 import { DEFAULT_PROXY_ADMIN_USER_ID } from "@/utils/sentinels";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -405,6 +406,21 @@ describe("AccessGroupDetail", () => {
       await user.click(screen.getByRole("tab", { name: /MCP Servers/i }));
 
       expect(screen.getByText("No MCP servers assigned to this group")).toBeInTheDocument();
+    });
+
+    it("should say the group grants no MCP server once every server it granted was deleted", async () => {
+      const user = userEvent.setup();
+      renderWith({
+        access_mcp_server_ids: [NO_MCP_SERVERS_SENTINEL],
+        access_mcp_servers: unnamed([NO_MCP_SERVERS_SENTINEL]),
+        mcp_tool_permissions: {},
+      });
+
+      await user.click(screen.getByRole("tab", { name: /MCP Servers/i }));
+
+      expect(screen.getByText(/grants none until you add one/)).toBeInTheDocument();
+      expect(screen.queryByText(NO_MCP_SERVERS_SENTINEL)).not.toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "MCP tool permissions" })).not.toBeInTheDocument();
     });
 
     it("should list the allowed tools per server, with deny-all and unrestricted servers spelled out", async () => {
