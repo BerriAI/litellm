@@ -1,16 +1,16 @@
 mod endpoint;
 mod error;
 mod location;
-mod params;
 mod probe;
+mod query;
 mod settings;
 
 use litellm_config::GeneralSettings;
-use litellm_db::Endpoint;
+use litellm_db::ConnectOptions;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
-pub use endpoint::{Limits, Overlay, Rule};
+pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
 
@@ -27,8 +27,8 @@ pub struct Ignored {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Database {
-    pub writer: Endpoint,
-    pub reader: Option<Endpoint>,
+    pub writer: ConnectOptions,
+    pub reader: Option<ConnectOptions>,
     pub ignored: Vec<Ignored>,
 }
 
@@ -70,10 +70,10 @@ impl ConfiguredDatabase {
     }
 
     async fn resolve(&self) -> Result<Database, Error> {
-        let (writer, writer_ignored) = resolved(&self.writer, &self.pool.writer()).await?;
+        let (writer, writer_ignored) = resolve_endpoint(&self.writer, &self.pool.writer()).await?;
         let (reader, reader_ignored) = match &self.reader {
             Some(location) => {
-                let (endpoint, ignored) = resolved(location, &self.pool.replica()).await?;
+                let (endpoint, ignored) = resolve_endpoint(location, &self.pool.replica()).await?;
                 (Some(endpoint), ignored)
             }
             None => (None, Vec::new()),
@@ -92,14 +92,14 @@ pub async fn interpret(
     source: &'static str,
     url: &str,
     overlay: &Overlay,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
-    resolved(&Location::from_url(source, url)?, overlay).await
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
 }
 
-async fn resolved(
+async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let tls_offered = !endpoint::needs_tls_probe(location)
         || probe::server_offers_tls(&location.host, location.port).await;
     endpoint::endpoint(location, overlay, tls_offered)

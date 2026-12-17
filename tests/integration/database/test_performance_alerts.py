@@ -103,6 +103,7 @@ class Fixture:
 
     async def sweep(self) -> None:
         for _ in range(20):
+            write_rows('UPDATE "LiteLLM_PerformanceAlertState" SET next_run_at = now()', ())
             await run_performance_alerts(self.repository, interval=timedelta(0), now=lambda: NOW)
             state = read_rows(
                 'SELECT completed_at IS NOT NULL AS completed FROM "LiteLLM_PerformanceAlertState" WHERE id = 1', ()
@@ -248,6 +249,17 @@ async def test_only_one_of_many_concurrent_workers_gets_each_run(fixture: Fixtur
     assert sum(claim is not None for claim in claims) == 1
 
 
+@pytest.mark.asyncio
+async def test_claim_yields_when_another_worker_holds_the_state_row_lock(fixture: Fixture) -> None:
+    await fixture.repository.monitoring()
+    interval: Final = timedelta(minutes=5)
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as connection:
+        await connection.execute('SELECT id FROM "LiteLLM_PerformanceAlertState" WHERE id = 1 FOR UPDATE')
+        assert await fixture.repository.claim(interval) is None
+
+    assert await fixture.repository.claim(interval) is not None
+
+
 @pytest.mark.parametrize(("seconds_until_due", "claimed"), ((20, True), (60, False)))
 @pytest.mark.asyncio
 async def test_a_timer_firing_just_before_the_run_is_due_still_takes_it(
@@ -321,6 +333,7 @@ async def test_opt_out_is_shared_and_config_false_cannot_be_overridden(fixture: 
         "alerts_used": 0,
         "alert_limit": None if os.environ.get("LITELLM_LICENSE") else FREE_ALERT_LIMIT,
         "disabled_by_config": False,
+        "thresholds": DEFAULT_THRESHOLDS.model_dump(mode="json"),
     }
     claim: Final = await fixture.repository.claim(timedelta(0))
     assert claim is not None

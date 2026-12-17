@@ -13,10 +13,12 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { DashboardResources } from "@/components/Navbar/DashboardResources";
+import { useWrappedAnnouncement, type WrappedAnnouncement } from "@/components/Wrapped/Wrapped";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/cva.config";
 import { isNewerVersion } from "@/utils/versionUtils";
+import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { AlertTriangle, ArrowUpRight, Bell } from "lucide-react";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { metricValue, presentAlert, type AlertItem, type SavedAlert } from "@/components/Alerts/alertPresentation";
@@ -117,6 +119,56 @@ const AnnouncementItem: React.FC<{ announcement: Announcement }> = ({ announceme
   );
 };
 
+function WrappedAnnouncementItem({ announcement }: { announcement: WrappedAnnouncement }) {
+  const { t } = useTranslation();
+  const read = useAnnouncementRead(announcement.readKey);
+  const title = t("usage.wrapped.announcement", { year: announcement.year });
+  return (
+    <article aria-label={title} className="flex flex-wrap items-center justify-between gap-2">
+      <PopoverPrimitive.Close render={<Button variant="link" className="h-auto p-0" />} onClick={announcement.open}>
+        {title}
+      </PopoverPrimitive.Close>
+      {!read && (
+        <Button
+          variant="link"
+          size="sm"
+          className="h-auto px-0! text-xs font-normal text-muted-foreground"
+          onClick={() => markAnnouncementRead(announcement.readKey)}
+        >
+          {t("shell.notifications.announcement.markAsRead")}
+        </Button>
+      )}
+    </article>
+  );
+}
+
+function useBellAnnouncements(
+  currentVersion: NotificationsBellViewProps["currentVersion"],
+  latestRelease: NotificationsBellViewProps["latestRelease"],
+) {
+  const upgrade = upgradeAnnouncement(currentVersion, latestRelease);
+  const announcements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
+  const wrapped = useWrappedAnnouncement();
+  const readKeys = announcements.map(({ readKey }) => readKey);
+  const unreadCount = useUnreadAnnouncementCount(wrapped ? [...readKeys, wrapped.readKey] : readKeys);
+  return { announcements, wrapped, unreadCount };
+}
+
+function BellAnnouncements({ announcements, wrapped }: Omit<ReturnType<typeof useBellAnnouncements>, "unreadCount">) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {wrapped && <WrappedAnnouncementItem announcement={wrapped} />}
+      {announcements.map((announcement, index) => (
+        <Fragment key={announcement.readKey}>
+          {index > 0 || wrapped ? <Separator /> : null}
+          <AnnouncementItem announcement={announcement} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
 interface NotificationsBellViewProps {
   deprecationAlerts?: readonly DeprecationAlert[];
   performanceAlerts?: readonly SavedAlert[];
@@ -137,9 +189,7 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
   deprecationError,
 }) => {
   const { t } = useTranslation();
-  const upgrade = upgradeAnnouncement(currentVersion, latestRelease);
-  const announcements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
-  const unreadCount = useUnreadAnnouncementCount(announcements.map((announcement) => announcement.readKey));
+  const { announcements, wrapped, unreadCount } = useBellAnnouncements(currentVersion, latestRelease);
 
   const items: AlertItem[] = [
     ...(deprecationAlerts ?? []).map((alert): AlertItem => ({ source: "deprecation", alert })),
@@ -241,12 +291,7 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
               </>
             )}
 
-            {announcements.map((announcement, index) => (
-              <Fragment key={announcement.readKey}>
-                {index > 0 ? <Separator /> : null}
-                <AnnouncementItem announcement={announcement} />
-              </Fragment>
-            ))}
+            <BellAnnouncements announcements={announcements} wrapped={wrapped} />
           </div>
           <DashboardResources>{deploymentHealthLink}</DashboardResources>
         </div>

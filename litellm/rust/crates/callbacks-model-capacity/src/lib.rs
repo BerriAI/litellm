@@ -9,15 +9,15 @@ mod state;
 mod store;
 
 pub use callback::{ModelCapacity, NAME};
-pub use capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement};
+pub use capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement, SocketTurn};
 pub use error::{CapacityError, Raised, RaisedKind};
 pub use host::{
     CapacityHost, CounterStore, Estimate, Fact, Facts, HostTransport, JsonHost, Published,
     SeamFuture, ShareGauge, Throttle, Touched,
 };
 pub use model::{
-    ClassShareEntity, GroupInfo, KeyFacts, KeyGaps, KeyInputs, LoggedGroup, Priority, Settings,
-    TokenRateLimitType, UsageTokens,
+    Charge, ClassShareEntity, GroupInfo, KeyFacts, KeyGaps, KeyInputs, LoggedGroup, Priority,
+    Settings, TokenRateLimitType, UsageTokens,
 };
 pub use refusal::Refusal;
 pub use refusal::{RATE_LIMIT_ERROR, RERAISE};

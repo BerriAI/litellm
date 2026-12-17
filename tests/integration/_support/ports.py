@@ -1,6 +1,7 @@
 import fcntl
 import os
 import socket
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -29,6 +30,8 @@ def _claim_until_exit(block: range, directory: Path) -> bool:
 
 def _bindable(port: int) -> bool:
     with socket.socket() as probe:
+        if sys.platform == "linux":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:

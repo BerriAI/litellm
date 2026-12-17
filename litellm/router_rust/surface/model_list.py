@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.router import ModelAccessWindow
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
 
 Entry: TypeAlias = dict[str, object]
 # (id, its place among the entries sharing it) -> (the record it was read as, the entry object)
@@ -256,8 +256,8 @@ class HostedModelList(list[Entry]):
         params: Final = as_str_mapping(record.get("litellm_params"))
         info: Final = as_str_mapping(record.get("model_info"))
         model_id: Final = (info or {}).get("id")
-        live: Final = self._live(model_id) if params is not None else {}
-        live_info: Final = self._live_info(model_id) if info is not None else {}
+        live: Final[Mapping[str, object]] = self._live(model_id) if params is not None else {}
+        live_info: Final[Mapping[str, object]] = self._live_info(model_id) if info is not None else {}
         if live:
             record = {**record, "litellm_params": {**(params or {}), **live}}  # rebind-ok: given its live values
         if live_info:

@@ -43,7 +43,13 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     read_request_body,  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict, validated at the call
 )
-from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
+from litellm.proxy.litellm_pre_call_utils import (
+    configured_proxy_auth_header,
+    configured_proxy_key_header,
+    filter_iap_provider_headers,
+    matches_proxy_key_header,
+    should_auto_drop_params_for_agentic_cli,
+)
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
 from litellm.proxy.response_api_endpoints.endpoints import responses_api
 from litellm.responses.additional_tools import with_additional_tools_hoisted
@@ -323,7 +329,8 @@ async def _serves_through_litellm(
 
 
 def _gateway_token(request: Request) -> str:
-    gateway_parts: Final = request.headers.get("x-litellm-api-key", "").split()
+    header: Final = configured_proxy_auth_header(request.headers, configured_proxy_key_header())
+    gateway_parts: Final = request.headers.get(header or "x-litellm-api-key", "").split()
     return (
         gateway_parts[-1]
         if len(gateway_parts) == 1 or (len(gateway_parts) == 2 and gateway_parts[0].lower() == "bearer")
@@ -332,12 +339,33 @@ def _gateway_token(request: Request) -> str:
 
 
 def _chatgpt_bearer(request: Request) -> str:
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    values: Final = request.headers.getlist("authorization")
+    if len(values) != 1:
+        return ""
+    scheme, _, token = values[0].partition(" ")
     return token.strip() if scheme.lower() == "bearer" else ""
 
 
-def _forwarded_headers(request: Request) -> Mapping[str, str]:
-    return MappingProxyType({name: value for name, value in request.headers.items() if name in _HEADERS})
+async def _is_gateway_credential(chatgpt_bearer: str, gateway_token: str) -> bool:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+        _bearer_is_litellm_credential,  # pyright: ignore[reportPrivateUsage]  # shared credential classification
+    )
+
+    return hmac.compare_digest(chatgpt_bearer.encode(), gateway_token.encode()) or await _bearer_is_litellm_credential(
+        chatgpt_bearer
+    )
+
+
+async def _forwarded_headers(request: Request) -> Mapping[str, str]:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    configured: Final = configured_proxy_key_header()
+    headers: Final = {
+        name: value
+        for name, value in request.headers.items()
+        if name in _HEADERS and not matches_proxy_key_header(name, configured)
+    }
+    return MappingProxyType(await filter_iap_provider_headers(request, headers, general_settings_view()))
 
 
 async def native_turn_serves_through_litellm(
@@ -345,7 +373,7 @@ async def native_turn_serves_through_litellm(
 ) -> bool:
     chatgpt_bearer: Final = _chatgpt_bearer(request)
     gateway_token: Final = _gateway_token(request)
-    if not chatgpt_bearer or not gateway_token or hmac.compare_digest(chatgpt_bearer.encode(), gateway_token.encode()):
+    if not chatgpt_bearer or not gateway_token or await _is_gateway_credential(chatgpt_bearer, gateway_token):
         return False
     return await _serves_through_litellm(
         model,
@@ -353,7 +381,7 @@ async def native_turn_serves_through_litellm(
         user_api_key_dict,
         _litellm_responses_access(user_api_key_dict, request),
         _models_etag_caller(user_api_key_dict, gateway_token),
-        _forwarded_headers(request),
+        await _forwarded_headers(request),
         codex_shared_cache(),
     )
 
@@ -770,10 +798,10 @@ async def codex_passthrough_route(
             status_code=401,
             detail="Send the ChatGPT bearer in Authorization and the LiteLLM key in x-litellm-api-key",
         )
-    if hmac.compare_digest(chatgpt_bearer.encode(), gateway_token.encode()):
+    if await _is_gateway_credential(chatgpt_bearer, gateway_token):
         raise HTTPException(status_code=401, detail="ChatGPT and LiteLLM credentials must be separate")
 
-    headers: Final = _forwarded_headers(request)
+    headers: Final = await _forwarded_headers(request)
     caller: Final = _models_etag_caller(user_api_key_dict, gateway_token)
     access: Final = _litellm_responses_access(user_api_key_dict, request)
     if endpoint == "models":

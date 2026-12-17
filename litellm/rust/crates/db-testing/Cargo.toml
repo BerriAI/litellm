@@ -7,9 +7,11 @@ repository.workspace = true
 
 [dependencies]
 sqlx = { workspace = true, features = ["migrate"] }
+strum.workspace = true
 testcontainers-modules = { workspace = true, features = ["postgres"] }
 thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

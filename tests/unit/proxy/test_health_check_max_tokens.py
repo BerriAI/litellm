@@ -450,6 +450,30 @@ def test_resolve_health_check_mode_unknown_model_returns_none():
     assert resolve_health_check_mode({}, {}) is None
 
 
+@pytest.mark.parametrize(
+    ("supported_endpoints", "expected"),
+    (
+        (["/v1/realtime"], "realtime"),
+        (["/vertex_ai/live", "/v1/realtime"], "realtime"),
+        (["/v1/realtime", "/v1/audio/transcriptions"], "audio_transcription"),
+        ([], "audio_transcription"),
+    ),
+)
+def test_vertex_model_listed_only_on_live_endpoints_gets_the_realtime_probe_by_default(
+    supported_endpoints: list[str], expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/health-live-asr",
+        {"litellm_provider": "vertex_ai", "mode": "audio_transcription", "supported_endpoints": supported_endpoints},
+    )
+
+    assert resolve_health_check_mode({}, {"model": "vertex_ai/health-live-asr"}) == expected
+    assert resolve_health_check_mode({"mode": "audio_transcription"}, {"model": "vertex_ai/health-live-asr"}) == (
+        "audio_transcription"
+    )
+
+
 def test_bedrock_chat_without_mode_still_injects_max_tokens_and_pins_provider():
     """Regression guard: chat-style Bedrock deployments keep max_tokens and get the provider pin."""
     updated = update_litellm_params_for_health_check(

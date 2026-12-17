@@ -1,6 +1,9 @@
 import asyncio
 import socket
 import threading
+from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
+from typing import Final
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -10,6 +13,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils import url_utils
 from litellm.litellm_core_utils.url_utils import (
+    OutboundDNSResolutionError,
     SSRFError,
     _is_blocked_ip,
     assert_same_origin,
@@ -17,6 +21,8 @@ from litellm.litellm_core_utils.url_utils import (
     encode_url_path_segments,
     ensure_api_route,
     is_https_url_with_host,
+    is_local_host,
+    is_loopback_host,
     join_api_base,
     validate_url,
 )
@@ -33,6 +39,29 @@ from litellm.litellm_core_utils.url_utils import (
 )
 def test_is_https_url_with_host(url: str, expected: bool) -> None:
     assert is_https_url_with_host(url) is expected
+
+
+@pytest.mark.parametrize(
+    ("host", "local", "loopback"),
+    (
+        ("localhost", True, True),
+        ("LOCALHOST.", True, True),
+        ("app.localhost", True, False),
+        ("127.0.0.1", True, True),
+        ("127.8.9.10", True, True),
+        ("[::1]", True, True),
+        ("::ffff:127.0.0.1", True, True),
+        ("0.0.0.0", True, True),
+        ("::", True, True),
+        ("10.20.30.40", False, False),
+        ("::ffff:10.20.30.40", False, False),
+        ("localhost.example.com", False, False),
+        ("proxy.example.com", False, False),
+        ("", False, False),
+    ),
+)
+def test_is_local_host_and_is_loopback_host(host: str, local: bool, loopback: bool) -> None:
+    assert (is_local_host(host), is_loopback_host(host)) == (local, loopback)
 
 
 @pytest.fixture
@@ -179,7 +208,7 @@ class TestValidateUrl:
         assert "key=value" in rewritten
 
     def test_dns_failure_raises(self, mock_dns_failure):
-        with pytest.raises(SSRFError, match="DNS resolution failed"):
+        with pytest.raises(OutboundDNSResolutionError, match="DNS resolution failed"):
             validate_url("http://this-domain-does-not-exist-xyz123.invalid/test")
 
     def test_blocks_localhost_hostname(self, monkeypatch):
@@ -666,3 +695,306 @@ def test_ensure_api_route_appends_the_route_only_when_the_url_path_lacks_it(
     api_base: str, route: str, expected: str
 ) -> None:
     assert ensure_api_route(api_base, route) == expected
+
+
+def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (1, b""))])
+    with pytest.raises(OutboundDNSResolutionError):
+        validate_url("https://service.test")
+    with pytest.raises(SSRFError) as refusal:
+        url_utils.validate_outbound_url("https://service.test")
+    assert not isinstance(refusal.value, OutboundDNSResolutionError)
+
+
+_SEND_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
+)
+_A: Final = ("https://a.test/start", None, ())
+_S: Final = "POST a.test a.test/start k"
+
+
+class _TrackedBody(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False  # mutable-ok: records that the client released the response
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"body"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def send_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_getaddrinfo(
+        host: str, port: int | None, *, proto: int = socket.IPPROTO_TCP
+    ) -> Sequence[tuple[int, int, int, str, tuple[str, int]]]:
+        if host == "missing.test":
+            raise socket.gaierror("Name or service not known")
+        if host == "empty.test":
+            return []
+        address: Final = _SEND_HOST_ADDRESSES.get(host, host)
+        family: Final = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, proto, "", (address, port or 0))]
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    monkeypatch.setattr(litellm, "user_url_validation", True, raising=False)
+
+
+def _to(status: int, location: str, at: str = "a.test/start") -> Mapping[str, tuple[int, str]]:
+    return {at: (status, location)}
+
+
+@pytest.mark.parametrize(
+    ("hops", "outcome", "seen", "start"),
+    [
+        (_to(302, "http://10.0.0.5/x"), SSRFError, [_S], _A),
+        (_to(301, "http://lan.test/x"), SSRFError, [_S], _A),
+        (_to(307, "http://[::1]/x"), SSRFError, [_S], _A),
+        (_to(308, "http://127.0.0.1:3000/x"), SSRFError, [_S], _A),
+        (
+            {**_to(307, "http://b.test/hop"), **_to(302, "http://lan.test/x", at="b.test/hop")},
+            SSRFError,
+            [_S, "POST 93.184.216.35 b.test/hop -"],
+            _A,
+        ),
+        (_to(301, "/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(302, "/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(303, "/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(308, "/final"), 200, [_S, "POST a.test a.test/final k"], _A),
+        (_to(302, "https://a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(302, "https://b.test/final"), 200, [_S, "GET b.test b.test/final -"], _A),
+        (_to(302, "https://user:pass@a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(302, "https:///final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (
+            _to(302, "/final#section"),
+            200,
+            ["POST 93.184.216.34 a.test/start k", "GET 93.184.216.34 a.test/final k"],
+            ("http://93.184.216.34/start", "a.test", ()),
+        ),
+        (
+            _to(302, "/final", at="corp.test:3000/start"),
+            200,
+            ["POST 10.0.0.5 corp.test:3000/start k", "GET 10.0.0.5 corp.test:3000/final k"],
+            ("http://10.0.0.5:3000/start", "corp.test:3000", ("corp.test:3000",)),
+        ),
+        (
+            _to(302, "http://lan.test/x"),
+            200,
+            [_S, "GET 10.0.0.5 lan.test/x -"],
+            ("https://a.test/start", None, ("lan.test",)),
+        ),
+        (_to(302, "https://missing.test/x"), httpx.ConnectError, [_S], _A),
+        (_to(302, "https://empty.test/x"), httpx.ConnectError, [_S], _A),
+        (_to(302, "ftp://a.test/x"), httpx.UnsupportedProtocol, [_S], _A),
+        (_to(302, "http://[::1"), httpx.RemoteProtocolError, [_S], _A),
+        (_to(302, "/start"), httpx.TooManyRedirects, [_S] + ["GET a.test a.test/start k"] * 20, _A),
+        (
+            {f"a.test/hop{n}": (302, f"/hop{n + 1}") for n in range(20)},
+            200,
+            ["POST a.test a.test/hop0 k"] + [f"GET a.test a.test/hop{n} k" for n in range(1, 21)],
+            ("https://a.test/hop0", None, ()),
+        ),
+    ],
+    ids=[
+        "ipv4-literal",
+        "private-hostname",
+        "ipv6-loopback",
+        "loopback-port",
+        "later-hop",
+        "relative-301",
+        "relative-302",
+        "relative-303",
+        "relative-308",
+        "absolute-same-origin",
+        "other-origin",
+        "location-userinfo",
+        "hostless-location",
+        "ip-url-with-host-header",
+        "allowlisted-internal-origin",
+        "allowlisted-internal-target",
+        "name-does-not-resolve",
+        "no-dns-addresses",
+        "non-http-scheme",
+        "malformed-location",
+        "redirect-loop",
+        "exactly-the-redirect-limit",
+    ],
+)
+async def test_async_safe_send_checks_each_redirect_hop_like_the_first_request(
+    send_hosts: None,
+    monkeypatch: pytest.MonkeyPatch,
+    hops: Mapping[str, tuple[int, str]],
+    outcome: int | type[Exception],
+    seen: Sequence[str],
+    start: tuple[str, str | None, Sequence[str]],
+) -> None:
+    url, host, allowed = start
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", list(allowed), raising=False)
+    requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+    bodies: Final[list[_TrackedBody]] = []  # mutable-ok: records each response body the client must release
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        status, location = hops.get(f"{request.headers['host']}{request.url.path}", (200, ""))
+        bodies.append(body := _TrackedBody())
+        return httpx.Response(status, headers={"Location": location} if location else {}, stream=body, request=request)
+
+    headers: Final = {"Authorization": "k"} | ({"Host": host} if host else {})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        try:
+            response: Final = await url_utils.async_safe_send(
+                client, client.build_request("POST", url, headers=headers, json={"q": 1})
+            )
+            result: int | type[Exception] = response.status_code
+            unreleased_on_return = sum(not body.closed for body in bodies)
+            await response.aclose()
+        except (SSRFError, httpx.HTTPError) as error:
+            result = SSRFError if isinstance(error, SSRFError) else type(error)
+            unreleased_on_return = sum(not body.closed for body in bodies)
+
+    assert result == outcome
+    assert unreleased_on_return == (1 if isinstance(outcome, int) else 0)
+    assert all(body.closed for body in bodies)
+    assert [
+        f"{r.method} {r.url.host} {r.headers['host']}{r.url.path} {r.headers.get('authorization', '-')}"
+        for r in requests
+    ] == seen
+    assert all(r.content == requests[0].content for r in requests if r.method == "POST")
+    assert all(r.content == b"" for r in requests if r.method == "GET")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ssl_verify", "first_extensions", "redirect_to", "hop_sni", "hop_connection"),
+    [
+        (False, {}, "https://cdn.example/out", "cdn.example", "close"),
+        (False, {"sni_hostname": "first.example"}, "https://cdn.example/out", "cdn.example", "close"),
+        (False, {}, "http://cdn.example/out", None, "keep-alive"),
+        (True, {}, "https://cdn.example/out", None, "keep-alive"),
+    ],
+    ids=[
+        "https-hop-gets-its-own-sni",
+        "first-request-sni-not-carried",
+        "http-hop-has-no-sni",
+        "verified-https-hop-keeps-its-hostname",
+    ],
+)
+async def test_async_safe_send_names_the_hop_host_for_tls_when_ssl_verify_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    ssl_verify: bool,
+    first_extensions: Mapping[str, str],
+    redirect_to: str,
+    hop_sni: str | None,
+    hop_connection: str,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(litellm, "ssl_verify", ssl_verify)
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))],
+    )
+    requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"Location": redirect_to}, request=request)
+        return httpx.Response(200, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        first: Final = client.build_request("GET", "http://93.184.216.34/start", headers={"Host": "langfuse.example"})
+        first.extensions.update(first_extensions)
+        response: Final = await url_utils.async_safe_send(client, first)
+        await response.aclose()
+
+    assert response.status_code == 200
+    hop: Final = requests[1]
+    assert hop.url.host == ("cdn.example" if ssl_verify and redirect_to.startswith("https") else "93.184.216.34")
+    assert hop.headers["host"] == "cdn.example"
+    assert hop.extensions.get("sni_hostname") == hop_sni
+    assert hop.headers.get("connection") == hop_connection
+
+
+@pytest.mark.parametrize(
+    ("redirect_to", "caller_headers_kept"),
+    [
+        ("http://cdn.example/out", False),
+        ("https://langfuse.example:8443/out", False),
+        ("/out", True),
+        ("http://langfuse.example/out", True),
+        ("http://langfuse.example:8443/out", False),
+        ("https://langfuse.example/out", True),
+    ],
+    ids=[
+        "other-host",
+        "upgrade-other-port",
+        "relative",
+        "same-name",
+        "same-name-other-port",
+        "same-name-https-upgrade",
+    ],
+)
+async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
+    monkeypatch: pytest.MonkeyPatch, redirect_to: str, caller_headers_kept: bool
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))],
+    )
+    requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(307, headers={"Location": redirect_to}, request=request)
+        return httpx.Response(200, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        first: Final = client.build_request(
+            "POST",
+            "http://93.184.216.34/start",
+            headers={
+                "Host": "langfuse.example",
+                "x-tenant": "t-1",
+                "proxy-authorization": "Basic c3R1Yjpz",
+                "authorization": "Basic YXV0aDpzdHVi",
+            },
+            json={"q": 1},
+        )
+        response: Final = await url_utils.async_safe_send(client, first)
+        await response.aclose()
+
+    hop: Final = requests[1]
+    assert hop.method == "POST"
+    assert hop.headers["content-type"] == "application/json"
+    assert hop.content == requests[0].content
+    assert ("x-tenant" in hop.headers) is caller_headers_kept
+    assert ("proxy-authorization" in hop.headers) is caller_headers_kept
+    assert ("authorization" in hop.headers) is caller_headers_kept
+
+
+@pytest.mark.parametrize(("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")])
+def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
+    monkeypatch: pytest.MonkeyPatch, force_ipv4: bool, pinned: str
+) -> None:
+    monkeypatch.setattr(litellm, "force_ipv4", force_ipv4)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800::1", port, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ],
+    )
+
+    assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")

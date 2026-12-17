@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -14,6 +14,9 @@ from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, Fallbac
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
+
+
+EditedT = TypeVar("EditedT")
 
 
 def _decoded_json(raw: str) -> object:
@@ -188,6 +191,26 @@ class ConfigRepository:
                 },
             )
         return result
+
+    async def edit_param(self, param_name: str, edit: Callable[[object], tuple[object, EditedT]]) -> EditedT:
+        """Change one parameter with other edits of it held off until this one commits, so two at once both
+        land. ``edit`` is given its value, None while it is not set, and returns the value to save, or None to
+        save nothing, with what to answer."""
+        async with self._writer.tx() as transaction:
+            await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
+            row: Final = await transaction.litellm_config.find_unique(where={"param_name": param_name})
+            stored: Final = None if row is None else row.param_value
+            value, answer = edit(_decoded_json(stored) if isinstance(stored, str) else stored)
+            if value is not None:
+                value_json: Final = json.dumps(value)
+                await transaction.litellm_config.upsert(
+                    where={"param_name": param_name},
+                    data={
+                        "create": {"param_name": param_name, "param_value": value_json},
+                        "update": {"param_value": value_json},
+                    },
+                )
+        return answer
 
     async def delete_param(self, param_name: str) -> bool:
         """Delete a config parameter from the database."""
