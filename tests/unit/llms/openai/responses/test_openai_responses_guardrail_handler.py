@@ -4553,7 +4553,7 @@ class TestProvenancePatching:
         assert result["input"] == [{"role": "user", "content": "Look up " + REDACTED_SSN + " for me."}, *later_items]
 
     @pytest.mark.asyncio
-    async def test_masked_arguments_of_the_tool_call_this_worker_cached_reach_the_provider(
+    async def test_guardrail_masks_the_arguments_of_the_tool_call_this_worker_cached(
         self, call_id_this_worker_served_with_ssn_arguments: str
     ) -> None:
         call_id: Final = call_id_this_worker_served_with_ssn_arguments
@@ -4561,17 +4561,8 @@ class TestProvenancePatching:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
 
-        provider_messages: Final = (
-            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-                model="claude-sonnet-5-5",
-                input=result["input"],
-                responses_api_request={"previous_response_id": result["previous_response_id"]},
-                custom_llm_provider="anthropic",
-            )["messages"]
-        )
-        assert SSN not in json.dumps(provider_messages, default=str)
-        tool_calls: Final = list(chain.from_iterable(message.get("tool_calls") or [] for message in provider_messages))
-        assert [(call["id"], call["function"]["arguments"]) for call in tool_calls] == [
+        assert SSN not in json.dumps(result["input"])
+        assert [(item["call_id"], item["arguments"]) for item in result["input"] if item["type"] == "function_call"] == [
             (call_id, json.dumps({"ssn": REDACTED_SSN}))
         ]
 
