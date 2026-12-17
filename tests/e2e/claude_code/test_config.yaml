@@ -207,6 +207,11 @@ model_list:
     litellm_params:
       model: bedrock_mantle/openai.gpt-6-luna
       aws_region_name: us-east-1
+  - model_name: gpt-6-2-astra-bedrock-mantle
+    litellm_params:
+      model: bedrock_mantle/openai.gpt-6.2-astra
+      aws_region_name: us-east-1
+
   - model_name: gpt-6-3-astra-bedrock-mantle
     litellm_params:
       model: bedrock_mantle/openai.gpt-6.3-astra

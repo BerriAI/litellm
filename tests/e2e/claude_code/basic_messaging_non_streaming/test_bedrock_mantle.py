@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 
+from e2e_http import UnauthorizedError
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
 from models import AnthropicMessagesBody, ChatMessage
 
@@ -57,7 +58,7 @@ def test_basic_messaging_non_streaming_bedrock_mantle(compat_result):
     non-empty reply from each GPT-6 model."""
     skip_unless_mantle_cells_enabled()
     proxy = require_proxy_client(compat_result)
-    for model in BEDROCK_MANTLE_MODELS:
+    for model in [*BEDROCK_MANTLE_MODELS, "gpt-6-2-astra-bedrock-mantle"]:
         result = proxy.client.messages(
             proxy.api_key,
             AnthropicMessagesBody(
@@ -67,6 +68,37 @@ def test_basic_messaging_non_streaming_bedrock_mantle(compat_result):
             ),
         )
         diagnostic = _failure_diagnostic(result, "/v1/messages")
+        if isinstance(result, UnauthorizedError):
+            markers = (
+                "403",
+                "aws-marketplace:Subscribe",
+                "AccessDenied",
+                "not authorized",
+                "not have access",
+                "not enabled",
+                "not allowed",
+                "not subscribed",
+                "not supported",
+                "model access",
+                "permission",
+                "subscription",
+                "invalid signature",
+                "invalid api key",
+                "invalid model",
+                "CreateInference",
+                "authenticationerror",
+                "forbidden",
+                "expired",
+                "agreement",
+                "entitlement",
+                "allowlist",
+                "restricted",
+                "use case",
+                "region",
+                "organization",
+            )
+            matches = [marker for marker in markers if marker.lower() in result.body.lower()]
+            diagnostic += f" error markers: {matches}"
         logging.getLogger(__name__).warning("Mantle probe %s %s", model, diagnostic or "success")
     run_basic_messaging_cell(
         compat_result=compat_result,
