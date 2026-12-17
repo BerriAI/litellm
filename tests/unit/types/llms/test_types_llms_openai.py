@@ -823,6 +823,33 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     assert rebuilt.model_dump()["output"] == [search_call]
 
 
+def test_allowed_tools_tool_choice_echo_survives_every_serialization():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+
+
+def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
+
+    assert validated == choice
+
+
 def _text_delta() -> OutputTextDeltaEvent:
     return OutputTextDeltaEvent(
         type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta="hi"
@@ -857,30 +884,3 @@ def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
 
     with pytest.raises(AttributeError, match="not_an_openai_type"):
         getattr(openai_types, "not_an_openai_type")
-
-
-def test_allowed_tools_tool_choice_echo_survives_every_serialization():
-    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
-    response: Final = ResponsesAPIResponse.model_validate(
-        {
-            "id": "resp_1",
-            "created_at": 1741476542,
-            "object": "response",
-            "status": "completed",
-            "output": [],
-            "tool_choice": choice,
-        }
-    )
-
-    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
-    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
-
-
-def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
-    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
-
-    assert validated == choice
