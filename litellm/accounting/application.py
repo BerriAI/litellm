@@ -7,6 +7,7 @@ import litellm
 from litellm.accounting.budget_periods import (
     ProjectedDelivery,
     add_lifetime_spend,
+    closed_customers,
     current_period_starts,
     current_window_starts,
     open_window_charges,
@@ -36,8 +37,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class AppliedDeliveries:
+    """``closed_customers`` are the customers this batch kept a charge from a closed period out of the spend of. A
+    customer whose row was created after that period closed was never seen by its reset, so its spend counter may
+    still hold the charge."""
+
     contributions: tuple[Contribution, ...] = ()
     windows: tuple[CommittedWindowSpend, ...] = ()
+    closed_customers: tuple[str, ...] = ()
 
 
 async def apply_deliveries(
@@ -55,7 +61,9 @@ async def apply_deliveries(
     charged: Final = sum_contributions(chain.from_iterable(item.contributions for item in projected))
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
     await lock_teams(transaction, charged_team_ids(entity_transactions(charged)))
-    starts: Final = await current_period_starts(transaction, projected, litellm.budget_rollover is True)
+    starts: Final = await current_period_starts(
+        transaction, projected, litellm.budget_rollover is True, litellm.max_end_user_budget_id
+    )
     charges: Final = split_closed_periods(projected, starts)
     contributions: Final = sum_contributions(charges.current)
     await writer.apply_accounting_entities(
@@ -100,7 +108,9 @@ async def apply_deliveries(
         carry_closed_windows=False,
     )
     return AppliedDeliveries(
-        (*(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend"), *windows), committed
+        (*(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend"), *windows),
+        committed,
+        closed_customers(charges),
     )
 
 

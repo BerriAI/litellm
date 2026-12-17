@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from litellm.accounting.budget_periods import (
     ProjectedDelivery,
     add_lifetime_spend,
+    closed_customers,
     current_period_starts,
     current_window_starts,
     open_window_charges,
@@ -66,8 +67,16 @@ def _window_delivery(served: datetime | None, stamped: datetime) -> ProjectedDel
     return ProjectedDelivery(served, project(row))
 
 
-def _transaction(clocks: Mapping[str, tuple[Mapping[str, object], ...]]) -> MagicMock:
+def _transaction(
+    clocks: Mapping[str, tuple[Mapping[str, object], ...]],
+    tiers: tuple[Mapping[str, object], ...] = (),
+) -> MagicMock:
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if statement.lstrip().startswith("INSERT"):
+            created: Final = TypeAdapter(tuple[dict[str, str], ...]).validate_json(str(args[0]))
+            return tuple({"k0": row["user_id"], "budget_period_start": row["budget_period_start"]} for row in created)
+        if "AS charge(user_id, token)" in statement:
+            return tiers
         first_table: Final = re.search(r'"(LiteLLM_\w+)"', statement)
         return clocks.get(first_table.group(1), ()) if first_table else ()
 
@@ -204,7 +213,7 @@ async def test_a_period_starts_where_the_locked_row_records_its_last_reset(
         }
     )
 
-    starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), False)
+    starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), False, None)
 
     assert starts == ({_KEY: _PERIOD_START, _TEAM: team_start} if team_start else {_KEY: _PERIOD_START})
 
@@ -216,9 +225,78 @@ async def test_with_rollover_on_a_charge_served_before_the_recorded_reset_still_
     )
     delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
 
-    starts: Final = await current_period_starts(transaction, (delivery,), True)
+    starts: Final = await current_period_starts(transaction, (delivery,), True, None)
 
     assert _spend(split_closed_periods((delivery,), starts).current)[_KEY] == 0.25
+
+
+
+def _tier(budget_id: str, period_start: datetime | None) -> Mapping[str, object]:
+    return {
+        "user_id": "customer",
+        "budget_id": budget_id,
+        "budget_duration": "1d",
+        "budget_reset_at": datetime.now(timezone.utc) + timedelta(days=1),
+        "budget_period_start": period_start,
+    }
+
+
+def _created_customers(transaction: MagicMock) -> list[object]:
+    return [
+        json.loads(str(call.args[1]))
+        for call in transaction.query_raw.await_args_list
+        if str(call.args[0]).lstrip().startswith("INSERT")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_customer_with_no_row_is_created_in_the_latest_period_of_the_tiers_that_reset_it() -> None:
+    """A customer's row is created by its first delivered charge, so no reset saw it. Each key tier that charged it
+    resets it, so its period is the one the latest of their resets started."""
+    transaction: Final = _transaction(
+        {}, (_tier("first", _PERIOD_START - timedelta(days=1)), _tier("second", _PERIOD_START))
+    )
+    deliveries: Final = (
+        _delivery(_PERIOD_START - timedelta(hours=1), 0.25, "first-key"),
+        _delivery(_PERIOD_START + timedelta(hours=1), 0.5, "second-key"),
+    )
+
+    starts: Final = await current_period_starts(transaction, deliveries, False, None)
+    charges: Final = split_closed_periods(deliveries, starts)
+
+    assert starts[_CUSTOMER] == _PERIOD_START
+    assert _created_customers(transaction) == [
+        [{"user_id": "customer", "budget_period_start": _PERIOD_START.replace(tzinfo=None).isoformat()}]
+    ]
+    assert sum(float(dict(item.increments)["spend"]) for item in charges.current if item.table == _CUSTOMER[0]) == 0.5
+    assert closed_customers(charges) == ("customer",)
+
+
+@pytest.mark.parametrize(
+    ("rows", "tiers"),
+    [
+        (({"k0": "customer", "budget_period_start": None},), (_tier("default", _PERIOD_START),)),
+        ((), (_tier("default", None),)),
+        ((), ()),
+    ],
+    ids=["row-without-a-start", "tier-never-reset", "no-tier"],
+)
+@pytest.mark.asyncio
+async def test_a_late_customer_charge_counts_when_neither_its_row_nor_a_new_rows_tier_records_a_reset(
+    rows: tuple[Mapping[str, object], ...], tiers: tuple[Mapping[str, object], ...]
+) -> None:
+    """A row that exists keeps its own start even without one, since a row moved onto the tier keeps the period its
+    own last reset started, and a row created on a tier that never reset has no closed period."""
+    transaction: Final = _transaction({"LiteLLM_EndUserTable": rows}, tiers)
+    delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
+
+    starts: Final = await current_period_starts(transaction, (delivery,), False, "default")
+    charges: Final = split_closed_periods((delivery,), starts)
+
+    assert _CUSTOMER not in starts
+    assert _created_customers(transaction) == []
+    assert _spend(charges.current)[_CUSTOMER] == 0.25
+    assert closed_customers(charges) == ()
 
 
 

@@ -2,13 +2,14 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import chain, product
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.accounting.projection import Contribution
+from litellm.accounting.tier_clock import TierClock, as_utc, tier_period_start
 from litellm.repositories.accounting_delivery_repository import LedgerTransaction
 
 EntityKey: TypeAlias = tuple[str, tuple[tuple[str, str], ...]]
@@ -66,6 +67,32 @@ _CLOCKED_TABLES: Final = (
     _locked_row("LiteLLM_CustomerMemberTable", "customer_member_id"),
 )
 
+_END_USER_TABLE: Final = "LiteLLM_EndUserTable"
+
+_NEW_CUSTOMER_TIERS_SQL: Final = """
+SELECT DISTINCT charge.user_id, b.budget_id, b.budget_duration, b.budget_reset_at, b.budget_period_start
+FROM unnest($1::text[], $2::text[]) AS charge(user_id, token)
+LEFT JOIN LATERAL (
+    SELECT current.metadata, 0 AS replaced FROM "LiteLLM_VerificationToken" current WHERE current.token = charge.token
+    UNION ALL (
+        SELECT current.metadata, 1 AS replaced FROM "LiteLLM_DeletedVerificationToken" former
+        JOIN "LiteLLM_VerificationToken" current ON current.key_id = former.key_id
+        WHERE former.token = charge.token ORDER BY former.deleted_at DESC LIMIT 1
+    )
+    ORDER BY replaced LIMIT 1
+) k ON true
+JOIN "LiteLLM_BudgetTable" b ON b.budget_id = COALESCE($3::text, k.metadata->>'end_user_budget_id')
+"""
+
+_CREATE_CUSTOMERS_SQL: Final = """
+INSERT INTO "LiteLLM_EndUserTable" AS e (user_id, budget_period_start)
+SELECT created.user_id, created.budget_period_start
+FROM jsonb_to_recordset($1::jsonb) AS created(user_id text, budget_period_start timestamp)
+ORDER BY created.user_id COLLATE "C"
+ON CONFLICT (user_id) DO UPDATE SET budget_period_start = e.budget_period_start
+RETURNING e.user_id AS k0, e.budget_period_start
+"""
+
 _WINDOW_TABLE: Final = "LiteLLM_BudgetWindowSpend"
 _WINDOW_KEY_COLUMNS: Final = ("entity_type", "entity_id", "window_duration")
 _WINDOW_STARTS_SQL: Final = (
@@ -100,6 +127,13 @@ class _LockedRow(BaseModel):
 _LOCKED_ROWS: Final = TypeAdapter(tuple[_LockedRow, ...])
 
 
+class _NewCustomerTier(TierClock):
+    user_id: str
+
+
+_NEW_CUSTOMER_TIERS: Final = TypeAdapter(tuple[_NewCustomerTier, ...])
+
+
 class _WindowStart(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -129,13 +163,9 @@ class PeriodCharges:
     closed: tuple[Contribution, ...]
 
 
-def _as_utc(moment: datetime) -> datetime:
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
-
-
 def _moment(value: object) -> datetime | None:
     try:
-        return _as_utc(_SERVED_AT.validate_python(value))
+        return as_utc(_SERVED_AT.validate_python(value))
     except ValidationError:
         return None
 
@@ -172,21 +202,90 @@ def _entity_key(table: _ClockedTable, row: _LockedRow) -> EntityKey:
     return table.table, tuple(zip(table.key_columns, (value or "" for value in values)))
 
 
-async def _table_period_starts(
-    transaction: LedgerTransaction, table: _ClockedTable, keys: tuple[tuple[str, ...], ...]
-) -> tuple[tuple[EntityKey, datetime], ...]:
-    rows: Final = _LOCKED_ROWS.validate_python(
-        await transaction.query_raw(table.lock_sql, *(list(column) for column in zip(*keys)))
-    )
+def _row_starts(table: _ClockedTable, rows: Iterable[_LockedRow]) -> tuple[tuple[EntityKey, datetime], ...]:
     return tuple(
-        (_entity_key(table, row), _as_utc(row.budget_period_start))
+        (_entity_key(table, row), as_utc(row.budget_period_start))
         for row in rows
         if row.budget_period_start is not None
     )
 
 
+def _charged_ids(delivery: ProjectedDelivery, table: str, column: str) -> tuple[str, ...]:
+    return tuple(dict(item.key)[column] for item in delivery.contributions if item.table == table)
+
+
+def _customer_keys(projected: Sequence[ProjectedDelivery], existing: frozenset[str]) -> tuple[tuple[str, str], ...]:
+    pairs: Final = (
+        product(
+            _charged_ids(delivery, _END_USER_TABLE, "user_id"),
+            _charged_ids(delivery, "LiteLLM_VerificationToken", "token") or ("",),
+        )
+        for delivery in projected
+    )
+    return tuple(pair for pair in dict.fromkeys(chain.from_iterable(pairs)) if pair[0] not in existing)
+
+
+def _naive_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+async def _created_customer_rows(
+    transaction: LedgerTransaction,
+    projected: Sequence[ProjectedDelivery],
+    existing: frozenset[str],
+    default_customer_budget_id: str | None,
+) -> tuple[_LockedRow, ...]:
+    """A customer's row is created by its first delivered charge, so a tier reset never sees a customer whose first
+    charge is still undelivered. That row is created here, starting in the current period of the tier whose resets
+    the reset job resets the customer with: the proxy's default customer budget, else the ``end_user_budget_id``
+    tiers of the keys that charged it, each of which resets it, so the latest of their periods. A row that exists
+    keeps its own start, even when it has none, since a row moved to another tier keeps the period its own last
+    reset started."""
+    pairs: Final = _customer_keys(projected, existing)
+    if not pairs:
+        return ()
+    tiers: Final = _NEW_CUSTOMER_TIERS.validate_python(
+        await transaction.query_raw(
+            _NEW_CUSTOMER_TIERS_SQL,
+            [customer for customer, _ in pairs],
+            [token for _, token in pairs],
+            default_customer_budget_id,
+        )
+    )
+    checked_at: Final = datetime.now(timezone.utc)
+    starts: Final = tuple((tier.user_id, tier_period_start(tier, checked_at)) for tier in tiers)
+    latest: Final = dict(sorted((user_id, start) for user_id, start in starts if start is not None))
+    created: Final = tuple(
+        {"user_id": user_id, "budget_period_start": _naive_utc(start)} for user_id, start in latest.items()
+    )
+    if not created:
+        return ()
+    return _LOCKED_ROWS.validate_python(await transaction.query_raw(_CREATE_CUSTOMERS_SQL, json.dumps(created)))
+
+
+async def _table_period_starts(
+    transaction: LedgerTransaction,
+    table: _ClockedTable,
+    keys: tuple[tuple[str, ...], ...],
+    projected: Sequence[ProjectedDelivery],
+    default_customer_budget_id: str | None,
+) -> tuple[tuple[EntityKey, datetime], ...]:
+    rows: Final = _LOCKED_ROWS.validate_python(
+        await transaction.query_raw(table.lock_sql, *(list(column) for column in zip(*keys)))
+    )
+    if table.table != _END_USER_TABLE:
+        return _row_starts(table, rows)
+    created: Final = await _created_customer_rows(
+        transaction, projected, frozenset(row.k0 for row in rows), default_customer_budget_id
+    )
+    return _row_starts(table, (*rows, *created))
+
+
 async def current_period_starts(
-    transaction: LedgerTransaction, projected: Sequence[ProjectedDelivery], carries_overage: bool
+    transaction: LedgerTransaction,
+    projected: Sequence[ProjectedDelivery],
+    carries_overage: bool,
+    default_customer_budget_id: str | None,
 ) -> Mapping[EntityKey, datetime]:
     """Locks every charged row that carries a budget, in the order the spend writer locks them, and reads when each
     one's current budget period started from the locked row, which every budget reset that zeroes or lowers its
@@ -197,7 +296,13 @@ async def current_period_starts(
         return MappingProxyType({})
     contributions: Final = tuple(chain.from_iterable(delivery.contributions for delivery in projected))
     tables: Final = tuple((table, _keys_of(table, contributions)) for table in _CLOCKED_TABLES)
-    starts: Final = tuple([await _table_period_starts(transaction, table, keys) for table, keys in tables if keys])
+    starts: Final = tuple(
+        [
+            await _table_period_starts(transaction, table, keys, projected, default_customer_budget_id)
+            for table, keys in tables
+            if keys
+        ]
+    )
     return MappingProxyType(dict(chain.from_iterable(starts)))
 
 
@@ -224,6 +329,10 @@ def split_closed_periods(projected: Iterable[ProjectedDelivery], starts: Mapping
     )
 
 
+def closed_customers(charges: PeriodCharges) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(dict(item.key)["user_id"] for item in charges.closed if item.table == _END_USER_TABLE))
+
+
 async def current_window_starts(
     transaction: LedgerTransaction, projected: Sequence[ProjectedDelivery]
 ) -> Mapping[tuple[tuple[str, str], ...], datetime]:
@@ -243,7 +352,7 @@ async def current_window_starts(
     )
     return MappingProxyType(
         {
-            tuple(zip(_WINDOW_KEY_COLUMNS, (row.entity_type, row.entity_id, row.window_duration))): _as_utc(
+            tuple(zip(_WINDOW_KEY_COLUMNS, (row.entity_type, row.entity_id, row.window_duration))): as_utc(
                 row.window_start
             )
             for row in rows

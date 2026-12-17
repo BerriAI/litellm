@@ -5,7 +5,7 @@ Test access group management endpoints
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -563,6 +563,7 @@ class _FakeBudgetRow:
     soft_budget: float | None = None
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
+    budget_period_start: datetime | None = None
 
     def model_dump(self) -> Mapping[str, object]:
         return {
@@ -997,6 +998,8 @@ async def test_second_put_replaces_the_budget_instead_of_creating_another():
 
 @pytest.mark.asyncio
 async def test_put_access_group_budget_links_an_existing_budget_without_creating_one():
+    """The group row starts in the linked budget's current period, so a request served before the link and
+    delivered after that budget's last reset stays out of it."""
     from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
         set_access_group_budget,
     )
@@ -1005,7 +1008,14 @@ async def test_put_access_group_budget_links_an_existing_budget_without_creating
     )
 
     prisma = _FakePrismaClient([], deployments=[_deployment()])
-    prisma.budget_table.rows["shared-budget"] = _FakeBudgetRow(budget_id="shared-budget", max_budget=7.0)
+    period_start = datetime(2026, 11, 2, tzinfo=timezone.utc)
+    prisma.budget_table.rows["shared-budget"] = _FakeBudgetRow(
+        budget_id="shared-budget",
+        max_budget=7.0,
+        budget_duration="1d",
+        budget_reset_at=datetime.now(timezone.utc) + timedelta(days=1),
+        budget_period_start=period_start,
+    )
     cache = _FakeAuthCache()
 
     with _proxy(prisma):
@@ -1021,6 +1031,7 @@ async def test_put_access_group_budget_links_an_existing_budget_without_creating
     assert response.budget.budget_id == "shared-budget"
     assert response.budget.max_budget == 7.0
     assert prisma.access_group_budget_table.rows["prod-models"].budget_id == "shared-budget"
+    assert prisma.access_group_budget_table.upsert_calls[0]["create"]["budget_period_start"] == period_start
 
 
 @pytest.mark.asyncio

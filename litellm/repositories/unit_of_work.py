@@ -77,7 +77,7 @@ _MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
 WITH budget AS (
     UPDATE "LiteLLM_BudgetTable"
     SET budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
-        updated_at = (NOW() AT TIME ZONE 'UTC')
+        budget_period_start = COALESCE($4::timestamp, NOW() AT TIME ZONE 'UTC'), updated_at = (NOW() AT TIME ZONE 'UTC')
     WHERE budget_id = $1 AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp AND budget_duration = $5::text
     RETURNING budget_id, max_budget,
         CASE WHEN max_budget > 0 AND rollover_max_budget > max_budget
@@ -444,13 +444,18 @@ class BudgetWindowWrites:
     table: BatchTable
     batch: PrismaBatch
 
-    def queue_window_advance(self, budget_id: str, budget_reset_at: datetime) -> None:
+    def queue_window_advance(self, budget_id: str, budget_reset_at: datetime, period_start: datetime) -> None:
         """``update_many`` so a tier deleted between the read and the commit is a
         no-op row count instead of a P2025 that aborts the whole chunk. The
-        count names the tier's windows for the end-user reset stamps."""
+        count names the tier's windows for the end-user reset stamps, and
+        ``period_start`` dates the period a row created on the tier later starts in."""
         self.table.update_many(
             where={"budget_id": budget_id},
-            data={"budget_reset_at": budget_reset_at, "budget_reset_count": {"increment": 1}},
+            data={
+                "budget_reset_at": budget_reset_at,
+                "budget_period_start": period_start,
+                "budget_reset_count": {"increment": 1},
+            },
         )
 
     def queue_member_credit_window_advance(

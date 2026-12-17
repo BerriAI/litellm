@@ -17,7 +17,9 @@ from litellm.accounting.metrics import record_backlog, record_deferred, record_s
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
+from litellm.redis.stores.spend_counters import end_user_counter
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -51,6 +53,21 @@ def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
 
 def _progressed(result: DeliveryBatchResult[object]) -> bool:
     return bool(result.applied or result.failed)
+
+
+async def _forget_closed_customer_spend(customers: tuple[str, ...]) -> None:
+    """A request is counted in its customer's spend counter before its delivery, and a tier reset drops the counters
+    of the rows it starts a new period on, so a row created after the reset, by that delivery or a management route,
+    still counts the closed period's charge there. Once a delivery kept that charge out of the new period, the
+    counter is dropped so the next request reseeds from the row."""
+    if not customers:
+        return
+    from litellm.proxy.proxy_server import invalidate_spend_counter, spend_counter_store
+
+    counters: Final = tuple(end_user_counter(customer) for customer in customers)
+    for counter in counters:
+        await invalidate_spend_counter(counter)
+    await drop_committed_spend(spend_counter_store, counters)
 
 
 def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
@@ -155,6 +172,7 @@ async def _apply_pending_deliveries(
             await _recheck_team_spend_key(failures, prisma_client)
         for applied in result.committed:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
+            await _forget_closed_customer_spend(applied.closed_customers)
             await CustomerBudgetAlerting.detect_committed_batch(
                 entity_transactions(applied.contributions),
                 prisma_client,

@@ -147,7 +147,9 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         uow.tags.queue_spend_zero(where=linked, period_start=reset_at)
         uow.model_access_groups.queue_spend_zero(where=linked, period_start=reset_at)
         uow.projects.queue_spend_zero(where=linked, period_start=reset_at)
-        uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at + timedelta(days=1))
+        uow.budgets.queue_window_advance(
+            budget_id="budget-1", budget_reset_at=reset_at + timedelta(days=1), period_start=reset_at
+        )
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
@@ -162,7 +164,11 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         (
             "litellm_budgettable.update_many",
             {"budget_id": "budget-1"},
-            {"budget_reset_at": reset_at + timedelta(days=1), "budget_reset_count": {"increment": 1}},
+            {
+                "budget_reset_at": reset_at + timedelta(days=1),
+                "budget_period_start": reset_at,
+                "budget_reset_count": {"increment": 1},
+            },
         ),
     ]
 
@@ -221,7 +227,9 @@ async def test_budget_window_advance_tolerates_a_tier_deleted_mid_chunk():
     batch = FakeBatch()
 
     async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=datetime.now(timezone.utc))
+        uow.budgets.queue_window_advance(
+            budget_id="budget-1", budget_reset_at=datetime.now(timezone.utc), period_start=datetime.now(timezone.utc)
+        )
 
     assert [call[0] for call in batch.calls] == ["litellm_budgettable.update_many"]
 
@@ -251,7 +259,7 @@ async def test_every_cascade_dependent_writes_to_its_own_table_on_the_one_batch(
             if isinstance(write, SpendResetWrites):
                 write.queue_spend_zero(where={"budget_id": "budget-1"}, period_start=reset_at)
             else:
-                write.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
+                write.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at, period_start=reset_at)
 
     assert len(batches) == 1, "the cascade must open exactly one transaction"
     batch = batches[0]

@@ -1572,7 +1572,11 @@ class ResetBudgetJob:
                         expected_duration=advance.duration,
                     )
                 else:
-                    uow.budgets.queue_window_advance(budget_id=advance.budget_id, budget_reset_at=advance.reset_at)
+                    uow.budgets.queue_window_advance(
+                        budget_id=advance.budget_id,
+                        budget_reset_at=advance.reset_at,
+                        period_start=_tier_period_start(cascade, advance.budget_id),
+                    )
 
     async def _spent_linked_evictions(self, cascade: _BudgetCascade) -> tuple[tuple[_RowEvictions, ...], ...]:
         """The cached rows of every linked row the tier reset is about to change the spend of, a page at a time."""

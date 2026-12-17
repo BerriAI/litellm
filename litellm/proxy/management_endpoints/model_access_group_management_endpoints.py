@@ -18,7 +18,7 @@ import itertools
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
 
@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.accounting.tier_clock import new_row_period_start
 from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -45,6 +46,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
@@ -83,6 +85,7 @@ class _BudgetInclude(TypedDict):
 class _ModelAccessGroupBudgetCreate(TypedDict):
     access_group_name: ReadOnly[str]
     budget_id: ReadOnly[str | None]
+    budget_period_start: ReadOnly[datetime | None]
     created_by: ReadOnly[str]
     updated_by: ReadOnly[str]
 
@@ -1393,6 +1396,11 @@ async def set_access_group_budget(
         "create": {
             "access_group_name": access_group,
             "budget_id": budget_id,
+            "budget_period_start": await new_row_period_start(
+                BudgetRepository(prisma_client).table,
+                None if existing_row is not None else data.budget_id,
+                datetime.now(timezone.utc),
+            ),
             "created_by": actor,
             "updated_by": actor,
         },

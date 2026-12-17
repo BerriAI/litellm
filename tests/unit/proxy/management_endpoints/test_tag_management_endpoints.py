@@ -3,7 +3,7 @@ import inspect
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -597,6 +597,76 @@ async def test_new_tag_persists_a_budget():
 
     assert budget_state.get("max_budget") == 25.0
     assert created_tag.budget_id == "budget-1"
+
+
+_TIER_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
+
+
+class _StoredTags:
+    def __init__(self) -> None:
+        self.stored: Mapping[str, object] = MappingProxyType({})
+
+    async def find_unique(self, where: Mapping[str, object]) -> None:
+        return None
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        self.stored = MappingProxyType(dict(data))
+        return SimpleNamespace(
+            tag_name=data["tag_name"],
+            description=None,
+            models=[],
+            created_at=_TIER_START,
+            updated_at=_TIER_START,
+            created_by="admin",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "started"),
+    [({"budget_id": "tier"}, _TIER_START), ({"max_budget": 25.0}, None)],
+    ids=["linked-tier", "new-budget"],
+)
+async def test_a_new_tag_starts_in_the_current_period_of_the_tier_it_links(
+    request_fields: Mapping[str, object], started: datetime | None
+) -> None:
+    """A request with the tag served before the tag existed and delivered after its tier's last reset belongs to the
+    closed period, so the tag row starts where the tier's current period did."""
+    from litellm.proxy.management_endpoints.tag_management_endpoints import new_tag
+
+    tier: Final = Mock(
+        budget_duration="1d", budget_reset_at=datetime.now(timezone.utc) + timedelta(days=1), budget_period_start=_TIER_START
+    )
+    tier.model_dump.return_value = {"budget_id": "tier"}
+    tags: Final = _StoredTags()
+    mock_db: Final = Mock()
+    mock_db.litellm_tagtable = tags
+    mock_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    mock_db.litellm_budgettable.find_unique = AsyncMock(side_effect=lambda where: tier if where == {"budget_id": "tier"} else None)
+    mock_db.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    with (
+        patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
+            "litellm.proxy.proxy_server.prisma_client",
+            SimpleNamespace(
+                db=mock_db, writer_db=mock_db, tx=_tx_yielding(mock_db), jsonify_object=lambda data: dict(data)
+            ),
+        ),
+        patch(  # test-quality-ok: endpoint reads the audit actor from proxy_server
+            "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
+        ),
+        patch(  # test-quality-ok: endpoint requires a router before the budget write
+            "litellm.proxy.proxy_server.llm_router", object()
+        ),
+        patch(  # test-quality-ok: cache invalidation is outside this period contract
+            "litellm.proxy.management_endpoints.tag_management_endpoints._evict_tag_cache_keys", new=AsyncMock()
+        ),
+    ):
+        await new_tag(
+            tag=TagNewRequest(name="linked-tag", **request_fields),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert tags.stored["budget_period_start"] == started
 
 
 @pytest.mark.asyncio

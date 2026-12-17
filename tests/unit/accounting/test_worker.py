@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
@@ -29,7 +29,11 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy import proxy_server
+from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore, end_user_counter
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryProjection,
@@ -73,6 +77,7 @@ class _Ledger:
     attempts: int = 0
     lock_timeouts: int = 0
     retry_due: bool = False
+    payload: str = _PAYLOAD
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
@@ -82,7 +87,7 @@ class _Ledger:
                 or (self.attempts and not self.retry_due)
             ):
                 return ()
-            return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": _PAYLOAD},)
+            return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": self.payload},)
         if "SET attempts = attempts + 1" in query:
             self.attempts += 1
             return ({"delivery_id": "delivery", "attempts": self.attempts},)
@@ -114,14 +119,19 @@ def _deferred_total() -> float:
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
-def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMock:
-    """A transaction on a database where ``leader`` holds the drain lock, or nobody does yet."""
+def _transaction_over(
+    ledger: _LedgerSQL, leader: str | None = None, customer_starts: Mapping[str, datetime] = MappingProxyType({})
+) -> MagicMock:
+    """A transaction on a database where ``leader`` holds the drain lock, or nobody does yet, and where only the
+    customers in ``customer_starts`` have rows, each in a period that started then."""
 
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
         if "set_config('statement_timeout'" in statement:
             return ({"set_config": args[0]},)
+        if '"LiteLLM_EndUserTable" e' in statement and "AS budget_period_start" in statement:
+            return tuple({"k0": customer, "budget_period_start": start} for customer, start in customer_starts.items())
         if "AS budget_period_start" in statement:
             return ()
         return await ledger.query(statement, *args)
@@ -132,8 +142,10 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     return transaction
 
 
-def _database_over(ledger: _FakeLedger, leader: str | None = None) -> PrismaClient:
-    transaction: Final = _transaction_over(ledger, leader)
+def _database_over(
+    ledger: _FakeLedger, leader: str | None = None, customer_starts: Mapping[str, datetime] = MappingProxyType({})
+) -> PrismaClient:
+    transaction: Final = _transaction_over(ledger, leader, customer_starts)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
@@ -175,6 +187,47 @@ async def test_delivery_charges_the_creating_key_despite_an_orphaned_maintenance
         in_memory_llm_clients_cache.delete_cache(key=cache_key)
         await redis.aclose()
         sync_redis.close()
+
+
+_CUSTOMER_PERIOD_START: Final = datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "counted"),
+    [(_CUSTOMER_PERIOD_START - timedelta(hours=1), None), (_CUSTOMER_PERIOD_START + timedelta(hours=1), 0.7)],
+    ids=["charge-from-the-closed-period", "charge-from-the-current-period"],
+)
+async def test_a_customer_charge_kept_out_of_the_new_period_drops_the_spend_its_counter_still_holds(
+    served: datetime, counted: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", store)
+    counter: Final = end_user_counter("returning-customer")
+    await store.set(counter, 0.7)
+    await store.set(committed_spend_key(counter), 0.7)
+    ledger: Final = _Ledger(
+        pending=True,
+        unavailable=False,
+        payload=json.dumps(
+            {
+                "request_id": "customer-request",
+                "startTime": served.isoformat(),
+                "spend": 0.7,
+                "metadata": {"accounting_entities": {"end_user": "returning-customer"}},
+            }
+        ),
+    )
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger, customer_starts={"returning-customer": _CUSTOMER_PERIOD_START}),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending is False
+    assert (await store.read(counter))[0] == counted
+    assert (await store.read(committed_spend_key(counter)))[0] == counted
 
 
 class _CustomerLedger:
