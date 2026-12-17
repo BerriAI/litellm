@@ -653,6 +653,15 @@ def _catalog_backend_keys(
     )
 
 
+def _forget_deployment_row(model_id: str) -> None:
+    """Drop the row a deployment registered under its id, so a price it no longer sets is not billed.
+
+    ``register_model`` writes onto the row it finds. An id that names a catalog row writes onto the catalog's row,
+    which stays."""
+    if model_id not in catalog_with_runtime_registrations():
+        model_cost_table.published().pop(model_id, None)
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -671,6 +680,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
+        _forget_deployment_row(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
