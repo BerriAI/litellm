@@ -2117,6 +2117,14 @@ async def patch_model(
                 param=None,
             )
 
+        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            raise ProxyException(
+                message="Only proxy admins can change a model's blocked flag.",
+                type=ProxyErrorTypes.auth_error.value,
+                code=status.HTTP_403_FORBIDDEN,
+                param="blocked",
+            )
+
         removals: Final = _param_keys_to_remove(patch_data)
         incoming_params: Final = (
             updateLiteLLMParams.model_validate(
@@ -2170,17 +2178,6 @@ async def patch_model(
             if member_marker is not None
             else patch_data
         )
-
-        # Pause/resume (`blocked`) is a proxy-admin-only privilege. Team admins
-        # passed the auth check above for team-scoped models, but they must not
-        # be able to unblock (or block) a model their proxy admin has paused.
-        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            raise ProxyException(
-                message="Only proxy admins can change a model's blocked flag.",
-                type=ProxyErrorTypes.auth_error.value,
-                code=status.HTTP_403_FORBIDDEN,
-                param="blocked",
-            )
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=incoming_params,
