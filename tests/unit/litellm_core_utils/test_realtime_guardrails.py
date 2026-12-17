@@ -15,7 +15,7 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.litellm_core_utils.realtime_guardrails import (
@@ -523,6 +523,23 @@ async def test_a_plain_string_block_reason_becomes_the_violation_message() -> No
 
     assert isinstance(block, RealtimeGuardrailBlock)
     assert block.message == "hello is not allowed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_type", [RaisingGuardrail, RaisingHookGuardrail])
+async def test_a_guardrail_that_rejects_with_a_proxy_exception_blocks_the_turn_with_its_message(
+    guardrail_type: type[RaisingGuardrail] | type[RaisingHookGuardrail],
+) -> None:
+    rejection: Final = ProxyException(
+        message="prompt injection detected", type="invalid_request_error", param=None, code=400
+    )
+
+    block: Final = await realtime_guardrail_verdict(
+        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(rejection),)
+    )
+
+    assert isinstance(block, RealtimeGuardrailBlock)
+    assert block.message == "prompt injection detected"
 
 
 @pytest.mark.asyncio

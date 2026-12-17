@@ -8,6 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import APIConnectionError, ModifyResponseException, Timeout
+from litellm.litellm_core_utils.core_helpers import error_status_code
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -157,7 +158,11 @@ def _violation_text(error: Exception) -> str:
 
 
 def _is_guardrail_block(error: Exception) -> bool:
-    return hasattr(error, "status_code") or isinstance(error, (ValueError, ModifyResponseException))
+    return (
+        hasattr(error, "status_code")
+        or error_status_code(error, default=0) != 0
+        or isinstance(error, (ValueError, ModifyResponseException))
+    )
 
 
 def _screened_texts(screened: object, texts: tuple[str, ...]) -> tuple[str, ...]:
@@ -275,7 +280,7 @@ async def _guardrail_outcome(
         screened: Final = await _screened_by(guardrail, texts, request_data, role, tool_call_id)
     except _GUARDRAIL_SERVICE_FAILURES as error:
         verbose_logger.warning(
-            "[realtime guardrail] %s got no answer from its service, so the turn is blocked: %s",
+            "[realtime guardrail] %s could not check the turn because its service call failed, so the turn is blocked: %s",
             guardrail.guardrail_name,
             error,
         )
