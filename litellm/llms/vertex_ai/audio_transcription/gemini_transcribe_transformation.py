@@ -53,6 +53,10 @@ VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
 _KEYWORDS: Final = TypeAdapter(tuple[str, ...])
+_REJECTED_KEYWORDS: Final = (
+    "Vertex AI Gemini transcription `keywords` must be a string or a list of strings. "
+    "To drop it from the call, set `litellm.drop_params = True`"
+)
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -77,11 +81,19 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             **optional_params,
             **{k: v for k, v in non_default_params.items() if k in supported_params},
         }
-        response_format: Final = mapped.get("response_format")
+        drops_unsupported: Final = drop_params or litellm.drop_params is True
+        if _accepted_keywords(mapped.get("keywords")) is None and not drops_unsupported:
+            raise UnsupportedParamsError(status_code=400, message=_REJECTED_KEYWORDS)
+        accepted: Final = (
+            mapped
+            if _accepted_keywords(mapped.get("keywords")) is not None
+            else {k: v for k, v in mapped.items() if k != "keywords"}
+        )
+        response_format: Final = accepted.get("response_format")
         if response_format is None or response_format in SUPPORTED_RESPONSE_FORMATS:
-            return mapped
-        if drop_params or litellm.drop_params:
-            return {k: v for k, v in mapped.items() if k != "response_format"}
+            return accepted
+        if drops_unsupported:
+            return {k: v for k, v in accepted.items() if k != "response_format"}
         raise UnsupportedParamsError(
             status_code=400,
             message=(
@@ -237,17 +249,21 @@ def _audio_mime_type(content_type: str) -> str:
     )
 
 
-def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
+def _accepted_keywords(keywords: object) -> tuple[str, ...] | None:
     if keywords is None:
         return ()
     try:
         terms: Final = _KEYWORDS.validate_python([keywords] if isinstance(keywords, str) else keywords)
     except ValidationError:
-        raise VertexAIError(
-            status_code=400,
-            message="Vertex AI Gemini transcription `keywords` must be a string or a list of strings.",
-        )
+        return None
     return tuple(term for term in terms if term.strip())
+
+
+def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
+    terms: Final = _accepted_keywords(keywords)
+    if terms is None:
+        raise VertexAIError(status_code=400, message=_REJECTED_KEYWORDS)
+    return terms
 
 
 def _audio_transcription_config(

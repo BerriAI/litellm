@@ -336,6 +336,20 @@ def test_keywords_that_are_not_strings_are_rejected(config, keywords):
     assert error.value.status_code == 400
 
 
+@pytest.mark.parametrize("keywords", [["Kubernetes", 7], {"term": "Kubernetes"}])
+def test_keywords_that_are_not_strings_raise_unless_params_are_dropped(config, keywords):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="keywords") as error:
+        get_optional_params_transcription(model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords)
+    assert error.value.status_code == 400
+    optional_params = get_optional_params_transcription(
+        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords, drop_params=True
+    )
+    request_data = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1", audio_file=AUDIO_BYTES, optional_params=optional_params, litellm_params={}
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {}}
+
+
 class TestTransformResponse:
     def test_generate_content_response(self, config):
         raw_response = httpx.Response(status_code=200, json=GENERATE_CONTENT_RESPONSE)
