@@ -698,10 +698,15 @@ def _rows_the_path_names(
 ) -> Sequence[Mapping[str, object]]:
     """One row per id in the path. An id that is a row's ``request_id`` names that row alone, so a path stored before
     the provider's id had a column of its own never picks up a later row whose provider repeated the id. Any other id
-    is a provider's, and names the newest row carrying it that ended no later than the turn continuing the path."""
+    is a provider's, and names the newest row carrying it, other than the turn continuing the path, that ended no later
+    than that turn."""
     by_request_id: Final = {spend_log.get("request_id"): spend_log for spend_log in spend_logs}
     latest_end: Final = _end_time(continued_by)
-    carrying_provider_id: Final = [spend_log for spend_log in spend_logs if _end_time(spend_log) <= latest_end]
+    carrying_provider_id: Final = [
+        spend_log
+        for spend_log in spend_logs
+        if _end_time(spend_log) <= latest_end and spend_log.get("request_id") != continued_by.get("request_id")
+    ]
     named: Final = (
         by_request_id.get(row_id)
         or max(

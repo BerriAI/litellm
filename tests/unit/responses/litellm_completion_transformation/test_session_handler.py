@@ -1849,6 +1849,22 @@ async def test_a_path_naming_a_missed_turn_by_a_repeated_provider_id_replays_the
 
 
 @pytest.mark.asyncio
+async def test_a_turn_given_the_provider_id_of_the_missed_turn_it_continued_still_replays_that_turn():
+    """The path names the parent by a provider id the child's own response repeated, and the child is not its own
+    parent."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"row-root": _stored_path(), "row-child": _stored_path("resp_static")},
+        provider_response_ids={"row-root": "resp_static", "row-child": "resp_static"},
+    )
+
+    assert await _history_request_ids(sqlite_db, "row-child") == ["row-root", "row-child"]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_continuing_a_session_stored_before_paths_existed_records_every_turn_it_replayed():
     """The legacy replay feeds the whole session to the model, so the new turn's path must name all of it."""
     fake_prisma_client: Final = _FakePrismaClient(
