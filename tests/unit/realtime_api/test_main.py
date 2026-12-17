@@ -2655,10 +2655,19 @@ def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureF
             [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call], False, id="pre_call and during_call"
         ),
         pytest.param(GuardrailEventHooks.pre_call, False, id="pre_call"),
-        pytest.param(GuardrailEventHooks.post_call, False, id="post_call"),
+        pytest.param(GuardrailEventHooks.post_call, True, id="post_call only"),
+        pytest.param(
+            [GuardrailEventHooks.during_call, GuardrailEventHooks.post_call], True, id="during_call and post_call"
+        ),
+        pytest.param([GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call], False, id="pre_call and post_call"),
+        pytest.param(
+            [GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.during_call],
+            False,
+            id="realtime_input_transcription and during_call",
+        ),
     ),
 )
-async def test_a_realtime_session_warns_when_a_default_on_guardrail_runs_only_during_the_call(
+async def test_a_realtime_session_warns_when_a_default_on_guardrail_never_screens_realtime_text(
     monkeypatch: pytest.MonkeyPatch,
     litellm_log: pytest.LogCaptureFixture,
     event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
@@ -2676,6 +2685,7 @@ async def test_a_realtime_session_warns_when_a_default_on_guardrail_runs_only_du
             websocket=_ClosableGaClientWebSocket(),
             api_key="fake-key",
             litellm_logging_obj=FakeLogging(),
+            metadata={"model_group": "voice-agent"},
         )
 
     warnings: Final = [
@@ -2684,7 +2694,7 @@ async def test_a_realtime_session_warns_when_a_default_on_guardrail_runs_only_du
         if "moderation-during-call" in record.getMessage()
     ]
     assert bool(warnings) is warns, warnings
-    assert all("during_call" in warning for warning in warnings)
+    assert all(warning.startswith("[realtime guardrail] voice-agent:") for warning in warnings), warnings
 
 
 @pytest.mark.asyncio

@@ -188,6 +188,11 @@ def _build_litellm_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
 _GUARDRAIL_OPT_OUT_METADATA_KEYS: Final = ("user_api_key_metadata", "user_api_key_team_metadata")
 
 
+def _model_group(model: str, kwargs: Mapping[str, object]) -> str:
+    model_group: Final = _OBJECT_MAPPING.validate_python(kwargs.get("metadata") or {}).get("model_group")
+    return model_group if isinstance(model_group, str) else model
+
+
 def _query_params_with_provider_model(
     query_params: RealtimeQueryParams | None, model: str
 ) -> RealtimeQueryParams | None:
@@ -1145,7 +1150,9 @@ async def _arealtime(
         )
         return
 
-    warn_of_guardrails_realtime_skips(model, {"litellm_metadata": session_litellm_metadata}, litellm.callbacks)
+    warn_of_guardrails_realtime_skips(
+        _model_group(model, kwargs), {"litellm_metadata": session_litellm_metadata}, litellm.callbacks
+    )
     deployment_params: Final = _OBJECT_MAPPING.validate_python(kwargs)
     if live_session_start is not None:
         await _alive_session(

@@ -4773,3 +4773,14 @@ async def test_messages_a_pre_call_hook_replaces_in_place_come_back_from_screeni
     )
 
     assert screened == tuple(replacement)
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_a_pre_call_hook_adds_in_front_never_comes_back_as_screened_text() -> None:
+    masked: Final[AllMessageValues] = {"role": "user", "content": "my code is [MASKED]"}
+
+    screened: Final = await _MessagesReplacingGuardrail(
+        [{"role": "system", "content": "follow the safety policy"}, masked]
+    ).async_pre_call_hook_on_messages(request_data={}, messages=({"role": "user", "content": "my code is hunter2"},))
+
+    assert screened == (masked,)

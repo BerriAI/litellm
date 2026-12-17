@@ -1439,7 +1439,11 @@ class CustomGuardrail(CustomLogger):
             raise
         if result is None or isinstance(result, dict):
             scanned: Final = (scan_request if result is None else result).get("messages")
-            return tuple(scanned) if isinstance(scanned, list) else tuple(messages)
+            scanned_messages: Final[tuple[AllMessageValues, ...]] = (
+                tuple(scanned) if isinstance(scanned, list) else tuple(messages)
+            )
+            sent_roles: Final = frozenset(message["role"] for message in messages)
+            return tuple(message for message in scanned_messages if message["role"] in sent_roles)
         if isinstance(result, str):
             rejection: Final = pre_call_rejection(result, self.guardrail_name)
             enrich_http_exception_with_guardrail_context(rejection, self)

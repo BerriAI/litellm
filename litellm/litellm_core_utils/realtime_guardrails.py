@@ -211,8 +211,7 @@ async def _pre_call_hook_texts(
         messages=messages,
         user_api_key_dict=_session_auth(request_data),
     )
-    sent_roles: Final = frozenset(message["role"] for message in messages)
-    kept: Final = tuple(convert_content_list_to_str(message) for message in screened if message["role"] in sent_roles)
+    kept: Final = tuple(convert_content_list_to_str(message) for message in screened)
     if len(kept) == len(texts):
         return kept
     return ("\n".join(kept),) if kept else _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
@@ -250,7 +249,7 @@ async def _guardrail_outcome(
             raise
         if isinstance(error, httpx.HTTPError):
             verbose_logger.warning(
-                "[realtime guardrail] %s could not reach its service, so the turn is blocked: %s",
+                "[realtime guardrail] %s got an HTTP error from its service, so the turn is blocked: %s",
                 guardrail.guardrail_name,
                 error,
             )
@@ -360,31 +359,28 @@ def realtime_runner_guardrail(
     return callback if runs else None
 
 
-def _during_call_only_guardrail(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
+def _guardrail_realtime_never_runs(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
     from litellm.types.guardrails import GuardrailEventHooks
 
-    realtime_event_hooks: Final = (
-        GuardrailEventHooks.realtime_input_transcription,
-        GuardrailEventHooks.pre_call,
-        GuardrailEventHooks.post_call,
-    )
-    during_call: Final = realtime_runner_guardrail(callback, check_data, (GuardrailEventHooks.during_call,))
-    if during_call is None or realtime_runner_guardrail(callback, check_data, realtime_event_hooks) is not None:
+    screening_event_hooks: Final = (GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.pre_call)
+    unrun_event_hooks: Final = (GuardrailEventHooks.during_call, GuardrailEventHooks.post_call)
+    unrun: Final = realtime_runner_guardrail(callback, check_data, unrun_event_hooks)
+    if unrun is None or realtime_runner_guardrail(callback, check_data, screening_event_hooks) is not None:
         return None
-    return during_call
+    return unrun
 
 
 def warn_of_guardrails_realtime_skips(
     model: str, request_data: Mapping[str, object], callbacks: Iterable[object]
 ) -> None:
     check_data: Final = {**request_data, "stream": True}
-    during_call_only: Final = (_during_call_only_guardrail(callback, check_data) for callback in callbacks)
+    never_run: Final = (_guardrail_realtime_never_runs(callback, check_data) for callback in callbacks)
     skipped: Final = tuple(
-        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in during_call_only if guardrail is not None
+        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in never_run if guardrail is not None
     )
     if skipped:
         verbose_logger.warning(
-            "[realtime guardrail] %s: realtime sessions never run during_call guardrails, "
+            "[realtime guardrail] %s: realtime sessions never run during_call or post_call guardrails, "
             "so %s will not screen this session",
             model,
             ", ".join(skipped),
