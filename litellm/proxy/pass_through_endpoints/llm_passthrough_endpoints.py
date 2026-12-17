@@ -484,11 +484,17 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
+    spend_logs_metadata: Final = (
+        LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(request.headers)
+        if request is not None
+        else None
+    )
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
     existing_tags: Final = metadata.get("tags")
     return {
         **metadata,
+        **({"spend_logs_metadata": spend_logs_metadata} if spend_logs_metadata is not None else {}),
         **(
             {
                 "tags": [
