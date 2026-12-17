@@ -31,7 +31,7 @@ When none of those applies, each price field is taken from the first of these th
 
 ### Provider returned cost and a deployment's custom price
 
-By default the provider's returned total wins over a custom price set on the deployment (pricing fields in its `litellm_params` or `model_info`). `litellm.custom_pricing_overrides_provider_cost = True`, or `custom_pricing_overrides_provider_cost: true` under `litellm_settings` in the proxy config, makes the deployment's custom price win, which was the only behavior before this setting existed. `provider_stated_cost_is_overridden` in `shared/response_costs.py` is the one place that decides it, for the response header, the usage block, and the cost the Rust gateway hands to `Logging.response_cost_calculator`.
+By default the provider's returned total wins over a custom price set on the deployment (pricing fields in its `litellm_params` or `model_info`). `litellm.custom_pricing_overrides_provider_returned_cost = True`, or `custom_pricing_overrides_provider_returned_cost: true` under `litellm_settings` in the proxy config, makes the deployment's custom price win, which was the only behavior before this setting existed. `provider_stated_cost_is_overridden` in `shared/response_costs.py` is the one place that decides it, for the response header, the usage block, and the cost the Rust gateway hands to `Logging.response_cost_calculator`.
 
 Upgrade note. A deployment that has a custom price on a provider that returns a cost (OpenRouter, Fireworks AI, xAI, Perplexity, an upstream LiteLLM proxy, and others) was billed at the custom price before this change. After it, the provider's total is billed unless the setting is turned on.
 
