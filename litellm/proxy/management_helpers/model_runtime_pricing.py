@@ -169,7 +169,12 @@ def runtime_pricing(
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    from_deployment: Final = is_deployment_row and resolved is not None and cost_map_entry_prices_anything(resolved[1])
+    serving_call_type: Final = _MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
+    from_deployment: Final = (
+        is_deployment_row
+        and resolved is not None
+        and (serving_call_type == CallTypes.create_video.value or cost_map_entry_prices_anything(resolved[1]))
+    )
     falls_to_cost_map: Final = is_deployment_row and not from_deployment
     billed: Final = (
         pricing_entry_for_cost_calc(
@@ -213,7 +218,7 @@ def runtime_pricing(
             custom_cost_per_second=None,
             requested_model_info_override=None,
             router_model_id=model_id,
-            call_type=_MODE_CALL_TYPES.get(_served_mode(model, provider, model_info)),
+            call_type=serving_call_type,
         ),
         prices=prices,
         ptu=_runtime_ptu(model_info),

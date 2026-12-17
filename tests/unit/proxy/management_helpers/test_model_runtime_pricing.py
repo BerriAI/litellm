@@ -154,6 +154,26 @@ def test_a_cache_only_deployment_with_a_base_model_lists_the_input_rate_its_call
     assert billed == pytest.approx(rate * prompt_tokens)
 
 
+def test_a_video_deployment_that_sets_only_a_resolution_rate_lists_the_rate_its_videos_bill(catalog: None) -> None:
+    from litellm.cost.shared.model_resolution import deployment_model_info
+    from litellm.cost.video.calculator import default_video_cost_calculator
+
+    row: Final = _listed({"output_cost_per_second_1080p": 0.25}, {"id": "rp-video-own", "mode": "video_generation"})
+    seconds: Final = 4.0
+    billed: Final = default_video_cost_calculator(
+        model="acme-chat",
+        duration_seconds=seconds,
+        custom_llm_provider="openai",
+        model_info=deployment_model_info(None, True, "rp-video-own"),
+        video_resolution="1080p",
+    )
+
+    rate, source = _sources(row)["output_cost_per_second_1080p"]
+    assert source == "litellm_params"
+    assert billed == pytest.approx(rate * seconds)
+    assert "input_cost_per_token" not in _sources(row)
+
+
 def test_a_price_the_row_listed_as_zero_stays_zero_when_no_rate_bills_it(catalog: None) -> None:
     pricing: Final = runtime_pricing(
         model_id=None, litellm_params={"model": "openai/acme-image"}, model_info={}, find_deployment=None
