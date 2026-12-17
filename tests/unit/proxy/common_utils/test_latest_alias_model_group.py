@@ -1,4 +1,5 @@
 import logging
+from typing import Final
 
 import meteorjson
 import pytest
@@ -110,9 +111,15 @@ def _aliased_router(alias: str) -> litellm.Router:
     )
 
 
-@pytest.mark.parametrize("alias", [ALIAS, ALIAS.split("/", 1)[1]], ids=["provider name", "bare name"])
-def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(alias: str) -> None:
-    assert latest_alias_versioned_models(alias, _aliased_router(alias)) == ()
+@pytest.mark.parametrize(
+    ("alias", "unaliased"),
+    [(ALIAS, ALIAS.split("/", 1)[1]), (ALIAS.split("/", 1)[1], ALIAS)],
+    ids=["provider name", "bare name"],
+)
+def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(alias: str, unaliased: str) -> None:
+    router: Final = _aliased_router(alias)
+    assert latest_alias_versioned_models(alias, router) == ()
+    assert latest_alias_versioned_models(unaliased, router) == expand_model_latest_alias(unaliased)[1:]
 
 
 @pytest.mark.asyncio
