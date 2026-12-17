@@ -273,7 +273,6 @@ def mantle_chat_call_target(target: ChatCallTarget, class_defaults: Mapping[str,
     return replace(
         target,
         api_base=target.api_base or litellm.api_base or get_secret_str("BEDROCK_MANTLE_API_BASE"),
-        api_key=target.api_key or litellm.api_key or get_secret_str("BEDROCK_MANTLE_API_KEY"),
-        headers=target.headers or litellm.headers,
+        api_key=target.api_key or get_secret_str("BEDROCK_MANTLE_API_KEY") or litellm.api_key,
         optional_params=with_class_defaults(target.optional_params, class_defaults),
     )

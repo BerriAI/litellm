@@ -473,7 +473,7 @@ class MistralConfig(OpenAIGPTConfig):
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return replace(
             target,
-            api_key=target.api_key or litellm.api_key or get_secret_str(MISTRAL_API_KEY_ENV_VAR),
+            api_key=target.api_key or get_secret_str(MISTRAL_API_KEY_ENV_VAR) or litellm.api_key,
             api_base=target.api_base
             or litellm.api_base
             or get_secret_str("MISTRAL_API_BASE")

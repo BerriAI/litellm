@@ -5,7 +5,6 @@ Litellm provider slug: `anthropic_text/<model_name>`
 """
 
 import json
-import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -287,7 +286,7 @@ class AnthropicTextConfig(BaseConfig):
         )
         return replace(
             target,
-            api_key=target.api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY"),
+            api_key=target.api_key or litellm.anthropic_key or get_secret_str("ANTHROPIC_API_KEY") or litellm.api_key,
             api_base=api_base
             if get_secret_bool("LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX")
             else ensure_api_route(api_base, "v1/complete"),

@@ -379,8 +379,7 @@ class GroqChatConfig(OpenAILikeChatConfig):
             or litellm.api_base
             or get_secret_str("GROQ_API_BASE")
             or "https://api.groq.com/openai/v1",
-            api_key=target.api_key or litellm.api_key or litellm.groq_key or get_secret_str("GROQ_API_KEY"),
-            headers=target.headers or litellm.headers,
+            api_key=target.api_key or litellm.groq_key or get_secret_str("GROQ_API_KEY") or litellm.api_key,
             optional_params=with_class_defaults(target.optional_params, type(self).get_config()),
         )
 

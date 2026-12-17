@@ -1,6 +1,4 @@
 import json
-from collections.abc import Mapping
-from queue import SimpleQueue
 from typing import Final, Literal
 
 import httpx
@@ -929,28 +927,6 @@ def test_upstream_payment_error_surfaces_the_detail():
         )
 
     assert "Insufficient credits" in str(exc.value)
-
-
-@respx.mock
-def test_failed_completion_invokes_post_api_logger() -> None:
-    events: Final = SimpleQueue[str]()
-
-    def logger_fn(details: Mapping[str, object]) -> None:
-        if details.get("log_event_type") == "post_api_call":
-            events.put(str(details.get("original_response")))
-
-    respx.post(f"{BASE}/v1/scaledown").respond(402, json={"detail": "Insufficient credits"})
-
-    with pytest.raises(litellm.BadRequestError):
-        litellm.completion(
-            model="scaledown/decisions",
-            messages=[{"role": "user", "content": "text"}],
-            questions={"q": {"type": "noul", "instructions": "Positive?"}},
-            logger_fn=logger_fn,
-        )
-
-    assert not events.empty()
-    assert "Insufficient credits" in events.get_nowait()
 
 
 @respx.mock

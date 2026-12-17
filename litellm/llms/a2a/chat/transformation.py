@@ -447,4 +447,4 @@ class A2AConfig(BaseConfig):
                 "Either provide api_base parameter, set A2A_API_BASE environment variable, "
                 "or register the agent in the proxy with model='a2a/<agent-name>'."
             )
-        return replace(target, api_base=resolved_api_base, api_key=api_key, headers=headers or litellm.headers)
+        return replace(target, api_base=resolved_api_base, api_key=api_key, headers=headers)

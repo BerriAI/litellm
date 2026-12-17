@@ -103,7 +103,7 @@ class CloudflareChatConfig(OpenAIGPTConfig):
             target,
             api_key=target.api_key
             or litellm.cloudflare_api_key
-            or litellm.api_key
-            or get_secret_str("CLOUDFLARE_API_KEY"),
+            or get_secret_str("CLOUDFLARE_API_KEY")
+            or litellm.api_key,
             api_base=target.api_base or litellm.api_base or get_secret_str("CLOUDFLARE_API_BASE"),
         )

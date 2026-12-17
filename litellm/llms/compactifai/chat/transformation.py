@@ -143,5 +143,5 @@ class CompactifAIChatConfig(OpenAIGPTConfig):
         return replace(
             target,
             api_key=target.api_key or get_secret_str("COMPACTIFAI_API_KEY") or litellm.api_key,
-            api_base=target.api_base or "https://api.compactif.ai/v1",
+            api_base=target.api_base or litellm.api_base or "https://api.compactif.ai/v1",
         )

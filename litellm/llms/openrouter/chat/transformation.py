@@ -309,14 +309,14 @@ class OpenrouterConfig(OpenAIGPTConfig):
             or get_secret_str("OPENROUTER_API_BASE")
             or "https://openrouter.ai/api/v1",
             api_key=target.api_key
-            or litellm.api_key
             or litellm.openrouter_key
             or get_secret_str("OPENROUTER_API_KEY")
-            or get_secret_str("OR_API_KEY"),
+            or get_secret_str("OR_API_KEY")
+            or litellm.api_key,
             headers={
                 "HTTP-Referer": get_secret_str("OR_SITE_URL") or "https://litellm.ai",
                 "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
-                **(target.headers or litellm.headers or {}),
+                **(target.headers or {}),
             },
             optional_params=with_class_defaults(
                 target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
