@@ -44,11 +44,13 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import Choices, LlmProviders, Message, ModelResponse, Usage
 
 from .continuation import (
+    FailedHop,
     JsonMapping,
     RecitationBlockedHop,
     initial_input_tokens_of,
     is_recitation_block,
     log_failed_hop,
+    merge_hop_usage,
     merge_hops,
     next_hop_body,
     output_tokens_of,
@@ -564,8 +566,16 @@ def _raise_if_interaction_failed(interaction: JsonMapping, *, model: str, custom
 def _completed_hop(response: httpx.Response) -> JsonMapping:
     interaction: Final = _interaction_of(response)
     if interaction.get("status") in _FAILED_STATUSES or interaction.get("error") is not None:
-        raise ValueError(f"continuation hop ended with status {interaction.get('status')!r}")
+        raise FailedHop(f"continuation hop ended with status {interaction.get('status')!r}", interaction.get("usage"))
     return interaction
+
+
+def _billing_failed_hop(hops: tuple[JsonMapping, ...], hop_error: Exception) -> tuple[JsonMapping, ...]:
+    """Google bills a continuation that fails part way and reports its usage on the failed interaction."""
+    if not isinstance(hop_error, FailedHop) or not isinstance(hop_error.usage, dict):
+        return hops
+    answered: Final = hops[-1]
+    return (*hops[:-1], {**answered, "usage": merge_hop_usage((answered.get("usage"), hop_error.usage))})
 
 
 def _checked_hop_response(response: httpx.Response, custom_llm_provider: str) -> httpx.Response:
@@ -885,6 +895,7 @@ class InteractionsToCompletionBridgeHandler:
                 hops = (*hops, _completed_hop(hop_response))
             except _HOP_FAILURES as hop_error:
                 is_blocked = is_recitation_block(hop_error)
+                hops = _billing_failed_hop(hops, hop_error)
                 log_failed_hop(hop_error)
                 break
         merged: Final = merge_hops(hops)
@@ -896,6 +907,7 @@ class InteractionsToCompletionBridgeHandler:
             model=model,
             model_response=model_response,
             is_function_call=is_function_call(opt_map),
+            custom_llm_provider=custom_llm_provider,
         )
         _mark_initial_prompt_tokens(result, hops)
         _attach_response_metadata(result, raw_response, wire.url)
@@ -1074,6 +1086,7 @@ class InteractionsToCompletionBridgeHandler:
                 hops = (*hops, _completed_hop(hop_response))
             except _HOP_FAILURES as hop_error:
                 is_blocked = is_recitation_block(hop_error)
+                hops = _billing_failed_hop(hops, hop_error)
                 log_failed_hop(hop_error)
                 break
         merged: Final = merge_hops(hops)
@@ -1085,6 +1098,7 @@ class InteractionsToCompletionBridgeHandler:
             model=model,
             model_response=model_response,
             is_function_call=is_function_call(opt_map),
+            custom_llm_provider=custom_llm_provider,
         )
         _mark_initial_prompt_tokens(result, hops)
         _attach_response_metadata(result, raw_response, wire.url)

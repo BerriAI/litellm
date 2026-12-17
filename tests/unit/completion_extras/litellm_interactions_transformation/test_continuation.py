@@ -381,18 +381,48 @@ def test_continuation_hop_that_fails_returns_the_answer_so_far_with_its_token() 
         )
     )
     with httpx.Client(transport=httpx.MockTransport(responder)) as raw_client:
-        choice, token = _message_of(
-            litellm.completion(
-                model=MODEL,
-                max_tokens=1000,
-                messages=list(MESSAGES),
-                api_key="k",
-                api_base=API_BASE,
-                client=HTTPHandler(client=raw_client),
-            )
+        response: Final = litellm.completion(
+            model=MODEL,
+            max_tokens=1000,
+            messages=list(MESSAGES),
+            api_key="k",
+            api_base=API_BASE,
+            client=HTTPHandler(client=raw_client),
         )
 
+    choice, token = _message_of(response)
     assert (choice.message.content, choice.finish_reason, token) == ("Once ", "length", "tok-1")
+    usage: Final = response.usage  # pyright: ignore[reportAttributeAccessIssue]  # ModelResponse sets usage dynamically
+    assert (usage.prompt_tokens, usage.completion_tokens) == (20, 10)
+
+
+def test_streamed_continuation_hop_that_fails_is_billed_with_the_usage_google_reports_on_it() -> None:
+    failed_event: Final = {
+        "event_type": "interaction.completed",
+        "interaction": {key: value for key, value in _interaction("", "failed").items() if key != "steps"},
+    }
+    _, responder = _scripted(
+        (
+            _sse(_interaction("Once ", "requires_continuation", "tok-1")),
+            httpx.Response(
+                200, text=f"data: {json.dumps(failed_event)}\n\n", headers={"content-type": "text/event-stream"}
+            ),
+        )
+    )
+    with httpx.Client(transport=httpx.MockTransport(responder)) as raw_client:
+        stream: Final = litellm.completion(
+            model=MODEL,
+            max_tokens=1000,
+            messages=list(MESSAGES),
+            stream=True,
+            stream_options={"include_usage": True},
+            api_key="k",
+            api_base=API_BASE,
+            client=HTTPHandler(client=raw_client),
+        )
+        text, finish_reasons, tokens, usage = _drain(stream)
+
+    assert (text, finish_reasons, tokens, usage) == ("Once ", ["length"], ["tok-1"], (20, 10))
 
 
 def test_streamed_images_and_audio_reach_the_caller() -> None:

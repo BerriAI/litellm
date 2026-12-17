@@ -1,5 +1,7 @@
 from typing import Final
 
+import pytest
+
 from litellm.completion_extras.litellm_interactions_transformation import (
     transform_chat_to_interactions_request,
     transform_interactions_response_to_chat_response,
@@ -431,4 +433,59 @@ def test_multiturn_steps_do_not_leak_signature_across_function_result_or_unsigne
         {"thought_signature": "sig_turn_1"},
         None,
         None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "expected_source"),
+    (
+        ("gemini", {"uri": "https://redirect.example/a", "title": "fifa.com"}),
+        ("vertex_ai", {"uri": "https://redirect.example/a", "title": "fifa.com", "domain": "fifa.com"}),
+        ("vertex_ai_beta", {"uri": "https://redirect.example/a", "title": "fifa.com", "domain": "fifa.com"}),
+    ),
+)
+def test_search_source_names_its_domain_only_where_generate_content_does(
+    custom_llm_provider: str, expected_source: dict[str, str]
+) -> None:
+    raw: Final = {
+        "id": "v1_grounded",
+        "status": "completed",
+        "steps": [
+            {"type": "google_search_call", "arguments": {"queries": ["world cup final"]}},
+            {
+                "type": "model_output",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Argentina won.",
+                        "annotations": [
+                            {
+                                "type": "url_citation",
+                                "start_index": 0,
+                                "end_index": 14,
+                                "url": "https://redirect.example/a",
+                                "title": "fifa.com",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+
+    response: Final = transform_interactions_response_to_chat_response(
+        raw_response=raw,
+        model="gemini-4-neon",
+        model_response=ModelResponse(),
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert response.vertex_ai_grounding_metadata == [
+        {
+            "groundingChunks": [{"web": expected_source}],
+            "groundingSupports": [
+                {"segment": {"startIndex": 0, "endIndex": 14, "text": "Argentina won."}, "groundingChunkIndices": [0]}
+            ],
+            "webSearchQueries": ["world cup final"],
+        }
     ]

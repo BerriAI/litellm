@@ -14,6 +14,7 @@ _Item = TypeVar("_Item")
 _SEARCH_CALL: Final = "google_search_call"
 _SEARCH_RESULT: Final = "google_search_result"
 _URL_CONTEXT_RESULT: Final = "url_context_result"
+_VERTEX_PROVIDERS: Final = frozenset({"vertex_ai", "vertex_ai_beta"})
 GROUNDING_STEP_TYPES: Final = frozenset({_SEARCH_CALL, _SEARCH_RESULT, _URL_CONTEXT_RESULT})
 
 
@@ -138,7 +139,11 @@ def _span_of(citation: _Citation) -> tuple[int, int, str]:
     return (citation.start, citation.end, citation.text)
 
 
-def _grounding(steps: Sequence[JsonMapping]) -> Mapping[str, object]:
+def _web_source(uri: str, title: str, names_domain: bool) -> Mapping[str, str]:
+    return {"uri": uri, "title": title, **({"domain": title} if names_domain else {})}
+
+
+def _grounding(steps: Sequence[JsonMapping], names_domain: bool) -> Mapping[str, object]:
     citations: Final = _citations(steps)
     sources: Final = tuple(dict.fromkeys((cited.uri, cited.title) for cited in citations))
     source_positions: Final = {source: position for position, source in enumerate(sources)}
@@ -155,7 +160,7 @@ def _grounding(steps: Sequence[JsonMapping]) -> Mapping[str, object]:
     return {
         **({"searchEntryPoint": {"renderedContent": suggestions[-1]}} if suggestions else {}),
         **(
-            {"groundingChunks": tuple({"web": {"uri": uri, "title": title}} for uri, title in sources)}
+            {"groundingChunks": tuple({"web": _web_source(uri, title, names_domain)} for uri, title in sources)}
             if sources
             else {}
         ),
@@ -177,10 +182,14 @@ def _url_context(steps: Sequence[JsonMapping]) -> Mapping[str, object]:
     return {"urlMetadata": retrieved} if retrieved else {}
 
 
-def vertex_metadata_of(steps: Sequence[JsonValue]) -> VertexMetadata:
+def vertex_metadata_of(steps: Sequence[JsonValue], custom_llm_provider: str) -> VertexMetadata:
+    """Vertex generateContent names each search source's domain, and Interactions carries that domain as the
+    citation title."""
     step_maps: Final = tuple(step for step in steps if isinstance(step, dict))
     as_json: Final = TypeAdapter(dict[str, JsonValue])
-    grounding: Final = as_json.validate_python(to_jsonable_python(_grounding(step_maps)))
+    grounding: Final = as_json.validate_python(
+        to_jsonable_python(_grounding(step_maps, custom_llm_provider in _VERTEX_PROVIDERS))
+    )
     url_context: Final = as_json.validate_python(to_jsonable_python(_url_context(step_maps)))
     recited: Final = as_json.validate_python(to_jsonable_python(_recitations(step_maps)))
     return VertexMetadata(

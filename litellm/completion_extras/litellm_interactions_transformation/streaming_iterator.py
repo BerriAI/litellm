@@ -484,7 +484,9 @@ class InteractionsChatStreamingIterator:
             "type": "model_output",
             "content": [{"type": "text", "text": "".join(self._text_pieces), "annotations": list(self._cited_spans)}],
         }
-        return vertex_metadata_of((*(dict(step) for step in self._grounding_steps.values()), answer))
+        return vertex_metadata_of(
+            (*(dict(step) for step in self._grounding_steps.values()), answer), self._custom_llm_provider
+        )
 
     def _delta_annotations(self, step_index: int, raw_delta: JsonMapping) -> tuple[ChatCompletionAnnotation, ...]:
         if raw_delta.get("annotations") is None:
@@ -633,6 +635,9 @@ class InteractionsChatStreamingIterator:
             interaction_map,
             default_code=default_code,
         )
+        failed_usage: Final = interaction_map.get("usage") or event.get("usage")
+        if self._hop_usages and isinstance(failed_usage, dict):
+            self._hop_usages = (*self._hop_usages, failed_usage)
         self._done = True
         if self._async_lines is None:
             self.close()
@@ -689,7 +694,16 @@ class InteractionsChatStreamingIterator:
                 return ()
         return (self._final_chunk(finish_reason, client_continuation_token(interaction_map)),)
 
-    def _final_chunk(self, finish_reason: FinishReason, continuation_token: str | None) -> ModelResponseStream:
+    def _blocked_chunk(self) -> ModelResponseStream:
+        """Google does not bill a blocked interaction and sends no usage with the block, so the chunk says zero
+        instead of leaving the stream wrapper to estimate the prompt."""
+        return self._final_chunk(
+            "content_filter", None, unbilled_usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        )
+
+    def _final_chunk(
+        self, finish_reason: FinishReason, continuation_token: str | None, *, unbilled_usage: Usage | None = None
+    ) -> ModelResponseStream:
         raw_usage: Final = merge_hop_usage(self._hop_usages)
         final_chunk: Final = self._build_chunk(
             Delta(provider_specific_fields={"continuation_token": continuation_token})
@@ -701,7 +715,7 @@ class InteractionsChatStreamingIterator:
                 initial_input_tokens_of(tuple({"usage": usage} for usage in self._hop_usages)),
             )
             if raw_usage is not None
-            else None,
+            else unbilled_usage,
         )
         attach_vertex_metadata(final_chunk, self._vertex_metadata(), keeps_empty=False)
         return final_chunk
@@ -721,7 +735,7 @@ class InteractionsChatStreamingIterator:
         self._done = True
         self._hop_open = False
         self._buffer.append(
-            self._final_chunk("content_filter", None)
+            self._blocked_chunk()
             if is_recitation_block(error)
             else self._final_chunk("length", self._pending_hop_token)
         )
@@ -816,7 +830,7 @@ class InteractionsChatStreamingIterator:
             case "interaction.completed" | "interaction.complete":
                 self._buffer.extend(self._handle_completed(event))
             case "error" if _error_code_of(event) in BLOCKED_ANSWER_ERROR_CODES:
-                self._buffer.append(self._final_chunk("content_filter", None))
+                self._buffer.append(self._blocked_chunk())
                 self._done = True
             case "error" | "interaction.failed" | "interaction.cancelled":
                 failed_inter: Final = event.get("interaction")

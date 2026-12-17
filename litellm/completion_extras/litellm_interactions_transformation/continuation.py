@@ -159,6 +159,12 @@ class RecitationBlockedHop(ValueError):
     pass
 
 
+class FailedHop(ValueError):
+    def __init__(self, message: str, usage: JsonValue) -> None:
+        super().__init__(message)
+        self.usage: Final = usage
+
+
 def _is_recitation_body(body: str) -> bool:
     try:
         parsed: Final = _JSON_VALUE.validate_json(body)

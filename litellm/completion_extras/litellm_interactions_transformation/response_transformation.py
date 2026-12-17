@@ -9,10 +9,10 @@ from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
-from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.cost.shared.usage import (
     InteractionsUsageObjectTransformation,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.factory import encode_tool_call_id_with_signature
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
@@ -362,6 +362,7 @@ def transform_interactions_response_to_chat_response(
     model: str,
     model_response: ModelResponse,
     is_function_call: bool = False,
+    custom_llm_provider: str = "gemini",
 ) -> ModelResponse:
     payload: Final = _to_json_mapping(raw_response)
     raw_steps: Final = payload.get("steps")
@@ -421,7 +422,7 @@ def transform_interactions_response_to_chat_response(
             "usage": transform_interactions_usage(payload.get("usage")),
         }
     )
-    attach_vertex_metadata(chat_response, vertex_metadata_of(steps_seq), keeps_empty=True)
+    attach_vertex_metadata(chat_response, vertex_metadata_of(steps_seq, custom_llm_provider), keeps_empty=True)
     return chat_response
 
 

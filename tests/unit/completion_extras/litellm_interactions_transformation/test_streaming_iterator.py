@@ -442,6 +442,26 @@ def test_stream_blocked_for_recitation_ends_with_a_content_filter_finish_after_t
     assert [chunk.choices[0].finish_reason for chunk in chunks][-1] == "content_filter"
 
 
+def test_stream_blocked_before_any_usage_is_logged_at_zero_tokens_instead_of_a_local_prompt_estimate() -> None:
+    sse_lines: Final = (
+        'data: {"event_type": "interaction.created", "interaction": {"status": "in_progress"}}',
+        'data: {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}',
+        'data: {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "In my younger"}}',
+        'data: {"error": {"message": "Request blocked due to copyright/recitation content.", "code": "recitation"}, "event_type": "error"}',
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=InteractionsChatStreamingIterator(model="gemini-4-neon", sync_lines=iter(sse_lines)),
+        model="gemini-4-neon",
+        custom_llm_provider="vertex_ai",
+        logging_obj=_logging_stub("gemini-4-neon"),
+        stream_options={"include_usage": True},
+    )
+    rebuilt: Final = stream_chunk_builder(list(wrapper), messages=[{"role": "user", "content": "a long prompt " * 50}])  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]  # stream_chunk_builder parameter lacks element type
+    assert rebuilt is not None
+    usage: Final = rebuilt.usage  # pyright: ignore[reportAttributeAccessIssue]  # ModelResponse sets usage dynamically
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (0, 0, 0)
+
+
 def test_legacy_functions_stream_emits_function_call_deltas_and_finish_reason() -> None:
     lines: Final = (
         'data: {"event_type": "interaction.created", "interaction": {"id": "v1_legacy_stream", "status": "in_progress"}}',
