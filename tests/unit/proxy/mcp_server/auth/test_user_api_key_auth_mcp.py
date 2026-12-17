@@ -48,6 +48,60 @@ from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential", "visible_servers"),
+    [("direct-jwt", ["granted"]), ("virtual-key", []), ("acting-team", []), ("credential-scope", [])],
+)
+async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    credential: str,
+    visible_servers: list[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    user: Final = LiteLLM_UserTable(user_id="human", user_role="proxy_admin", object_permission_id="policy")
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_servers=["granted"], mcp_tool_permissions={"granted": ["read"]}
+    )
+    rust_auth_stores.user.rows[user.user_id] = user.model_dump()
+    rust_auth_stores.object_permission.reader[policy.object_permission_id] = policy
+    rust_auth_stores.object_permission.writer[policy.object_permission_id] = policy
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    caller: Final = UserAPIKeyAuth(
+        user_id=user.user_id,
+        user_role=user.user_role,
+        jwt_claims={"sub": user.user_id},
+        team_id="team" if credential == "acting-team" else None,
+        object_permission=(
+            LiteLLM_ObjectPermissionTable(object_permission_id="credential-policy", mcp_servers=[])
+            if credential == "credential-scope"
+            else None
+        ),
+    ).model_copy(update={"via_virtual_key": credential == "virtual-key"})
+    manager: Final = MCPServerManager()
+    manager.registry.update(
+        {
+            name: MCPServer(server_id=name, name=name, server_name=name, transport="http")
+            for name in ("granted", "other")
+        }
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+
+    listed: Final = [
+        server for server in await manager.get_all_allowed_mcp_servers(caller) if server.server_id in manager.registry
+    ]
+    assert [server.server_id for server in listed] == visible_servers
+    tools: Final = {
+        server.server_id: await MCPRequestHandler.get_allowed_tools_for_server(server.server_id, caller)
+        for server in listed
+    }
+    assert tools == {server_id: ["read"] for server_id in visible_servers}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_count", [1, 10])
 async def test_catalog_teams_are_read_once_and_still_restrict_every_servers_tools(
     monkeypatch: pytest.MonkeyPatch, server_count: int

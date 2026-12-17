@@ -2359,6 +2359,30 @@ class MCPRequestHandler:
             # team ceiling.
             allowed_mcp_servers: list[str] = list(base | grants_set)
 
+            user_is_grant_source: Final = (
+                not keyless_source
+                and user_api_key_auth is not None
+                and user_api_key_auth.jwt_claims is not None
+                and bool(user_api_key_auth.user_id)
+                and user_api_key_auth.api_key is None
+                and user_api_key_auth.token is None
+                and not user_api_key_auth.via_virtual_key
+                and not user_api_key_auth.via_oauth2_introspection
+                and not user_api_key_auth.authenticated_by_custom_auth
+                and not user_api_key_auth.is_session_token
+                and user_api_key_auth.team_id is None
+                and user_api_key_auth.agent_id is None
+                and key_object_permission is None
+                and user_api_key_auth.object_permission_id is None
+                and not user_api_key_auth.access_group_ids
+            )
+            if user_is_grant_source:
+                user_grants: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
+                if user_grants is None:
+                    return MCPServerAccess(server_ids=(), scope="unresolved")
+                allowed_mcp_servers = list(user_grants)
+                has_lower_level_mcp_restrictions = bool(user_grants)
+
             #########################################################
             # Check end_user permissions if end_user_id is set
             #########################################################
@@ -2421,7 +2445,7 @@ class MCPRequestHandler:
             # Apply the internal user's own ceiling (the entitlement attached to the human)
             #########################################################
             capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
-                caller_capped, user_api_key_auth, keyless_source=keyless_source
+                caller_capped, user_api_key_auth, keyless_source=keyless_source or user_is_grant_source
             )
             allowed_mcp_servers = list(capped)
             has_lower_level_mcp_restrictions = has_lower_level_mcp_restrictions or caller_restricts or user_restricts
