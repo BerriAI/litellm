@@ -37,7 +37,7 @@ Upgrade note. A deployment that has a custom price on a provider that returns a 
 
 Two things are not covered by the setting. A request price always beats the provider's total. The image and video routes keep their own rule, where a deployment's price beats the cost xAI or a video provider reports.
 
-A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header is billed over a `base_model`. A total in the usage block is not always billed over one. `_cost_request` counts a `base_model` that prices the call as a set price (`caller_set_prices`), so a direct `completion_cost(base_model=...)` call skips the usage block total and prices from the base model's row, as it did before the setting existed. Through the proxy an OpenRouter deployment with only a `base_model` was billed OpenRouter's total, with the setting on and off.
+A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header or in the usage block is billed over a `base_model`, with the setting on and off. A deployment that has both a custom price and a `base_model` follows the custom price rule above.
 
 A custom price counts as the deployment's only when a Router deployment served the call (`router_model_id` is set). On a call no deployment served, such as `litellm.completion(..., input_cost_per_token=...)`, the price was passed for that request and beats the provider's total.
 
