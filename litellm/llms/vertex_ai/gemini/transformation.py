@@ -20,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -909,6 +910,18 @@ def _collect_tool_call_thought_signatures(
     return frozenset(signatures)
 
 
+def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> Sequence[Mapping[str, object]]:
+    """Gemini streams a server-side tool call and its response as separate entries with one id, and a client
+    that collects the stream deltas sends both back, so join them into the single call Gemini expects."""
+    fields: Final = object_mapping(provider_specific_fields) or {}
+    halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
+    keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
+    return tuple(
+        dict(chain.from_iterable(half.items() for key, half in zip(keys, halves, strict=True) if key == invocation_key))
+        for invocation_key in dict.fromkeys(keys)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TargetModel:
     model: str | None
@@ -1470,35 +1483,31 @@ def gemini_convert_messages_with_history(
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
-                _psf = assistant_msg.get("provider_specific_fields")
-                if isinstance(_psf, dict):
-                    _ss_invocations = _psf.get("server_side_tool_invocations")
-                    if isinstance(_ss_invocations, list):
-                        for invocation in _ss_invocations:
-                            # Re-inject toolCall part
-                            tc_part: dict[str, object] = {
-                                "toolCall": {
-                                    "toolType": invocation.get("tool_type"),
-                                    "id": invocation.get("id"),
-                                    "args": invocation.get("args"),
-                                }
-                            }
-                            if "thought_signature" in invocation:
-                                tc_part["thoughtSignature"] = invocation["thought_signature"]
-                            assistant_content.append(tc_part)
+                for invocation in _server_side_invocations_joined_by_id(assistant_msg.get("provider_specific_fields")):
+                    # Re-inject toolCall part
+                    tc_part: dict[str, object] = {
+                        "toolCall": {
+                            "toolType": invocation.get("tool_type"),
+                            "id": invocation.get("id"),
+                            "args": invocation.get("args"),
+                        }
+                    }
+                    if "thought_signature" in invocation:
+                        tc_part["thoughtSignature"] = invocation["thought_signature"]
+                    assistant_content.append(tc_part)
 
-                            # Re-inject toolResponse part if response is present
-                            if "response" in invocation:
-                                tr_dict: dict[str, object] = {
-                                    "id": invocation.get("id"),
-                                    "response": invocation.get("response"),
-                                }
-                                if invocation.get("tool_type"):
-                                    tr_dict["toolType"] = invocation["tool_type"]
-                                tr_part: dict[str, object] = {"toolResponse": tr_dict}
-                                if "response_thought_signature" in invocation:
-                                    tr_part["thoughtSignature"] = invocation["response_thought_signature"]
-                                assistant_content.append(tr_part)
+                    # Re-inject toolResponse part if response is present
+                    if "response" in invocation:
+                        tr_dict: dict[str, object] = {
+                            "id": invocation.get("id"),
+                            "response": invocation.get("response"),
+                        }
+                        if invocation.get("tool_type"):
+                            tr_dict["toolType"] = invocation["tool_type"]
+                        tr_part: dict[str, object] = {"toolResponse": tr_dict}
+                        if "response_thought_signature" in invocation:
+                            tr_part["thoughtSignature"] = invocation["response_thought_signature"]
+                        assistant_content.append(tr_part)
 
                 msg_i += 1
 

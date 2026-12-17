@@ -4615,3 +4615,43 @@ def test_calls_whose_ids_embed_thought_signatures_dedup_by_their_call_id(
     assert _function_call_parts(parts) == expected_call_parts, (
         f"a call id replayed with a different embedded signature must be sent once, got {parts}"
     )
+
+
+def test_gemini_streamed_server_side_tool_call_and_response_halves_replay_as_one_call():
+    """A client that collects stream deltas sends the call and its response as two entries with one id."""
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        gemini_convert_messages_with_history,
+    )
+
+    msg = {
+        "role": "assistant",
+        "content": "Elephant",
+        "provider_specific_fields": {
+            "thought_signatures": ["call_signature", "response_signature", "answer_signature"],
+            "server_side_tool_invocations": [
+                {"tool_type": "MEDIA_PROCESSING", "id": "call_1", "args": None, "thought_signature": "call_signature"},
+                {
+                    "tool_type": "MEDIA_PROCESSING",
+                    "id": "call_1",
+                    "response": {"output": "frames"},
+                    "response_thought_signature": "response_signature",
+                },
+                {"tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["a"]}},
+                {"tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["b"]}},
+            ],
+        },
+    }
+
+    parts = gemini_convert_messages_with_history(messages=[msg], model="gemini-2.5-pro")[0]["parts"]
+
+    assert [part["toolCall"]["args"] for part in parts[3:]] == [{"queries": ["a"]}, {"queries": ["b"]}]
+    assert parts[1:3] == [
+        {
+            "toolCall": {"toolType": "MEDIA_PROCESSING", "id": "call_1", "args": None},
+            "thoughtSignature": "call_signature",
+        },
+        {
+            "toolResponse": {"id": "call_1", "response": {"output": "frames"}, "toolType": "MEDIA_PROCESSING"},
+            "thoughtSignature": "response_signature",
+        },
+    ]
