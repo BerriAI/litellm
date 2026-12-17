@@ -4211,7 +4211,14 @@ class TestStructuredMessagesWriteBack:
         assert "persimmon" not in json.dumps(result["input"])
 
     @pytest.mark.asyncio
-    async def test_an_mcp_result_rewritten_as_text_parts_lands_on_the_mcp_call_as_text(self) -> None:
+    @pytest.mark.parametrize(
+        ("content", "output"),
+        [([{"type": "text", "text": COMPRESSED_MARKER}], COMPRESSED_MARKER), (None, ""), ([], "")],
+        ids=["text-parts", "null", "empty-list"],
+    )
+    async def test_an_mcp_result_rewritten_as_text_parts_lands_on_the_mcp_call_as_text(
+        self, content: object, output: str
+    ) -> None:
         reasoning: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}
         tools: Final = {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "docs", "tools": []}
         call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "f", "output": "x"}
@@ -4221,9 +4228,9 @@ class TestStructuredMessagesWriteBack:
             "input": [{"role": "user", "content": "look it up"}, reasoning, tools, call, user],
         }
 
-        result: Final = await OpenAIResponsesHandler().process_input_messages(data, ToolRowPartsGuardrail())
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, ToolRowContentGuardrail(content))
 
-        assert result["input"][1:] == [reasoning, tools, {**call, "output": COMPRESSED_MARKER}, user]
+        assert result["input"][1:] == [reasoning, tools, {**call, "output": output}, user]
 
     @pytest.mark.asyncio
     async def test_string_input_becomes_rewritten_message_list(self):
@@ -4553,8 +4560,12 @@ class FlaggedCallRemovingGuardrail(CustomGuardrail):
         return {**inputs, "structured_messages": [{k: v for k, v in row.items() if v != []} for row in kept]}
 
 
-class ToolRowPartsGuardrail(CustomGuardrail):
-    """Guardrail that rewrites every tool-result row as a list of text parts."""
+class ToolRowContentGuardrail(CustomGuardrail):
+    """Guardrail that sets the content of every tool-result row to the value it was given."""
+
+    def __init__(self, content: object) -> None:
+        super().__init__()
+        self.content: Final = content
 
     async def apply_guardrail(
         self,
@@ -4564,7 +4575,7 @@ class ToolRowPartsGuardrail(CustomGuardrail):
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         rows: Final = [
-            {**m, "content": [{"type": "text", "text": COMPRESSED_MARKER}]} if m.get("role") == "tool" else m
+            {**m, "content": copy.deepcopy(self.content)} if m.get("role") == "tool" else m
             for m in inputs.get("structured_messages") or []
         ]
         return {**inputs, "structured_messages": rows}

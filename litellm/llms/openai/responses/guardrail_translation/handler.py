@@ -1423,11 +1423,15 @@ class _McpRewrites(NamedTuple):
 def _mcp_result_text(row: Mapping[str, object]) -> str | None:
     """A rewritten MCP result row as the text an ``mcp_call`` output holds, or ``None`` when it holds more than text."""
     content: Final = row.get("content")
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
-    parts: Final = as_object_list(content) or ()
+    parts: Final = as_object_list(content)
+    if parts is None:
+        return None
     texts: Final = tuple(text for part in parts if (text := _tool_output_part_text(part)) is not None)
-    return "".join(texts) if parts and len(texts) == len(parts) else None
+    return "".join(texts) if len(texts) == len(parts) else None
 
 
 def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites) -> object | None:
