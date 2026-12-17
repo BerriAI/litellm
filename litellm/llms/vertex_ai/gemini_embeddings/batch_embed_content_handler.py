@@ -5,7 +5,7 @@ Google AI Studio /batchEmbedContents Embeddings Endpoint
 import functools
 import json
 from asyncio import CancelledError
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
@@ -97,37 +97,31 @@ class _ChunksAnswer(Protocol):
 
 
 def _post_chunks(
-    logging_obj: "LiteLLMLoggingObj | None",
-    answer: _ChunksAnswer,
-    posts: Sequence[Callable[[], object]],
-    answered: tuple[object, ...] = (),
+    logging_obj: "LiteLLMLoggingObj | None", answer: _ChunksAnswer, posts: Iterable[Callable[[], object]]
 ) -> EmbeddingResponse:
-    if not posts:
-        return answer(response_jsons=answered)
-    try:
-        response_json: Final = posts[0]()
-    except Exception:
-        if answered:
-            _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
-        raise
-    return _post_chunks(logging_obj, answer, posts[1:], (*answered, response_json))
+    answered: tuple[object, ...] = ()
+    for post in posts:
+        try:
+            answered = (*answered, post())
+        except Exception:
+            if answered:
+                _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
+            raise
+    return answer(response_jsons=answered)
 
 
 async def _async_post_chunks(
-    logging_obj: "LiteLLMLoggingObj | None",
-    answer: _ChunksAnswer,
-    posts: Sequence[Callable[[], Awaitable[object]]],
-    answered: tuple[object, ...] = (),
+    logging_obj: "LiteLLMLoggingObj | None", answer: _ChunksAnswer, posts: Iterable[Callable[[], Awaitable[object]]]
 ) -> EmbeddingResponse:
-    if not posts:
-        return answer(response_jsons=answered)
-    try:
-        response_json: Final = await posts[0]()
-    except (Exception, CancelledError):
-        if answered:
-            _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
-        raise
-    return await _async_post_chunks(logging_obj, answer, posts[1:], (*answered, response_json))
+    answered: tuple[object, ...] = ()
+    for post in posts:
+        try:
+            answered = (*answered, await post())
+        except (Exception, CancelledError):
+            if answered:
+                _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
+            raise
+    return answer(response_jsons=answered)
 
 
 def _batch_embed_contents_url(embed_content_url: str) -> str:
@@ -384,7 +378,7 @@ class GoogleBatchEmbeddings(VertexLLM):
             return _post_chunks(
                 logging_obj,
                 answer,
-                tuple(
+                (
                     functools.partial(_post_json, sync_handler, batch_url, headers, {"requests": chunk})
                     for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
@@ -511,7 +505,7 @@ class GoogleBatchEmbeddings(VertexLLM):
             return await _async_post_chunks(
                 logging_obj,
                 answer,
-                tuple(
+                (
                     functools.partial(_async_post_json, async_handler, batch_url, headers, {"requests": chunk})
                     for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
