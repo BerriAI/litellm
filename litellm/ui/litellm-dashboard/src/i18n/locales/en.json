@@ -21570,7 +21570,8 @@
         "index": "Index: {{index}}"
       },
       "modelInfo": {
-        "label": "Model Info"
+        "label": "Model Info",
+        "readOnly": "Read only. These are all of the data fields the proxy holds for this model. Set prices under Custom pricing above."
       },
       "litellmParams": {
         "label": "LiteLLM Params",
@@ -21578,6 +21579,15 @@
       },
       "team": {
         "label": "Team"
+      },
+      "longContextInputCost": {
+        "label": "Input Cost above {{threshold}} tokens (per 1M tokens)"
+      },
+      "longContextOutputCost": {
+        "label": "Output Cost above {{threshold}} tokens (per 1M tokens)"
+      },
+      "longContextCost": {
+        "placeholder": "Follows the cost map if blank"
       }
     },
     "validation": {
@@ -21593,6 +21603,14 @@
     "actions": {
       "cancel": "Cancel",
       "saveChanges": "Save Changes"
+    },
+    "customPricing": {
+      "label": "Custom pricing",
+      "onDescription": "Prices set here override the model cost map for this model. Turn off and save to clear them.",
+      "offDescription": "This model follows the model cost map. Turn on to set your own prices.",
+      "warningTitle": "Custom pricing is not recommended",
+      "warning": "Only set custom prices if you have a custom deal with the provider and you know what you are doing. We recommend using the model cost map instead and pulling it regularly. Prices set here stay fixed when the cost map is refreshed.",
+      "customBadge": "Custom"
     }
   },
   "modelInfoView": {
@@ -21653,7 +21671,6 @@
       "storingCredential": "Storing credential..",
       "credentialStored": "Credential stored successfully",
       "invalidLitellmParams": "LiteLLM Params must be a valid JSON object",
-      "invalidModelInfo": "Invalid JSON in Model Info",
       "updateSuccess": "Model settings updated successfully",
       "noComplexityTiers": "No complexity tiers are configured yet, so there is nothing to test.",
       "testingConnection": "Testing connection...",

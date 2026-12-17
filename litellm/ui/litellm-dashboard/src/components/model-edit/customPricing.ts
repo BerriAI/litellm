@@ -1,0 +1,116 @@
+export const BASE_PRICING_PARAMS = {
+  input_cost: "input_cost_per_token",
+  output_cost: "output_cost_per_token",
+  cache_read_cost: "cache_read_input_token_cost",
+  cache_write_cost: "cache_creation_input_token_cost",
+  cache_write_cost_1h: "cache_creation_input_token_cost_above_1hr",
+} as const;
+
+export type BasePricingField = keyof typeof BASE_PRICING_PARAMS;
+export type LongContextPricingParam = `${"input" | "output"}_cost_per_token_above_${string}_tokens`;
+export type TouchedPricingField = BasePricingField | LongContextPricingParam;
+
+type Params = Readonly<Record<string, unknown>>;
+
+interface PricedModel {
+  litellm_params?: Params | null;
+  model_info?: (Params & { pricing_overrides?: readonly string[] }) | null;
+}
+
+const LONG_CONTEXT_PARAM = /^(input|output)_cost_per_token_above_(\d+)k_tokens$/;
+
+export const isLongContextPricingParam = (key: string): key is LongContextPricingParam => LONG_CONTEXT_PARAM.test(key);
+
+export const isFormPricingParam = (key: string): boolean =>
+  isLongContextPricingParam(key) || Object.values<string>(BASE_PRICING_PARAMS).includes(key);
+
+export interface LongContextTier {
+  threshold: string;
+  input: LongContextPricingParam;
+  output: LongContextPricingParam;
+}
+
+export const longContextTiers = (model: PricedModel): LongContextTier[] => {
+  const thresholds = [model.litellm_params, model.model_info]
+    .flatMap((source) => Object.entries(source ?? {}))
+    .flatMap(([key, value]) => {
+      const match = value == null ? null : LONG_CONTEXT_PARAM.exec(key);
+      return match ? [Number(match[2])] : [];
+    });
+  return [...new Set(thresholds)]
+    .sort((a, b) => a - b)
+    .map((threshold) => ({
+      threshold: `${threshold}k`,
+      input: `input_cost_per_token_above_${threshold}k_tokens`,
+      output: `output_cost_per_token_above_${threshold}k_tokens`,
+    }));
+};
+
+export const customPricingParams = (model: PricedModel): string[] => [
+  ...new Set([
+    ...Object.entries(model.litellm_params ?? {})
+      .filter(([key, value]) => value != null && isFormPricingParam(key))
+      .map(([key]) => key),
+    ...(model.model_info?.pricing_overrides ?? []),
+  ]),
+];
+
+interface PricingPatchInput {
+  customPricing: boolean;
+  values: Readonly<Record<BasePricingField, number | null>> & {
+    long_context_costs?: Readonly<Record<string, number | null>>;
+  };
+  isFieldTouched: (field: TouchedPricingField) => boolean;
+  stored: PricedModel;
+}
+
+export interface PricingPatch {
+  set: Record<string, number | null>;
+  remove: string[];
+}
+
+export const buildPricingPatch = ({
+  customPricing,
+  values,
+  isFieldTouched,
+  stored,
+}: PricingPatchInput): PricingPatch => {
+  if (!customPricing) {
+    return { set: {}, remove: customPricingParams(stored) };
+  }
+
+  const set: Record<string, number | null> = {};
+  for (const field of Object.keys(BASE_PRICING_PARAMS) as BasePricingField[]) {
+    if (isFieldTouched(field)) set[BASE_PRICING_PARAMS[field]] = values[field];
+  }
+  if (!isFieldTouched("cache_read_cost") && isFieldTouched("input_cost")) {
+    const cacheReadCost = values.cache_read_cost ?? values.input_cost;
+    if (cacheReadCost !== null) set.cache_read_input_token_cost = cacheReadCost;
+  }
+
+  const remove: string[] = [];
+  for (const [param, rate] of Object.entries(values.long_context_costs ?? {})) {
+    if (!isLongContextPricingParam(param) || !isFieldTouched(param)) continue;
+    if (rate === null) remove.push(param);
+    else set[param] = rate;
+  }
+  return { set, remove };
+};
+
+export const withoutPricingOverrides = (
+  modelInfo: Readonly<Record<string, unknown>>,
+  removed: readonly string[],
+): Record<string, unknown> => ({
+  ...Object.fromEntries(Object.entries(modelInfo).filter(([key]) => !removed.includes(key))),
+  ...(Array.isArray(modelInfo.pricing_overrides) && {
+    pricing_overrides: modelInfo.pricing_overrides.filter((field) => !removed.includes(field)),
+  }),
+});
+
+export const newLongContextParams = (
+  extraParams: Params,
+  formCosts: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(extraParams).filter(([key]) => isLongContextPricingParam(key) && !(key in (formCosts ?? {}))),
+  );

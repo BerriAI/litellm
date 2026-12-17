@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleHelp } from "lucide-react";
+import { CircleHelp, TriangleAlert } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { credentialOptions } from "@/components/shared/credentialOptions";
 import { AttachedCredential, CredentialNameHint } from "@/components/shared/CredentialIdentity";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -38,6 +39,12 @@ import VectorStoreSelector from "./vector_store_management/VectorStoreSelector";
 import { formatPtuUtcDisplay } from "../utils/ptuDatetime";
 import { PTU_COUNT_FIELD, PTU_END_FIELD, PTU_RATE_FIELD, PTU_START_FIELD } from "../utils/ptuValidation";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import {
+  BASE_PRICING_PARAMS,
+  customPricingParams,
+  isLongContextPricingParam,
+  longContextTiers,
+} from "./model-edit/customPricing";
 import { toModelEditFormValues } from "./model-edit/mapper";
 import {
   buildModelEditSchema,
@@ -72,16 +79,8 @@ const PTU_EDIT_FIELDS: PtuEditField[] = [
   { name: PTU_END_FIELD, label: "modelInfoEditForm.fields.ptuEffectiveTo.label", input: "datetime" },
 ];
 
-const COST_SOURCES: Record<TouchedPricingField, string> = {
-  input_cost: "input_cost_per_token",
-  output_cost: "output_cost_per_token",
-  cache_read_cost: "cache_read_input_token_cost",
-  cache_write_cost: "cache_creation_input_token_cost",
-  cache_write_cost_1h: "cache_creation_input_token_cost_above_1hr",
-};
-
 const displayCost = (localModelData: any, field: TouchedPricingField, t: TFunction = i18n.t.bind(i18n)): string => {
-  const key = COST_SOURCES[field];
+  const key = isLongContextPricingParam(field) ? field : BASE_PRICING_PARAMS[field];
   const rate = localModelData?.litellm_params?.[key] ?? localModelData?.model_info?.[key];
   return rate != null ? (Number(rate) * 1_000_000).toFixed(4) : t("modelInfoEditForm.notSet");
 };
@@ -238,9 +237,25 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     </div>
   );
 
+  const customPricing = Boolean(form.watch("custom_pricing"));
+  const customParams = customPricingParams(localModelData);
+  const tiers = longContextTiers(localModelData);
+
   const pricingField = (name: TouchedPricingField, label: string, placeholder: string, description?: string) =>
     isEditing ? (
-      <FormField control={form.control} name={name} label={label} description={description}>
+      <FormField
+        control={form.control}
+        name={isLongContextPricingParam(name) ? `long_context_costs.${name}` : name}
+        label={
+          <>
+            {label}
+            {customParams.includes(isLongContextPricingParam(name) ? name : BASE_PRICING_PARAMS[name]) && (
+              <Badge variant="outline">{t("modelInfoEditForm.customPricing.customBadge")}</Badge>
+            )}
+          </>
+        }
+        description={description}
+      >
         {({ value, onChange, ...control }) => (
           <NumericalInput
             {...control}
@@ -297,15 +312,75 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               localModelData.litellm_model_name,
             )}
 
-            {pricingField(
-              "input_cost",
-              t("modelInfoEditForm.fields.inputCost.label"),
-              t("modelInfoEditForm.fields.inputCost.placeholder"),
+            {isEditing && (
+              <FormField
+                control={form.control}
+                name="custom_pricing"
+                label={t("modelInfoEditForm.customPricing.label")}
+                description={t(
+                  customPricing
+                    ? "modelInfoEditForm.customPricing.onDescription"
+                    : "modelInfoEditForm.customPricing.offDescription",
+                )}
+                orientation="horizontal"
+              >
+                {({ id, value, onChange, onBlur }) => (
+                  <Switch id={id} onBlur={onBlur} checked={Boolean(value)} onCheckedChange={onChange} />
+                )}
+              </FormField>
             )}
-            {pricingField(
-              "output_cost",
-              t("modelInfoEditForm.fields.outputCost.label"),
-              t("modelInfoEditForm.fields.outputCost.placeholder"),
+            {isEditing && customPricing && (
+              <Alert>
+                <TriangleAlert />
+                <AlertTitle>{t("modelInfoEditForm.customPricing.warningTitle")}</AlertTitle>
+                <AlertDescription>{t("modelInfoEditForm.customPricing.warning")}</AlertDescription>
+              </Alert>
+            )}
+            {(!isEditing || customPricing) && (
+              <>
+                {pricingField(
+                  "input_cost",
+                  t("modelInfoEditForm.fields.inputCost.label"),
+                  t("modelInfoEditForm.fields.inputCost.placeholder"),
+                )}
+                {pricingField(
+                  "output_cost",
+                  t("modelInfoEditForm.fields.outputCost.label"),
+                  t("modelInfoEditForm.fields.outputCost.placeholder"),
+                )}
+                {tiers.map(({ threshold, input, output }) => (
+                  <React.Fragment key={threshold}>
+                    {pricingField(
+                      input,
+                      t("modelInfoEditForm.fields.longContextInputCost.label", { threshold }),
+                      t("modelInfoEditForm.fields.longContextCost.placeholder"),
+                    )}
+                    {pricingField(
+                      output,
+                      t("modelInfoEditForm.fields.longContextOutputCost.label", { threshold }),
+                      t("modelInfoEditForm.fields.longContextCost.placeholder"),
+                    )}
+                  </React.Fragment>
+                ))}
+                {pricingField(
+                  "cache_read_cost",
+                  t("modelInfoEditForm.fields.cacheReadCost.label"),
+                  t("modelInfoEditForm.fields.cacheReadCost.placeholder"),
+                  t("modelInfoEditForm.fields.cacheReadCost.description"),
+                )}
+                {pricingField(
+                  "cache_write_cost",
+                  t("modelInfoEditForm.fields.cacheWriteCost.label"),
+                  t("modelInfoEditForm.fields.cacheWriteCost.placeholder"),
+                  t("modelInfoEditForm.fields.cacheWriteCost.description"),
+                )}
+                {pricingField(
+                  "cache_write_cost_1h",
+                  t("modelInfoEditForm.fields.cacheWriteCost1h.label"),
+                  t("modelInfoEditForm.fields.cacheWriteCost1h.placeholder"),
+                  t("modelInfoEditForm.fields.cacheWriteCost1h.description"),
+                )}
+              </>
             )}
 
             {ptuCostAttributionEnabled &&
@@ -344,25 +419,6 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                   )}
                 </div>
               ))}
-
-            {pricingField(
-              "cache_read_cost",
-              t("modelInfoEditForm.fields.cacheReadCost.label"),
-              t("modelInfoEditForm.fields.cacheReadCost.placeholder"),
-              t("modelInfoEditForm.fields.cacheReadCost.description"),
-            )}
-            {pricingField(
-              "cache_write_cost",
-              t("modelInfoEditForm.fields.cacheWriteCost.label"),
-              t("modelInfoEditForm.fields.cacheWriteCost.placeholder"),
-              t("modelInfoEditForm.fields.cacheWriteCost.description"),
-            )}
-            {pricingField(
-              "cache_write_cost_1h",
-              t("modelInfoEditForm.fields.cacheWriteCost1h.label"),
-              t("modelInfoEditForm.fields.cacheWriteCost1h.placeholder"),
-              t("modelInfoEditForm.fields.cacheWriteCost1h.description"),
-            )}
 
             {textField(
               "api_base",
@@ -639,24 +695,14 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
             <div>
               <FieldLabel>{t("modelInfoEditForm.fields.modelInfo.label")}</FieldLabel>
-              {isEditing ? (
-                <FormField control={form.control} name="model_info">
-                  {({ value, ...control }) => (
-                    <Textarea
-                      {...control}
-                      rows={4}
-                      placeholder={codeSamples.models.perModelLimitsJson}
-                      defaultValue={JSON.stringify(modelData.model_info, null, 2)}
-                    />
-                  )}
-                </FormField>
-              ) : (
-                <Display>
-                  <pre className="mt-1 overflow-auto rounded-sm bg-muted p-2 text-xs">
-                    {JSON.stringify(localModelData.model_info, null, 2)}
-                  </pre>
-                </Display>
+              {isEditing && (
+                <p className="text-sm text-muted-foreground">{t("modelInfoEditForm.fields.modelInfo.readOnly")}</p>
               )}
+              <Display>
+                <pre className="mt-1 overflow-auto rounded-sm bg-muted p-2 text-xs">
+                  {JSON.stringify(localModelData.model_info, null, 2)}
+                </pre>
+              </Display>
             </div>
 
             <div>

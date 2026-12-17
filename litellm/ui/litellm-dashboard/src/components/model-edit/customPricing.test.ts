@@ -1,0 +1,190 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  buildPricingPatch,
+  customPricingParams,
+  longContextTiers,
+  newLongContextParams,
+  withoutPricingOverrides,
+  type TouchedPricingField,
+} from "./customPricing";
+import { editableModelExtraParams } from "@/utils/modelEditParams";
+
+const blankValues = {
+  input_cost: null,
+  output_cost: null,
+  cache_read_cost: null,
+  cache_write_cost: null,
+  cache_write_cost_1h: null,
+};
+
+const touched =
+  (...fields: TouchedPricingField[]) =>
+  (field: TouchedPricingField) =>
+    fields.includes(field);
+
+describe("longContextTiers", () => {
+  it("offers one input and output pair per threshold priced on the model, smallest first", () => {
+    const model = {
+      litellm_params: { model: "gpt-5.4", output_cost_per_token_above_512k_tokens: 0.00003 },
+      model_info: {
+        input_cost_per_token_above_272k_tokens: 0.000005,
+        output_cost_per_token_above_272k_tokens: 0.0000225,
+        input_cost_per_token_above_128k_tokens: null,
+      },
+    };
+
+    expect(longContextTiers(model)).toEqual([
+      {
+        threshold: "272k",
+        input: "input_cost_per_token_above_272k_tokens",
+        output: "output_cost_per_token_above_272k_tokens",
+      },
+      {
+        threshold: "512k",
+        input: "input_cost_per_token_above_512k_tokens",
+        output: "output_cost_per_token_above_512k_tokens",
+      },
+    ]);
+  });
+
+  it("offers nothing for a model with no long context price", () => {
+    expect(longContextTiers({ litellm_params: { model: "gpt-4o" }, model_info: { input_cost_per_token: 1 } })).toEqual(
+      [],
+    );
+  });
+});
+
+describe("customPricingParams", () => {
+  it("lists the prices stored on the deployment and the overrides the proxy reports, without cost map prices", () => {
+    const model = {
+      litellm_params: {
+        model: "gpt-5.4",
+        input_cost_per_token: 0.000001,
+        output_cost_per_token: null,
+        input_cost_per_token_above_272k_tokens: 0.000002,
+        rpm: 10,
+      },
+      model_info: {
+        output_cost_per_token: 0.00001,
+        pricing_overrides: ["input_cost_per_token", "input_cost_per_character"],
+      },
+    };
+
+    expect(customPricingParams(model).sort()).toEqual([
+      "input_cost_per_character",
+      "input_cost_per_token",
+      "input_cost_per_token_above_272k_tokens",
+    ]);
+  });
+
+  it("is empty for a model that follows the cost map", () => {
+    const model = {
+      litellm_params: { model: "gpt-4o" },
+      model_info: { input_cost_per_token: 0.0000025, pricing_overrides: [] },
+    };
+    expect(customPricingParams(model)).toEqual([]);
+  });
+});
+
+describe("buildPricingPatch", () => {
+  const stored = {
+    litellm_params: {
+      model: "gpt-5.4",
+      input_cost_per_token: 0.000001,
+      input_cost_per_token_above_272k_tokens: 0.000002,
+    },
+    model_info: { pricing_overrides: ["input_cost_per_token", "input_cost_per_token_above_272k_tokens"] },
+  };
+
+  it("removes every custom price and sets none when custom pricing is turned off", () => {
+    const patch = buildPricingPatch({
+      customPricing: false,
+      values: { ...blankValues, input_cost: 0.000009 },
+      isFieldTouched: touched("input_cost"),
+      stored,
+    });
+
+    expect(patch.set).toEqual({});
+    expect(patch.remove.sort()).toEqual(["input_cost_per_token", "input_cost_per_token_above_272k_tokens"]);
+  });
+
+  it("sets only the prices the user changed and leaves the rest to the cost map", () => {
+    const patch = buildPricingPatch({
+      customPricing: true,
+      values: {
+        ...blankValues,
+        output_cost: 0.00002,
+        cache_write_cost: 0.000004,
+        long_context_costs: {
+          input_cost_per_token_above_272k_tokens: 0.000006,
+          output_cost_per_token_above_272k_tokens: 0.00003,
+        },
+      },
+      isFieldTouched: touched("output_cost", "input_cost_per_token_above_272k_tokens"),
+      stored,
+    });
+
+    expect(patch).toEqual({
+      set: { output_cost_per_token: 0.00002, input_cost_per_token_above_272k_tokens: 0.000006 },
+      remove: [],
+    });
+  });
+
+  it("clears a blanked base price with null and removes a blanked long context price", () => {
+    const patch = buildPricingPatch({
+      customPricing: true,
+      values: { ...blankValues, long_context_costs: { input_cost_per_token_above_272k_tokens: null } },
+      isFieldTouched: touched("output_cost", "input_cost_per_token_above_272k_tokens"),
+      stored,
+    });
+
+    expect(patch).toEqual({
+      set: { output_cost_per_token: null },
+      remove: ["input_cost_per_token_above_272k_tokens"],
+    });
+  });
+
+  it("defaults an untouched blank cache read price to a changed input price", () => {
+    const patch = buildPricingPatch({
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0.000003 },
+      isFieldTouched: touched("input_cost"),
+      stored,
+    });
+
+    expect(patch.set).toEqual({ input_cost_per_token: 0.000003, cache_read_input_token_cost: 0.000003 });
+  });
+});
+
+describe("withoutPricingOverrides", () => {
+  it("drops the removed prices and their override markers and keeps everything else", () => {
+    const modelInfo = {
+      id: "abc",
+      input_cost_per_token: 0.000001,
+      output_cost_per_token: 0.00001,
+      pricing_overrides: ["input_cost_per_token", "output_cost_per_token"],
+    };
+
+    expect(withoutPricingOverrides(modelInfo, ["input_cost_per_token"])).toEqual({
+      id: "abc",
+      output_cost_per_token: 0.00001,
+      pricing_overrides: ["output_cost_per_token"],
+    });
+  });
+});
+
+describe("long context prices and the LiteLLM Params JSON", () => {
+  const params = { input_cost_per_token_above_200k_tokens: 0.000004, input_cost_per_character: 0.1, rpm_limit: 5 };
+
+  it("keeps the prices that have their own box out of the JSON", () => {
+    expect(editableModelExtraParams(params)).toEqual({ input_cost_per_character: 0.1, rpm_limit: 5 });
+  });
+
+  it("still saves a long context price typed into the JSON for a threshold the form has no box for", () => {
+    expect(newLongContextParams(params, { input_cost_per_token_above_272k_tokens: 1 })).toEqual({
+      input_cost_per_token_above_200k_tokens: 0.000004,
+    });
+    expect(newLongContextParams(params, { input_cost_per_token_above_200k_tokens: 4 })).toEqual({});
+  });
+});

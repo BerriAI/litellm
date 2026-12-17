@@ -598,6 +598,7 @@ describe("ModelInfoView", () => {
     render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} />, { wrapper });
 
     await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
     const costInput = screen.getByPlaceholderText("Enter input cost") as HTMLInputElement;
     await user.clear(costInput);
     await user.type(costInput, "5");
@@ -1809,6 +1810,8 @@ describe("ModelInfoView", () => {
       expect(await screen.findByRole("button", { name: /edit settings/i })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /edit settings/i }));
       expect(await screen.findByRole("button", { name: /save changes/i })).toBeInTheDocument();
+      const customPricing = screen.getByRole("switch", { name: "Custom pricing" });
+      if (customPricing.getAttribute("aria-checked") !== "true") await user.click(customPricing);
     };
 
     const openSelect = async (user: ReturnType<typeof userEvent.setup>, triggerText: string) => {
@@ -1993,17 +1996,68 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params.tags).toEqual(["production_tag"]);
     });
 
-    it("sends the edited model info JSON", async () => {
+    it("offers no editable Model Info box and saves the stored model info unchanged", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
 
-      const modelInfo = screen.getByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}');
-      await user.clear(modelInfo);
-      await user.paste('{"id":"123","team_id":"team-7"}');
+      expect(screen.queryByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}')).not.toBeInTheDocument();
+      expect(screen.getByText(/Read only\. These are all of the data fields/)).toBeInTheDocument();
 
       const payload = await save(user);
 
-      expect(payload.model_info).toMatchObject({ team_id: "team-7" });
+      expect(payload.model_info).toMatchObject({ id: "123" });
+    });
+
+    it("removes the custom prices and sends none when Custom pricing is turned off", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: {
+          ...defaultModelData.litellm_params,
+          input_cost_per_token: 0.000004,
+          output_cost_per_token_above_272k_tokens: 0.00003,
+        },
+        model_info: {
+          ...defaultModelData.model_info,
+          pricing_overrides: ["input_cost_per_token", "output_cost_per_token_above_272k_tokens"],
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByPlaceholderText("Enter input cost"), { target: { value: "9" } });
+
+      await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
+      expect(screen.queryByPlaceholderText("Enter input cost")).not.toBeInTheDocument();
+      const payload = await save(user);
+
+      expect([...payload.litellm_params_to_remove].sort()).toEqual([
+        "input_cost_per_token",
+        "output_cost_per_token_above_272k_tokens",
+      ]);
+      expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token_above_272k_tokens");
+    });
+
+    it("saves an edited long context price under its own LiteLLM param", async () => {
+      const tiered = {
+        ...defaultModelData,
+        model_info: {
+          ...defaultModelData.model_info,
+          input_cost_per_token_above_272k_tokens: 0.000005,
+          output_cost_per_token_above_272k_tokens: 0.0000225,
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [tiered] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByLabelText("Input Cost above 272k tokens (per 1M tokens)"), {
+        target: { value: "6" },
+      });
+
+      const payload = await save(user);
+
+      expect(payload.litellm_params.input_cost_per_token_above_272k_tokens).toBe(6 / 1_000_000);
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token_above_272k_tokens");
     });
 
     it("sends the team picked in the Team ID selector", async () => {
@@ -2312,7 +2366,7 @@ describe("ModelInfoView", () => {
 
         expect(screen.queryByRole("button", { name: /add injection point/i })).not.toBeInTheDocument();
 
-        await user.click(screen.getByRole("switch"));
+        await user.click(screen.getByRole("switch", { name: /cache control/i }));
 
         expect(await screen.findByRole("button", { name: /add injection point/i })).toBeInTheDocument();
       });
@@ -2331,7 +2385,7 @@ describe("ModelInfoView", () => {
         const user = userEvent.setup();
         await enterEditMode(user);
 
-        await user.click(screen.getByRole("switch"));
+        await user.click(screen.getByRole("switch", { name: /cache control/i }));
         const payload = await save(user);
 
         expect(payload.litellm_params.cache_control_injection_points).toBeNull();

@@ -1,5 +1,6 @@
 import { editableModelExtraParams } from "@/utils/modelEditParams";
 import { utcIsoToPickerValue } from "@/utils/ptuDatetime";
+import { customPricingParams, longContextTiers } from "./customPricing";
 import type { ModelEditFormValues } from "./schema";
 
 const perMillionTokens = (...rates: (number | null | undefined)[]): number | null => {
@@ -26,6 +27,15 @@ export const toModelEditFormValues = (localModelData: any, isWildcardModel: bool
   output_cost: perMillionTokens(
     localModelData.litellm_params?.output_cost_per_token,
     localModelData.model_info?.output_cost_per_token,
+  ),
+  custom_pricing: customPricingParams(localModelData).length > 0,
+  long_context_costs: Object.fromEntries(
+    longContextTiers(localModelData)
+      .flatMap(({ input, output }) => [input, output])
+      .map((param) => [
+        param,
+        perMillionTokens(localModelData.litellm_params?.[param], localModelData.model_info?.[param]),
+      ]),
   ),
   ptu_count: localModelData.model_info?.ptu_count ?? null,
   cost_per_ptu_per_hour: localModelData.model_info?.cost_per_ptu_per_hour ?? null,

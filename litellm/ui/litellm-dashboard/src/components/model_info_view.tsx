@@ -19,6 +19,7 @@ import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
+import { buildPricingPatch, newLongContextParams, withoutPricingOverrides } from "./model-edit/customPricing";
 import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
 import { truncateString } from "../utils/textUtils";
 import AutoRouterConnectionTest from "./add_model/auto_router_connection_test";
@@ -275,6 +276,7 @@ export default function ModelInfoView({
 
       const updatedLitellmParams: Record<string, unknown> = {
         ...editableModelExtraParams(parsedExtraParams),
+        ...newLongContextParams(parsedExtraParams, values.long_context_costs),
         model: values.litellm_model_name,
         api_base: values.api_base,
         custom_llm_provider: values.custom_llm_provider,
@@ -288,26 +290,15 @@ export default function ModelInfoView({
         tags: values.tags,
       };
 
-      if (isFieldTouched("input_cost")) {
-        updatedLitellmParams.input_cost_per_token = values.input_cost;
-      }
-      if (isFieldTouched("output_cost")) {
-        updatedLitellmParams.output_cost_per_token = values.output_cost;
-      }
-      if (isFieldTouched("cache_read_cost")) {
-        updatedLitellmParams.cache_read_input_token_cost = values.cache_read_cost;
-      } else if (isFieldTouched("input_cost")) {
-        const cacheReadCost = values.cache_read_cost ?? values.input_cost;
-        if (cacheReadCost !== null) {
-          updatedLitellmParams.cache_read_input_token_cost = cacheReadCost;
-        }
-      }
-      if (isFieldTouched("cache_write_cost")) {
-        updatedLitellmParams.cache_creation_input_token_cost = values.cache_write_cost;
-      }
-      if (isFieldTouched("cache_write_cost_1h")) {
-        updatedLitellmParams.cache_creation_input_token_cost_above_1hr = values.cache_write_cost_1h;
-      }
+      const pricingEdit = {
+        customPricing: Boolean(values.custom_pricing),
+        values,
+        isFieldTouched,
+        stored: localModelData ?? {},
+      };
+      const pricingPatch = buildPricingPatch(pricingEdit);
+      Object.assign(updatedLitellmParams, pricingPatch.set);
+      for (const param of pricingPatch.remove) delete updatedLitellmParams[param];
 
       const storedCredentialName: string | null = localModelData?.litellm_params?.litellm_credential_name ?? null;
       const selectedCredentialName: string | null = values.litellm_credential_name ?? null;
@@ -338,34 +329,20 @@ export default function ModelInfoView({
         delete updatedLitellmParams.cache_control_injection_points;
       }
 
-      // Parse the model_info from the form values
-      let updatedModelInfo;
-      try {
-        updatedModelInfo = values.model_info ? JSON.parse(values.model_info) : modelData?.model_info;
-        // Update access_groups from the form
-        if (values.model_access_group) {
-          updatedModelInfo = {
-            ...updatedModelInfo,
-            access_groups: values.model_access_group,
-          };
-        }
-        // Override health_check_model from the form
-        if (values.health_check_model !== undefined) {
-          updatedModelInfo = {
-            ...updatedModelInfo,
-            health_check_model: values.health_check_model,
-          };
-        }
-        if (values.team_id) updatedModelInfo = { ...updatedModelInfo, team_id: values.team_id };
-        updatedModelInfo = applyPtuModelInfo(updatedModelInfo, values, ptuCostAttributionEnabled);
-      } catch (e) {
-        toast.fromError(t("modelInfoView.toasts.invalidModelInfo"));
-        return;
-      }
+      const formModelInfo: Record<string, unknown> = {
+        ...modelData?.model_info,
+        ...(values.model_access_group && { access_groups: values.model_access_group }),
+        ...(values.health_check_model !== undefined && { health_check_model: values.health_check_model }),
+        ...(values.team_id && { team_id: values.team_id }),
+      };
+      const updatedModelInfo = applyPtuModelInfo(formModelInfo, values, ptuCostAttributionEnabled);
 
-      const paramsToRemove = Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
-        (key) => !Object.prototype.hasOwnProperty.call(parsedExtraParams, key),
-      );
+      const paramsToRemove = [
+        ...Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
+          (key) => !Object.prototype.hasOwnProperty.call(parsedExtraParams, key),
+        ),
+        ...pricingPatch.remove,
+      ];
       // Final guard: never PATCH a redacted secret. The /model/info snapshot that
       // seeds this form masks secrets;
       // without this strip a masked value would be re-encrypted over the real secret.
@@ -394,7 +371,7 @@ export default function ModelInfoView({
           selectedCredentialName === null
             ? localLitellmParams
             : { ...localLitellmParams, litellm_credential_name: selectedCredentialName },
-        model_info: updatedModelInfo,
+        model_info: withoutPricingOverrides(updatedModelInfo, pricingPatch.remove),
       };
 
       setLocalModelData(updatedModelData);
