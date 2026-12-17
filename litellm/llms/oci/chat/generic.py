@@ -8,7 +8,8 @@ parsing, and streaming chunk parsing for models served with
 
 import datetime
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import groupby
 from typing import Final
 
 import httpx
@@ -167,6 +168,42 @@ def adapt_messages_to_generic_oci_standard_tool_response(role: str, tool_call_id
     )
 
 
+def _is_indexed_tool_result(item: tuple[int, OCIMessage]) -> bool:
+    return item[1].role == "TOOL" and item[1].toolCallId is not None
+
+
+def _sort_tool_results(
+    run: Sequence[OCIMessage],
+    tool_calls: Sequence[OCIToolCall],
+) -> tuple[OCIMessage, ...]:
+    positions: Final[Mapping[str, int]] = {tc.id: pos for pos, tc in enumerate(tool_calls) if tc.id is not None}
+    fallback: Final = len(tool_calls)
+
+    def _position(message: OCIMessage) -> int:
+        if message.toolCallId is None:
+            return fallback
+        return positions.get(message.toolCallId, fallback)
+
+    return tuple(sorted(run, key=_position))
+
+
+def _reorder_tool_results_to_match_tool_calls(messages: Sequence[OCIMessage]) -> Iterator[OCIMessage]:
+    for is_tool_run, group in groupby(enumerate(messages), key=_is_indexed_tool_result):
+        items = tuple(group)
+        run = tuple(msg for _, msg in items)
+        if not is_tool_run or len(run) < 2:
+            yield from run
+            continue
+
+        prev_index = items[0][0] - 1
+        prev_msg = messages[prev_index] if prev_index >= 0 else None
+        if prev_msg is None or prev_msg.role != "ASSISTANT" or not prev_msg.toolCalls:
+            yield from run
+            continue
+
+        yield from _sort_tool_results(run, prev_msg.toolCalls)
+
+
 def adapt_messages_to_generic_oci_standard(
     messages: list[AllMessageValues],
 ) -> list[OCIMessage]:
@@ -204,7 +241,7 @@ def adapt_messages_to_generic_oci_standard(
                 )
             new_messages.append(adapt_messages_to_generic_oci_standard_tool_response(role, tool_call_id, content))
 
-    return new_messages
+    return list(_reorder_tool_results_to_match_tool_calls(new_messages))
 
 
 # ---------------------------------------------------------------------------
