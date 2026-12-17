@@ -93,7 +93,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
-from litellm.cost.shared.response_costs import billed_flat_cost
+from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
@@ -204,6 +204,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
@@ -1394,6 +1395,8 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    bridged_provider_headers: Mapping[str, object] | None = None
+    success_logged_by_inner_completion: bool = False
     cached_model_prefix: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
@@ -3422,7 +3425,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not custom_pricing
+                and not provider_stated_cost_is_overridden(
+                    custom_pricing=custom_pricing,
+                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+                    call_type=str(self.call_type),
+                )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
             )
@@ -3876,6 +3886,8 @@ class Logging(LiteLLMLoggingBaseClass):
     def prepare_response_cost(self, response: object, now: datetime.datetime) -> PreparedCost | None:
         if self.prepared_cost is not None:
             return self.prepared_cost
+        if self.success_logged_by_inner_completion:
+            return None
         recorded_cache_hit: Final[object] = self.model_call_details.get("cache_hit")
         deferred: Final = self.deferred_success_result
         observed_response: Final = _LITELLM_PARAMS.validate_python(
@@ -7332,6 +7344,16 @@ class Logging(LiteLLMLoggingBaseClass):
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
 
+    def record_bridged_provider_headers(self, headers: Mapping[str, object]) -> None:
+        self.bridged_provider_headers = headers
+
+    def record_success_logged_by_inner_completion(self, response_cost: object) -> None:
+        self.success_logged_by_inner_completion = True
+        self.mark_logging_complete(event_type="sync_success")
+        self.mark_logging_complete(event_type="async_success")
+        if isinstance(response_cost, (int, float)):
+            self.model_call_details["response_cost"] = response_cost
+
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix
 
@@ -9582,8 +9604,11 @@ class StandardLoggingPayloadSetup:
         budget_error: Final = original_exception if isinstance(original_exception, BudgetExceededError) else None
         router_error: Final = original_exception if isinstance(original_exception, RouterRateLimitError) else None
         provider_request_id: Final = _get_provider_request_id(original_exception) if original_exception else None
+        provider_specific_fields: Final = (
+            relayed_provider_specific_fields(original_exception) if original_exception else None
+        )
 
-        return StandardLoggingPayloadErrorInformation(
+        error_information: Final = StandardLoggingPayloadErrorInformation(
             error_code=error_status,
             error_class=error_class,
             llm_provider=_llm_provider_in_exception,
@@ -9599,6 +9624,9 @@ class StandardLoggingPayloadSetup:
             error_cooldown_deployments=router_error.cooldown_deployments if router_error else None,
             normalized_error=normalize_error(original_exception, error_status, error_message),
         )
+        if provider_specific_fields:
+            return {**error_information, "provider_specific_fields": provider_specific_fields}
+        return error_information
 
     @staticmethod
     def get_error_information_for_logging_payload(

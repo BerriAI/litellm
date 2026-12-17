@@ -102,6 +102,38 @@ describe("LogDetailContent", () => {
     expect(screen.getByText("Too many requests")).toBeInTheDocument();
   });
 
+  it("should display provider_specific_fields in the error alert when present", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          metadata: {
+            status: "failure",
+            error_information: {
+              error_code: "400",
+              error_message:
+                "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+              error_class: "ContentPolicyViolationError",
+              provider_specific_fields: {
+                innererror: {
+                  code: "ContentFiltered",
+                  content_filter_result: {
+                    jailbreak: { filtered: true, detected: true },
+                  },
+                },
+              },
+            },
+          },
+        })}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText("Request Failed")).toBeInTheDocument();
+    expect(within(alert).getByText("Provider Details:")).toBeInTheDocument();
+    expect(within(alert).getByText(/ContentFiltered/)).toBeInTheDocument();
+    expect(within(alert).getByText(/"jailbreak"/)).toBeInTheDocument();
+  });
+
   it("should display tags section when request_tags has entries", () => {
     render(
       <LogDetailContent

@@ -45,6 +45,9 @@ pub struct RouterRequest {
     /// The caller's `models` plus `team_models` (`user_api_key_auth`), which narrow a caller
     /// allowed only through access groups to those groups' deployments.
     pub allowed_models: Vec<String>,
+    /// The key's own `models`, which decide that narrowing when they restrict the key and reach
+    /// the model, so a team's wider list does not reopen another access group's deployments.
+    pub key_models: Vec<String>,
     /// For a proxy admin, the model the request names (`model`, else the metadata
     /// `model_group`), which keeps one team's deployments listed under it (`filter_team_based_models`).
     pub admin_model: Option<String>,
