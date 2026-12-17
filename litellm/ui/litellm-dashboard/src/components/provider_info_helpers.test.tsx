@@ -57,6 +57,14 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("PERPLEXITY_ORCHESTRATOR", BUNDLED_MODEL_MAP).sort()).toEqual(orchestratorModels.sort());
   });
 
+  it("offers the CoreWeave placeholder in its own model picker and keeps W&B separate", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "COREWEAVE");
+    expect(getProviderLogoAndName("coreweave").displayName).toBe(metadata?.provider_display_name);
+    const placeholder = getPlaceholder("COREWEAVE");
+    expect(getProviderModels("COREWEAVE", BUNDLED_MODEL_MAP)).toContain(placeholder);
+    expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -287,6 +295,7 @@ describe("provider_info_helpers", () => {
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,
+        Providers.COREWEAVE,
         Providers.DATAROBOT,
         Providers.DOCKER_MODEL_RUNNER,
         Providers.DOTPROMPT,
