@@ -2323,12 +2323,15 @@ class OpenAIResponsesHandler(BaseTranslation):
                 write_field(event, "delta", next(rewrites.content_deltas[content_position]))
             case "response.reasoning_text.done" if content_position in rewrites.contents:
                 write_field(event, "text", rewrites.contents[content_position])
-            case "response.content_part.added" if content_position in rewrites.contents and stream_item_field(
-                part, "text"
-            ):
-                write_field(part, "text", rewrites.contents[content_position])
+            case "response.content_part.added" if content_position in rewrites.contents:
+                for field in ("text", "reasoning"):
+                    if stream_item_field(part, field):
+                        write_field(part, field, rewrites.contents[content_position])
             case "response.content_part.done" if content_position in rewrites.contents and part is not None:
-                write_field(part, "text", rewrites.contents[content_position])
+                for field in [
+                    name for name in ("text", "reasoning") if isinstance(stream_item_field(part, name), str)
+                ] or ["text"]:
+                    write_field(part, field, rewrites.contents[content_position])
             case _:
                 pass
 
