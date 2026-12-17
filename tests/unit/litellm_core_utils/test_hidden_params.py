@@ -444,3 +444,30 @@ def test_hidden_params_is_the_stored_dict_on_every_construction_path(
     assert response.hidden_params is response._hidden_params
     assert get_hidden_params(response) == response._hidden_params
     assert response._hidden_params["api_base"] == "https://example.com"
+
+
+def test_only_the_firerouter_headers_are_kept_for_a_translated_route():
+    from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
+    from litellm.types.utils import ModelResponse
+
+    fireworks_reply = ModelResponse()
+    fireworks_reply._hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-firerouter-served-model": "served-model-1",
+            "llm_provider-x-firerouter-trace-id": "trace-1",
+            "llm_provider-x-request-id": "request-1",
+            "llm_provider-set-cookie": "cookie",
+            "x-ratelimit-remaining-requests": "9",
+            "request-id": "request-1",
+        }
+    }
+    other_reply = ModelResponse()
+    other_reply._hidden_params = {
+        "additional_headers": {"llm_provider-x-request-id": "request-2", "x-ratelimit-remaining-requests": "9"}
+    }
+
+    assert fireworks_provider_headers(fireworks_reply) == {
+        "llm_provider-x-firerouter-served-model": "served-model-1",
+        "llm_provider-x-firerouter-trace-id": "trace-1",
+    }
+    assert fireworks_provider_headers(other_reply) == {}
