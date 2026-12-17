@@ -33,6 +33,7 @@ import copy
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import (
     AsyncIterable,
     Awaitable,
@@ -47,7 +48,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, groupby, repeat
+from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -437,6 +438,7 @@ _WEB_SEARCH_CALL_TYPE: Final = "web_search_call"
 _ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, _WEB_SEARCH_CALL_TYPE})
 _OUTPUT_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {_TOOL_SEARCH_CALL_TYPE}
 _MCP_CALL_TYPE: Final = "mcp_call"
+_MCP_CALL_ID_PREFIX: Final = "mcp_litellm_"
 _INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE}
 _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -1105,8 +1107,40 @@ def holds_tool_result(item: object) -> bool:
     return stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES or _is_mcp_exchange(item)
 
 
-def _mcp_exchange_as_function_call(item: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
-    call_id: Final = str(item.get("id") or "")
+def _free_call_id(index: int, taken: frozenset[str]) -> str:
+    return next(
+        call_id
+        for call_id in (f"{_MCP_CALL_ID_PREFIX}{index}{'_' * extra}" for extra in count())
+        if call_id not in taken
+    )
+
+
+def _mcp_call_ids(items: Sequence[object]) -> tuple[str | None, ...]:
+    """The call id each ``mcp_call`` takes in the rows guardrails read, by position: its own id when no other
+    item uses it, a free one otherwise. ``None`` for every other item."""
+    own_ids: Final = tuple(
+        str(stream_item_field(item, "id") or "") if _is_mcp_exchange(item) else None for item in items
+    )
+    other_call_ids: Final = frozenset(
+        call_id
+        for item in items
+        if not _is_mcp_exchange(item) and isinstance(call_id := stream_item_field(item, "call_id"), str)
+    )
+    uses: Final = Counter(own_id for own_id in own_ids if own_id)
+    taken: Final = other_call_ids | frozenset(uses)
+    return tuple(
+        None
+        if own_id is None
+        else own_id
+        if own_id and uses[own_id] == 1 and own_id not in other_call_ids
+        else _free_call_id(index, taken)
+        for index, own_id in enumerate(own_ids)
+    )
+
+
+def _mcp_exchange_as_function_call(
+    item: Mapping[str, object], call_id: str
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
     return (
         {"type": "function_call", "call_id": call_id, "name": item.get("name"), "arguments": item.get("arguments")},
         {"type": "function_call_output", "call_id": call_id, "output": item.get("output")},
@@ -1116,10 +1150,10 @@ def _mcp_exchange_as_function_call(item: Mapping[str, object]) -> tuple[Mapping[
 def _with_mcp_exchanges_as_function_calls(items: Sequence[object]) -> "ResponseInputParam":
     """The input with each earlier ``mcp_call`` as the call and output pair guardrails read for any other tool."""
     expanded: Final = chain.from_iterable(
-        _mcp_exchange_as_function_call(cast("Mapping[str, object]", item))  # cast-ok: input items are JSON objects
-        if _is_mcp_exchange(item)
+        _mcp_exchange_as_function_call(cast("Mapping[str, object]", item), call_id)  # cast-ok: input items are JSON
+        if call_id is not None
         else (item,)
-        for item in items
+        for item, call_id in zip(items, _mcp_call_ids(items), strict=True)
     )
     return cast("ResponseInputParam", list(expanded))  # cast-ok: the same items, or function call items
 
@@ -1384,11 +1418,10 @@ class _McpRewrites(NamedTuple):
     returned_results: Mapping[object, Mapping[str, object]]
 
 
-def _with_mcp_rewrites(item: object, rewrites: _McpRewrites) -> object | None:
-    if not _is_mcp_exchange(item):
+def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites) -> object | None:
+    if call_id is None:
         return item
     fields: Final = _item_fields_adapter.validate_python(item)
-    call_id: Final = str(fields.get("id") or "")
     arguments: Final = rewrites.returned_arguments.get(call_id)
     arguments_changed: Final = arguments is not None and arguments != rewrites.sent_arguments.get(call_id)
     if arguments_changed and not isinstance(arguments, str):
@@ -1397,18 +1430,17 @@ def _with_mcp_rewrites(item: object, rewrites: _McpRewrites) -> object | None:
     returned_result: Final = rewrites.returned_results.get(call_id)
     if returned_result is None:
         return item if with_arguments is fields else with_arguments
-    result: Final = _rewritten_input_item(_mcp_exchange_as_function_call(fields)[1], returned_result)
+    result: Final = _rewritten_input_item(_mcp_exchange_as_function_call(fields, call_id)[1], returned_result)
     output: Final = None if result is None else result.get("output")
     return {**with_arguments, "output": output} if isinstance(output, str) else None
 
 
-def _mcp_ids_are_unique(raw_items: Sequence[object], mcp_ids: frozenset[str], mcp_count: int) -> bool:
-    other_call_ids: Final = frozenset(
+def _row_mcp_call_ids(rows: Sequence[Mapping[str, object]], mcp_ids: frozenset[str]) -> frozenset[str]:
+    return frozenset(
         call_id
-        for item in raw_items
-        if not _is_mcp_exchange(item) and isinstance(call_id := stream_item_field(item, "call_id"), str)
+        for call in chain.from_iterable(map(_row_tool_calls, rows))
+        if (call_id := _tool_call_id(call)) in mcp_ids
     )
-    return len(mcp_ids) == mcp_count and mcp_ids.isdisjoint(other_call_ids)
 
 
 def _patched_mcp_request_fields(
@@ -1420,15 +1452,15 @@ def _patched_mcp_request_fields(
 ) -> _RequestFields | None:
     """Patch the input in place, writing a rewritten MCP call or result back to its own ``mcp_call``."""
     raw_items: Final = as_object_list(raw_input) or ()
-    mcp_ids: Final = tuple(str(stream_item_field(item, "id") or "") for item in raw_items if _is_mcp_exchange(item))
-    if not mcp_ids:
+    call_ids: Final = _mcp_call_ids(raw_items)
+    known_ids: Final = frozenset(call_id for call_id in call_ids if call_id is not None)
+    if not known_ids:
         return _patched_request_fields(raw_input, instructions, original_messages, structured_messages, request_tools)
     original: Final = _mapping_rows(original_messages)
     rewritten: Final = _mapping_rows(structured_messages)
-    known_ids: Final = frozenset(mcp_ids)
-    if original is None or rewritten is None or not _mcp_ids_are_unique(raw_items, known_ids, len(mcp_ids)):
+    if original is None or rewritten is None or len(original) != len(rewritten):
         return None
-    if len(original) != len(rewritten):
+    if _row_mcp_call_ids(rewritten, known_ids) != _row_mcp_call_ids(original, known_ids):
         return None
     other_original, other_rewritten = _rows_without_mcp_exchanges(original, rewritten, known_ids)
     instructions_text: Final = instructions if isinstance(instructions, str) else None
@@ -1450,7 +1482,9 @@ def _patched_mcp_request_fields(
             }
         ),
     )
-    items: Final = tuple(_with_mcp_rewrites(item, rewrites) for item in patched.input)
+    items: Final = tuple(
+        _with_mcp_rewrites(item, call_id, rewrites) for item, call_id in zip(patched.input, call_ids, strict=True)
+    )
     return None if any(item is None for item in items) else patched._replace(input=items)
 
 

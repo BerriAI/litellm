@@ -4111,6 +4111,74 @@ class TestStructuredMessagesWriteBack:
         assert result["input"][1] == {**call, "arguments": '{"q": "[MASKED]"}'}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_ids", [(None, None), ("mcp_1", "mcp_1")], ids=["no-id", "shared-id"])
+    async def test_mcp_calls_without_an_id_of_their_own_stay_mcp_calls_when_a_row_is_rewritten(
+        self, call_ids: tuple[str | None, str | None]
+    ) -> None:
+        calls: Final = [
+            {
+                "type": "mcp_call",
+                **({"id": call_id} if call_id else {}),
+                "server_label": "docs",
+                "name": "f",
+                "output": "ok",
+            }
+            for call_id in call_ids
+        ]
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [{"role": "user", "content": "look it up"}, *calls, {"role": "user", "content": "persimmon"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, RowArgumentsMaskingGuardrail())
+
+        assert result["input"] == [
+            {"role": "user", "content": "look it up"},
+            *calls,
+            {"role": "user", "content": "[MASKED]"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_rebuilt_request_gives_each_mcp_call_without_an_id_its_own_call_id(self) -> None:
+        call: Final = {"type": "mcp_call", "server_label": "docs", "name": "f", "arguments": "{}", "output": "ok"}
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [{"role": "user", "content": "look it up"}, call, call, {"role": "user", "content": "thanks"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
+
+        calls: Final = [item["call_id"] for item in result["input"] if item.get("type") == "function_call"]
+        outputs: Final = [item["call_id"] for item in result["input"] if item.get("type") == "function_call_output"]
+        assert len(set(calls)) == 2 and all(calls) and outputs == calls
+
+    @pytest.mark.asyncio
+    async def test_an_mcp_call_a_guardrail_removes_from_its_row_is_handled_like_a_removed_function_call(self) -> None:
+        user: Final = {"role": "user", "content": "look it up"}
+        mcp: Final = {
+            "type": "mcp_call",
+            "id": "c1",
+            "server_label": "docs",
+            "name": "f",
+            "arguments": '{"q": "persimmon"}',
+            "output": "ok",
+        }
+        pair: Final = [
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"q": "persimmon"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]
+
+        from_mcp: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": [user, mcp, user]}, FlaggedCallRemovingGuardrail()
+        )
+        from_pair: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": [user, *pair, user]}, FlaggedCallRemovingGuardrail()
+        )
+
+        assert from_mcp["input"] == from_pair["input"]
+        assert "persimmon" not in json.dumps(from_mcp["input"])
+
+    @pytest.mark.asyncio
     async def test_a_function_call_sharing_an_mcp_call_id_still_gets_its_own_mask(self) -> None:
         data: Final = {
             "model": "gpt-5.6",
@@ -4450,6 +4518,26 @@ class RowArgumentsMaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         rows: Final = json.dumps(list(inputs.get("structured_messages") or []))
         return {**inputs, "structured_messages": json.loads(rows.replace("persimmon", "[MASKED]"))}
+
+
+class FlaggedCallRemovingGuardrail(CustomGuardrail):
+    """Guardrail that removes every tool call mentioning persimmon from the rows it returns."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = json.loads(json.dumps(list(inputs.get("structured_messages") or [])))
+        kept: Final = [
+            {**row, "tool_calls": [call for call in row["tool_calls"] if "persimmon" not in json.dumps(call)]}
+            if row.get("tool_calls")
+            else row
+            for row in rows
+        ]
+        return {**inputs, "structured_messages": [{k: v for k, v in row.items() if v != []} for row in kept]}
 
 
 class ToolRowPartsGuardrail(CustomGuardrail):
