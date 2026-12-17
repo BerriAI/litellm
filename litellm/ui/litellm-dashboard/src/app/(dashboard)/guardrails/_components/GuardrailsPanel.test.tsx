@@ -251,7 +251,8 @@ describe("GuardrailsPanel", () => {
     it("should default non-admin users to the Submitted Guardrails tab and skip fetching admin guardrails", () => {
       renderWithProviders(<GuardrailsPanel accessToken="test-token" userRole="Internal User" />);
 
-      expect(screen.getByText("Mock Team Guardrails Tab")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Submitted Guardrails" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByText("Mock Team Guardrails Tab")).toBeVisible();
       expect(screen.queryByText("Mock Guardrail Table")).not.toBeInTheDocument();
       expect(getGuardrailsList).not.toHaveBeenCalled();
     });
