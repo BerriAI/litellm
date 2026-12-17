@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import fields
+from dataclasses import fields, replace
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -9,10 +9,14 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_revision import (
     FrozenJsonValue,
     ManagedAgentSnapshot,
+    Refused,
     canonical_json_bytes,
 )
+from litellm.proxy.agent_endpoints.proposal_config import retained_secrets
 from litellm.proxy.agent_endpoints.revision_policy import (
+    DestinationValidator,
     Projection,
+    check_destinations,
     destination_path,
     destinations,
     is_protected,
@@ -223,3 +227,47 @@ def build_review_diff(
             ),
         }
     )
+
+
+def _restore_value(live: FrozenJsonValue, historic: FrozenJsonValue) -> FrozenJsonValue:
+    if isinstance(historic, Mapping) or (historic is None and isinstance(live, Mapping)):
+        return _restore_map(
+            live if isinstance(live, Mapping) else None, historic if isinstance(historic, Mapping) else None
+        )
+    if isinstance(historic, tuple):
+        return tuple(_restore_value(None, item) for item in historic)
+    return historic
+
+
+def _restore_map(live: Projection | None, historic: Projection | None) -> Projection | None:
+    current, source = live or {}, historic or {}
+    kept: Final = {key: item for key, item in current.items() if key in _KEEP or is_protected(key)}
+    keys: Final = tuple(k for k in current.keys() | source.keys() if k not in _KEEP and not is_protected(k))
+    restored: Final = {
+        key: value
+        for key in keys
+        if (value := _restore_value(current.get(key), source.get(key))) is not None or key in source
+    }
+    return MappingProxyType({**restored, **kept}) if historic is not None or restored or kept else None
+
+
+def prepare_restore(
+    live_snapshot: ManagedAgentSnapshot,
+    source_snapshot: ManagedAgentSnapshot,
+    *,
+    destination_validator: DestinationValidator | None = None,
+) -> ManagedAgentSnapshot | Refused:
+    candidate: Final = replace(
+        live_snapshot,
+        agent_card_params=_restore_map(live_snapshot.agent_card_params, source_snapshot.agent_card_params),
+        litellm_params=_restore_map(live_snapshot.litellm_params, source_snapshot.litellm_params),
+    )
+    if _changed(dict(_protected_leaves(_projection(candidate))), dict(_protected_leaves(_projection(live_snapshot)))):
+        return Refused(409, "review_required", "Restoring this version would change protected values.")
+    error: Final = check_destinations(
+        live_snapshot,
+        candidate,
+        carries_secrets=retained_secrets(live_snapshot, candidate),
+        validate=destination_validator,
+    )
+    return candidate if error is None else replace(error, http_status=409, code="review_required")

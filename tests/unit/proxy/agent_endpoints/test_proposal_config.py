@@ -17,6 +17,7 @@ from litellm.proxy.agent_endpoints.agent_revision import (
 from litellm.proxy.agent_endpoints.proposal_config import FORBIDDEN_PROPOSAL_FIELDS, prepare_create, prepare_edit
 from litellm.proxy.agent_endpoints.revision_review import (
     build_review_diff,
+    prepare_restore,
     present_snapshot,
     suggested_change,
 )
@@ -843,6 +844,181 @@ def test_build_review_diff_create_and_edit_show_paths_headers_and_zero_secrets()
     )
 
 
+def test_prepare_restore_restores_historical_non_secret_fields_and_preserves_live_decision_c() -> None:
+    live_key = _runtime_sentinel("live-api-key")
+    live_oauth = _runtime_sentinel("live-oauth-sec")
+    live_static = _runtime_sentinel("live-static")
+    live_lp_hdr = _runtime_sentinel("live-lp-hdr")
+    live_card_hdr = _runtime_sentinel("live-card-hdr")
+    old_key = _runtime_sentinel("old-api-key")
+    old_oauth = _runtime_sentinel("old-oauth-sec")
+    old_static = _runtime_sentinel("old-static")
+    old_card_hdr = _runtime_sentinel("old-card-hdr")
+
+    live = ManagedAgentSnapshot(
+        agent_name="live-agent",
+        agent_card_params={
+            **_valid_card(url="https://api.example.com/v3/a2a"),
+            "description": "v3 desc",
+            "headers": {"Authorization": live_card_hdr},
+        },
+        litellm_params={
+            "model": "gpt-4.1",
+            "api_base": "https://api.example.com/v3/chat",
+            "api_key": live_key,
+            "identity": {"principal": "live-sp"},
+            "make_public": True,
+            "is_public": True,
+            "extra_headers": {"X-Live-LP": live_lp_hdr},
+            "databricks_oauth": {"workspace_url": "https://api.example.com/ws", "client_secret": live_oauth},
+            "only_in_live_group": {"nested_token": live_key, "extra_label": "drop-me"},
+        },
+        static_headers={"X-Live-Static": live_static},
+        extra_headers=("X-Live-Fwd",),
+        kill_switch={"enabled": True, "url": "https://kill.example.com/live"},
+        enabled=False,
+        execution_mode="strict",
+        tpm_limit=999,
+        rpm_limit=99,
+        session_tpm_limit=99,
+        session_rpm_limit=9,
+    )
+    source = ManagedAgentSnapshot(
+        agent_name="old-agent-name",
+        agent_card_params={
+            **_valid_card(url="https://api.example.com/v1/a2a"),
+            "description": "v1 desc",
+            "headers": {"Authorization": old_card_hdr},
+        },
+        litellm_params={
+            "model": "gpt-4o",
+            "api_base": "https://api.example.com/v1/chat",
+            "api_key": old_key,
+            "identity": {"principal": "old-sp"},
+            "make_public": False,
+            "is_public": False,
+            "extra_headers": {"X-Old-LP": old_static},
+            "databricks_oauth": {"workspace_url": "https://api.example.com/ws", "client_secret": old_oauth},
+            "extra_body": {"items": [{"label": "v1", "api_key": old_key}]},
+        },
+        static_headers={"X-Old-Static": old_static},
+        extra_headers=("X-Old-Fwd",),
+        kill_switch={"enabled": False, "url": "https://kill.example.com/old"},
+        enabled=True,
+        execution_mode="standard",
+        tpm_limit=100,
+        rpm_limit=10,
+        session_tpm_limit=10,
+        session_rpm_limit=1,
+    )
+
+    restored = prepare_restore(live, source)
+    assert isinstance(restored, ManagedAgentSnapshot)
+
+    assert restored.agent_name == "live-agent"
+    assert restored.static_headers == {"X-Live-Static": live_static}
+    assert restored.extra_headers == ("X-Live-Fwd",)
+    assert restored.kill_switch == live.kill_switch
+    assert restored.enabled is False
+    assert restored.execution_mode == "strict"
+    assert (restored.tpm_limit, restored.rpm_limit, restored.session_tpm_limit, restored.session_rpm_limit) == (
+        999,
+        99,
+        99,
+        9,
+    )
+
+    assert restored.agent_card_params is not None
+    assert restored.agent_card_params["description"] == "v1 desc"
+    assert restored.agent_card_params["url"] == "https://api.example.com/v1/a2a"
+    assert restored.agent_card_params["headers"] == {"Authorization": live_card_hdr}
+
+    assert restored.litellm_params is not None
+    assert restored.litellm_params["model"] == "gpt-4o"
+    assert restored.litellm_params["api_base"] == "https://api.example.com/v1/chat"
+    assert restored.litellm_params["api_key"] == live_key
+    assert restored.litellm_params["identity"] == {"principal": "live-sp"}
+    assert restored.litellm_params["make_public"] is True
+    assert restored.litellm_params["is_public"] is True
+    assert restored.litellm_params["extra_headers"] == {"X-Live-LP": live_lp_hdr}
+    assert restored.litellm_params["databricks_oauth"] == {
+        "workspace_url": "https://api.example.com/ws",
+        "client_secret": live_oauth,
+    }
+    assert restored.litellm_params["only_in_live_group"] == {"nested_token": live_key}
+    assert restored.litellm_params["extra_body"] == {"items": ({"label": "v1"},)}
+    restored_json = canonical_json_bytes(restored).decode("utf-8")
+    for leaked in (old_key, old_oauth, old_static, old_card_hdr):
+        assert leaked not in restored_json
+
+
+@pytest.mark.parametrize(
+    ("live", "source"),
+    [
+        (
+            _live_snapshot(litellm_params={"api_base": "https://new.example.com/v1", "api_key": "fake-live-key"}),
+            _live_snapshot(litellm_params={"api_base": "https://old.example.com/v1"}),
+        ),
+        (
+            _live_snapshot(
+                litellm_params={"api_base": "https://new.example.com/v1"}, static_headers={"X-Auth": "fake-val"}
+            ),
+            _live_snapshot(litellm_params={"api_base": "https://old.example.com/v1"}),
+        ),
+        (
+            _live_snapshot(litellm_params={"api_base": "https://new.example.com/v1"}, extra_headers=("X-Fwd",)),
+            _live_snapshot(litellm_params={"api_base": "https://old.example.com/v1"}),
+        ),
+        (
+            _live_snapshot(
+                card={**_valid_card(url="https://new.example.com/v1"), "headers": {"Authorization": "fake-val"}}
+            ),
+            _live_snapshot(card=_valid_card(url="https://old.example.com/v1"), litellm_params={"model": "gpt-4o"}),
+        ),
+    ],
+)
+def test_prepare_restore_refuses_incompatible_destination_with_409_review_required(
+    live: ManagedAgentSnapshot, source: ManagedAgentSnapshot
+) -> None:
+    res = prepare_restore(live, source)
+    assert isinstance(res, Refused)
+    assert res.http_status == 409
+    assert res.code == "review_required"
+
+
+def test_prepare_restore_allows_cross_origin_without_secrets_and_refuses_ssrf_or_validator() -> None:
+    live_no_sec = _live_snapshot(
+        card=_valid_card(url="https://new.example.com/v1"), litellm_params={"model": "gpt-4.1"}
+    )
+    src_public = _live_snapshot(card=_valid_card(url="https://old.example.com/v1"), litellm_params={"model": "gpt-4o"})
+    ok = prepare_restore(live_no_sec, src_public)
+    assert isinstance(ok, ManagedAgentSnapshot)
+    assert ok.agent_card_params is not None and ok.agent_card_params["url"] == "https://old.example.com/v1"
+
+    src_loopback = _live_snapshot(card=_valid_card(url="http://127.0.0.1:8080/a2a"), litellm_params={"model": "gpt-4o"})
+    ssrf = prepare_restore(live_no_sec, src_loopback)
+    assert isinstance(ssrf, Refused) and ssrf.http_status == 409 and ssrf.code == "review_required"
+
+    src_invalid = _live_snapshot(card=_valid_card(url="ftp://old.example.com/a2a"), litellm_params={"model": "gpt-4o"})
+    bad_url = prepare_restore(live_no_sec, src_invalid)
+    assert isinstance(bad_url, Refused) and bad_url.http_status == 409 and bad_url.code == "review_required"
+
+    custom_refused = prepare_restore(live_no_sec, src_public, destination_validator=lambda _u: "blocked by policy")
+    assert isinstance(custom_refused, Refused)
+    assert custom_refused.http_status == 409 and custom_refused.code == "review_required"
+    assert custom_refused.message == "blocked by policy"
+
+    override_live = _live_snapshot(
+        card=_valid_card(url="https://b.example.com/v1"),
+        litellm_params={"api_base": "https://a.example.com/v1", "api_key": "fake-live-key"},
+    )
+    override_src = _live_snapshot(card=_valid_card(url="https://b.example.com/v1"), litellm_params={"model": "gpt-4o"})
+    removed_dest = prepare_restore(override_live, override_src)
+    assert (
+        isinstance(removed_dest, Refused) and removed_dest.http_status == 409 and removed_dest.code == "review_required"
+    )
+
+
 def test_present_and_diff_redact_provider_prefixed_urls_fragments_non_http_and_lp_headers() -> None:
     tok = _runtime_sentinel("prov-tok")
     frag = _runtime_sentinel("frag-tok")
@@ -943,3 +1119,137 @@ def test_present_and_diff_redact_provider_prefixed_urls_fragments_non_http_and_l
     rot_diff = build_review_diff(edge_base, edge_next)
     _assert_zero_secret_leakage(rot_diff, edge_secrets)
     assert {"path": "litellm_params.extra_body.hook", "change": "modified"} in rot_diff["protected_changes"]
+
+
+def test_prepare_restore_preserves_nested_and_oauth_credentials_and_refuses_credentialed_urls_or_dropped_list_secrets() -> (
+    None
+):
+    live_secret = _runtime_sentinel("live-nested-sec")
+    old_secret = _runtime_sentinel("old-nested-sec")
+    live_oauth_sec = _runtime_sentinel("live-oauth-sec")
+    old_oauth_sec = _runtime_sentinel("old-oauth-sec")
+    live_hdr = _runtime_sentinel("live-lp-hdr")
+    old_hdr = _runtime_sentinel("old-lp-hdr")
+
+    live = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v2"),
+        litellm_params={
+            "model": "gpt-4.1",
+            "api_base": "https://api.example.com/v2",
+            "client_id": "live-client-id",
+            "client_secret": live_oauth_sec,
+            "headers": {"Authorization": live_hdr},
+            "nested": {"api_key": live_secret, "label": "live-label"},
+            "only_live_nested": {"token": live_secret, "note": "drop-me"},
+        },
+    )
+    source = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v1"),
+        litellm_params={
+            "model": "gpt-4o",
+            "api_base": "https://api.example.com/v1",
+            "client_id": "old-client-id",
+            "client_secret": old_oauth_sec,
+            "headers": {"Authorization": old_hdr},
+            "nested": {"api_key": old_secret, "label": "old-label"},
+        },
+    )
+    restored = prepare_restore(live, source)
+    assert isinstance(restored, ManagedAgentSnapshot)
+    assert restored.litellm_params is not None
+    assert restored.litellm_params["model"] == "gpt-4o"
+    assert restored.litellm_params["client_id"] == "live-client-id"
+    assert restored.litellm_params["client_secret"] == live_oauth_sec
+    assert restored.litellm_params["headers"] == {"Authorization": live_hdr}
+    assert restored.litellm_params["nested"] == {"api_key": live_secret, "label": "old-label"}
+    assert restored.litellm_params["only_live_nested"] == {"token": live_secret}
+
+    old_q_tok = _runtime_sentinel("old-query-tok")
+    src_query_cred = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v1"),
+        litellm_params={"model": "gpt-4o", "api_base": f"https://api.example.com/v1?api_key={old_q_tok}"},
+    )
+    refused_q = prepare_restore(live, src_query_cred)
+    assert isinstance(refused_q, Refused) and refused_q.http_status == 409 and refused_q.code == "review_required"
+
+    src_frag_cred = _live_snapshot(
+        card=_valid_card(url=f"https://api.example.com/v1#{old_q_tok}"),
+        litellm_params={"model": "gpt-4o", "api_base": "https://api.example.com/v1"},
+    )
+    refused_f = prepare_restore(live, src_frag_cred)
+    assert isinstance(refused_f, Refused) and refused_f.http_status == 409 and refused_f.code == "review_required"
+
+    live_list_sec = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v2"),
+        litellm_params={"model": "gpt-4.1", "endpoints": [{"api_key": live_secret}]},
+    )
+    src_no_list = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v1"),
+        litellm_params={"model": "gpt-4o", "endpoints": [{"label": "public"}]},
+    )
+    refused_list = prepare_restore(live_list_sec, src_no_list)
+    assert (
+        isinstance(refused_list, Refused) and refused_list.http_status == 409 and refused_list.code == "review_required"
+    )
+
+    src_list_url = _live_snapshot(
+        card=_valid_card(url="https://api.example.com/v1"),
+        litellm_params={
+            "model": "gpt-4o",
+            "api_base": "https://api.example.com/v1",
+            "extra_body": {"callbacks": [f"https://api.example.com/cb?sig={old_q_tok}"]},
+        },
+    )
+    refused_lu = prepare_restore(live, src_list_url)
+    assert isinstance(refused_lu, Refused) and refused_lu.http_status == 409 and refused_lu.code == "review_required"
+
+    live_oa = _live_snapshot(card=None, litellm_params={"model": "openai/gpt-4.1", "api_key": live_secret})
+    src_ant = _live_snapshot(card=None, litellm_params={"model": "anthropic/claude-3-5-sonnet", "api_key": old_secret})
+    refused_prov = prepare_restore(live_oa, src_ant)
+    assert (
+        isinstance(refused_prov, Refused) and refused_prov.http_status == 409 and refused_prov.code == "review_required"
+    )
+
+    live_prose_sig = _live_snapshot(
+        card={
+            **_valid_card(url="https://api.example.com/v2"),
+            "description": "live card",
+            "skills": [
+                {"id": "s1", "name": "Code", "description": "Code", "tags": ["dev"], "examples": ["Write Python."]}
+            ],
+            "signatures": [{"protected": "live-hdr", "signature": "live-jws-sig"}],
+        },
+        litellm_params={
+            "model": "gpt-4.1",
+            "max_tokens": 4096,
+            "auth_mode": "cp4d",
+            "username": "cp4d-admin",
+            "api_key": live_secret,
+        },
+    )
+    src_prose_sig = _live_snapshot(
+        card={
+            **_valid_card(url="https://api.example.com/v1"),
+            "description": "old card",
+            "skills": [
+                {
+                    "id": "s1",
+                    "name": "Code",
+                    "description": "Code",
+                    "tags": ["dev"],
+                    "examples": ["Write a C# function."],
+                }
+            ],
+            "signatures": [{"protected": "old-hdr", "signature": "old-jws-sig"}],
+        },
+        litellm_params={"model": "gpt-4o", "max_tokens": 1024, "auth_mode": "ibm_cloud", "api_key": old_secret},
+    )
+    restored_ps = prepare_restore(live_prose_sig, src_prose_sig)
+    assert isinstance(restored_ps, ManagedAgentSnapshot)
+    assert restored_ps.agent_card_params is not None
+    assert restored_ps.agent_card_params["signatures"] == ({"protected": "old-hdr", "signature": "old-jws-sig"},)
+    assert restored_ps.litellm_params is not None
+    assert restored_ps.litellm_params["max_tokens"] == 1024
+    assert restored_ps.litellm_params["auth_mode"] == "cp4d"
+    assert restored_ps.litellm_params["username"] == "cp4d-admin"
+    assert restored_ps.litellm_params["api_key"] == live_secret
