@@ -353,6 +353,7 @@ def _chaos_config(wire: Wire, directory: Path, model_name: str) -> Path:
                     "api_key": API_KEY,
                     "input_cost_per_token": INPUT_COST,
                     "output_cost_per_token": OUTPUT_COST,
+                    "use_interactions": False,
                 },
             }
         ],

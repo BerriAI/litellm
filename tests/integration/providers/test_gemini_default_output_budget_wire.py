@@ -166,6 +166,7 @@ def _deploy(scenario: Scenario, wire: Wire, backend: str, model_info: Mapping[st
         api_key=API_KEY,
         input_cost_per_token=INPUT_COST,
         output_cost_per_token=OUTPUT_COST,
+        use_interactions=False,
         model_info=model_info,
     )
 

@@ -51,7 +51,12 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             [
                 {
                     "model_name": "small-window",
-                    "litellm_params": {"model": _MODEL, "api_base": wire.url, "api_key": "synthetic-gemini-key"},
+                    "litellm_params": {
+                        "model": _MODEL,
+                        "api_base": wire.url,
+                        "api_key": "synthetic-gemini-key",
+                        "use_interactions": False,
+                    },
                     "model_info": {"id": f"small-window-{uuid.uuid4().hex}", "max_input_tokens": _WINDOW},
                 }
             ],
