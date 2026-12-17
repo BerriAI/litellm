@@ -294,7 +294,8 @@ async def authenticate_user(
             code=500,
         )
 
-    attempt: Final = await throttle.attempt(username)
+    normalized_username: Final = username.strip()
+    attempt: Final = await throttle.attempt(normalized_username)
     # Readiness may need the remote secret manager. Count SSO rejections so a
     # blocked login is refused before it can make that request again.
     if (
@@ -312,7 +313,7 @@ async def authenticate_user(
             code=403,
         )
 
-    return await _sign_in(username, password, master_key, prisma_client, attempt, general_settings)
+    return await _sign_in(normalized_username, password, master_key, prisma_client, attempt, general_settings)
 
 
 async def _find_user_for_sign_in(
@@ -320,14 +321,11 @@ async def _find_user_for_sign_in(
     username: str,
 ) -> LiteLLM_UserTable | None:
     user_table: Final = UserRepository(prisma_client).table
-    trimmed_username: Final = username.strip()
-    by_email: Final = await user_table.find_first(
-        where={"user_email": {"equals": trimmed_username, "mode": "insensitive"}}
-    )
-    if by_email is not None or not trimmed_username:
+    by_email: Final = await user_table.find_first(where={"user_email": {"equals": username, "mode": "insensitive"}})
+    if by_email is not None or not username:
         return cast(LiteLLM_UserTable | None, by_email)  # cast-ok: Prisma user row matches LiteLLM_UserTable
     alias_matches: Final = await user_table.find_many(
-        where={"user_alias": {"equals": escape_ilike(trimmed_username), "mode": "insensitive"}},
+        where={"user_alias": {"equals": escape_ilike(username), "mode": "insensitive"}},
         take=2,
     )
     if len(alias_matches) == 1:
@@ -335,7 +333,7 @@ async def _find_user_for_sign_in(
     if len(alias_matches) > 1:
         verbose_proxy_logger.warning(
             "Ambiguous user_alias login rejected: multiple users match alias '%s'",
-            trimmed_username,
+            username,
         )
     return None
 
@@ -350,8 +348,11 @@ async def _sign_in(
 ) -> LoginResult:
     admin_credentials_match: Final = _admin_credentials_match(username, password, master_key, general_settings)
     # Check if we can find the `username` in the db. On the UI, users can enter their email or unique user_alias.
+    # Skip DB lookup when env admin credentials match so an unrelated user_alias cannot shadow an admin session.
     _user_row: Final[LiteLLM_UserTable | None] = (
-        await _find_user_for_sign_in(prisma_client, username) if prisma_client is not None else None
+        await _find_user_for_sign_in(prisma_client, username)
+        if prisma_client is not None and not admin_credentials_match
+        else None
     )
     user_role: (
         Literal[
