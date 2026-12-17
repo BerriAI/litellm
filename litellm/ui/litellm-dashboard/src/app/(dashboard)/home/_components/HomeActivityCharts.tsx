@@ -48,10 +48,11 @@ export default function HomeActivityCharts({
   }));
 
   return (
-    <div className="grid min-w-0 gap-4 xl:grid-cols-[3fr_2fr]">
+    <div className="grid min-w-0 gap-2.5 @3xl:grid-cols-[3fr_2fr]">
       <Panel
         title={t("home.consumption.daily")}
         icon={ChartNoAxesCombined}
+        compact
         action={
           <Segmented
             label={t("home.consumption.metric")}
@@ -66,12 +67,12 @@ export default function HomeActivityCharts({
         }
       >
         {metric === "spend" && money === null ? (
-          <p className="grid h-64 place-content-center text-sm text-muted-foreground">
+          <p className="grid h-44 place-content-center text-sm text-muted-foreground">
             {t("home.consumption.rateUnavailable")}
           </p>
         ) : (
           <BarChart
-            className="h-64"
+            className="h-44"
             data={daily}
             index="date"
             indexFormatter={dayLabel}
@@ -91,10 +92,10 @@ export default function HomeActivityCharts({
           />
         )}
       </Panel>
-      <Panel title={t("home.consumption.dailyByKey")} icon={KeyRound}>
+      <Panel title={t("home.consumption.dailyByKey")} icon={KeyRound} compact>
         {keySeries.length > 0 ? (
           <LineChart
-            className="h-64"
+            className="h-44"
             data={keyDaily}
             index="date"
             categories={keySeries.map(({ series }) => series)}

@@ -21,6 +21,7 @@ export function Panel({
   action,
   className,
   bodyClassName,
+  compact = false,
   children,
   testId,
 }: {
@@ -30,15 +31,18 @@ export function Panel({
   action?: ReactNode;
   className?: string;
   bodyClassName?: string;
+  compact?: boolean;
   children: ReactNode;
   testId?: string;
 }) {
+  const inset = compact ? "px-3" : PANEL_INSET_X;
   return (
     <section data-testid={testId} className={cn("flex min-w-0 flex-col rounded-xl border bg-card", className)}>
       <header
         className={cn(
-          "flex min-h-8 flex-wrap justify-between gap-x-3 gap-y-2 pt-4",
-          PANEL_INSET_X,
+          "flex min-h-8 flex-wrap justify-between gap-x-3",
+          inset,
+          compact ? "gap-y-1 pt-2" : "gap-y-2 pt-4",
           subtitle ? "items-start" : "items-center",
         )}
       >
@@ -51,7 +55,9 @@ export function Panel({
         </div>
         {action && <div className="flex flex-wrap items-center gap-2">{action}</div>}
       </header>
-      <div className={cn("flex min-h-0 flex-1 flex-col pt-3 pb-4", PANEL_INSET_X, bodyClassName)}>{children}</div>
+      <div className={cn("flex min-h-0 flex-1 flex-col", inset, compact ? "pt-1.5 pb-2" : "pt-3 pb-4", bodyClassName)}>
+        {children}
+      </div>
     </section>
   );
 }

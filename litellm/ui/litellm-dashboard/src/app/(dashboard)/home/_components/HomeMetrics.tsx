@@ -67,24 +67,24 @@ export default function HomeMetrics({
   ];
 
   return (
-    <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-2 @3xl:grid-cols-4">
       {stats.map(({ key, label, value, detail, icon: Icon, color, accent, badge }) => (
-        <div key={key} className={`flex min-w-0 flex-col gap-1 rounded-xl border p-4 ${accent}`}>
-          <dt className="flex items-center gap-2.5 text-sm font-medium">
-            <span className={`grid size-8 shrink-0 place-items-center rounded-lg ${badge}`}>
-              <Icon className="size-4" aria-hidden="true" />
+        <div key={key} className={`flex min-w-0 flex-col gap-0.5 rounded-lg border px-2.5 py-2 @3xl:px-3 ${accent}`}>
+          <dt className="flex items-center gap-1.5 text-xs font-medium">
+            <span className={`grid size-6 shrink-0 place-items-center rounded-lg ${badge}`}>
+              <Icon className="size-3.5" aria-hidden="true" />
             </span>
             {label}
           </dt>
-          <dd className="mt-2 text-2xl font-semibold tracking-tight tabular-nums wrap-anywhere">{value}</dd>
+          <dd className="mt-0.5 text-xl font-semibold tracking-tight tabular-nums wrap-anywhere">{value}</dd>
           {detail && <dd className="text-xs text-muted-foreground">{detail}</dd>}
           {key !== "success" && trend.length > 1 && (
-            <dd aria-hidden="true" className="mt-auto pt-2">
-              <Sparkline className="h-8" data={trend} dataKey={key} color={color} />
+            <dd aria-hidden="true" className="mt-auto pt-1">
+              <Sparkline className="h-4" data={trend} dataKey={key} color={color} />
             </dd>
           )}
           {key === "success" && totals.successRate !== null && (
-            <dd aria-hidden="true" className="mt-auto pt-3">
+            <dd aria-hidden="true" className="mt-auto pt-2">
               <div className="h-1.5 overflow-hidden rounded-full bg-emerald-500/15">
                 <div className="h-full rounded-full bg-emerald-500" style={{ width: `${totals.successRate}%` }} />
               </div>

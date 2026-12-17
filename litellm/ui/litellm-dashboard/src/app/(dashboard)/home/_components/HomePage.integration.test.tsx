@@ -1,7 +1,11 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dailyActivityApi";
+import type {
+  DailyActivityAggregatedResponse,
+  DailyActivityEntity,
+  DailyActivityRequest,
+} from "@/components/UsagePage/dailyActivityApi";
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
 import { formatDate } from "@/components/networking";
@@ -13,7 +17,6 @@ const auth = vi.hoisted(() => ({
   accessToken: "sk-test",
   userRole: "",
   userId: "u1",
-  isViewOnly: false,
   isAuthorized: true,
   isLoading: false,
   premiumUser: true,
@@ -81,10 +84,32 @@ const renderHome = (searchParams?: string) => {
   return { ...rendered, onUrlUpdate };
 };
 
+const respondToFilters = () => {
+  network.aggregated.mockImplementation(async (_entity: DailyActivityEntity, request: DailyActivityRequest) => {
+    const results = activity.results.filter((day) => {
+      const model = Object.keys(day.breakdown?.models ?? {})[0];
+      const withinRequestedDates = day.date >= formatDate(request.startTime) && day.date <= formatDate(request.endTime);
+      const matchesModel = !request.model || request.model === model;
+      const matchesKey = !request.apiKey || request.apiKey === model;
+      return withinRequestedDates && matchesModel && matchesKey;
+    });
+    return {
+      results,
+      metadata: {
+        ...EMPTY_DAILY_ACTIVITY_METADATA,
+        total_tokens: results.reduce((sum, day) => sum + day.metrics.total_tokens, 0),
+        total_prompt_tokens: results.reduce((sum, day) => sum + day.metrics.prompt_tokens, 0),
+        total_spend: results.reduce((sum, day) => sum + day.metrics.spend, 0),
+      },
+    };
+  });
+};
+
+const keyFilter = () => within(screen.getByRole("group", { name: "Filter by key" }));
+
 describe("HomePage", () => {
   beforeEach(() => {
     testQueryClient.clear();
-    auth.isViewOnly = false;
     auth.userRole = all_admin_roles[0]!;
     network.aggregated.mockReset().mockResolvedValue(activity);
     vi.stubGlobal(
@@ -106,6 +131,8 @@ describe("HomePage", () => {
     expect(screen.getByText("5,118")).toBeInTheDocument();
     expect(screen.getByText("99.2%")).toBeInTheDocument();
     expect(screen.getByText("43 failed")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Show table for Tokens by model" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show table for Tokens by key" }));
     const tables = screen.getAllByRole("table");
     expect(within(tables[0]!).getAllByRole("row")[1]).toHaveTextContent("gpt-6.1-sol");
     expect(within(tables[1]!).getAllByRole("row")[1]).toHaveTextContent("Key gpt-6.1-sol");
@@ -122,36 +149,18 @@ describe("HomePage", () => {
   });
 
   it("filters the other charts by clicked key and model, and recalculates the selected day", async () => {
-    network.aggregated.mockImplementation(async (_entity, request) => {
-      const results = activity.results.filter((day) => {
-        const model = Object.keys(day.breakdown?.models ?? {})[0];
-        const withinRequestedDates =
-          day.date >= formatDate(request.startTime) && day.date <= formatDate(request.endTime);
-        const matchesModel = !request.model || request.model === model;
-        const matchesKey = !request.apiKey || request.apiKey === model;
-        return withinRequestedDates && matchesModel && matchesKey;
-      });
-      return {
-        results,
-        metadata: {
-          ...EMPTY_DAILY_ACTIVITY_METADATA,
-          total_tokens: results.reduce((sum, day) => sum + day.metrics.total_tokens, 0),
-          total_prompt_tokens: results.reduce((sum, day) => sum + day.metrics.prompt_tokens, 0),
-          total_spend: results.reduce((sum, day) => sum + day.metrics.spend, 0),
-        },
-      };
-    });
+    respondToFilters();
     renderHome();
     await screen.findAllByText("1,000");
     const lineChart = screen.getByRole("heading", { name: "Daily tokens by key" }).closest("section")!;
     const firstLine = lineChart.querySelector("path.recharts-line-curve");
     expect(firstLine).not.toBeNull();
     fireEvent.click(firstLine!);
-    expect(await screen.findByRole("button", { name: "Remove filter: Key gpt-6.1-sol" })).toBeInTheDocument();
+    expect(keyFilter().getByRole("button", { name: "Key gpt-6.1-sol" })).toBePressed();
     expect(network.aggregated).toHaveBeenLastCalledWith("user", expect.objectContaining({ apiKey: "gpt-6.1-sol" }));
     expect((await screen.findAllByText("900")).length).toBeGreaterThan(0);
-    const modelTable = screen.getByRole("table", { name: "Tokens by model" });
-    const modelBar = modelTable.closest("section")!.querySelector("path.recharts-rectangle");
+    const modelChart = screen.getByRole("heading", { name: "Tokens by model" }).closest("section")!;
+    const modelBar = modelChart.querySelector("path.recharts-rectangle");
     expect(modelBar).not.toBeNull();
     fireEvent.click(modelBar!);
     expect(await screen.findByRole("button", { name: "Remove filter: gpt-6.1-sol" })).toBeInTheDocument();
@@ -162,15 +171,15 @@ describe("HomePage", () => {
         model: "gpt-6.1-sol",
       }),
     );
-    await screen.findByRole("table", { name: "Tokens by model" });
+    await screen.findByRole("heading", { name: "Tokens by model" });
     const dailyChart = screen.getByRole("heading", { name: "Daily activity" }).closest("section")!;
     const dailyBar = dailyChart.querySelector("path.recharts-rectangle");
     expect(dailyBar).not.toBeNull();
     fireEvent.click(dailyBar!);
-    expect(screen.getByRole("button", { name: `Remove filter: ${earlierDay}` })).toBeInTheDocument();
-    expect(await screen.findByRole("table", { name: "Tokens by key" })).toHaveTextContent("Key gpt-6.1-sol");
+    expect(screen.getByLabelText("Specific date (UTC)")).toHaveValue(earlierDay);
+    expect(await screen.findByText("900 in · 0 out")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(await screen.findByRole("button", { name: /Key claude-haiku-5-5/ })).toBeInTheDocument();
+    expect(await screen.findByText("1,000 in · 0 out")).toBeInTheDocument();
   });
 
   it("queries a specific UTC date outside the presets and keeps it in the URL", async () => {
@@ -197,7 +206,7 @@ describe("HomePage", () => {
 
     expect(await screen.findByText("75%")).toBeInTheDocument();
     expect(screen.getByText("1 failed")).toBeInTheDocument();
-    expect(screen.getByRole("table", { name: "Tokens by model" })).toHaveTextContent("historical-model");
+    expect(keyFilter().getByRole("button", { name: "Key historical-model" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Key gpt-6.1-sol/ })).not.toBeInTheDocument();
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.get("homeDate")).toBe(date));
 
@@ -227,15 +236,43 @@ describe("HomePage", () => {
     expect(screen.getByRole("radio", { name: "30 days" })).toBeChecked();
   });
 
-  it("lists every returned key even when the ranking chart has more than ten", async () => {
+  it("switches between keys with one click and restores overall totals with All keys", async () => {
+    respondToFilters();
+    renderHome();
+
+    await screen.findByText("1,000 in · 0 out");
+    await userEvent.click(keyFilter().getByRole("button", { name: "Key gpt-6.1-sol" }));
+    expect(await screen.findByText("900 in · 0 out")).toBeInTheDocument();
+    expect(keyFilter().getByRole("button", { name: "Key gpt-6.1-sol" })).toBePressed();
+
+    await userEvent.click(keyFilter().getByRole("button", { name: "Key claude-haiku-5-5" }));
+    expect(await screen.findByText("100 in · 0 out")).toBeInTheDocument();
+    expect(keyFilter().getByRole("button", { name: "Key claude-haiku-5-5" })).toBePressed();
+
+    await userEvent.click(keyFilter().getByRole("button", { name: "All keys" }));
+    expect(await screen.findByText("1,000 in · 0 out")).toBeInTheDocument();
+    expect(keyFilter().getByRole("button", { name: "All keys" })).toBePressed();
+  });
+
+  it("keeps both ranking tables hidden until expanded and shows every returned key", async () => {
     const results = Array.from({ length: 12 }, (_, index) =>
-      dayResult(`2026-10-${String(index + 1).padStart(2, "0")}`, `model-${index}`, index + 1),
+      dayResult(recentDate(index % 7), `model-${index}`, index + 1),
     );
     network.aggregated.mockResolvedValue({ ...activity, results });
     renderHome();
-    const keyTable = await screen.findByRole("table", { name: "Tokens by key" });
+    await screen.findByRole("heading", { name: "Tokens by key" });
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Show table for Tokens by key" }));
+    const keyTable = screen.getByRole("table", { name: "Tokens by key" });
     expect(within(keyTable).getAllByRole("row")).toHaveLength(13);
     expect(within(keyTable).getByRole("button", { name: /Key model-0/ })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Tokens by model" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Show table for Tokens by model" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide table for Tokens by key" }));
+    expect(screen.queryByRole("table", { name: "Tokens by key" })).not.toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Tokens by model" })).toBeVisible();
   });
 
   it("loads and refreshes the automatic BCB quote, showing its source and publication date", async () => {
@@ -280,12 +317,10 @@ describe("HomePage", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("shows a retry when loading fails and hides key creation for view-only users", async () => {
-    auth.isViewOnly = true;
+  it("shows a retry when loading fails", async () => {
     network.aggregated.mockRejectedValueOnce(new Error("boom"));
     renderHome();
     expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load usage");
-    expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("$501.74")).toBeInTheDocument();
   });
