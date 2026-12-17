@@ -3712,6 +3712,18 @@
                 }
               ],
               "title": "Updated By"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
             }
           },
           "required": [

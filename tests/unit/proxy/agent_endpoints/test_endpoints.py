@@ -1,15 +1,16 @@
+from __future__ import annotations
+
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from prisma.models import LiteLLM_AgentsTable
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy._types import (
@@ -31,6 +32,9 @@ from litellm.proxy.agent_endpoints.endpoints import (
 )
 from litellm.types.agents import AgentResponse, PatchAgentRequest
 from litellm.types.proxy.agent_identity import AgentIdentityBinding
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_AgentsTable
 
 
 def _sample_agent_card_params() -> dict:
@@ -106,6 +110,7 @@ client = TestClient(app)
 @pytest.fixture
 def mock_prisma_client():
     with patch("litellm.proxy.proxy_server.prisma_client") as mock:
+        mock.db.query_raw = AsyncMock(return_value=[])
         yield mock
 
 
@@ -180,7 +185,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row, _transactional_prisma
 
     runtime: Final = {
         "agent_card_params": {} if cardless else _sample_agent_card_params(),
@@ -192,25 +197,18 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     }
     row: Final = _stored_agent_row(runtime)
     table: Final = _AgentPersistence(row)
-    from contextlib import asynccontextmanager
-
-    database: Final = SimpleNamespace(
-        litellm_agentstable=table,
-        litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-    )
-
-    @asynccontextmanager
-    async def _tx():
-        yield database
-
-    database.tx = _tx
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    database: Final = _transactional_prisma()
+    database.db.litellm_agentstable = table
+    database.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", AgentRegistry())
 
     response: Final = client.request(
         method, "/v1/agents/agent-123", json={"agent_name": "Renamed agent", "enabled": False}
     )
     assert response.status_code == 200, response.text
+    database.db.query_raw = AsyncMock(return_value=[{**table.row.model_dump(), "version": 2}])
     readback: Final = client.get("/v1/agents/agent-123")
     assert readback.status_code == 200, readback.text
     stored: Final = AgentResponse.model_validate(table.row.model_dump())
@@ -419,6 +417,7 @@ class TestAgentByIdKeyRedaction:
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
             mock_prisma.writer_db = mock_prisma.db
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+            mock_prisma.db.query_raw = AsyncMock(return_value=[])
             mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key_row])
             return test_client.get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
 
@@ -472,6 +471,7 @@ class TestAgentRBACInternalUser:
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
             mock_prisma.writer_db = mock_prisma.db
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+            mock_prisma.db.query_raw = AsyncMock(return_value=[])
             mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
             resp = self.internal_client.get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
         assert resp.status_code == 200
@@ -577,7 +577,7 @@ class TestAgentRBACProxyAdminViewOnly:
         key_row.key_name = "sk-...aaa"
 
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
-            mock_prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=[])
+            mock_prisma.db.query_raw = AsyncMock(return_value=[])
             mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key_row])
             return test_client.get("/v1/agents", headers={"Authorization": "Bearer k"})
 
@@ -999,8 +999,8 @@ def _client_with_agent_card(
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
-    prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     test_app: Final = FastAPI()
@@ -1030,6 +1030,8 @@ def test_non_admin_agent_card_urls_point_at_proxy(
     assert response.status_code == 200, response.text
     agents: Final = response.json()
     result: Final = agents[0] if path == "/v1/agents" else agents
+    assert "version" not in result
+    assert agent.litellm_params is None
     card: Final = result["agent_card_params"]
     proxy_url: Final = "http://testserver/a2a/agent-123"
     assert card["url"] == proxy_url
@@ -1656,6 +1658,7 @@ def test_get_agent_redacts_kill_switch_secret_for_admins_and_hides_it_from_other
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
             mock_prisma.writer_db = mock_prisma.db
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+            mock_prisma.db.query_raw = AsyncMock(return_value=[])
             mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
             return _make_app_with_role(role).get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
 
@@ -1699,13 +1702,14 @@ def test_agent_identity_configuration_is_only_returned_to_admins(role, path, mon
         AsyncMock(return_value=RestrictedAgentAccess(frozenset({agent.agent_id}))),
     )
     with patch("litellm.proxy.proxy_server.prisma_client") as prisma:
-        prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
-        prisma.db.litellm_agentstable.find_many = AsyncMock(return_value=[])
+        prisma.db.query_raw = AsyncMock(return_value=[{**agent.model_dump(), "version": 3}])
         prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
         prisma.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
         response = _make_app_with_role(role).get(path, headers={"Authorization": "Bearer k"})
     assert response.status_code == 200
     payload = response.json()[0] if path == "/v1/agents" else response.json()
+    assert payload["version"] == 3
+    assert agent.version is None
     assert payload["identity"] == (binding.model_dump(mode="json") if role == LitellmUserRoles.PROXY_ADMIN else None)
     assert agent.identity == binding
 
@@ -1730,15 +1734,14 @@ def test_agent_detail_cache_miss_preserves_admin_identity_visibility(role, monke
         AsyncMock(return_value=True),
     )
 
-    async def load_row(*, where, include):
-        assert where == {"agent_id": agent.agent_id}
-        return agent.model_copy(update={"identity": binding if include.get("identity") else None})
-
     with patch("litellm.proxy.proxy_server.prisma_client") as prisma:
-        prisma.db.litellm_agentstable.find_unique = AsyncMock(side_effect=load_row)
+        prisma.db.query_raw = AsyncMock(
+            return_value=[{**agent.model_dump(), "identity": binding.model_dump(), "version": 3}]
+        )
         prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
         response = _make_app_with_role(role).get("/v1/agents/agent-123")
     assert response.status_code == 200
+    assert response.json()["version"] == 3
     assert response.json()["identity"] == (
         binding.model_dump(mode="json") if role == LitellmUserRoles.PROXY_ADMIN else None
     )
