@@ -344,6 +344,7 @@ async def test_azure_fine_tuning_jobs_with_no_api_version_use_one_that_can_set_t
         ("litellm.api_version", _AZURE_API_VERSION),
         ("litellm.api_version", _PROXY_CLI_AZURE_API_VERSION),
         ("litellm.AZURE_DEFAULT_API_VERSION", _AZURE_API_VERSION),
+        ("litellm.AZURE_DEFAULT_API_VERSION-with-empty-env", _AZURE_API_VERSION),
     ],
 )
 async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
@@ -360,6 +361,9 @@ async def test_azure_fine_tuning_create_keeps_an_operator_set_api_version(
         case "env":
             monkeypatch.setenv("AZURE_API_VERSION", version)
         case "litellm.AZURE_DEFAULT_API_VERSION":
+            monkeypatch.setattr(litellm, "AZURE_DEFAULT_API_VERSION", version)
+        case "litellm.AZURE_DEFAULT_API_VERSION-with-empty-env":
+            monkeypatch.setenv("AZURE_API_VERSION", "")
             monkeypatch.setattr(litellm, "AZURE_DEFAULT_API_VERSION", version)
         case _:
             monkeypatch.setattr(litellm, "api_version", version)
