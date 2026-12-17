@@ -98,6 +98,7 @@ from litellm.types.utils import (
     Usage,
     all_litellm_params,
     bedrock_batch_litellm_params,
+    is_litellm_owned_kwarg,
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import (
@@ -3912,6 +3913,185 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
     assert request_body["model"] == model
     assert "vector_store_id" not in request_body
     assert "vector_store_ids" not in request_body
+
+
+DEPLOYMENT_SETTING_VALUES: Final = MappingProxyType(
+    {
+        name: {"allow_legacy_cloud_file_ids": True, "aws_session_tags": [{"Key": "team", "Value": "search"}]}.get(
+            name, f"deployment-{name}"
+        )
+        for name in GenericLiteLLMParams.model_fields
+        if not is_litellm_owned_kwarg(name) and name not in litellm.OPENAI_CHAT_COMPLETION_PARAMS
+    }
+)
+
+
+CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-deployment-settings",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "some-chat-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+
+
+ANTHROPIC_REPLY: Final = MappingProxyType(
+    {
+        "id": "msg-deployment-settings",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+)
+
+
+def test_completion_keeps_azure_ad_token_and_valkey_password_out_of_the_upstream_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://vllm.internal/v1/chat/completions").respond(200, json=dict(CHAT_REPLY))
+
+    litellm.completion(
+        model="hosted_vllm/some-chat-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://vllm.internal/v1",
+        api_key="test-key",
+        azure_ad_token="deployment-entra-token",
+        valkey_password="deployment-valkey-password",
+    )
+
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "some-chat-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "reply"),
+    (
+        ("hosted_vllm/some-chat-model", "https://vllm.internal/v1/chat/completions", CHAT_REPLY),
+        ("groq/some-chat-model", "https://vllm.internal/v1/chat/completions", CHAT_REPLY),
+        ("openai/some-chat-model", "https://vllm.internal/v1/chat/completions", CHAT_REPLY),
+        ("anthropic/claude-sonnet-5-5", "https://vllm.internal/v1/messages", ANTHROPIC_REPLY),
+        (
+            "azure/some-chat-model",
+            "https://vllm.internal/openai/deployments/some-chat-model/chat/completions",
+            CHAT_REPLY,
+        ),
+    ),
+)
+def test_no_deployment_setting_changes_the_upstream_chat_body(
+    model: str, url: str, reply: Mapping[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 32,
+        "api_base": "https://vllm.internal" if model.startswith(("azure/", "anthropic/")) else "https://vllm.internal/v1",
+        "api_key": "test-key",
+        "api_version": "2024-10-21" if model.startswith("azure/") else None,
+    }
+
+    litellm.completion(**request)
+    plain_body: Final = json.loads(upstream.calls.last.request.content)
+    litellm.completion(**request, **DEPLOYMENT_SETTING_VALUES)
+
+    assert json.loads(upstream.calls.last.request.content) == plain_body
+
+
+TEXT_COMPLETION_REPLY: Final = MappingProxyType(
+    {
+        "id": "cmpl-deployment-settings",
+        "object": "text_completion",
+        "created": 0,
+        "model": "some-text-model",
+        "choices": [{"text": "ok", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("call", "request_fields", "path", "reply"),
+    (
+        (
+            litellm.completion,
+            {"model": "azure/some-chat-model", "messages": [{"role": "user", "content": "hi"}]},
+            "/openai/deployments/some-chat-model/chat/completions",
+            CHAT_REPLY,
+        ),
+        (
+            litellm.text_completion,
+            {"model": "azure_text/some-text-model", "prompt": "hi"},
+            "/openai/deployments/some-text-model/completions",
+            TEXT_COMPLETION_REPLY,
+        ),
+    ),
+)
+def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_in_the_body(
+    call: Callable[..., object],
+    request_fields: Mapping[str, object],
+    path: str,
+    reply: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AZURE_AD_TOKEN", "environment-entra-token")
+    upstream: Final = respx_mock.post(f"https://vllm.internal{path}").respond(200, json=dict(reply))
+
+    call(
+        **request_fields,
+        api_base="https://vllm.internal",
+        api_version="2024-10-21",
+        azure_ad_token="deployment-entra-token",
+        valkey_password="deployment-valkey-password",
+    )
+
+    sent: Final = upstream.calls.last.request
+    assert sent.headers["Authorization"] == "Bearer deployment-entra-token"
+    assert {"azure_ad_token", "valkey_password"}.isdisjoint(json.loads(sent.content))
+
+
+def test_transcription_keeps_azure_ad_token_and_valkey_password_out_of_the_upstream_form(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://vllm.internal/v1/audio/transcriptions").respond(200, json={"text": "hi"})
+
+    litellm.transcription(
+        model="hosted_vllm/some-whisper-model",
+        file=("sample.wav", b"audio"),
+        api_base="https://vllm.internal/v1",
+        api_key="test-key",
+        azure_ad_token="deployment-entra-token",
+        valkey_password="deployment-valkey-password",
+    )
+
+    assert re.findall(rb'form-data; name="([^"]+)"', upstream.calls.last.request.content) == [b"model", b"file"]
+
+
+@pytest.mark.parametrize("model", ("hosted_vllm/some-whisper-model", "groq/some-whisper-model"))
+def test_no_deployment_setting_outside_aws_and_vertex_reaches_the_upstream_transcription_form(
+    model: str, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://vllm.internal/v1/audio/transcriptions").respond(200, json={"text": "hi"})
+    settings: Final = {
+        name: value for name, value in DEPLOYMENT_SETTING_VALUES.items() if not name.startswith(("aws_", "vertex_"))
+    }
+
+    litellm.transcription(
+        model=model, file=("sample.wav", b"audio"), api_base="https://vllm.internal/v1", api_key="test-key", **settings
+    )
+
+    assert re.findall(rb'form-data; name="([^"]+)"', upstream.calls.last.request.content) == [b"model", b"file"]
 
 
 class TestExtraBodyCannotOverrideModel:
