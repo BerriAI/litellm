@@ -3318,7 +3318,7 @@ def _headroom(
 
     def reply(request: httpx.Request) -> httpx.Response:
         received.append(json.loads(request.content))
-        answer = pending.pop(0)
+        answer: Final = pending.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -3376,7 +3376,7 @@ async def test_gateway_turn_compresses_claude_code_and_forwards_the_request_head
         _gateway_answer(returned, headers={"anthropic-beta": "client-beta,headroom-beta", "x-routing": "1"})
     )
 
-    result = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+    result: Final = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     assert received[0]["messages"] == client_rows
     assert received[0]["system"] == data["system"]
@@ -3413,7 +3413,7 @@ async def test_gateway_turn_rewrites_chat_and_responses_requests(handler_path: s
     compressed: Final = [{"role": "user", "content": "A" * 500}, *rows[1:]]
     guardrail, received = _headroom(_gateway_answer({"model": "gpt-5.5", row_key: compressed}))
 
-    result = await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+    result: Final = await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     assert received[0][row_key] == rows
     assert result[row_key] == compressed
@@ -3434,12 +3434,12 @@ async def test_headroom_without_the_gateway_turn_gets_row_compression_and_is_not
 ) -> None:
     guardrail, received = _headroom(unsupported(), _row_answer(), _row_answer())
 
-    first = await guardrail.apply_guardrail(
+    first: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
         input_type="request",
     )
-    second = await guardrail.apply_guardrail(
+    second: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
         input_type="request",
@@ -3489,7 +3489,7 @@ async def test_gateway_turn_failure_forwards_the_request_unchanged_when_fail_ope
     inputs: Final = GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES)
     request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
 
-    result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
+    result: Final = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
 
     assert result is inputs
     assert request_data["messages"] is ORIGINAL_MESSAGES
@@ -3506,7 +3506,7 @@ async def test_gateway_turn_failure_forwards_a_request_with_nothing_to_compress_
     inputs: Final = GenericGuardrailAPIInputs(texts=["what is 2 + 2?"], structured_messages=one_line)
     request_data: Final = {"messages": one_line, "tools": [_WEATHER_TOOL], **_caller()}
 
-    result = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
+    result: Final = await guardrail.apply_guardrail(inputs, request_data=request_data, input_type="request")
 
     assert result is inputs
     assert request_data["messages"] is one_line
@@ -3579,7 +3579,7 @@ async def test_only_one_request_tries_the_gateway_turn_again_when_the_pause_ends
     received: Final[list[dict[str, object]]] = []
 
     async def reply(request: httpx.Request) -> httpx.Response:
-        sent = json.loads(request.content)
+        sent: Final = json.loads(request.content)
         received.append(sent)
         if len(received) == 1:
             raise httpx.ReadError("connection reset")
@@ -3636,7 +3636,7 @@ async def test_gateway_turn_off_or_without_a_caller_uses_row_compression(
 ) -> None:
     guardrail, received = _headroom(_row_answer(), **config)
 
-    result = await guardrail.apply_guardrail(
+    result: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data={"messages": ORIGINAL_MESSAGES, **caller},
         input_type="request",
@@ -3659,8 +3659,10 @@ async def test_gateway_turn_sends_headroom_the_configured_compression_mode(
     from litellm.types.guardrails import LitellmParams
 
     monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
-    params = LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn=True, **config)
-    guardrail = initialize_guardrail(params, {"guardrail_name": "headroom", "litellm_params": params})
+    params: Final = LitellmParams(
+        guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn=True, **config
+    )
+    guardrail: Final = initialize_guardrail(params, {"guardrail_name": "headroom", "litellm_params": params})
     sent: Final[list[dict[str, object]]] = []
 
     def _answer(**kwargs: object) -> httpx.Response:
@@ -3715,7 +3717,7 @@ async def test_gateway_turn_never_sends_headroom_tool_credentials(credential: st
     ]
     guardrail, received = _headroom(_row_answer())
 
-    result = await guardrail.apply_guardrail(
+    result: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data={"messages": ORIGINAL_MESSAGES, "tools": tools, **_caller()},
         input_type="request",
@@ -3764,7 +3766,7 @@ async def test_gateway_turn_headroom_timed_out_twice_goes_on_uncompressed_even_w
     )
     request_data: Final = {"messages": ORIGINAL_MESSAGES, **_caller()}
 
-    result = await guardrail.apply_guardrail(
+    result: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data=request_data,
         input_type="request",
@@ -3785,7 +3787,7 @@ async def test_gateway_turn_too_large_for_headroom_uses_row_compression_for_that
         _gateway_answer({"messages": compressed}),
     )
 
-    first = await guardrail.apply_guardrail(
+    first: Final = await guardrail.apply_guardrail(
         GenericGuardrailAPIInputs(texts=["A"], structured_messages=ORIGINAL_MESSAGES),
         request_data={"messages": ORIGINAL_MESSAGES, **_caller()},
         input_type="request",

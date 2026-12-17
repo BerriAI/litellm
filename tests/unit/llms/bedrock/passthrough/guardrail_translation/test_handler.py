@@ -4175,7 +4175,7 @@ async def test_headroom_gateway_turn_rewrite_reaches_the_invoke_body() -> None:
         async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
     )
 
-    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
 
     assert result["data"]["messages"] == compressed
     assert "tool_choice" not in result["data"]
@@ -4210,7 +4210,7 @@ async def test_headroom_gateway_turn_betas_reach_the_invoke_body() -> None:
         async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
     )
 
-    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
 
     assert result["data"]["messages"] == compressed
     assert result["data"]["anthropic_beta"] == ["client-beta", "headroom-beta"]
@@ -4245,7 +4245,7 @@ async def test_headroom_gateway_turn_keeps_client_header_betas_out_of_the_invoke
         async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
     )
 
-    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
 
     assert result["data"]["messages"] == compressed
     assert result["data"]["anthropic_beta"] == ["client-body-beta", "headroom-beta"]
@@ -4273,7 +4273,7 @@ async def test_guardrail_proxy_metadata_stays_out_of_the_invoke_body() -> None:
     data: Final = _anthropic_invoke_data()
     data["data"]["metadata"] = {"user_id": "end-user-1"}
 
-    result = await BedrockPassthroughGuardrailHandler().process_input_messages(
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(
         data, _ProxyMetadataGuardrail(guardrail_name="metadata-enricher")
     )
 
