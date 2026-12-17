@@ -30,7 +30,7 @@ from maturin import (
 
 PACKAGE: Final = Path(__file__).resolve().parent
 ROOT: Final = PACKAGE.parents[2]
-CHECKOUT_BACKEND: Final = 'build-backend = "runtime_backend"\nbackend-path = ["."]'
+CHECKOUT_BACKEND: Final = 'build-backend = "build_backend"\nbackend-path = ["."]'
 
 
 def archive_manifest(template: str) -> str:
