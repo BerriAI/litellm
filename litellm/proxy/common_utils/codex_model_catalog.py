@@ -830,23 +830,19 @@ def codex_catalog_rows(
 
 
 def codex_model_list_body(
-    rows: Sequence[ModelInfoResponse],
-    entries: Sequence[tuple[str, str]],
-    llm_router: Router | None,
-    team_id: str | None = None,
-    label_entries: Sequence[tuple[str, str]] | None = None,
+    catalog_rows: Sequence[CodexCatalogRow],
     *,
     client_version: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
     stock_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({}),
 ) -> str:
-    """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
-    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None, and
-    `stock_by_id` the catalog a listed id takes instead of `stock`."""
+    """The `/v1/models?client_version=...` body for `codex_catalog_rows`' rows, logging the models Codex's byte
+    limit left out. `stock` and `instructions` are the requesting Codex release's catalog and prompt, the bundled
+    ones when None, and `stock_by_id` the catalog a listed id takes instead of `stock`."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        catalog_rows,
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,
