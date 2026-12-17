@@ -135,6 +135,31 @@ def test_delete_removes_listing_calls_and_database_row(gateway: Gateway) -> None
         assert caller.list_tools().tools == (), caller.list_tools().raw
 
 
+def test_delete_drops_the_server_and_its_tool_permissions_from_unified_access_groups(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        deleted: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        kept: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        created: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": "grp" + uuid.uuid4().hex[:8],
+                "access_mcp_server_ids": [deleted, kept],
+                "mcp_tool_permissions": {deleted: ["add"], kept: ["add"]},
+            },
+        )
+        assert created.status_code == 201, created.text
+        group: Final = created.json()["access_group_id"]
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+        delete_mcp(gateway, deleted)
+        stored: Final = gateway.request("GET", f"/v1/access_group/{group}")
+        assert stored.status_code == 200, stored.text
+        assert (stored.json()["access_mcp_server_ids"], stored.json()["mcp_tool_permissions"]) == (
+            [kept],
+            {kept: ["add"]},
+        ), stored.text
+
+
 def test_duplicate_alias_is_rejected_so_tool_prefixes_cannot_collide(gateway: Gateway) -> None:
     import concurrent.futures
 

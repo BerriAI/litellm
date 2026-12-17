@@ -210,6 +210,7 @@ if MCP_AVAILABLE:
         MCPConnectorImportSkipped,
         convert_connector_entries,
     )
+    from litellm.proxy.management_helpers.access_group_member_sync import sync_access_groups_for_deleted_mcp_server
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server import hosted_connectors
     from litellm.proxy.mcp_server.contracts import TargetCatalog
@@ -2752,6 +2753,8 @@ if MCP_AVAILABLE:
 
         # Ensure registry is up to date by reloading from database
         await global_mcp_server_manager.reload_servers_from_database()
+
+        await sync_access_groups_for_deleted_mcp_server(prisma_client, server_id=server_id)
 
         # TODO: Enterprise: Finish audit log trail
         if is_audit_logging_enabled():
