@@ -160,6 +160,9 @@ from litellm.litellm_core_utils.get_model_cost_map import (  # noqa: E402  # sam
     model_cost_inputs,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.litellm_logging import (  # noqa: E402  # same import-time dependency
+    finished_batch_costs,
+)
 from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
@@ -347,6 +350,7 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    finished_batch_costs.flush_cache()
     litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
