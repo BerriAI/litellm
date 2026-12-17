@@ -21591,9 +21591,7 @@
         "index": "Index: {{index}}"
       },
       "modelInfo": {
-        "label": "Model Info",
-        "readOnlyBadge": "Read only",
-        "readOnly": "These are all of the data fields the proxy holds for this model. They cannot be edited here. Set prices under Custom pricing above."
+        "label": "Model Info"
       },
       "litellmParams": {
         "label": "LiteLLM Params",
@@ -21693,6 +21691,7 @@
       "storingCredential": "Storing credential..",
       "credentialStored": "Credential stored successfully",
       "invalidLitellmParams": "LiteLLM Params must be a valid JSON object",
+      "invalidModelInfo": "Invalid JSON in Model Info",
       "updateSuccess": "Model settings updated successfully",
       "noComplexityTiers": "No complexity tiers are configured yet, so there is nothing to test.",
       "testingConnection": "Testing connection...",

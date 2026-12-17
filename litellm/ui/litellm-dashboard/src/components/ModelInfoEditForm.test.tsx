@@ -205,13 +205,19 @@ describe("ModelInfoEditForm custom pricing toggle", () => {
     expect(onSubmit.mock.calls[0][0]).toMatchObject({ custom_pricing: false });
   });
 
-  it("shows Model Info as text with no editable box", () => {
-    renderForm({ modelInfo: { ...costMapPrices, mode: "chat" } });
+  it("submits what the operator typed into the Model Info box", async () => {
+    const onSubmit = vi.fn();
+    renderForm({ onSubmit, modelInfo: { mode: "chat" } });
 
-    expect(screen.getByText("Read only")).toBeInTheDocument();
-    expect(screen.getByText(/They cannot be edited here/)).toBeInTheDocument();
-    expect(screen.getByText(/"mode": "chat"/)).toBeInTheDocument();
-    expect(screen.queryByDisplayValue(/"mode": "chat"/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+      target: { value: '{"mode": "chat", "output_cost_per_token": 0.000026}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      model_info: '{"mode": "chat", "output_cost_per_token": 0.000026}',
+    });
   });
 });
 

@@ -106,6 +106,21 @@ export const withoutPricingOverrides = (
   }),
 });
 
+const MODEL_INFO_RESPONSE_ONLY_KEYS: ReadonlySet<string> = new Set(["key", "pricing_overrides"]);
+
+/**
+ * The proxy reads a model_info carrying `key` or `pricing_overrides` as a `/model/info` response sent back
+ * and stores none of its prices. A Model Info box the operator edited is not that, so those two keys are
+ * dropped, along with any price the same save removes.
+ */
+export const editedModelInfoBox = (
+  modelInfo: Readonly<Record<string, unknown>>,
+  removed: readonly string[],
+): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(modelInfo).filter(([key]) => !MODEL_INFO_RESPONSE_ONLY_KEYS.has(key) && !removed.includes(key)),
+  );
+
 export const newLongContextParams = (
   extraParams: Params,
   formCosts: Readonly<Record<string, unknown>> | undefined,

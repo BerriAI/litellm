@@ -1996,16 +1996,25 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params.tags).toEqual(["production_tag"]);
     });
 
-    it("offers no editable Model Info box and saves the stored model info unchanged", async () => {
+    it("saves a price typed into the Model Info box without the keys that mark a /model/info response", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
 
-      expect(screen.queryByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}')).not.toBeInTheDocument();
-      expect(screen.getByText(/They cannot be edited here/)).toBeInTheDocument();
-
+      fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+        target: {
+          value: JSON.stringify({
+            id: "123",
+            key: "gpt-4",
+            pricing_overrides: [],
+            output_cost_per_token: 0.000026,
+          }),
+        },
+      });
       const payload = await save(user);
 
-      expect(payload.model_info).toMatchObject({ id: "123" });
+      expect(payload.model_info).toMatchObject({ id: "123", output_cost_per_token: 0.000026 });
+      expect(payload.model_info).not.toHaveProperty("key");
+      expect(payload.model_info).not.toHaveProperty("pricing_overrides");
     });
 
     it("removes the custom prices and sends none when Custom pricing is turned off", async () => {

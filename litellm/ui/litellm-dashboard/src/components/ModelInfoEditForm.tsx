@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleHelp, Lock, TriangleAlert } from "lucide-react";
+import { CircleHelp, TriangleAlert } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
@@ -713,21 +713,26 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             )}
 
             <div>
-              <FieldLabel>
-                {t("modelInfoEditForm.fields.modelInfo.label")}
-                <Badge variant="secondary" className="ml-2 gap-1">
-                  <Lock className="size-3" aria-hidden />
-                  {t("modelInfoEditForm.fields.modelInfo.readOnlyBadge")}
-                </Badge>
-              </FieldLabel>
-              {isEditing && (
-                <p className="text-sm text-muted-foreground">{t("modelInfoEditForm.fields.modelInfo.readOnly")}</p>
+              <FieldLabel>{t("modelInfoEditForm.fields.modelInfo.label")}</FieldLabel>
+              {isEditing ? (
+                <FormField control={form.control} name="model_info">
+                  {({ value, ...control }) => (
+                    <Textarea
+                      {...control}
+                      aria-label={t("modelInfoEditForm.fields.modelInfo.label")}
+                      rows={4}
+                      placeholder={codeSamples.models.perModelLimitsJson}
+                      defaultValue={JSON.stringify(modelData.model_info, null, 2)}
+                    />
+                  )}
+                </FormField>
+              ) : (
+                <Display>
+                  <pre className="mt-1 max-h-96 cursor-default overflow-auto rounded-sm border border-dashed bg-muted p-2 text-xs text-muted-foreground">
+                    {JSON.stringify(localModelData.model_info, null, 2)}
+                  </pre>
+                </Display>
               )}
-              <Display>
-                <pre className="mt-1 max-h-96 cursor-default overflow-auto rounded-sm border border-dashed bg-muted p-2 text-xs text-muted-foreground">
-                  {JSON.stringify(localModelData.model_info, null, 2)}
-                </pre>
-              </Display>
             </div>
 
             <div>

@@ -21181,9 +21181,7 @@
         "index": "索引：{{index}}"
       },
       "modelInfo": {
-        "label": "模型信息",
-        "readOnlyBadge": "只读",
-        "readOnly": "这是代理为该模型保存的全部数据字段，无法在此处编辑。请在上方的自定义定价中设置价格。"
+        "label": "模型信息"
       },
       "litellmParams": {
         "label": "LiteLLM 参数",
@@ -21283,6 +21281,7 @@
       "storingCredential": "正在保存凭据…",
       "credentialStored": "凭据已保存",
       "invalidLitellmParams": "LiteLLM 参数必须是有效的 JSON 对象",
+      "invalidModelInfo": "模型信息中的 JSON 格式无效。",
       "updateSuccess": "模型设置已更新",
       "noComplexityTiers": "尚未配置复杂度层级，暂无可测试的内容。",
       "testingConnection": "正在测试连接…",

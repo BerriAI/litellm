@@ -19,7 +19,12 @@ import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
-import { buildPricingPatch, newLongContextParams, withoutPricingOverrides } from "./model-edit/customPricing";
+import {
+  buildPricingPatch,
+  editedModelInfoBox,
+  newLongContextParams,
+  withoutPricingOverrides,
+} from "./model-edit/customPricing";
 import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
 import { truncateString } from "../utils/textUtils";
 import AutoRouterConnectionTest from "./add_model/auto_router_connection_test";
@@ -334,8 +339,16 @@ export default function ModelInfoView({
         delete updatedLitellmParams.cache_control_injection_points;
       }
 
+      const modelInfoBox = values.model_info ? parseModelExtraParams(values.model_info) : undefined;
+      if (modelInfoBox === null) {
+        toast.fromError(t("modelInfoView.toasts.invalidModelInfo"));
+        return;
+      }
+      const editedModelInfo = modelInfoBox
+        ? editedModelInfoBox(modelInfoBox, pricingPatch.remove)
+        : modelData?.model_info;
       const formModelInfo: Record<string, unknown> = {
-        ...modelData?.model_info,
+        ...editedModelInfo,
         ...(values.model_access_group && { access_groups: values.model_access_group }),
         ...(values.health_check_model !== undefined && { health_check_model: values.health_check_model }),
         ...(values.team_id && { team_id: values.team_id }),

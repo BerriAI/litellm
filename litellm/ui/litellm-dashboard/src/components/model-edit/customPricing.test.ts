@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildPricingPatch,
   customPricingParams,
+  editedModelInfoBox,
   longContextTiers,
   newLongContextParams,
   withoutPricingOverrides,
@@ -201,5 +202,30 @@ describe("long context prices and the LiteLLM Params JSON", () => {
       input_cost_per_token_above_200k_tokens: 0.000004,
     });
     expect(newLongContextParams(params, { input_cost_per_token_above_200k_tokens: 4 })).toEqual({});
+  });
+});
+
+describe("editedModelInfoBox", () => {
+  const box = {
+    key: "gpt-5.4",
+    pricing_overrides: ["input_cost_per_token"],
+    input_cost_per_token: 0.000009,
+    output_cost_per_token: 0.000026,
+    mode: "chat",
+  };
+
+  it("drops the two keys that would make the proxy discard an edited price", () => {
+    expect(editedModelInfoBox(box, [])).toEqual({
+      input_cost_per_token: 0.000009,
+      output_cost_per_token: 0.000026,
+      mode: "chat",
+    });
+  });
+
+  it("does not send back a price the same save removes", () => {
+    expect(editedModelInfoBox(box, ["input_cost_per_token"])).toEqual({
+      output_cost_per_token: 0.000026,
+      mode: "chat",
+    });
   });
 });
