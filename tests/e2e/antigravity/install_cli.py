@@ -30,11 +30,18 @@ _FETCH_TIMEOUT_SECONDS: Final = 300
 _CHUNK_BYTES: Final = 1 << 20
 _ARCHITECTURES: Final = MappingProxyType({"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"})
 
-Download = Callable[[str, Path], None]
+
+@dataclass(frozen=True, slots=True)
+class Installed:
+    path: Path
 
 
-class InstallError(Exception):
-    pass
+@dataclass(frozen=True, slots=True)
+class Failed:
+    reason: str
+
+
+Download = Callable[[str, Path], Failed | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,34 +69,40 @@ def platform_name(system: str, machine: str) -> str:
     return f"{system.lower()}_{_ARCHITECTURES.get(machine.lower(), machine.lower())}"
 
 
-def install(release: Release, platform_key: str, directory: Path, *, download: Download) -> Path:
+def install(release: Release, platform_key: str, directory: Path, *, download: Download) -> Installed | Failed:
     tarball: Final = release.tarballs.get(platform_key)
     if tarball is None:
-        raise InstallError(f"Antigravity CLI {release.version} is not pinned for {platform_key}")
+        return Failed(f"Antigravity CLI {release.version} is not pinned for {platform_key}")
     with tempfile.TemporaryDirectory() as staging:
         archive: Final = Path(staging) / "agy.tar.gz"
-        download(tarball.url, archive)
+        refused: Final = download(tarball.url, archive)
+        if refused is not None:
+            return refused
         digest: Final = _sha256(archive)
         if digest != tarball.sha256:
-            raise InstallError(f"{tarball.url} has SHA-256 {digest}, the pin expects {tarball.sha256}")
+            return Failed(f"{tarball.url} has SHA-256 {digest}, the pin expects {tarball.sha256}")
         directory.mkdir(parents=True, exist_ok=True)
         installed: Final = directory / INSTALLED_NAME
         with tarfile.open(archive) as opened:
-            member: Final = opened.extractfile(_TARBALL_MEMBER)
+            member: Final = opened.extractfile(_TARBALL_MEMBER) if _TARBALL_MEMBER in opened.getnames() else None
             if member is None:
-                raise InstallError(f"{tarball.url} holds no {_TARBALL_MEMBER} file")
+                return Failed(f"{tarball.url} holds no {_TARBALL_MEMBER} file")
             with member, installed.open("wb") as target:
                 shutil.copyfileobj(member, target)
     installed.chmod(0o755)
-    return installed
+    return Installed(installed)
 
 
-def fetch(url: str, destination: Path) -> None:
-    with (
-        cast(BinaryIO, urllib.request.urlopen(url, timeout=_FETCH_TIMEOUT_SECONDS)) as response,
-        destination.open("wb") as target,
-    ):
-        shutil.copyfileobj(response, target)
+def fetch(url: str, destination: Path) -> Failed | None:
+    try:
+        with (
+            cast(BinaryIO, urllib.request.urlopen(url, timeout=_FETCH_TIMEOUT_SECONDS)) as response,
+            destination.open("wb") as target,
+        ):
+            shutil.copyfileobj(response, target)
+    except OSError as error:
+        return Failed(f"could not download {url}: {error}")
+    return None
 
 
 def _sha256(path: Path) -> str:
@@ -102,7 +115,7 @@ def _sha256(path: Path) -> str:
 
 def _as_mapping(raw: object) -> Mapping[str, object]:
     if not isinstance(raw, dict):
-        raise InstallError(f"expected a JSON object in the Antigravity CLI pin, got {raw!r}")
+        raise TypeError(f"expected a JSON object in the Antigravity CLI pin, got {raw!r}")
     return {str(key): value for key, value in cast(dict[object, object], raw).items()}
 
 
@@ -111,16 +124,14 @@ def _main(argv: list[str]) -> int:
         print("usage: install_cli.py <directory>", file=sys.stderr)  # noqa: T201  # CLI surface
         return 2
     release: Final = Release.from_json(cast(object, json.loads(RELEASE_FILE.read_text())))
-    try:
-        installed: Final = install(
-            release, platform_name(platform.system(), platform.machine()), Path(argv[0]), download=fetch
-        )
-    except InstallError as error:
-        print(f"install_cli: {error}", file=sys.stderr)  # noqa: T201  # CLI surface
-        return 1
-    print(f"install_cli: installed Antigravity CLI {release.version}", file=sys.stderr)  # noqa: T201  # CLI surface
-    print(installed)  # noqa: T201  # CLI surface
-    return 0
+    match install(release, platform_name(platform.system(), platform.machine()), Path(argv[0]), download=fetch):
+        case Failed(reason=reason):
+            print(f"install_cli: {reason}", file=sys.stderr)  # noqa: T201  # CLI surface
+            return 1
+        case Installed(path=path):
+            print(f"install_cli: installed Antigravity CLI {release.version}", file=sys.stderr)  # noqa: T201  # CLI surface
+            print(path)  # noqa: T201  # CLI surface
+            return 0
 
 
 if __name__ == "__main__":

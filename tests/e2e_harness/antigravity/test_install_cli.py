@@ -8,7 +8,16 @@ from pathlib import Path
 from typing import Final, cast
 
 import pytest
-from antigravity.install_cli import RELEASE_FILE, InstallError, Release, Tarball, install, platform_name
+from antigravity.install_cli import (
+    RELEASE_FILE,
+    Download,
+    Failed,
+    Installed,
+    Release,
+    Tarball,
+    install,
+    platform_name,
+)
 
 BINARY: Final = b"#!/bin/sh\necho agy\n"
 
@@ -27,6 +36,13 @@ def _release(payload: bytes) -> Release:
     return Release(version="9.9.9", tarballs={"linux_amd64": pinned})
 
 
+def _serving(payload: bytes) -> Download:
+    def download(_url: str, destination: Path) -> None:
+        _ = destination.write_bytes(payload)
+
+    return download
+
+
 def test_installs_the_binary_as_an_executable_agy(tmp_path: Path) -> None:
     payload: Final = _tarball()
     requested: Final[list[str]] = []
@@ -35,38 +51,50 @@ def test_installs_the_binary_as_an_executable_agy(tmp_path: Path) -> None:
         requested.append(url)
         _ = destination.write_bytes(payload)
 
-    installed: Final = install(_release(payload), "linux_amd64", tmp_path / "bin", download=download)
+    outcome: Final = install(_release(payload), "linux_amd64", tmp_path / "bin", download=download)
 
-    assert installed == tmp_path / "bin" / "agy"
-    assert installed.read_bytes() == BINARY
-    assert installed.stat().st_mode & 0o111 == 0o111
+    assert outcome == Installed(tmp_path / "bin" / "agy")
+    assert (tmp_path / "bin" / "agy").read_bytes() == BINARY
+    assert (tmp_path / "bin" / "agy").stat().st_mode & 0o111 == 0o111
     assert requested == ["https://example.test/agy.tar.gz"]
 
 
 def test_a_tarball_that_differs_from_the_pin_is_never_unpacked(tmp_path: Path) -> None:
-    tampered: Final = _tarball() + b"\0"
+    pinned: Final = _tarball()
 
-    with pytest.raises(InstallError, match="SHA-256"):
-        _ = install(
-            _release(_tarball()),
-            "linux_amd64",
-            tmp_path / "bin",
-            download=lambda _url, destination: (destination.write_bytes(tampered), None)[1],
-        )
+    outcome: Final = install(_release(pinned), "linux_amd64", tmp_path / "bin", download=_serving(pinned + b"\0"))
 
-    assert not (tmp_path / "bin" / "agy").exists()
+    assert isinstance(outcome, Failed), outcome
+    assert "SHA-256" in outcome.reason
+    assert not (tmp_path / "bin").exists()
 
 
 def test_refuses_a_platform_the_pin_does_not_list(tmp_path: Path) -> None:
     payload: Final = _tarball()
 
-    with pytest.raises(InstallError, match="not pinned for windows_amd64"):
-        _ = install(
-            _release(payload),
-            "windows_amd64",
-            tmp_path,
-            download=lambda _url, destination: (destination.write_bytes(payload), None)[1],
-        )
+    outcome: Final = install(_release(payload), "windows_amd64", tmp_path, download=_serving(payload))
+
+    assert outcome == Failed("Antigravity CLI 9.9.9 is not pinned for windows_amd64")
+
+
+def test_a_download_that_fails_is_reported_and_nothing_is_installed(tmp_path: Path) -> None:
+    unreachable: Final = Failed("could not download https://example.test/agy.tar.gz: timed out")
+
+    outcome: Final = install(
+        _release(_tarball()), "linux_amd64", tmp_path / "bin", download=lambda _url, _destination: unreachable
+    )
+
+    assert outcome == unreachable
+    assert not (tmp_path / "bin").exists()
+
+
+def test_a_tarball_without_the_binary_is_reported(tmp_path: Path) -> None:
+    payload: Final = _tarball(member="README")
+
+    outcome: Final = install(_release(payload), "linux_amd64", tmp_path / "bin", download=_serving(payload))
+
+    assert outcome == Failed("https://example.test/agy.tar.gz holds no antigravity file")
+    assert not (tmp_path / "bin" / "agy").exists()
 
 
 @pytest.mark.parametrize(
