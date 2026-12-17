@@ -1662,9 +1662,17 @@ class HostRegistry(HostModelInfo):
         """``_add_deployment`` after the provider: its data-source values, pass-through
         credentials and pre-routing strategies (router-core registers its names and patterns)."""
         if deployment.litellm_params.rpm is None and getattr(deployment, "rpm", None) is not None:
-            deployment.litellm_params.rpm = getattr(deployment, "rpm")  # noqa: B009  # an extra field of the entry  # rebind-ok: the core sets it on the deployment it adds
+            _ = LiteLLM_Params.__pydantic_validator__.validate_assignment(
+                deployment.litellm_params,
+                "rpm",
+                getattr(deployment, "rpm"),  # noqa: B009  # an extra field of the entry
+            )
         if deployment.litellm_params.tpm is None and getattr(deployment, "tpm", None) is not None:
-            deployment.litellm_params.tpm = getattr(deployment, "tpm")  # noqa: B009  # an extra field of the entry  # rebind-ok: see above
+            _ = LiteLLM_Params.__pydantic_validator__.validate_assignment(
+                deployment.litellm_params,
+                "tpm",
+                getattr(deployment, "tpm"),  # noqa: B009  # an extra field of the entry
+            )
         live: Final = {
             key: value
             for key, value in {

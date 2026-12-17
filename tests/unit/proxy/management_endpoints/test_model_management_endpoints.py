@@ -8311,7 +8311,7 @@ class TestEnforceRpmTpmOnModelAdd:
             (LiteLLM_Params(model="azure/gpt-5.2", rpm=10), "tpm"),
             (LiteLLM_Params(model="azure/gpt-5.2", tpm=1000), "rpm"),
             (LiteLLM_Params(model="azure/gpt-5.2", rpm=0, tpm=1000), "rpm"),
-            (LiteLLM_Params(model="azure/gpt-5.2", rpm=10, tpm=-1), "tpm"),
+            (LiteLLM_Params(model="azure/gpt-5.2", rpm=10, tpm=0), "tpm"),
         ],
     )
     def test_raises_when_enabled_and_missing(self, params: LiteLLM_Params, expected_missing: str):

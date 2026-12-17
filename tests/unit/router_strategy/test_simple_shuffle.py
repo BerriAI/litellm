@@ -120,6 +120,16 @@ def test_router_rejects_a_negative_or_non_finite_shuffle_metric(metric: LiteLLMP
         )
 
 
+@pytest.mark.parametrize("metric", ["rpm", "tpm"])
+def test_router_rejects_a_negative_deployment_level_rpm_or_tpm(metric: str) -> None:
+    with pytest.raises(ValidationError, match=metric):
+        Router(
+            model_list=[{**_deployment("invalid", {}), metric: -5}, {**_deployment("valid", {}), metric: 1}],  # pyright: ignore[reportArgumentType]  # metric name is dynamic
+            routing_strategy="simple-shuffle",
+            num_retries=0,
+        )
+
+
 def test_fractional_weight_still_splits_traffic() -> None:
     router = Router(
         model_list=[_deployment("light", {"weight": 0.25}), _deployment("heavy", {"weight": 1})],
