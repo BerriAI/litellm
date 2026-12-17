@@ -92,6 +92,19 @@ describe("AdvancedSettings", () => {
     expect(screen.getByLabelText(/^Cache Write Cost \(1 hour, per 1M tokens\)/)).toBeInTheDocument();
   });
 
+  it("warns against custom pricing only once the switch is on", async () => {
+    renderAdvancedSettings();
+    act(() => {
+      fireEvent.click(screen.getByText("Advanced Settings"));
+    });
+    const customPricing = await screen.findByRole("switch", { name: "Custom Pricing" });
+    expect(screen.queryByText("Custom pricing is not recommended")).not.toBeInTheDocument();
+
+    fireEvent.click(customPricing);
+
+    expect(await screen.findByText("Custom pricing is not recommended")).toBeInTheDocument();
+  });
+
   it("hides every PTU field when PTU cost attribution is disabled", async () => {
     renderAdvancedSettings();
     act(() => {

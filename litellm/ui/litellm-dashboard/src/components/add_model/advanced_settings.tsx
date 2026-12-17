@@ -1,6 +1,7 @@
 import React from "react";
 import { Trans, useTranslation } from "react-i18next";
 import i18n from "@/i18n/i18n";
+import { CustomPricingWarning } from "@/components/model-edit/CustomPricingWarning";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -141,6 +142,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                 />
               )}
             </MountedFormField>
+            {customPricing && <CustomPricingWarning className="mb-4" />}
 
             <MountedFormField
               name="vector_store_ids"

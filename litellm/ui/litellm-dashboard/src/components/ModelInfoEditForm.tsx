@@ -1,10 +1,10 @@
 "use client";
 
-import { CircleHelp, TriangleAlert } from "lucide-react";
+import { CircleHelp } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
-import { Trans, useTranslation } from "react-i18next";
+import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
 
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -18,7 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { credentialOptions } from "@/components/shared/credentialOptions";
 import { AttachedCredential, CredentialNameHint } from "@/components/shared/CredentialIdentity";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { CustomPricingWarning } from "@/components/model-edit/CustomPricingWarning";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -112,8 +112,6 @@ const Display: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div className="mt-1 rounded-sm bg-muted p-2">{children}</div>
 );
 
-const AIR_GAPPED_COST_MAP_DOCS_URL =
-  "https://docs.litellm.ai/docs/proxy/custom_model_cost_map#air-gapped-and-egress-restricted-deployments";
 const FIELD_LABEL_CLASS = "text-sm font-medium text-foreground";
 
 const FieldLabel: React.FC<{ htmlFor?: string; children: React.ReactNode }> = ({ htmlFor, children }) =>
@@ -346,24 +344,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                 )}
               </FormField>
             )}
-            {isEditing && customPricing && (
-              <Alert>
-                <TriangleAlert />
-                <AlertTitle>{t("modelInfoEditForm.customPricing.warningTitle")}</AlertTitle>
-                <AlertDescription>
-                  <Trans
-                    i18nKey="modelInfoEditForm.customPricing.warning"
-                    components={{
-                      docs: (
-                        <a href={AIR_GAPPED_COST_MAP_DOCS_URL} target="_blank" rel="noopener noreferrer">
-                          {AIR_GAPPED_COST_MAP_DOCS_URL}
-                        </a>
-                      ),
-                    }}
-                  />
-                </AlertDescription>
-              </Alert>
-            )}
+            {isEditing && customPricing && <CustomPricingWarning />}
             {(!isEditing || customPricing) && (
               <>
                 {pricingField(
