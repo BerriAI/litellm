@@ -252,9 +252,6 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		if member == nil {
 			continue
 		}
-		if userID != "" && member.UserID != "" {
-			userID = member.UserID
-		}
 		present = append(present, map[string]interface{}{
 			"user_id":    userID,
 			"user_email": userEmail,

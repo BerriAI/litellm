@@ -314,7 +314,7 @@ func TestTeamMemberAddReadKeepsOnlyMembersStillOnTheTeam(t *testing.T) {
 		member := raw.(map[string]interface{})
 		got[getMemberKey(member)] = member["role"].(string)
 	}
-	want := map[string]string{"id:user-kept": "admin", "email:kept@example.com": "user", "id:stored-id": "user"}
+	want := map[string]string{"id:user-kept": "admin", "email:kept@example.com": "user"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("members in state after read = %v, want %v", got, want)
 	}

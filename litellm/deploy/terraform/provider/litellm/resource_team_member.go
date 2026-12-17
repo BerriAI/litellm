@@ -107,11 +107,6 @@ func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error 
 	if err := d.Set("role", member.Role); err != nil {
 		return err
 	}
-	if member.UserID != "" {
-		if err := d.Set("user_id", member.UserID); err != nil {
-			return err
-		}
-	}
 	if member.UserEmail != "" {
 		if err := d.Set("user_email", member.UserEmail); err != nil {
 			return err
@@ -182,19 +177,16 @@ func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
 }
 
 func (r *teamRoster) findMember(userID, userEmail string) *teamRosterMember {
-	members := r.TeamInfo.MembersWithRoles
-	if userID != "" {
-		for i := range members {
-			if members[i].UserID == userID {
-				return &members[i]
+	for i := range r.TeamInfo.MembersWithRoles {
+		member := &r.TeamInfo.MembersWithRoles[i]
+		if userID != "" {
+			if member.UserID == userID {
+				return member
 			}
+			continue
 		}
-	}
-	if userEmail != "" {
-		for i := range members {
-			if strings.EqualFold(members[i].UserEmail, userEmail) {
-				return &members[i]
-			}
+		if userEmail != "" && strings.EqualFold(member.UserEmail, userEmail) {
+			return member
 		}
 	}
 	return nil

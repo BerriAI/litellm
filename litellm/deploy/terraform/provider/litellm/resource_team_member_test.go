@@ -261,7 +261,7 @@ func TestTeamMemberReadRemovesMissingMemberFromState(t *testing.T) {
 		status int
 		body   string
 	}{
-		{"member removed from the team", http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-2","user_email":"other@example.com","role":"user"}]},"team_memberships":[]}`},
+		{"member removed from the team", http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-2","user_email":"user@example.com","role":"user"}]},"team_memberships":[]}`},
 		{"team deleted", http.StatusNotFound, `{"detail":{"error":"Team not found, passed team id: team 1."}}`},
 	}
 	for _, tc := range cases {
@@ -296,18 +296,6 @@ func TestTeamMemberReadLeavesUnconfiguredBudgetUnset(t *testing.T) {
 	}
 	if got, ok := d.GetOk("max_budget_in_team"); ok {
 		t.Fatalf("max_budget_in_team after read = %v, want it left unset because the configuration omits it", got)
-	}
-}
-
-func TestTeamMemberReadFallsBackToEmailWhenTheProxyStoredAnotherID(t *testing.T) {
-	d, err := readTeamMember(t, http.StatusOK, `{"team_info":{"members_with_roles":[
-		{"user_id":"stored-id","user_email":"USER@example.com","role":"admin"}
-	]},"team_memberships":[]}`)
-	if err != nil {
-		t.Fatalf("read failed: %v", err)
-	}
-	if d.Id() == "" || d.Get("role") != "admin" || d.Get("user_id") != "stored-id" {
-		t.Fatalf("ID = %q, role = %v, user_id = %v, want the member matched by email and its stored ID in state", d.Id(), d.Get("role"), d.Get("user_id"))
 	}
 }
 
