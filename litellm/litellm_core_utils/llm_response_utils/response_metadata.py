@@ -5,7 +5,7 @@ from typing import Final
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import (
@@ -167,15 +167,17 @@ def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject
     return _origin(called)
 
 
-def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> bool:
+def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
     if (
         isinstance(result, CustomStreamWrapper)
         and cache_hit is not True
         and result.hidden_params.get("response_cost") is None
     ):
         result.defer_response_cost_to_stream_end()
-        return True
-    return False
+
+
+def _is_fresh_stream_head(result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> bool:
+    return logging_obj.stream is True and cache_hit is not True and not isinstance(result, BaseModel)
 
 
 class ResponseMetadata:
@@ -206,7 +208,7 @@ class ResponseMetadata:
         otherwise price the cached response as a fresh call.
         """
 
-        cost_deferred_to_stream_end: Final = _defer_fresh_stream_cost(self.result, cache_hit)
+        _defer_fresh_stream_cost(self.result, cache_hit)
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
@@ -224,7 +226,7 @@ class ResponseMetadata:
             ),
             "model_id": model_id,
             "response_cost": logging_obj.defer_fixed_margin_to_stream_end(response_cost)
-            if cost_deferred_to_stream_end
+            if _is_fresh_stream_head(self.result, logging_obj, cache_hit)
             else response_cost,
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},

@@ -3965,14 +3965,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown = breakdown_less_repeated_fixed_margin(failed_breakdown, repeated_fixed_margin)
 
     def defer_fixed_margin_to_stream_end(self, stream_start_cost: float | None) -> float | None:
-        """Take the fixed margin back out of the cost a stream was priced at before it reported usage.
+        """Take the fixed margin back out of the cost a stream was priced at before it reported any usage.
 
         The fixed margin is a per-request fee charged with the stream's final cost. Left in, the proxy would advertise
         the fee alone as the cost of the whole request."""
         from litellm.responses.mcp.round_billing import breakdown_less_repeated_fixed_margin
 
-        if stream_start_cost is None:
-            return None
+        if stream_start_cost is None or self.cost_breakdown is None or self.cost_breakdown.get("original_cost"):
+            return stream_start_cost
         fixed_margin: Final = min(_fixed_margin(self.cost_breakdown), stream_start_cost)
         if fixed_margin <= 0:
             return stream_start_cost
