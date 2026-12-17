@@ -9,7 +9,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -107,6 +107,36 @@ def gemini_media_capability(
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+GeminiRowFlag: TypeAlias = Literal[
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_supports_integer_enums",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+]
+
+
+def _name_takes_response_json_schema(model: str) -> bool:
+    model_lower: Final = model.lower()
+    return "gemini-" in model_lower and re.search(r"gemini-(?:1(?:\.\d+)?|exp|pro|flash)(?:-|$)", model_lower) is None
+
+
+def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
+    if key == "gemini_supports_response_json_schema":
+        return _name_takes_response_json_schema(model)
+
+    from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    # Rows without the flag, and models not in the cost map, keep the behavior their name implies.
+    is_gemini_3_or_newer: Final = VertexGeminiConfig.is_gemini_3_or_newer(model)
+    return not is_gemini_3_or_newer if key == "gemini_supports_penalty_parameters" else is_gemini_3_or_newer
 
 
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
@@ -469,8 +499,7 @@ def get_supports_response_schema(
 def supports_response_json_schema(model: str) -> bool:
     """Gemini 1.x only takes the OpenAPI-style responseSchema. Every later Gemini model, numbered or not,
     takes responseJsonSchema, which keeps additionalProperties and standard lowercase JSON Schema types."""
-    model_lower: Final = model.lower()
-    return "gemini-" in model_lower and re.search(r"gemini-(?:1(?:\.\d+)?|exp|pro|flash)(?:-|$)", model_lower) is None
+    return gemini_row_flag(model, "gemini_supports_response_json_schema")
 
 
 from typing import Literal
@@ -699,12 +728,8 @@ def get_gemini_url(
     ``x-goog-api-key`` header instead to avoid leaking credentials in
     error tracebacks.
     """
-    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-        VertexGeminiConfig,
-    )
-
     _gemini_model_name: Final = f"models/{model}"
-    api_version: Final = "v1alpha" if VertexGeminiConfig.is_gemini_3_or_newer(model) else "v1beta"
+    api_version: Final = "v1alpha" if gemini_row_flag(model, "gemini_uses_v1alpha_api") else "v1beta"
 
     if mode == "chat":
         endpoint = "generateContent"

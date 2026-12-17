@@ -131,6 +131,7 @@ from ..common_utils import (
     build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
+    gemini_row_flag,
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
@@ -1243,7 +1244,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         Gemini 3+ accepts (and returns) `id` for strict tool-call matching, on Vertex AI and
         Google AI Studio alike. Older Gemini models reject the field with HTTP 400.
         """
-        return VertexGeminiConfig._is_gemini_3_or_newer(model)
+        return gemini_row_flag(model, "gemini_supports_function_call_id")
 
     @classmethod
     def forward_gemini_function_call_id(
@@ -1259,8 +1260,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
 
     def _supports_penalty_parameters(self, model: str) -> bool:
-        # Gemini 3 models do not support penalty parameters
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if not gemini_row_flag(model, "gemini_supports_penalty_parameters"):
             return False
         unsupported_models: Final = ["gemini-2.5-pro-preview-06-05"]
         if model in unsupported_models:
@@ -1349,7 +1349,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if self._supports_penalty_parameters(model):
             supported_params.extend(["frequency_penalty", "presence_penalty"])
 
-        if supports_reasoning(model) or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model) or gemini_row_flag(model, "gemini_uses_thinking_level"):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
 
@@ -2008,7 +2008,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Requires propertyOrdering
                 optional_params["response_schema"] = with_enums_that_fit(
                     partial(self._map_response_schema, schema),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums and gemini_row_flag(model, "gemini_supports_integer_enums"),
                     pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
                 )
 
@@ -2035,7 +2035,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     @staticmethod
     def _map_reasoning_effort(effort: str, model: str, reasoning_effort: object) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if gemini_row_flag(model, "gemini_uses_thinking_level"):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
 
@@ -2211,7 +2211,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         params: Final[GeminiThinkingConfig] = {}
 
         # For Gemini 3+ models, use thinkingLevel instead of thinkingBudget
-        if model and VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if model and gemini_row_flag(model, "gemini_uses_thinking_level"):
             if thinking_enabled:
                 if thinking_budget == 0:
                     params["includeThoughts"] = False
@@ -2464,7 +2464,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
                 ),
-                allow_integer_enums and self._is_gemini_3_or_newer(model),
+                allow_integer_enums and gemini_row_flag(model, "gemini_supports_integer_enums"),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
             )
             for param in tool_params
@@ -2588,7 +2588,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
                     ),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums and gemini_row_flag(model, "gemini_supports_integer_enums"),
                     pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
                 )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))

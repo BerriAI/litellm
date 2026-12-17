@@ -94,6 +94,7 @@ from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_row_flag,
     gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -1711,12 +1712,10 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
 def _tools_fit_for_caller_tool_config(tools: Tools, tool_config: JsonValue | None, model: str) -> Tools:
     if tool_config is None:
         return tools
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     fitted: Final = with_integer_enums_that_fit(
         partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        VertexGeminiConfig.is_gemini_3_or_newer(model),
+        gemini_row_flag(model, "gemini_supports_integer_enums"),
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
 

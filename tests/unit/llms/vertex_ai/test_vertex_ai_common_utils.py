@@ -22,12 +22,14 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
     MAX_ANYOF_MERGE_GROWTH_BYTES,
+    GeminiRowFlag,
     VertexAITokenCounter,
     _fix_enum_types,
     build_json_schema,
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
     enums_fit,
@@ -661,6 +663,51 @@ def test_supports_response_json_schema(model: str, expected: bool):
     """Every Gemini name newer than 1.x takes responseJsonSchema, whether or not it carries a generation number"""
 
     assert supports_response_json_schema(model) == expected
+
+
+_GEMINI_ROW_FLAGS: Final = (
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_supports_integer_enums",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("model", ["gemini-flash-custom", "gemini-3-custom"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_wins_over_what_the_model_name_implies(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, model: str, row_value: bool
+) -> None:
+    from_name: Final = gemini_row_flag(model, key)
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+
+    assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize(
+    "uses_thinking_level, expected",
+    [
+        (True, {"thinkingLevel": "low", "includeThoughts": True}),
+        (False, {"thinkingBudget": 1024, "includeThoughts": True}),
+    ],
+)
+def test_reasoning_effort_is_sent_in_the_thinking_shape_the_cost_map_row_declares(
+    monkeypatch: pytest.MonkeyPatch, uses_thinking_level: bool, expected: Mapping[str, object]
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-flash-custom" if uses_thinking_level else "gemini-3-custom"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+
+    optional_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "low"}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert optional_params["thinkingConfig"] == expected
 
 
 def test_set_schema_property_ordering_with_excessive_nesting():

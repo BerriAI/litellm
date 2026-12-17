@@ -15,11 +15,12 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
+    gemini_row_flag,
     has_const,
     supports_response_json_schema,
     with_enums_that_fit,
 )
-from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig, VertexLLM
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from litellm.types.router import GenericLiteLLMParams
 
 if TYPE_CHECKING:
@@ -345,7 +346,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
                     send_integer_enums=send_integer_enums,
                     pin_consts=pin_consts,
                 ),
-                VertexGeminiConfig.is_gemini_3_or_newer(model),
+                gemini_row_flag(model, "gemini_supports_integer_enums"),
                 has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
             )
 
