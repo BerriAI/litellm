@@ -124,6 +124,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: "Logging | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> "ModelResponseIterator":
         from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 

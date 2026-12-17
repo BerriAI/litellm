@@ -5468,6 +5468,54 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
 
+    async def test_attribute_error_answers_a_redacted_message_without_the_bug_report_notice(self) -> None:
+        notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
+        exc: Final = AttributeError(
+            f"'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py\n{notice}"
+        )
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert "10.12.0.7" not in proxy_exc.message
+        assert "/srv/app/handler.py" not in proxy_exc.message
+        assert "REDACTED" in proxy_exc.message
+        assert ISSUE_URL_BASE not in proxy_exc.message
+
+    async def test_a_connection_error_caused_by_an_attribute_error_answers_400(self) -> None:
+        exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
+    async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
+        exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "429"
+
+    async def test_a_status_the_response_cannot_use_keeps_the_attribute_error_400(self) -> None:
+        class StringStatusError(Exception):
+            status_code: Final = "429"
+
+        exc: Final = StringStatusError("boom")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
+    async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
+        exc: Final = litellm.ContentPolicyViolationError(
+            message="refused",
+            model="gpt-image-2.6-flare",
+            llm_provider="openai",
+            provider_specific_fields={"moderation_categories": ["violence"]},
+        )
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.provider_specific_fields == {"moderation_categories": ["violence"]}
+
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
         the OpenAI wire format. The funnel must re-raise it untouched instead of
@@ -6872,6 +6920,7 @@ class TestDisconnectGatherCleanup:
         upstream: Coroutine[object, object, object],
         data: dict[str, object],
         general_settings: dict[str, object],
+        route_type: Literal["acompletion", "agenerate_content_stream"] = "acompletion",
     ) -> HTTPException:
         """base_process_llm_request for a client that hangs up at once, returning the HTTPException it raised."""
         import litellm.proxy.common_request_processing as cpr
@@ -6907,7 +6956,7 @@ class TestDisconnectGatherCleanup:
                     proxy_logging_obj=mock_proxy_logging,
                     general_settings=general_settings,
                     proxy_config=MagicMock(spec=ProxyConfig),
-                    route_type="acompletion",
+                    route_type=route_type,
                     version=None,
                 ),
                 timeout=5,
@@ -6929,8 +6978,11 @@ class TestDisconnectGatherCleanup:
         assert raised.status_code == 499
         assert "disconnected" in raised.detail.lower()
 
+    @pytest.mark.parametrize("route_type", ["acompletion", "agenerate_content_stream"])
     @pytest.mark.asyncio
-    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(self, monkeypatch):
+    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(
+        self, monkeypatch, route_type: Literal["acompletion", "agenerate_content_stream"]
+    ):
         """A stream's first chunk is read inside the router, before create_response's disconnect
         watch starts. A client that hangs up during the time to first token cancels the upstream
         call anyway, with cancel_on_disconnect unset (#51393)."""
@@ -6948,6 +7000,7 @@ class TestDisconnectGatherCleanup:
             upstream=stalled_upstream(),
             data={"model": "gemini-3.5-flash-lite", "stream": True},
             general_settings={},
+            route_type=route_type,
         )
 
         assert raised.status_code == 499
@@ -13131,7 +13184,7 @@ class TestStreamingClientDisconnectBilling:
         ],
     )
     @pytest.mark.asyncio
-    async def test_router_stream_keeps_each_choice_finish_reason_held_on_its_content_frame(
+    async def test_router_stream_holds_only_the_closing_choice_finish_reason_and_bills_every_choice_its_own(
         self,
         frames: tuple[tuple[tuple[int, str, str | None], ...], ...],
         expected: Mapping[int, str],
@@ -13146,7 +13199,9 @@ class TestStreamingClientDisconnectBilling:
         stream_iter: Final = routed.__aiter__()
         delivered: Final = [await stream_iter.__anext__() for _ in frames]
         delivered_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
-        assert [choice.finish_reason for choice in delivered_choices] == [None] * sum(map(len, frames))
+        assert [(choice.index, choice.finish_reason) for choice in delivered_choices] == [
+            (index, None if index == 0 else finish_reason) for index, _, finish_reason in chain.from_iterable(frames)
+        ]
 
         billed: Final = await _bill_partial_streamed_spend_on_disconnect(
             {"litellm_logging_obj": routed.logging_obj}, routed
@@ -17560,6 +17615,33 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
 
 @pytest.mark.asyncio
+async def test_an_http_status_errors_body_reaches_the_client_without_internal_addresses():
+    import httpx
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request: Final = httpx.Request("POST", "https://guardrail.example.com/v1/scan")
+    response: Final = httpx.Response(
+        status_code=503,
+        content=b'{"vendor_error": "backend 10.9.8.7 down, see /srv/guard/app.py"}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("down", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"error": '{"vendor_error": "backend REDACTED down, see REDACTED"}'}
+
+
+@pytest.mark.asyncio
 async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
     import httpx
     from starlette.requests import Request
@@ -18267,6 +18349,121 @@ class TestAnthropicMessagesStreamErrorFrame:
         assert isinstance(body, dict)
         assert body["type"] == "error"
         assert "upstream stopped sending" in body["error"]["message"]
+
+    _MESSAGE_STOP_FRAME: Final = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    _POLICY_REFUSAL: Final = "Violated content safety policy"
+
+    @pytest.mark.parametrize(
+        "relayed",
+        [(_CONTENT_DELTA_FRAME,), (_CONTENT_DELTA_FRAME, _MESSAGE_STOP_FRAME)],
+        ids=["mid_stream", "after_the_last_chunk"],
+    )
+    async def test_a_refusal_raised_after_output_reaches_the_anthropic_sdk_as_an_error_event(
+        self, relayed: tuple[bytes, ...]
+    ) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        stream: Final = self._sse_generator_cut_after(relayed, refusal)
+        wire: Final = b"".join([self._as_bytes(chunk) async for chunk in stream])
+
+        event_line, data_line, *_ = self._error_frame_after(wire, b"".join(relayed)).split(b"\n")
+        assert event_line == b"event: error"
+        frame_error: Final = json.loads(data_line.removeprefix(b"data: "))["error"]
+        assert (frame_error["type"], frame_error["message"]) == ("invalid_request_error", self._POLICY_REFUSAL)
+
+        def serve(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=wire)
+
+        client: Final = anthropic.Anthropic(
+            api_key="sk-test",
+            base_url="http://proxy.test",
+            http_client=httpx.Client(transport=httpx.MockTransport(serve)),
+            max_retries=0,
+        )
+        with pytest.raises(anthropic.APIStatusError) as raised:
+            for _ in client.messages.create(
+                model="claude-sonnet-4-5", max_tokens=16, messages=[{"role": "user", "content": "count"}], stream=True
+            ):
+                pass
+        body: Final = raised.value.body
+        assert isinstance(body, dict)
+        assert body["error"]["message"] == self._POLICY_REFUSAL
+
+    async def _anthropic_sdk_error_for(self, response: StreamingResponse | JSONResponse) -> anthropic.APIStatusError:
+        wire: Final = (
+            response.body
+            if isinstance(response, JSONResponse)
+            else b"".join([self._as_bytes(chunk) async for chunk in response.body_iterator])
+        )
+
+        def serve(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(response.status_code, headers=dict(response.headers), content=wire)
+
+        client: Final = anthropic.Anthropic(
+            api_key="sk-test",
+            base_url="http://proxy.test",
+            http_client=httpx.Client(transport=httpx.MockTransport(serve)),
+            max_retries=0,
+        )
+        with pytest.raises(anthropic.APIStatusError) as raised:
+            for _ in client.messages.create(
+                model="claude-sonnet-4-5", max_tokens=16, messages=[{"role": "user", "content": "count"}], stream=True
+            ):
+                pass
+        return raised.value
+
+    def _assert_refusal_event(self, error: anthropic.APIStatusError) -> None:
+        body: Final = error.body
+        assert isinstance(body, dict)
+        assert body["type"] == "error"
+        assert (body["error"]["type"], body["error"]["message"]) == ("invalid_request_error", self._POLICY_REFUSAL)
+
+    async def test_a_refusal_raised_before_anything_is_sent_answers_with_its_status(self) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        response: Final = await create_response(
+            self._sse_generator_cut_after((), refusal), "text/event-stream", {}
+        )
+
+        error: Final = await self._anthropic_sdk_error_for(response)
+
+        assert error.status_code == 400
+        assert self._POLICY_REFUSAL in str(error)
+
+    async def test_a_refusal_raised_after_an_upstream_keepalive_ping_reaches_the_anthropic_sdk_as_an_error_event(
+        self,
+    ) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        response: Final = await create_response(
+            self._sse_generator_cut_after((self._PING,), refusal), "text/event-stream", {}
+        )
+
+        self._assert_refusal_event(await self._anthropic_sdk_error_for(response))
+
+    async def test_a_refusal_raised_after_the_proxy_keepalive_ping_reaches_the_anthropic_sdk_as_an_error_event(
+        self,
+    ) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        released: Final = asyncio.Event()
+
+        class HeldThenRefused:
+            def __aiter__(self) -> "HeldThenRefused":
+                return self
+
+            async def __anext__(self) -> object:
+                await released.wait()
+                raise refusal
+
+        ProxyLogging._callback_capabilities_cache.clear()
+        stream: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            response=HeldThenRefused(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            request_data={"model": "claude-sonnet-4-5"},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+            keepalive_ping_interval_seconds=0.01,
+        )
+        response: Final = await create_response(stream, "text/event-stream", {})
+        released.set()
+
+        self._assert_refusal_event(await self._anthropic_sdk_error_for(response))
 
 
 class TestStreamingContainerOwnershipRecordedBeforeDone:

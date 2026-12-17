@@ -100,6 +100,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    apply_best_effort_alias,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -377,6 +378,7 @@ from litellm import utils as litellm_utils
 # These are lazy loaded via __getattr__
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
+    BaseTokenCounter,
     type_to_response_format_param,
 )
 
@@ -620,7 +622,6 @@ s3Logger: Final = None
 greenscaleLogger: Final = None
 lunaryLogger: Final = None
 aispendLogger: Final = None
-supabaseClient: Final = None
 callback_list: list[str] | None = []
 user_logger_fn = None
 additional_details: Final[dict[str, str] | None] = {}
@@ -2622,6 +2623,7 @@ def client(original_function):
     def wrapper(*args, **kwargs):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
@@ -2902,6 +2904,7 @@ def client(original_function):
     async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
         reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
@@ -5246,6 +5249,8 @@ def get_optional_params_transcription(
     timestamp_granularities: list[Literal["word", "segment"]] | None = None,
     stream: bool | None = None,
     drop_params: bool | None = None,
+    *,
+    best_effort: object = None,
     **kwargs,
 ):
     from litellm.constants import OPENAI_TRANSCRIPTION_PARAMS
@@ -5257,7 +5262,8 @@ def get_optional_params_transcription(
     passed_params.pop("model")
     passed_params.pop("custom_llm_provider")
     passed_params.pop("drop_params")
-    normalized_drop_params: Final = normalize_drop_params(drop_params)
+    passed_params.pop("best_effort")
+    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}
     from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
         transcription_stream_flag,
@@ -5422,6 +5428,8 @@ def get_optional_params_image_gen(
     additional_drop_params: Sequence[str] | None = None,
     provider_config: BaseImageGenerationConfig | None = None,
     drop_params: bool | None = None,
+    *,
+    best_effort: object = None,
     **kwargs: object,
 ) -> dict[str, object]:
     # retrieve all parameters passed to the function
@@ -5430,7 +5438,8 @@ def get_optional_params_image_gen(
     passed_params.pop("custom_llm_provider")
     passed_params.pop("provider_config", None)
     passed_params.pop("drop_params", None)
-    drop_params = normalize_drop_params(drop_params)
+    passed_params.pop("best_effort")
+    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=best_effort)
     passed_params.pop("additional_drop_params", None)
     passed_params.pop("kwargs")
     special_params: Final[Mapping[str, object]] = kwargs
@@ -5473,7 +5482,7 @@ def get_optional_params_image_gen(
 
     ## raise exception if non-default value passed for non-openai/azure embedding calls
     def _check_valid_arg(supported_params: Collection[str], satisfied_params: Collection[str] = ()):
-        can_drop: Final = litellm.drop_params is True or drop_params is True
+        can_drop: Final = litellm.drop_params is True or normalized_drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
             _warn_dropped_params(
@@ -5506,7 +5515,7 @@ def get_optional_params_image_gen(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model or "",
-            drop_params=litellm.drop_params is True or drop_params is True,
+            drop_params=litellm.drop_params is True or normalized_drop_params is True,
         )
     elif _takes_openai_image_params_unmapped(custom_llm_provider):
         optional_params = non_default_params
@@ -5564,6 +5573,8 @@ def get_optional_params_embeddings(
     drop_params: bool | None = None,
     additional_drop_params: list[str] | None = None,
     allowed_openai_params: list[str] | None = None,
+    *,
+    best_effort: object = None,
     **kwargs,
 ):
     # Lazy load get_supported_openai_params
@@ -5572,6 +5583,8 @@ def get_optional_params_embeddings(
     # retrieve all parameters passed to the function
     passed_params: Final = locals()
     passed_params.pop("custom_llm_provider", None)
+    passed_params.pop("best_effort")
+    drop_params = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = {
         k: v
         for k, v in (as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}).items()
@@ -5584,7 +5597,6 @@ def get_optional_params_embeddings(
     }
 
     passed_params.pop("drop_params", None)
-    drop_params = normalize_drop_params(drop_params)
     passed_params.pop("additional_drop_params", None)
     passed_params.pop("allowed_openai_params", None)
     # Remove function objects from passed_params to avoid JSON serialization errors
@@ -6471,10 +6483,13 @@ def get_optional_params(
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
+    *,
+    best_effort: object = None,
     **kwargs: object,
 ):
-    drop_params = normalize_drop_params(drop_params)  # rebind-ok: config and DB deployments pass "true" as a string
+    drop_params = normalize_drop_params(drop_params, best_effort=best_effort)  # rebind-ok: normalize before locals()
     passed_params: Final = locals().copy()
+    passed_params.pop("best_effort")
     passed_params.pop("kwargs")
     special_params: Final = kwargs
     # Remove base_model from passed_params so it doesn't interfere with
@@ -7473,7 +7488,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
 
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = getattr(payload, "refusal", None)
+    refusal: Final = attribute_or_none(payload, "refusal")
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
@@ -10777,6 +10792,7 @@ class ProviderConfigManager:
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
+            LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
             LlmProviders.AZURE_AI: (
@@ -11359,6 +11375,8 @@ class ProviderConfigManager:
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
+        if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:
+            return litellm.AnthropicGoogleCloudMessagesConfig()
         # The 'BEDROCK' provider corresponds to Amazon's implementation of Anthropic Claude v3.
         # This mapping ensures that the correct configuration is returned for BEDROCK.
         elif litellm.LlmProviders.BEDROCK == provider:
@@ -11762,6 +11780,15 @@ class ProviderConfigManager:
         elif LlmProviders.TEXT_COMPLETION_INCEPTION == provider:
             return litellm.InceptionTextCompletionConfig()
         return litellm.OpenAITextCompletionConfig()
+
+    @staticmethod
+    def get_provider_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
+        if provider == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
+
+            return anthropic_google_cloud_token_counter()
+        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
     def get_provider_model_info(  # noqa: C901  # provider dispatch table, one branch per provider

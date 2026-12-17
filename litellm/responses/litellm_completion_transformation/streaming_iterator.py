@@ -19,7 +19,11 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    ChunkProcessor,
+    _ThinkingChunk,  # pyright: ignore[reportPrivateUsage]  # the chunk shape get_combined_thinking_content reads
+    should_skip_partial_stream_rebuild,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_call_fields,
     anthropic_server_tool_calls,
@@ -36,7 +40,10 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
     is_custom_tool_call,
     serialize_tool_call_arguments,
 )
-from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
@@ -135,6 +142,7 @@ class _StreamedReasoning:
     output_index: int
     item_id: str
     text: str
+    encrypted_content: str | None
 
 
 def _reasoning_items_as_streamed(item: object, streamed: Sequence[_StreamedReasoning]) -> tuple[object, ...]:
@@ -144,10 +152,10 @@ def _reasoning_items_as_streamed(item: object, streamed: Sequence[_StreamedReaso
             update={
                 "id": part.item_id,
                 "content": [OutputText(type="output_text", text=part.text, annotations=[])] if part.text else [],
-                **({} if position == 0 else {"encrypted_content": None}),
+                "encrypted_content": part.encrypted_content,
             }
         )
-        for position, part in enumerate(streamed)
+        for part in streamed
     )
 
 
@@ -305,6 +313,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._reasoning_item_id: str | None = None
         self._accumulated_reasoning_content_parts: list[str] = []
         self._done_reasoning_items: tuple[_StreamedReasoning, ...] = ()
+        self._reasoning_chunk_start: int = 0
         self._accumulated_provider_specific_fields: dict[str, object] = {}
         request_tools: Final = self.responses_api_request.get("tools")
         self._custom_tool_names: set[str] = extract_custom_tool_names(request_tools)
@@ -1250,10 +1259,24 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             ),
         )
 
+    def _streamed_encrypted_reasoning(self) -> str | None:
+        chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
+            "list[_ThinkingChunk]",
+            [
+                chunk
+                for chunk in self.collected_chat_completion_chunks[self._reasoning_chunk_start :]
+                if chunk.get("choices")
+            ],
+        )
+        if not chunks:
+            return None
+        return encode_thinking_blocks(ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ())
+
     def create_reasoning_output_item_done_event(
         self,
         reasoning_item_id: str,
         reasoning_content: str,
+        encrypted_content: str | None,
     ) -> OutputItemDoneEvent:
         """
         Create response.output_item.done event for reasoning items.
@@ -1270,7 +1293,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         "type": "summary_text",
                         "text": "**Clarifying the first humans**..."
                     }
-                ]
+                ],
+                "encrypted_content": "[{\"type\":\"thinking\",...}]"
             }
         }
         """
@@ -1287,6 +1311,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "text": reasoning_content,
                         }
                     ],
+                    **({"encrypted_content": encrypted_content} if encrypted_content else {}),
                 }
             ),
         )
@@ -1446,6 +1471,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._cached_reasoning_item_id = mint_reasoning_item_id()
         self._reasoning_item_id = self._cached_reasoning_item_id
         self._accumulated_reasoning_content_parts = []
+        self._reasoning_chunk_start = len(self.collected_chat_completion_chunks)
         self._reasoning_active = True
         self._reasoning_done_emitted = False
         self._queue_reasoning_item_added()
@@ -1459,6 +1485,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._reasoning_output_index,
                 self._reasoning_item_id,
                 "".join(self._accumulated_reasoning_content_parts),
+                self._streamed_encrypted_reasoning(),
             ),
         )
 
@@ -1500,14 +1527,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             reasoning_item_id=reasoning_item_id,
             reasoning_content=reasoning_content,
         )
+        encrypted_content: Final = self._streamed_encrypted_reasoning()
         reasoning_output_item_done_event: Final = self.create_reasoning_output_item_done_event(
             reasoning_item_id=reasoning_item_id,
             reasoning_content=reasoning_content,
+            encrypted_content=encrypted_content,
         )
         self._pending_response_events.extend([text_done_event, part_done_event, reasoning_output_item_done_event])
         self._done_reasoning_items = (
             *self._done_reasoning_items,
-            _StreamedReasoning(self._reasoning_index(), reasoning_item_id, reasoning_content),
+            _StreamedReasoning(self._reasoning_index(), reasoning_item_id, reasoning_content, encrypted_content),
         )
         self._reasoning_done_emitted = True
         self._reasoning_active = False
