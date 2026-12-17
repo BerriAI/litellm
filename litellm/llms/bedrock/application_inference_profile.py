@@ -324,16 +324,22 @@ def thinking_profile_lookup(
     )
 
 
-def foundation_model_for_thinking_request(lookup: ThinkingProfileLookup | None) -> str | None:
-    return None if lookup is None else foundation_model_behind_profile(lookup.model, lookup.aws_params)
+def claude_model_for_thinking_request(lookup: ThinkingProfileLookup | None) -> str | None:
+    return None if lookup is None else _claude_only(foundation_model_behind_profile(lookup.model, lookup.aws_params))
 
 
 def mark_first_lookup_awaited(cache_key: str) -> None:
     _FIRST_LOOKUP_AWAITED.set(cache_key)
 
 
-def found_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
-    return _model_id(_found_model(found_models, strip_bedrock_routing_prefix(model)))
+def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
+    return _claude_only(_model_id(_found_model(found_models, strip_bedrock_routing_prefix(model))))
+
+
+def _claude_only(model_id: str | None) -> str | None:
+    if model_id is None or not BedrockModelInfo.get_base_model(model_id).startswith("anthropic"):
+        return None
+    return model_id
 
 
 async def await_first_profile_lookup(

@@ -170,7 +170,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_att
 from litellm.llms.bedrock.application_inference_profile import (
     ThinkingProfileLookup,
     await_first_profile_lookup,
-    foundation_model_for_thinking_request,
+    claude_model_for_thinking_request,
     mark_first_lookup_awaited,
     thinking_profile_lookup,
 )
@@ -6932,7 +6932,7 @@ def completion(
             {
                 **optional_param_args,
                 "reasoning_effort": provider_reasoning_effort,
-                "base_model": foundation_model_for_thinking_request(
+                "base_model": claude_model_for_thinking_request(
                     _thinking_profile_lookup(
                         model,
                         route,

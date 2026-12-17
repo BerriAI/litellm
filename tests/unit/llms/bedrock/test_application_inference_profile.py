@@ -41,8 +41,15 @@ ACCOUNT: Final = "123456789012"
 PROFILE_REGION: Final = "us-east-1"
 HAIKU_5_5: Final = "anthropic.claude-haiku-5-5"
 SONNET_4_5: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+SONNET_4_6: Final = "anthropic.claude-sonnet-4-6"
 HAIKU_PROFILE_ARN: Final = f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/a5md7k8bk571"
 SONNET_PROFILE_ARN: Final = f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/jqy2h5vdsnqk"
+NON_CLAUDE_MODELS: Final = (
+    "openai.gpt-oss-120b-1:0",
+    "openai.gpt-6.2-astra",
+    "amazon.nova-2-lite-v1:0",
+    "deepseek.r1-v1:0",
+)
 ACCESS_KEY: Final = "AKIAIOSFODNN7EXAMPLE"
 SECRET_KEY: Final = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 BEARER_TOKEN: Final = "bedrock-api-key-for-tests"
@@ -81,9 +88,21 @@ def _get_inference_profile_answer(name: str, profile_id: str, model_id: str) -> 
     }
 
 
+def _profile_id_of(model_id: str) -> str:
+    return hashlib.sha256(model_id.encode()).hexdigest()[:12]
+
+
+def _profile_arn_of(model_id: str) -> str:
+    return f"arn:aws:bedrock:{PROFILE_REGION}:{ACCOUNT}:application-inference-profile/{_profile_id_of(model_id)}"
+
+
 PROFILES: Final = {
     HAIKU_PROFILE_ARN: _get_inference_profile_answer("litellm-qa-arn-cost-nobase", "a5md7k8bk571", HAIKU_5_5),
     SONNET_PROFILE_ARN: _get_inference_profile_answer("litellm-qa-54176-sonnet-4-5", "jqy2h5vdsnqk", SONNET_4_5),
+    **{
+        _profile_arn_of(model_id): _get_inference_profile_answer(model_id, _profile_id_of(model_id), model_id)
+        for model_id in (HAIKU_5_5, SONNET_4_6, *NON_CLAUDE_MODELS)
+    },
 }
 
 
@@ -1410,6 +1429,53 @@ def test_profile_arn_thinking_shape_holds_sync_async_and_streamed(
     through_profile, through_model = bedrock.converse_bodies()
     assert through_profile == through_model
     assert _thinking_type(through_profile) != REJECTED_THINKING_TYPE[model_id]
+    assert bedrock.lookups.call_count == 1
+
+
+def _thinking_fields(body: Mapping[str, object]) -> tuple[object, object]:
+    return body.get("additionalModelRequestFields"), body.get("inferenceConfig")
+
+
+PROFILE_THINKING_PARAMS: Final = [
+    pytest.param({"reasoning_effort": "none"}, id="reasoning_effort_none"),
+    pytest.param({"reasoning_effort": "high"}, id="reasoning_effort_high"),
+    pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, id="thinking_enabled_2048"),
+    pytest.param({"thinking": {"type": "adaptive"}}, id="thinking_adaptive"),
+    pytest.param({"output_config": {"effort": "high"}}, id="output_config_effort"),
+    pytest.param({"output_config": {"effort": "high"}, "drop_params": True}, id="output_config_effort_drop_params"),
+]
+
+
+@pytest.mark.parametrize("model_id", NON_CLAUDE_MODELS)
+@pytest.mark.parametrize("thinking_params", PROFILE_THINKING_PARAMS)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_profile_fronting_a_model_other_than_claude_gets_the_body_it_gets_when_the_lookup_finds_nothing(
+    router: respx.MockRouter, model_id: str, thinking_params: Mapping[str, object], asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane_denying(DENIED_ACCESS_KEY))
+    profile: Final = f"bedrock/converse/{_profile_arn_of(model_id)}"
+
+    _complete(profile, asynchronous=asynchronous, **thinking_params, **DENIED_KEYS)
+    _complete(profile, asynchronous=asynchronous, **thinking_params)
+
+    found_nothing, found_the_model = bedrock.converse_bodies()
+    assert found_the_model == found_nothing
+    assert [call.response.status_code for call in bedrock.lookups.calls] == [403, 200]
+
+
+@pytest.mark.parametrize("model_id", [HAIKU_5_5, SONNET_4_6])
+@pytest.mark.parametrize("thinking_params", PROFILE_THINKING_PARAMS)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_profile_fronting_claude_gets_the_body_of_the_claude_model_it_fronts(
+    router: respx.MockRouter, model_id: str, thinking_params: Mapping[str, object], asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _control_plane())
+
+    _complete(f"bedrock/converse/{_profile_arn_of(model_id)}", asynchronous=asynchronous, **thinking_params)
+    _complete(f"bedrock/converse/{model_id}", asynchronous=asynchronous, **thinking_params)
+
+    through_profile, through_model = bedrock.converse_bodies()
+    assert _thinking_fields(through_profile) == _thinking_fields(through_model)
     assert bedrock.lookups.call_count == 1
 
 
