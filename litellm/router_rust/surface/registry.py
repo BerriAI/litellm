@@ -122,7 +122,11 @@ from litellm.router_rust.surface.model_info import HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
-from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
+from litellm.router_utils.deployment_numbers import (
+    invalid_routing_metrics,
+    refuse_unservable_numbers,
+    refuse_wide_numbers,
+)
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
 from litellm.types.router import (
@@ -1479,7 +1483,8 @@ class HostRegistry(HostModelInfo):
         """``_create_deployment`` up to ``_add_deployment``: the config checks, the deployment, its
         pricing, and None when the environment gate leaves it out."""
         model_name: Final = entry.model_name
-        litellm_params: Final = entry.litellm_params
+        litellm_params: Final = {**entry.litellm_params, **self._zeroed_metrics(model_name, entry.litellm_params)}
+        extras: Final = {**entry.extras, **self._zeroed_metrics(model_name, entry.extras)}
         model_info: Final = entry.model_info
         config_sourced: Final = model_info.get("db_model") is not True
         identity_error: Final = (
@@ -1520,7 +1525,7 @@ class HostRegistry(HostModelInfo):
         warn_on_ignored_nested_model_info(model_name=model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(model_name=model_name, model_info=model_info)
         deployment: Final = without_model_capability_flags(
-            Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
+            Deployment(**extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
         refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
@@ -1542,11 +1547,33 @@ class HostRegistry(HostModelInfo):
                 ) from exc
         return deployment
 
+    def _zeroed_metrics(self, model_name: object, params: Mapping[str, object]) -> Mapping[str, int]:
+        """A negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` as the 0 a router that ignores
+        invalid deployments loads it as, so a deployment that served before keeps serving."""
+        invalid: Final = invalid_routing_metrics(params) if self.ignore_invalid_deployments else ()
+        for metric in invalid:
+            verbose_router_logger.warning(
+                "Deployment %r has %s=%r, and the router only balances load with finite values of 0 or more. "
+                "Loading it as 0. Set it to 0 or more, or remove it.",
+                model_name,
+                metric,
+                params[metric],
+            )
+        return dict.fromkeys(invalid, 0)
+
     def _validate_added_deployment(self, build: _Build) -> Mapping[str, object]:
         """``add_deployment`` up to ``_add_deployment``: an id the registry holds is skipped."""
-        deployment: Final = build.deployment
-        if deployment is None:
+        added: Final = build.deployment
+        if added is None:
             raise RuntimeError("an add build holds its deployment")
+        deployment: Final = added.model_copy(
+            update={
+                **self._zeroed_metrics(added.model_name, added.model_dump(exclude={"litellm_params", "model_info"})),
+                "litellm_params": added.litellm_params.model_copy(
+                    update=self._zeroed_metrics(added.model_name, added.litellm_params.model_dump(exclude_none=True))
+                ),
+            }
+        )
         if (
             not build.replace_existing
             and deployment.model_info.id

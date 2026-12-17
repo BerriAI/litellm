@@ -184,7 +184,7 @@ def test_simple_shuffle_refuses_an_unvalidated_negative_or_non_finite_metric(met
         simple_shuffle(lambda _: None, candidates, "group", None)
 
 
-def test_router_skips_a_stored_deployment_with_a_negative_weight_and_serves_the_rest() -> None:
+def test_router_sends_no_weighted_traffic_to_a_stored_deployment_with_a_negative_weight() -> None:
     router = Router(
         model_list=[_deployment("invalid", {"weight": -1}), _deployment("valid", {"weight": 1})],
         routing_strategy="simple-shuffle",
@@ -211,10 +211,41 @@ def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
     change = ChangeSet(upsert=[Deployment.model_validate(_deployment("invalid", {metric: -1}))])
 
     if ignore_invalid_deployments:
-        assert router.apply(change).upserted == [None]
+        assert router.apply(change).upserted != [None]
+        assert "invalid" in router.get_model_ids()
     else:
         with pytest.raises(ValueError, match="finite values of 0 or more"):
             router.apply(change)
 
     picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+    assert picked == {"valid"}
+
+
+@pytest.mark.parametrize("metric", [{"weight": -1}, {"rpm": -1}, {"tpm": -1}, {"weight": float("nan")}], ids=str)
+def test_router_keeps_serving_a_stored_model_whose_only_deployment_has_an_invalid_metric(
+    metric: LiteLLMParamsTypedDict,
+) -> None:
+    router = Router(
+        model_list=[_deployment("only", metric)],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        ignore_invalid_deployments=True,
+    )
+
+    picked = router.get_available_deployment(model="test-model")
+
+    assert picked["model_info"]["id"] == "only"
+    assert picked["litellm_params"][next(iter(metric))] == 0
+
+
+def test_router_loads_a_stored_negative_deployment_level_rpm_as_zero() -> None:
+    router = Router(
+        model_list=[{**_deployment("invalid", {}), "rpm": -5}, {**_deployment("valid", {}), "rpm": 1}],  # pyright: ignore[reportArgumentType]  # deployment-level rpm
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        ignore_invalid_deployments=True,
+    )
+
+    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+
     assert picked == {"valid"}
