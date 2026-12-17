@@ -52,6 +52,7 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 
 func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
+	maxBudget := configuredKeyFloat(d, "max_budget_in_team")
 
 	memberData := map[string]interface{}{
 		"member": []map[string]interface{}{
@@ -61,8 +62,10 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 				"user_email": d.Get("user_email").(string),
 			},
 		},
-		"team_id":            d.Get("team_id").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"team_id": d.Get("team_id").(string),
+	}
+	if maxBudget != nil {
+		memberData["max_budget_in_team"] = *maxBudget
 	}
 
 	log.Printf("[DEBUG] Create team member request payload: %+v", memberData)
@@ -81,6 +84,22 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 	d.SetId(fmt.Sprintf("%s:%s", d.Get("team_id").(string), d.Get("user_id").(string)))
 
 	log.Printf("[INFO] Team member created with ID: %s", d.Id())
+
+	if maxBudget != nil {
+		budgetResp, err := MakeRequest(client, "POST", "/team/member_update", map[string]interface{}{
+			"team_id":            d.Get("team_id").(string),
+			"user_id":            d.Get("user_id").(string),
+			"max_budget_in_team": *maxBudget,
+		})
+		if err != nil {
+			return fmt.Errorf("error setting team member budget: %v", err)
+		}
+		defer budgetResp.Body.Close()
+
+		if err := handleResponse(budgetResp, "setting team member budget"); err != nil {
+			return err
+		}
+	}
 
 	return resourceLiteLLMTeamMemberRead(d, m)
 }
