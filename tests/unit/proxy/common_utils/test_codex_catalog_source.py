@@ -1,6 +1,7 @@
 import asyncio
 import json
 import selectors
+import threading
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,7 @@ from litellm.proxy.common_utils.codex_catalog_source import (
     CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
     CODEX_OPENAI_CATALOG_URL,
     CODEX_RELEASE_FILE_URL,
+    CODEX_RELEASE_MIN_WAIT_SECONDS,
     CodexCatalogSource,
     CodexStock,
     bundled_codex_stock,
@@ -572,6 +574,53 @@ def test_a_listing_answers_by_the_deadline_counted_from_when_it_began() -> None:
 
 
 @pytest.mark.parametrize(
+    ("github_delay", "first_listing"),
+    [(CODEX_RELEASE_MIN_WAIT_SECONDS / 2, ["gpt-release-only"]), (CODEX_RELEASE_MIN_WAIT_SECONDS * 1.5, None)],
+    ids=["release-within-the-wait", "release-past-the-wait"],
+)
+def test_a_listing_whose_own_work_used_up_the_deadline_still_waits_for_github_from_when_it_is_asked(
+    github_delay: float, first_listing: list[str] | None
+) -> None:
+    async def scenario(loop: asyncio.AbstractEventLoop) -> None:
+        source: Final = _timed_source(
+            _release_with(_entry("gpt-release-only")),
+            _OpenAI({"key-a": _catalog(_entry("gpt-openai-only"))}),
+            github_delay=github_delay,
+            openai_delay=_HALF_PAST_THE_DEADLINE,
+        )
+        began: Final = loop.time()
+        await asyncio.sleep(CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS + 1)
+        asked_at: Final = loop.time()
+
+        first: Final = await source.stock("0.170.0", _route("key-a"), started=began)
+        answered_at: Final = loop.time()
+        await _refreshed()
+        second: Final = await source.stock("0.170.0", _route("key-a"))
+
+        assert answered_at <= asked_at + CODEX_RELEASE_MIN_WAIT_SECONDS
+        assert (list(_on_openai(first)) if first_listing else first) == (first_listing or bundled_codex_stock())
+        assert sorted(_on_openai(second)) == ["gpt-openai-only", "gpt-release-only"]
+
+    _in_virtual_time(scenario)
+
+
+def test_a_release_slower_than_the_minimum_wait_is_still_served_within_the_deadline() -> None:
+    async def scenario(loop: asyncio.AbstractEventLoop) -> None:
+        source: Final = _timed_source(
+            _release_with(_entry("gpt-release-only")),
+            _OpenAI({}),
+            github_delay=(CODEX_RELEASE_MIN_WAIT_SECONDS + CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS) / 2,
+            openai_delay=0.0,
+        )
+
+        stock: Final = await source.stock("0.170.0")
+
+        assert list(stock.models) == ["gpt-release-only"]
+
+    _in_virtual_time(scenario)
+
+
+@pytest.mark.parametrize(
     ("openai_disabled", "reader_env"),
     [(None, "true"), (None, " TRUE "), (lambda: True, None)],
     ids=["env-var", "env-var-padded", "injected"],
@@ -915,6 +964,8 @@ class _RecordingSecretManager(CustomSecretManager):
     def __init__(self) -> None:
         super().__init__(secret_manager_name="recording")
         self.read: list[str] = []
+        self.answering: Final = threading.Event()
+        self.answering.set()
 
     async def async_read_secret(
         self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
@@ -925,6 +976,7 @@ class _RecordingSecretManager(CustomSecretManager):
     def sync_read_secret(
         self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
     ) -> str | None:
+        self.answering.wait()
         self.read.append(secret_name)
         return None
 
@@ -977,3 +1029,37 @@ async def test_a_listing_that_never_asks_openai_never_reads_its_deployments_sett
     )
 
     assert secret_manager.read == []
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+async def test_a_slow_secret_manager_never_holds_a_listing_past_its_deadline_and_openai_fills_in_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai: Final = _OpenAI({"key-a": _catalog(_entry("gpt-openai-only"))})
+    client: Final = httpx.AsyncClient(transport=_both(_release_with(_entry("gpt-release-only")), openai))
+    source: Final = CodexCatalogSource(lambda: client, offline=lambda: False, openai_disabled=lambda: False, clock=_Clock())
+    router: Final = _router_with({"model": "openai/gpt-5.5", "api_key": "key-a"})
+    secret_manager: Final = _record_secret_reads(monkeypatch)
+    loop: Final = asyncio.get_running_loop()
+    secret_manager.answering.clear()
+    try:
+        first: Final = await asyncio.wait_for(
+            source.listing_stock(
+                "0.170.0",
+                router,
+                _rows(1),
+                _listed(1),
+                None,
+                started=loop.time() - CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
+            ),
+            timeout=CODEX_RELEASE_MIN_WAIT_SECONDS,
+        )
+    finally:
+        secret_manager.answering.set()
+    await _refreshed()
+    asked_by_then: Final = list(openai.asked)
+    second: Final = await source.listing_stock("0.170.0", router, _rows(1), _listed(1), None, started=loop.time())
+
+    assert (list(first.models), dict(first.models_by_id)) == (["gpt-release-only"], {})
+    assert asked_by_then == openai.asked == [("0.170.0", "key-a")]
+    assert sorted(second.models_by_id["catalog-model-0"]) == ["gpt-openai-only", "gpt-release-only"]

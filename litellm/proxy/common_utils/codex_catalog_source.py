@@ -59,6 +59,7 @@ CODEX_RELEASE_FILE_URL: Final = (
 )
 CODEX_OPENAI_CATALOG_URL: Final = "https://chatgpt.com/backend-api/codex/models"
 CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS: Final = 3.0
+CODEX_RELEASE_MIN_WAIT_SECONDS: Final = 2.0
 CODEX_FETCH_TIMEOUT_SECONDS: Final = 10.0
 CODEX_FETCH_FAILURE_TTL_SECONDS: Final = 3600.0
 CODEX_OPENAI_REFRESH_SECONDS: Final = 3600.0
@@ -290,8 +291,10 @@ class CodexCatalogSource:
     `max_openai_keys` release and key pairs stay cached. OpenAI is not asked for a version GitHub has no tag for,
     since OpenAI answers any version, so a caller cycling made-up versions never pushes a real release's OpenAI
     catalog out. A worker starts at most `fetches_per_minute` fetches from GitHub and as many from OpenAI, serving
-    what it already has past that, and a listing answers at most `deadline` seconds after it began, serving what has
-    arrived by then while the rest finish into the cache, since Codex gives up on its catalog after five."""
+    what it already has past that. A listing waits for OpenAI until `deadline` seconds after it began, since Codex
+    gives up on its catalog after five, and for GitHub until then or `release_min_wait` seconds after asking it,
+    whichever is later, so a listing whose own work ran long still gets the release's catalog. What has not arrived
+    by then finishes into the cache."""
 
     def __init__(
         self,
@@ -301,6 +304,7 @@ class CodexCatalogSource:
         openai_disabled: Callable[[], bool] = is_codex_openai_catalog_disabled,
         clock: Callable[[], float] = time.monotonic,
         deadline: float = CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
+        release_min_wait: float = CODEX_RELEASE_MIN_WAIT_SECONDS,
         timeout: float = CODEX_FETCH_TIMEOUT_SECONDS,
         failure_ttl: float = CODEX_FETCH_FAILURE_TTL_SECONDS,
         openai_refresh: float = CODEX_OPENAI_REFRESH_SECONDS,
@@ -314,6 +318,7 @@ class CodexCatalogSource:
         self._offline: Final = offline
         self._openai_disabled: Final = openai_disabled
         self._deadline: Final = deadline
+        self._release_min_wait: Final = release_min_wait
         self._timeout: Final = timeout
         self._failure_ttl: Final = failure_ttl
         self._max_openai_catalogs: Final = max_openai_catalogs
@@ -347,49 +352,56 @@ class CodexCatalogSource:
         started: float,
     ) -> CodexStock:
         """`stock` for a listing of `rows` that began at event loop time `started`, asking OpenAI with the keys of
-        the models Codex lists, which are read only when OpenAI is asked."""
-        openai_keys: Final = (
-            await asyncio.to_thread(
-                codex_catalog_openai_keys, llm_router, codex_drivable_entries(rows, entries), team_id
-            )
-            if self._fetches(client_version) and not self._openai_disabled()
-            else _NO_KEYS
+        the models Codex lists, which are read only when OpenAI is asked and while GitHub answers."""
+        if not self._fetches(client_version) or self._openai_disabled():
+            return await self.stock(client_version, started=started)
+        reading: Final = asyncio.ensure_future(
+            asyncio.to_thread(codex_catalog_openai_keys, llm_router, codex_drivable_entries(rows, entries), team_id)
         )
-        return await self.stock(client_version, openai_keys, started=started)
+        return await self._serve(client_version, reading, started)
 
     async def stock(
         self, client_version: str, openai_keys: Mapping[str, str] = _NO_KEYS, *, started: float | None = None
     ) -> CodexStock:
-        """`openai_keys` maps each listed id OpenAI serves to the key its deployments send, and the deadline counts
+        """`openai_keys` maps each listed id OpenAI serves to the key its deployments send, and OpenAI's wait counts
         from event loop time `started`, now when None."""
         if not self._fetches(client_version):
             return bundled_codex_stock()
-        now: Final = asyncio.get_running_loop().time()
-        served: Final = await self._stock_by(
-            client_version, openai_keys, (now if started is None else started) + self._deadline
+        return await self._serve(
+            client_version,
+            _known(openai_keys),
+            asyncio.get_running_loop().time() if started is None else started,
         )
-        if served is not None:
-            return served
-        self._finish_later(client_version, openai_keys, now + 2 * self._timeout)
-        return bundled_codex_stock()
 
     def _fetches(self, client_version: str) -> bool:
         return not self._offline() and _RELEASE_VERSION.fullmatch(client_version) is not None
 
-    async def _stock_by(self, version: str, openai_keys: Mapping[str, str], deadline: float) -> CodexStock | None:
-        release: Final = await self._releases.get(version, lambda: self._fetch_release(version), deadline)
+    async def _serve(self, version: str, openai_keys: asyncio.Future[Mapping[str, str]], started: float) -> CodexStock:
+        now: Final = asyncio.get_running_loop().time()
+        openai_by: Final = started + self._deadline
+        served: Final = await self._stock_by(
+            version, openai_keys, max(openai_by, now + self._release_min_wait), openai_by
+        )
+        if served is None or not openai_keys.done():
+            self._finish_later(version, openai_keys, now + 2 * self._timeout)
+        return bundled_codex_stock() if served is None else served
+
+    async def _stock_by(
+        self, version: str, openai_keys: asyncio.Future[Mapping[str, str]], release_by: float, openai_by: float
+    ) -> CodexStock | None:
+        release: Final = await self._releases.get(version, lambda: self._fetch_release(version), release_by)
         match release:
             case _Miss.PENDING:
                 return None
             case _Miss.UNTAGGED:
                 return bundled_codex_stock()
             case _Miss.FAILED:
-                return await self._with_openai(bundled_codex_stock(), version, openai_keys, deadline)
+                return await self._with_openai(bundled_codex_stock(), version, openai_keys, openai_by)
             case CodexStock():
-                return await self._with_openai(release, version, openai_keys, deadline)
+                return await self._with_openai(release, version, openai_keys, openai_by)
 
-    def _finish_later(self, version: str, openai_keys: Mapping[str, str], deadline: float) -> None:
-        finishing: Final = asyncio.ensure_future(self._stock_by(version, openai_keys, deadline))
+    def _finish_later(self, version: str, openai_keys: asyncio.Future[Mapping[str, str]], deadline: float) -> None:
+        finishing: Final = asyncio.ensure_future(self._stock_by(version, openai_keys, deadline, deadline))
         self._finishing = frozenset({*self._finishing, finishing})
         finishing.add_done_callback(self._finished)
 
@@ -397,11 +409,15 @@ class CodexCatalogSource:
         self._finishing = self._finishing - {finishing}
 
     async def _with_openai(
-        self, served: CodexStock, version: str, openai_keys: Mapping[str, str], deadline: float
+        self, served: CodexStock, version: str, openai_keys: asyncio.Future[Mapping[str, str]], deadline: float
     ) -> CodexStock:
-        if not openai_keys or self._openai_disabled():
+        if self._openai_disabled():
             return served
-        keys: Final = tuple(dict.fromkeys(openai_keys.values()))
+        read, _ = await asyncio.wait((openai_keys,), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        keys_by_id: Final = openai_keys.result() if read else _NO_KEYS
+        if not keys_by_id:
+            return served
+        keys: Final = tuple(dict.fromkeys(keys_by_id.values()))
         live: Final = await asyncio.gather(*(self._openai_models(version, key, deadline) for key in keys))
         over_served: Final = {
             key: MappingProxyType({**served.models, **models})
@@ -412,7 +428,7 @@ class CodexCatalogSource:
             models=served.models,
             instructions=served.instructions,
             models_by_id=MappingProxyType(
-                {model_id: over_served[key] for model_id, key in openai_keys.items() if key in over_served}
+                {model_id: over_served[key] for model_id, key in keys_by_id.items() if key in over_served}
             ),
         )
 
@@ -459,6 +475,12 @@ class CodexCatalogSource:
             return _Miss.FAILED
         self._openai_catalogs = _latest(self._openai_catalogs, digest, models, self._max_openai_catalogs)
         return digest
+
+
+def _known(openai_keys: Mapping[str, str]) -> asyncio.Future[Mapping[str, str]]:
+    known: Final[asyncio.Future[Mapping[str, str]]] = asyncio.get_running_loop().create_future()
+    known.set_result(openai_keys)
+    return known
 
 
 def _latest(stored: Mapping[_Key, _Value], key: _Key, value: _Value, limit: int) -> Mapping[_Key, _Value]:
