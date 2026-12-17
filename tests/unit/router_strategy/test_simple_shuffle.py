@@ -256,3 +256,26 @@ def test_router_sends_no_weighted_traffic_to_a_stored_negative_deployment_level_
     picked: Final = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
 
     assert picked == {"valid"}
+
+
+@pytest.mark.parametrize(
+    ("metric", "warned"),
+    [({"weight": -1}, True), ({"rpm": -1}, True), ({"tpm": -1}, True), ({"weight": "-1"}, False)],
+    ids=str,
+)
+def test_router_warns_about_a_stored_metric_simple_shuffle_counts_as_zero(
+    metric: LiteLLMParamsTypedDict, warned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM Router"):
+        _ = Router(
+            model_list=[_deployment("only", metric)],
+            routing_strategy="simple-shuffle",
+            num_retries=0,
+            ignore_invalid_deployments=True,
+        )
+
+    field: Final = next(iter(metric))
+    warnings: Final = [
+        record.getMessage().split(",")[0] for record in caplog.records if "counts it as 0" in record.getMessage()
+    ]
+    assert warnings == ([f"Deployment 'test-model' has {field}=-1"] if warned else [])

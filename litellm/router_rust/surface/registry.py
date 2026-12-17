@@ -1546,9 +1546,11 @@ class HostRegistry(HostModelInfo):
         refuse_unservable_numbers(stored, routing_metrics=not self.ignore_invalid_deployments)
         for params in (stored, as_str_mapping(stored.get("litellm_params")) or {}):
             for metric in invalid_routing_metrics(params):
+                if isinstance(params[metric], str):
+                    continue
                 verbose_router_logger.warning(
                     "Deployment %r has %s=%r, and the router only balances load with finite values of 0 or more. "
-                    "Counting it as 0 when balancing load. Set it to 0 or more, or remove it.",
+                    "simple-shuffle counts it as 0. Set it to 0 or more, or remove it.",
                     stored.get("model_name"),
                     metric,
                     params[metric],
