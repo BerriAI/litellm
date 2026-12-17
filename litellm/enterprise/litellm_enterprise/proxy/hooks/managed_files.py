@@ -893,6 +893,11 @@ def _storable_text(text: str) -> str:
     return text.replace(_POSTGRES_UNSTORABLE_CHARACTER, "")
 
 
+def _storable_end_user_id(end_user_id: str | None) -> str | None:
+    """An id Postgres cannot store names no customer row, and stripping it could name someone else's."""
+    return None if end_user_id is None or _POSTGRES_UNSTORABLE_CHARACTER in end_user_id else end_user_id
+
+
 def _storable_json_value(value: JsonValue) -> JsonValue:
     if isinstance(value, str):
         return _storable_text(value)
@@ -1182,7 +1187,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         from prisma import Json
 
         api_key = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict) or None
-        end_user_id: Final = _storable_text(user_api_key_dict.end_user_id or "")
+        end_user_id: Final = _storable_end_user_id(user_api_key_dict.end_user_id)
         billing_context: Final = creator_billing_context(user_api_key_dict) if persist_attribution else None
         attribution_columns = (
             {

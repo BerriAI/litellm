@@ -602,7 +602,7 @@ async def test_store_unified_object_id_drops_nul_characters_postgres_cannot_stor
     assert stored["instructions"] == "be brief"
     assert stored["metadata"] == {"note": "keep this"}
     assert row["request_tags"].data == ["env:prod"]
-    assert row["end_user_id"] == "customer"
+    assert "end_user_id" not in row
 
 
 @pytest.mark.asyncio
