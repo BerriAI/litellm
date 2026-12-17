@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 import respx
@@ -16433,11 +16434,25 @@ class _FailureRecorder(CustomLogger):
         self.failures = (*self.failures, (kwargs.get("api_key"), kwargs.get("original_response")))
 
 
+class _OciSignerThatSignsNothing:
+    def do_request_sign(self, request: object, enforce_content_headers: bool = True) -> None:
+        return None
+
+
+_PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST: Final[Mapping[str, Mapping[str, object]]] = {
+    "oci": {"oci_signer": _OciSignerThatSignsNothing(), "oci_compartment_id": "a-compartment"},
+}
+
+
+def _provider_params(model: str) -> Mapping[str, object]:
+    return _PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST.get(model.partition("/")[0], {})
+
+
 def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) -> tuple[tuple[object, object], ...]:
     recorder: Final = _FailureRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     upstream: Final = httpx.MockTransport(lambda _: httpx.Response(500, json={"error": "upstream failed"}))
-    with pytest.raises(litellm.InternalServerError):
+    with pytest.raises((litellm.InternalServerError, litellm.ServiceUnavailableError)):
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "hi"}],
@@ -16445,13 +16460,21 @@ def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) 
             api_base="https://example.invalid",
             client=HTTPHandler(client=httpx.Client(transport=upstream)),
             num_retries=0,
+            **_provider_params(model),
         )
     return recorder.failures
 
 
 @pytest.mark.parametrize(
     "model",
-    ["deepseek/deepseek-chat", "together_ai/some-model", "heroku/some-model", "ragflow/chat/abc/model", "xai/grok-3"],
+    [
+        "deepseek/deepseek-chat",
+        "together_ai/some-model",
+        "heroku/some-model",
+        "ragflow/chat/abc/model",
+        "scaledown/compress",
+        "xai/grok-3",
+    ],
 )
 def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
     monkeypatch: pytest.MonkeyPatch, model: str
@@ -16461,10 +16484,69 @@ def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
     assert _logged_failures(monkeypatch, model, api_key) == ((api_key, '{"error":"upstream failed"}'),)
 
 
-@pytest.mark.parametrize("model", ["opencode_go/some-model", "datarobot/azure/gpt-4o"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opencode_go/some-model",
+        "oci/some-model",
+        "datarobot/azure/gpt-4o",
+        "sagemaker_chat/some-endpoint",
+        "sagemaker_nova/some-endpoint",
+    ],
+)
 def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged_it(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     api_key: Final = "-".join(["caller", "key"])
 
     assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)
+
+
+async def _sessions_that_sent_the_request(
+    monkeypatch: pytest.MonkeyPatch, model: str, shared_session: aiohttp.ClientSession
+) -> tuple[aiohttp.ClientSession, ...]:
+    senders: Final[list[aiohttp.ClientSession]] = []  # mutable-ok: filled by the patched aiohttp send below
+
+    async def refuse_to_connect(session: aiohttp.ClientSession, *_: object, **__: object) -> None:
+        senders.append(session)
+        raise aiohttp.ClientConnectionError("no network in unit tests")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse_to_connect)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    with pytest.raises((litellm.APIConnectionError, litellm.InternalServerError, litellm.ServiceUnavailableError)):
+        await litellm.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="-".join(["caller", "key"]),
+            api_base="https://example.invalid",
+            shared_session=shared_session,
+            num_retries=0,
+            **_provider_params(model),
+        )
+    return tuple(senders)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["deepseek/deepseek-chat", "together_ai/some-model", "opencode_go/some-model"])
+async def test_async_calls_send_the_request_on_the_callers_shared_session(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    async with aiohttp.ClientSession() as shared_session:
+        senders: Final = await _sessions_that_sent_the_request(monkeypatch, model, shared_session)
+
+    assert senders == (shared_session,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    ["oci/some-model", "datarobot/azure/gpt-4o", "sagemaker_chat/some-endpoint", "sagemaker_nova/some-endpoint"],
+)
+async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_never_used_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    async with aiohttp.ClientSession() as shared_session:
+        senders: Final = await _sessions_that_sent_the_request(monkeypatch, model, shared_session)
+
+    assert len(senders) == 1
+    assert senders[0] is not shared_session
