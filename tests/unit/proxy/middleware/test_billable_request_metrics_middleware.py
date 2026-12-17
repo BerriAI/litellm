@@ -18,7 +18,7 @@ from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Match, Route
 from starlette.testclient import TestClient
 
 from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
@@ -258,19 +258,32 @@ _SINGLE_SEGMENT_PASSTHROUGH_PREFIXES: Final = tuple(
 )
 
 
+def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
+    scope: Final = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+    return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
+
+
 @pytest.mark.parametrize("provider_prefix", _SINGLE_SEGMENT_PASSTHROUGH_PREFIXES)
-def test_provider_scoped_routes_classify_like_their_unscoped_twins(provider_prefix: str) -> None:
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(provider_prefix: str) -> None:
     from litellm.proxy.proxy_server import app as proxy_app
 
-    unscoped_post_paths: Final = frozenset(
-        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}"))
+    provider_scoped_routes: Final = tuple(
+        route
         for route in proxy_app.routes
         if isinstance(route, APIRoute) and route.path.startswith("/{provider}/") and "POST" in route.methods
+    )
+    unscoped_post_paths: Final = frozenset(
+        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in provider_scoped_routes
     )
 
     assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
     assert {path: classify_billable_request(f"{provider_prefix}{path}") for path in unscoped_post_paths} == {
-        path: classify_billable_request(path) for path in unscoped_post_paths
+        path: (
+            classify_billable_request(path)
+            if _first_route_serving(proxy_app, f"{provider_prefix}{path}") in provider_scoped_routes
+            else (BillableCategory.LLM, provider_prefix)
+        )
+        for path in unscoped_post_paths
     }
 
 

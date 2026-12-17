@@ -97,6 +97,11 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
+const NATIVE_FILE_AND_BATCH_ROUTES: [&str; 2] = ["v1/files", "v1/batches"];
+/// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
+/// `/{provider}/v1/batches`, so its file and batch calls stay pass-through calls.
+const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
+
 const MCP_MANAGEMENT_PREFIX: &str = "/v1/mcp";
 /// The REST wrapper's tool call executes a tool and logs like the `/mcp` transport; its list and
 /// test siblings do not count.
@@ -121,6 +126,18 @@ fn is_dynamic_mcp_transport(path: &str) -> bool {
         .and_then(|path| path.strip_suffix("/mcp"))
         .is_some_and(|server| {
             is_segment(server) || server.strip_prefix("toolset/").is_some_and(is_segment)
+        })
+}
+
+fn is_provider_scoped_file_or_batch_route(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(provider, route)| {
+            !provider.is_empty()
+                && provider != PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES
+                && NATIVE_FILE_AND_BATCH_ROUTES
+                    .into_iter()
+                    .any(|native| route == native || below(route, native).is_some())
         })
 }
 
@@ -160,6 +177,7 @@ fn llm_route(path: &str) -> Option<&'static str> {
             PASSTHROUGH_PREFIXES
                 .into_iter()
                 .find(|prefix| below(path, prefix).is_some())
+                .filter(|_| !is_provider_scoped_file_or_batch_route(path))
         })
 }
 
@@ -212,6 +230,21 @@ mod tests {
         Some((Category::Llm, "/bedrock"))
     )]
     #[case::bare_passthrough_prefix("/bedrock", None)]
+    #[case::provider_scoped_file_upload("/azure/v1/files", None)]
+    #[case::provider_scoped_batch_create("/azure/v1/batches", None)]
+    #[case::provider_scoped_batch_cancel("/openai/v1/batches/batch_abc/cancel", None)]
+    #[case::openai_passthrough_batch_create(
+        "/openai_passthrough/v1/batches",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::passthrough_below_v1(
+        "/anthropic/v1/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::passthrough_sharing_the_batches_prefix(
+        "/azure/v1/batchesx",
+        Some((Category::Llm, "/azure"))
+    )]
     #[case::langfuse_does_not_count("/langfuse/api/public/ingestion", None)]
     #[case::opensearch_index_search("/opensearch/logs/_search", Some((Category::Llm, "/opensearch")))]
     #[case::opensearch_document_write("/opensearch/logs/_doc", None)]
