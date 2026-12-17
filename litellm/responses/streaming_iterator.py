@@ -493,6 +493,7 @@ class BaseResponsesAPIStreamingIterator:
 
     _pending_logging_tasks: tuple[asyncio.Task[object], ...] = ()
     _started_tool_call: bool = False
+    error_event_failure: Exception | None = None
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
@@ -973,6 +974,7 @@ class BaseResponsesAPIStreamingIterator:
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
         if not _mid_stream_fallback_eligible(mapped_exception):
+            self.error_event_failure = mapped_exception
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(

@@ -2635,9 +2635,29 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 async for recovered_item in recovered_stream:
                     yield recovered_item
         except Exception as stream_error:  # noqa: BLE001  # re-raised, with the walk's outcome on a fallback hop
-            for held_event in held:
-                yield held_event
-            _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            if (
+                output_started
+                or response_id_exposed
+                or stream_error is not source_iterator.error_event_failure
+                or not attempt.can_fall_back()
+            ):
+                for held_event in held:
+                    yield held_event
+                _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            async with contextlib.aclosing(
+                _responses_recover_stream_error(
+                    attempt,
+                    _stream_pre_content_error(
+                        stream_error, source_iterator.model or "", source_iterator.custom_llm_provider or ""
+                    ),
+                    source_iterator,
+                    wrapper_ref,
+                    held,
+                    output_started,
+                )
+            ) as recovered_stream:
+                async for recovered_item in recovered_stream:
+                    yield recovered_item
         finally:
             attempt.explain_failure = None  # it holds the walk, which holds this stream
             await _close_responses_source(attempt, source_iterator)

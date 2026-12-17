@@ -18,7 +18,7 @@ from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper,
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
-from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream
+from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream, drain_into
 
 
 def _incomplete_event(
@@ -409,6 +409,74 @@ async def test_a_cut_responses_stream_builds_its_partial_only_when_a_fallback_ca
             pass
 
     assert primary.partial_builds == partial_builds
+
+
+class _RaisesForProviderErrorEvents(ScriptedResponsesStream):
+    def __init__(self, events: Sequence[object]) -> None:
+        super().__init__(events, None, "d1", "openai", None)
+        self._raw_response_headers = MappingProxyType({})
+
+    async def __anext__(self) -> object:
+        event: Final = await super().__anext__()
+        self._maybe_raise_for_error_event(event)
+        return event
+
+
+def _fails_with_invalid_parameter(*leading: Event) -> object:
+    failed: Final = Event(
+        "response.failed",
+        response=Mock(error={"code": "InvalidParameter", "message": "max_output_tokens is out of range"}),
+    )
+
+    def primary(**_request: object) -> ScriptedResponsesStream:  # kwargs-ok: the host passes the request kwargs
+        return _RaisesForProviderErrorEvents((*leading, failed))
+
+    return primary
+
+
+async def test_an_invalid_parameter_error_event_before_output_moves_to_the_fallback_group_without_a_retry():
+    host: Final = ScriptedHost()
+    host.answer("openai/a", _fails_with_invalid_parameter(Event(_CREATED)))
+    host.answer(
+        "openai/b", lambda **_request: ScriptedResponsesStream((Event(_CREATED), Event(_TEXT_DELTA, delta="hi")), None, "d2", "openai", None)  # kwargs-ok: the host passes the request kwargs
+    )
+    core: Final = rust_core(
+        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=2
+    )
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    seen: Final[list[object]] = []  # mutable-ok: filled by drain_into
+
+    await drain_into(stream, seen)
+
+    assert [(getattr(event, "type", None), getattr(event, "delta", None)) for event in seen] == [
+        (_CREATED, None),
+        (_TEXT_DELTA, "hi"),
+    ]
+    assert host.deployments_called() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("leading", "fallbacks"),
+    (((Event(_CREATED),), []), ((Event(_CREATED), Event(_TEXT_DELTA, delta="hel")), [{"a": ["b"]}])),
+    ids=("no_fallback_group", "after_output"),
+)
+async def test_an_invalid_parameter_error_event_stays_a_bad_request_when_no_fallback_can_take_over(
+    leading: tuple[Event, ...], fallbacks: list[dict[str, list[str]]]
+):
+    host: Final = ScriptedHost()
+    host.answer("openai/a", _fails_with_invalid_parameter(*leading))
+    core: Final = rust_core(
+        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=fallbacks, num_retries=2
+    )
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    seen: Final[list[object]] = []  # mutable-ok: filled by drain_into
+
+    with pytest.raises(litellm.BadRequestError, match="max_output_tokens is out of range") as raised:
+        await drain_into(stream, seen)
+
+    assert raised.value.status_code == 400
+    assert [getattr(event, "type", None) for event in seen] == [getattr(event, "type", None) for event in leading]
+    assert host.deployments_called() == ["a"]
 
 
 class _StreamThatOutlivesItsConsumer:
