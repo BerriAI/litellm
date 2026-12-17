@@ -43,4 +43,6 @@ def _image_cost_under(
         vertex_location=request.vertex_location,
         service_tier=served_image_service_tier(completion_response, request.usage),
         logging_obj=request.litellm_logging_obj,
+        discount_model=request.custom_priced_request_model or resolved.model,
+        region_name=resolved.region_name,
     )

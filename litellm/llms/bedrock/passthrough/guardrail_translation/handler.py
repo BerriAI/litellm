@@ -78,6 +78,8 @@ def _is_invoke_stream_endpoint(endpoint: str) -> bool:
 
 def _anthropic_invoke_body(
     data: Mapping[str, object],
+    *,
+    scanned_attachments: bool = False,
 ) -> dict[str, object] | None:  # mutable-ok: the body guardrails write back into
     """The body of an InvokeModel call in Anthropic Messages format, which Bedrock requires to carry anthropic_version"""
     endpoint: Final = data.get("endpoint")
@@ -92,8 +94,10 @@ def _anthropic_invoke_body(
     messages: Final = _ARRAY_BY_REFERENCE.validate_python(invoke_body["messages"])
     if not all(_is_well_formed_message(message) for message in messages):
         return None
-    blocks: Final = _anthropic_message_blocks(messages)
-    if any(block.get("type") in _BLOCK_TYPES_THE_ANTHROPIC_HANDLER_DOES_NOT_SCAN for block in blocks):
+    if not scanned_attachments and any(
+        block.get("type") in _BLOCK_TYPES_THE_ANTHROPIC_HANDLER_DOES_NOT_SCAN
+        for block in _anthropic_message_blocks(messages)
+    ):
         return None
     return invoke_body
 
@@ -1388,7 +1392,16 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
 
         if not _is_converse_endpoint(endpoint):
             passthrough_request: Final = _BODY_BY_REFERENCE.validate_python(data)
-            anthropic_body: Final = _anthropic_invoke_body(passthrough_request)
+            from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
+                BedrockGuardrail,
+                overrides_bedrock_call,
+            )
+
+            anthropic_body: Final = _anthropic_invoke_body(
+                passthrough_request,
+                scanned_attachments=isinstance(guardrail_to_apply, BedrockGuardrail)
+                and not overrides_bedrock_call(guardrail_to_apply),
+            )
             if anthropic_body is not None:
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
                     data=anthropic_body,

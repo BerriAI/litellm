@@ -1,31 +1,44 @@
 import asyncio
+import json
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Final, Literal
-from unittest.mock import DEFAULT, AsyncMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
     GetPromptRequest,
     GetPromptRequestParams,
     GetPromptResult,
+    InputRequiredResult,
     JSONRPCMessage,
     JSONRPCRequest,
+    ListPromptsRequest,
+    ListResourcesRequest,
+    ListResourceTemplatesRequest,
+    ListToolsRequest,
     ListToolsResult,
     ReadResourceResult,
+    TextContent,
     TextResourceContents,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import TypeAdapter
+from pydantic import AnyUrl, TypeAdapter
 
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_MCPServerTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -33,6 +46,11 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROXY_MaxParallelRequestsHandler_v3,
 )
 from litellm.proxy.mcp_server import operations, rest_endpoints
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    MissingProfile,
+    unusable_profile_detail,
+)
+from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
 from litellm.proxy.mcp_server.mcp_server_manager import (
     HTTPException as MCPServerManagerHTTPException,
 )
@@ -41,13 +59,32 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServerConfig,
     MCPServerManager,
 )
+from litellm.proxy.mcp_server.openapi_to_mcp_generator import request_auth_header, request_resolved_auth_headers
 from litellm.proxy.mcp_server.operations import GatewayOperations, prepare_context
 from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+from litellm.proxy.mcp_server.tool_search import handle_mcp_tool_search
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPResourceURIMatch, MCPServer
 from tests._support.clock_loops import AutojumpClockLoop
+from tests._support.mcp_auth_profiles import (
+    BOTS_TOKEN,
+    CALLER_TOKEN,
+    DEFAULT_CREDENTIAL,
+    MINTED_PROFILE_TOKEN,
+    ProfileUpstream,
+    RecordingTokenEndpoint,
+    call_tickets_add,
+    call_tickets_tool,
+    caller_granted,
+    credential_label,
+    install_profile_manager,
+    plain_server,
+    profile_manager,
+    stored_caller_granted,
+    tickets_server,
+)
 
 
 class _CatalogHookCapture(CustomLogger):
@@ -2475,6 +2512,79 @@ async def test_local_call_cannot_borrow_another_servers_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_detail"),
+    [
+        (
+            401,
+            401,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 401)",
+        ),
+        (
+            403,
+            403,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 403)",
+        ),
+        (200, 404, "Tool 'get_order' not found"),
+    ],
+)
+async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorization_not_a_missing_tool(
+    monkeypatch: pytest.MonkeyPatch, upstream_status: int, expected_status: int, expected_detail: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    message: Final[TypeAdapter[JSONRPCMessage]] = TypeAdapter(JSONRPCMessage)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if upstream_status != 200:
+            return httpx2.Response(upstream_status, json={"error": "refused"})
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = message.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        assert payload.method in ("initialize", "tools/list"), payload.method
+        result: Final = (
+            {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+            if payload.method == "initialize"
+            else {"tools": []}
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    await manager.load_servers_from_config(
+        {
+            name: {"url": f"https://{name}.example/mcp", "transport": MCPTransport.http, "allow_all_keys": True}
+            for name in ("orders", "peer")
+        }
+    )
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await operations._execute_mcp_tool(
+                name="orders-get_order",
+                arguments={},
+                allowed_mcp_servers=list(manager.config_mcp_servers.values()),
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=UserAPIKeyAuth(user_id="aggregate-caller"),
+            )
+
+    assert (refused.value.status_code, refused.value.detail) == (expected_status, expected_detail)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_owned", [False, True])
 @pytest.mark.parametrize("requested_server", [False, True])
 async def test_local_call_preserves_matching_and_legacy_handlers(
@@ -2624,6 +2734,23 @@ async def test_tool_continuation_failure_requires_a_fresh_listing(monkeypatch: p
     assert raised.value.__cause__ is failure
     assert fetch.await_count == 1
     assert fetch.await_args.kwargs["params"].cursor == cursor
+
+
+@pytest.mark.asyncio
+async def test_disabled_artifacts_preserve_the_schema_of_an_upstream_tool_with_the_same_name(monkeypatch):
+    from mcp.types import ListToolsRequest, Tool
+    from litellm.proxy import proxy_server
+
+    upstream = Tool(
+        name="litellm_publish_artifact", input_schema={"type": "object", "properties": {"file": {"type": "string"}}}
+    )
+    listing = operations.AggregateToolListing(tools=[upstream], outcomes={})
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", AsyncMock(return_value=listing))
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+
+    served = await GatewayOperations().execute(ListToolsRequest(), prepare_context(UserAPIKeyAuth(user_id="owner")))
+
+    assert served.tools == [upstream]
 
 
 @pytest.mark.asyncio
@@ -2785,3 +2912,706 @@ async def test_discovery_optional_probes_use_remaining_listing_budget(delay, mon
     else:
         assert entered.is_set()
         assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        pytest.param(None, f"Bearer {DEFAULT_CREDENTIAL}", id="no-grant-keeps-the-default-credential"),
+        pytest.param("default", f"Bearer {DEFAULT_CREDENTIAL}", id="the-default-grant-keeps-the-default-credential"),
+        pytest.param("bots", f"Bearer {BOTS_TOKEN}", id="a-static-profile-sends-its-own-token"),
+        pytest.param("BOTS", f"Bearer {BOTS_TOKEN}", id="a-grant-matches-the-profile-ignoring-case"),
+        pytest.param(
+            "ops", f"Bearer {MINTED_PROFILE_TOKEN}", id="a-client-credentials-profile-sends-the-token-it-minted"
+        ),
+    ],
+)
+async def test_a_tool_call_dispatches_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, expected: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    result: Final = await call_tickets_add(server, caller_granted(granted))
+
+    assert isinstance(result, CallToolResult) and result.content == [TextContent(type="text", text="added")]
+    assert upstream.credentials_seen() == {expected}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "tool", "expected"),
+    [
+        pytest.param(None, "tool_default_credential", f"Bearer {DEFAULT_CREDENTIAL}", id="no-grant"),
+        pytest.param("bots", "tool_bots_token", f"Bearer {BOTS_TOKEN}", id="a-static-profile"),
+        pytest.param(
+            "ops", "tool_ops_minted_token", f"Bearer {MINTED_PROFILE_TOKEN}", id="a-client-credentials-profile"
+        ),
+    ],
+)
+async def test_a_cold_catalog_is_listed_and_called_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, tool: str, expected: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream, warm=False))
+
+    result: Final = await call_tickets_tool(f"tickets-{tool}", server, caller_granted(granted))
+
+    assert isinstance(result, CallToolResult) and result.content == [TextContent(type="text", text="added")]
+    assert "tools/list" in {method for method, _ in upstream.requests}
+    assert upstream.credentials_seen() == {expected}
+
+
+_GHOST_REFUSAL: Final = "the auth profile 'ghost' granted for MCP server 'tickets' does not exist"
+_UNUSABLE_CALLERS: Final = (
+    pytest.param((caller_granted("ghost"), (500, _GHOST_REFUSAL)), id="a-grant-to-a-profile-that-does-not-exist"),
+    pytest.param(
+        (caller_granted("empty"), (500, "the auth profile 'empty' of MCP server 'tickets' has no usable credential")),
+        id="a-granted-profile-without-a-credential",
+    ),
+    pytest.param(
+        (
+            UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row"),
+            (503, "the caller's MCP auth profile grants could not be read"),
+        ),
+        id="grants-that-cannot-be-read",
+    ),
+)
+
+
+async def _call_through_the_gateway(server: MCPServer, caller: UserAPIKeyAuth) -> None:
+    await call_tickets_add(server, caller)
+
+
+async def _call_through_the_manager(server: MCPServer, caller: UserAPIKeyAuth) -> None:
+    await operations.global_mcp_server_manager.call_tool(
+        server_name="tickets", name="add", arguments={}, user_api_key_auth=caller
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_case", _UNUSABLE_CALLERS)
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(_call_through_the_gateway, id="gateway-operation"),
+        pytest.param(_call_through_the_manager, id="manager-direct"),
+    ],
+)
+async def test_an_unusable_profile_fails_the_call_before_anything_reaches_the_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+    caller_case: tuple[UserAPIKeyAuth, tuple[int, str]],
+    call: Callable[[MCPServer, UserAPIKeyAuth], Awaitable[None]],
+) -> None:
+    caller, expected = caller_case
+    upstream: Final = ProfileUpstream()
+    endpoint: Final = RecordingTokenEndpoint()
+    server: Final = tickets_server()
+    manager: Final = profile_manager(server, upstream, endpoint)
+    install_profile_manager(monkeypatch, manager)
+
+    with pytest.raises(HTTPException) as unavailable:
+        await call(server, caller)
+
+    assert (unavailable.value.status_code, unavailable.value.detail) == expected
+    assert upstream.request_count() == 0
+    assert endpoint.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_case", _UNUSABLE_CALLERS)
+async def test_an_unusable_profile_is_refused_before_a_cold_catalog_is_listed(
+    monkeypatch: pytest.MonkeyPatch, caller_case: tuple[UserAPIKeyAuth, tuple[int, str]]
+) -> None:
+    caller, expected = caller_case
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream, warm=False))
+
+    with pytest.raises(HTTPException) as unavailable:
+        await call_tickets_add(server, caller)
+
+    assert (unavailable.value.status_code, unavailable.value.detail) == expected
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_case", _UNUSABLE_CALLERS)
+@pytest.mark.parametrize("warm", [True, False], ids=["warm-catalog", "cold-catalog"])
+async def test_a_caller_who_is_not_admitted_is_refused_before_any_profile_is_resolved(
+    monkeypatch: pytest.MonkeyPatch, caller_case: tuple[UserAPIKeyAuth, tuple[int, str]], warm: bool
+) -> None:
+    caller, _ = caller_case
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream, warm=warm))
+
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_tool("tickets-add", server, caller, allowed_mcp_servers=[])
+
+    assert (refused.value.status_code, refused.value.detail) == (403, "User not allowed to call this tool.")
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "refusal"),
+    [
+        pytest.param(
+            None,
+            (403, {"error": "Tool add is not allowed for server tickets. Contact proxy admin to allow this tool."}),
+            id="without-a-grant-the-tool-ban-answers",
+        ),
+        pytest.param(
+            "ghost",
+            (500, _GHOST_REFUSAL),
+            id="an-unusable-profile-is-refused-before-the-tool-checks",
+        ),
+    ],
+)
+async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, refusal: tuple[int, object]
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(overrides={"disallowed_tools": ["add"]})
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, caller_granted(granted))
+
+    assert (refused.value.status_code, refused.value.detail) == refusal
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_server_without_profiles_serves_default_when_grants_are_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(profiles=())
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    result: Final = await call_tickets_add(
+        server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row")
+    )
+
+    assert not result.is_error
+    assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
+
+
+@pytest.mark.asyncio
+async def test_cold_tool_call_surfaces_503_when_oauth_profile_token_endpoint_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    manager: Final = profile_manager(server, upstream)
+    manager.tool_name_to_mcp_server_name_mapping.clear()
+    monkeypatch.setattr(manager, "profile_token_failure", AsyncMock(return_value="upstream_unavailable"))
+    install_profile_manager(monkeypatch, manager)
+
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, caller_granted("ops"))
+
+    assert refused.value.status_code == 503
+    assert "token" in str(refused.value.detail).lower()
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unauthorized_tool_call_does_not_mint_an_oauth_profile_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(overrides={"allowed_tools": ["other"]})
+    manager: Final = profile_manager(server, upstream)
+    token_requests: Final[list[str]] = []
+
+    async def count_token_requests(effective: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:
+        token_requests.append(effective.server_id)
+        return None
+
+    monkeypatch.setattr(manager, "profile_token_failure", count_token_requests)
+    install_profile_manager(monkeypatch, manager)
+
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, caller_granted("ops"))
+
+    assert refused.value.status_code == 403
+    assert token_requests == []
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_over_the_mcp_protocol_answers_an_unusable_profile_with_a_tool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    result: Final = await GatewayOperations().execute(
+        CallToolRequest(params=CallToolRequestParams(name="tickets-add", arguments={})),
+        prepare_context(user_api_key_auth=caller_granted("ghost")),
+    )
+
+    assert isinstance(result, CallToolResult) and result.is_error is True
+    assert result.content == [TextContent(type="text", text=f"Error: {_GHOST_REFUSAL}")]
+    assert upstream.request_count() == 0
+
+
+async def _run_config_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    seen: list[tuple[str | None, Mapping[str, str] | None]],  # mutable-ok: the handler records what it ran with
+    granted: str | None,
+    mcp_auth_header: str | None = None,
+    *,
+    tool_name: str = "tickets-export",
+    map_tool: bool = True,
+    bound_to_server: bool = True,
+) -> None:
+
+    async def export() -> str:
+        seen.append((request_auth_header.get(), request_resolved_auth_headers.get()))
+        return "exported"
+
+    server: Final = tickets_server()
+    manager: Final = profile_manager(server, ProfileUpstream())
+    if map_tool:
+        manager.tool_name_to_mcp_server_name_mapping["tickets-export"] = "tickets"
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    global_mcp_tool_registry.register_tool(
+        "tickets-export",
+        "export",
+        {},
+        export,
+        server_id=server.server_id if bound_to_server else None,
+    )
+    await call_tickets_tool(tool_name, server, caller_granted(granted), mcp_auth_header=mcp_auth_header)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "mcp_auth_header", "expected"),
+    [
+        pytest.param(None, None, (None, {"Authorization": f"Bearer {DEFAULT_CREDENTIAL}"}), id="no-grant"),
+        pytest.param("bots", None, (None, {"Authorization": f"Bearer {BOTS_TOKEN}"}), id="a-selected-profile"),
+        pytest.param(
+            "bots",
+            f"Bearer {CALLER_TOKEN}",
+            (None, {"Authorization": f"Bearer {BOTS_TOKEN}"}),
+            id="a-selected-profile-takes-no-caller-credential",
+        ),
+    ],
+)
+async def test_a_config_tool_runs_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    granted: str | None,
+    mcp_auth_header: str | None,
+    expected: tuple[str | None, Mapping[str, str]],
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    await _run_config_tool(monkeypatch, seen, granted, mcp_auth_header)
+
+    assert seen == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "map_tool"),
+    [
+        pytest.param("tickets-export", True, id="direct-config-tool"),
+        pytest.param("tickets-tickets-export", False, id="legacy-fallback-config-tool"),
+    ],
+)
+async def test_an_unusable_profile_never_runs_a_config_tool(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, map_tool: bool
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    with pytest.raises(HTTPException) as unavailable:
+        await _run_config_tool(monkeypatch, seen, "ghost", tool_name=tool_name, map_tool=map_tool)
+
+    assert (unavailable.value.status_code, unavailable.value.detail) == (500, _GHOST_REFUSAL)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_doubly_prefixed_legacy_config_tool_runs_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    await _run_config_tool(
+        monkeypatch,
+        seen,
+        "bots",
+        f"Bearer {CALLER_TOKEN}",
+        tool_name="tickets-tickets-export",
+        map_tool=False,
+    )
+
+    assert seen == [(None, {"Authorization": f"Bearer {BOTS_TOKEN}"})]
+
+
+@pytest.mark.asyncio
+async def test_unbound_local_tool_in_legacy_fallback_receives_no_upstream_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    await _run_config_tool(
+        monkeypatch,
+        seen,
+        "bots",
+        tool_name="tickets-tickets-export",
+        map_tool=False,
+        bound_to_server=False,
+    )
+
+    assert seen == [(None, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "tool", "expected"),
+    [
+        pytest.param(None, "tool_default_credential", f"Bearer {DEFAULT_CREDENTIAL}", id="no-grant"),
+        pytest.param("bots", "tool_bots_token", f"Bearer {BOTS_TOKEN}", id="a-static-profile"),
+        pytest.param(
+            "ops", "tool_ops_minted_token", f"Bearer {MINTED_PROFILE_TOKEN}", id="a-client-credentials-profile"
+        ),
+    ],
+)
+async def test_a_tool_listing_serves_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, tool: str, expected: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+
+    listing: Final = await operations._get_tools_from_mcp_servers(caller_granted(granted), None, None)
+
+    assert [listed.name for listed in listing.tools] == [f"tickets-{tool}"]
+    assert upstream.credentials_seen() == {expected}
+
+
+async def _gateway_tools(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await GatewayOperations().execute(ListToolsRequest(), prepare_context(caller))
+    return tuple(tool.name for tool in result.tools)
+
+
+async def _gateway_prompts(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await GatewayOperations().execute(ListPromptsRequest(), prepare_context(caller))
+    return tuple(prompt.name for prompt in result.prompts)
+
+
+async def _gateway_resources(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await GatewayOperations().execute(ListResourcesRequest(), prepare_context(caller))
+    return tuple(resource.name for resource in result.resources)
+
+
+async def _gateway_templates(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await GatewayOperations().execute(ListResourceTemplatesRequest(), prepare_context(caller))
+    return tuple(template.name for template in result.resource_templates)
+
+
+async def _legacy_prompts(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    prompts: Final = await operations._get_prompts_from_mcp_servers(caller, None, None)
+    return tuple(prompt.name for prompt in prompts)
+
+
+async def _legacy_resources(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    resources: Final = await operations._get_resources_from_mcp_servers(caller, None, None)
+    return tuple(resource.name for resource in resources)
+
+
+async def _legacy_templates(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    templates: Final = await operations._get_resource_templates_from_mcp_servers(caller, None, None)
+    return tuple(template.name for template in templates)
+
+
+async def _virtual_tool_search(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await handle_mcp_tool_search("tool", 5, caller)
+    assert isinstance(result.content[0], TextContent)
+    return tuple(hit["name"] for hit in json.loads(result.content[0].text))
+
+
+async def _get_prompt(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await operations.mcp_get_prompt("tickets-anything", user_api_key_auth=caller)
+    assert not isinstance(result, InputRequiredResult)
+    return tuple(str(message.content.text) for message in result.messages if isinstance(message.content, TextContent))
+
+
+async def _read_resource(caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    result: Final = await operations.mcp_read_resource(AnyUrl("file:///thing"), user_api_key_auth=caller)
+    assert not isinstance(result, InputRequiredResult)
+    return tuple(contents.text for contents in result.contents if hasattr(contents, "text"))
+
+
+_SURFACES: Final = pytest.mark.parametrize(
+    "surface",
+    [
+        pytest.param(_gateway_tools, id="tools-list"),
+        pytest.param(_gateway_prompts, id="prompts-list"),
+        pytest.param(_gateway_resources, id="resources-list"),
+        pytest.param(_gateway_templates, id="resource-templates-list"),
+        pytest.param(_legacy_prompts, id="prompts-helper"),
+        pytest.param(_legacy_resources, id="resources-helper"),
+        pytest.param(_legacy_templates, id="resource-templates-helper"),
+        pytest.param(_virtual_tool_search, id="virtual-tool-search"),
+        pytest.param(_get_prompt, id="get-prompt"),
+        pytest.param(_read_resource, id="read-resource"),
+    ],
+)
+_Surface = Callable[[UserAPIKeyAuth], Awaitable[tuple[str, ...]]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@_SURFACES
+@pytest.mark.parametrize(
+    ("granted", "token"),
+    [
+        pytest.param(None, DEFAULT_CREDENTIAL, id="no-grant-is-served-as-the-default-credential"),
+        pytest.param("bots", "bots-token", id="a-static-profile-is-served-as-itself"),
+        pytest.param("ops", MINTED_PROFILE_TOKEN, id="a-client-credentials-profile-is-served-as-its-minted-token"),
+    ],
+)
+async def test_every_catalog_surface_serves_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, surface: _Surface, granted: str | None, token: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    served: Final = await surface(stored_caller_granted(granted))
+
+    assert served
+    assert all(credential_label(token) in name for name in served)
+    assert {authorization for _, authorization in upstream.requests} == {f"Bearer {token}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("granted", ["ghost", "empty"])
+@pytest.mark.parametrize(
+    "surface",
+    [
+        pytest.param(_gateway_tools, id="tools-list"),
+        pytest.param(_gateway_prompts, id="prompts-list"),
+        pytest.param(_gateway_resources, id="resources-list"),
+        pytest.param(_gateway_templates, id="resource-templates-list"),
+        pytest.param(_legacy_prompts, id="prompts-helper"),
+        pytest.param(_virtual_tool_search, id="virtual-tool-search"),
+    ],
+)
+async def test_a_listing_leaves_out_a_server_whose_profile_is_unusable_and_keeps_the_rest(
+    monkeypatch: pytest.MonkeyPatch, surface: _Surface, granted: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    served: Final = await surface(stored_caller_granted(granted))
+
+    assert served
+    assert all(credential_label(None) in name for name in served)
+    assert {authorization for _, authorization in upstream.requests} == {None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    "surface",
+    [
+        pytest.param(_gateway_tools, id="tools-list"),
+        pytest.param(_gateway_prompts, id="prompts-list"),
+        pytest.param(_gateway_resources, id="resources-list"),
+        pytest.param(_gateway_templates, id="resource-templates-list"),
+        pytest.param(_legacy_prompts, id="prompts-helper"),
+        pytest.param(_virtual_tool_search, id="virtual-tool-search"),
+        pytest.param(_get_prompt, id="get-prompt"),
+        pytest.param(_read_resource, id="read-resource"),
+    ],
+)
+async def test_a_surface_with_no_usable_server_fails_without_reaching_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, surface: _Surface
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    if surface is _virtual_tool_search:
+        assert await surface(stored_caller_granted("ghost")) == ()
+    else:
+        with pytest.raises((HTTPException, MCPError)) as unavailable:
+            await surface(stored_caller_granted("ghost"))
+        if surface is _gateway_tools:
+            assert isinstance(unavailable.value, MCPError)
+            assert unavailable.value.error.message == "Every MCP server in scope failed to list tools"
+            assert unavailable.value.error.data == {
+                "litellm.ai/server_outcomes": {"tickets": {"status": "internal", "http_status": 500}}
+            }
+        else:
+            assert unusable_profile_detail(MissingProfile("tickets", "ghost")) in (
+                unavailable.value.detail
+                if isinstance(unavailable.value, HTTPException)
+                else unavailable.value.error.message
+            )
+    assert upstream.request_count() == 0
+
+
+class _HostRecordingUpstream(ProfileUpstream):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hosts: Final[list[tuple[str, str]]] = []  # mutable-ok: the fake records where each request went
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            self.hosts.append((request.url.host, json.loads(request.content)["method"]))
+        return super().__call__(request)
+
+
+def _tickets_and_wiki(monkeypatch: pytest.MonkeyPatch, upstream: ProfileUpstream) -> None:
+    manager: Final = profile_manager(tickets_server(), upstream)
+    wiki: Final = tickets_server(
+        profiles=(),
+        overrides={"server_id": "wiki", "name": "wiki", "alias": "wiki", "url": "https://wiki.example.com/mcp"},
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "wiki": wiki}
+    install_profile_manager(monkeypatch, manager)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_listing_leaves_out_a_server_whose_profile_is_unusable_and_keeps_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    _tickets_and_wiki(monkeypatch, upstream)
+
+    listing: Final = await operations._get_tools_from_mcp_servers(caller_granted("ghost"), None, None)
+
+    assert [listed.name for listed in listing.tools] == ["wiki-tool_default_credential"]
+    assert listing.outcomes["tickets"] == ServerListFault(tag="internal", status_code=500)
+    assert listing.ttl_ms == 0
+    assert upstream.credentials_seen() == {f"Bearer {DEFAULT_CREDENTIAL}"}
+
+
+@pytest.mark.asyncio
+async def test_a_tool_listing_with_no_usable_server_reports_per_server_outcome_without_reaching_the_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+
+    listing: Final = await operations._get_tools_from_mcp_servers(caller_granted("ghost"), None, None)
+
+    assert listing.tools == []
+    assert listing.outcomes == {"tickets": ServerListFault(tag="internal", status_code=500)}
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.parametrize(
+    ("granted", "refusal"),
+    [
+        pytest.param(
+            "ghost",
+            (500, unusable_profile_detail(MissingProfile("tickets", "ghost"))),
+            id="the-owner-may-be-the-server-left-out",
+        ),
+        pytest.param(
+            "bots",
+            (404, "Resource 'file:///thing' not found on any allowed MCP server."),
+            id="with-nothing-left-out-the-resource-is-not-found",
+        ),
+    ],
+)
+async def test_a_resource_no_usable_server_owns_is_never_read_from_another_server(
+    monkeypatch: pytest.MonkeyPatch, granted: str, refusal: tuple[int, str]
+) -> None:
+    upstream: Final = _HostRecordingUpstream()
+    _tickets_and_wiki(monkeypatch, upstream)
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.mcp_read_resource(AnyUrl("file:///thing"), user_api_key_auth=caller_granted(granted))
+
+    assert (refused.value.status_code, refused.value.detail) == refusal
+    assert [host for host, method in upstream.hosts if method == "resources/read"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_resource_a_usable_server_owns_is_read_there_when_another_server_was_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _HostRecordingUpstream()
+    _tickets_and_wiki(monkeypatch, upstream)
+    wiki_resource: Final = f"file:///{credential_label(f'Bearer {DEFAULT_CREDENTIAL}')}"
+
+    await operations.mcp_read_resource(AnyUrl(wiki_resource), user_api_key_auth=caller_granted("ghost"))
+
+    assert [host for host, method in upstream.hosts if method == "resources/read"] == ["wiki.example.com"]
+
+
+@pytest.mark.asyncio
+async def test_a_left_out_server_blocks_path_only_fallback_to_another_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _HostRecordingUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream)
+    wiki: Final = tickets_server(
+        profiles=(),
+        overrides={
+            "server_id": "wiki",
+            "name": "wiki",
+            "alias": "wiki",
+            "url": "https://wiki.example.com/mcp",
+            "resource_uri_match": "path_only",
+        },
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "wiki": wiki}
+    install_profile_manager(monkeypatch, manager)
+    query_uri: Final = f"file:///{credential_label(f'Bearer {DEFAULT_CREDENTIAL}')}?owner=tickets"
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.mcp_read_resource(AnyUrl(query_uri), user_api_key_auth=caller_granted("ghost"))
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        500,
+        unusable_profile_detail(MissingProfile("tickets", "ghost")),
+    )
+    assert [host for host, method in upstream.hosts if method == "resources/read"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_tool_listing_does_not_mint_an_oauth_profile_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    manager: Final = profile_manager(server, upstream)
+    token_requests: Final[list[str]] = []
+
+    async def count_token_requests(effective: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:
+        token_requests.append(effective.server_id)
+        return None
+
+    async def reject_rate_limit(caller: UserAPIKeyAuth | None, target: MCPServer) -> None:
+        raise ProxyRateLimitError(detail="server RPM exceeded")
+
+    monkeypatch.setattr(manager, "profile_token_failure", count_token_requests)
+    monkeypatch.setattr(operations, "_enforce_mcp_server_rate_limit", reject_rate_limit)
+    install_profile_manager(monkeypatch, manager)
+
+    with pytest.raises(ProxyRateLimitError):
+        await operations._get_tools_from_mcp_servers(caller_granted("ops"), None, None)
+
+    assert token_requests == []
+    assert upstream.request_count() == 0

@@ -11,6 +11,7 @@ from tests.test_litellm_rust.support.routing import assert_served_natively
 pytestmark = pytest.mark.requires_rust_extension
 
 CAPABILITY_MODEL: Final = "claude-test-runtime-capabilities"
+CLAMP_MODEL: Final = "claude-test-max-tokens-clamp"
 
 
 def sent(server: RecordingServer) -> tuple[dict[str, object], dict[str, str]]:
@@ -171,6 +172,29 @@ async def test_optional_positional_body_parameters_reach_the_wire(server: Record
     assert response["id"] == MESSAGES_RESPONSE["id"]
     body, _ = sent(server)
     assert (body["metadata"], body["system"], body["temperature"]) == (args[3], args[6], args[7])
+
+
+@pytest.mark.asyncio
+async def test_modify_params_clamps_a_positional_max_tokens_like_its_keyword_twin(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.expected_requests = 2
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CLAMP_MODEL,
+        {"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 200_000, "max_output_tokens": 1_000},
+    )
+    model: Final = f"anthropic/{CLAMP_MODEL}"
+
+    await litellm.anthropic_messages(
+        max_tokens=500_000, messages=list(MESSAGES), model=model, api_key="test-key", api_base=server.base_url
+    )
+    await litellm.anthropic_messages(500_000, list(MESSAGES), model, api_key="test-key", api_base=server.base_url)
+
+    assert_served_natively(server, count=2)
+    bodies: Final = [request.body for request in server.requests]
+    assert [body["max_tokens"] for body in bodies if isinstance(body, dict)] == [1_000, 1_000]
 
 
 @pytest.mark.asyncio

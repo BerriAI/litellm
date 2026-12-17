@@ -135,6 +135,33 @@ def parse_tool_call_arguments(
         raise ValueError(error_message) from original_error
 
 
+def parse_tool_call_arguments_object(
+    arguments: str | None,
+    tool_name: str | None = None,
+    context: str | None = None,
+) -> object:
+    """Parse tool call arguments for a provider that only takes a JSON object as tool input.
+
+    Arguments that were JSON encoded twice decode to a string holding the object. That string
+    can never be a valid input for such a provider, so the object inside it is returned instead.
+    """
+    parsed: Final = parse_tool_call_arguments(arguments, tool_name=tool_name, context=context)
+    if not isinstance(parsed, str):
+        return parsed
+    try:
+        inner: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(parsed)))
+    except json.JSONDecodeError:
+        return parsed
+    if inner is None:
+        return parsed
+    verbose_logger.warning(
+        "Unwrapped double-encoded tool call arguments for tool '%s' (%s)",
+        tool_name or "<unknown>",
+        context or "unknown context",
+    )
+    return inner
+
+
 def split_concatenated_json_objects(raw: str) -> list[dict[str, object]]:
     """
     Split a string that contains one or more concatenated JSON objects into

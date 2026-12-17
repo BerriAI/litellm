@@ -134,6 +134,12 @@ def _resolve_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
     return instance
 
 
+def known_audit_log_callback_names() -> tuple[str, ...]:
+    return tuple(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]  # untyped List of the callback Literal's args, no public alias
+    )
+
+
 def reset_audit_log_callback_cache() -> None:
     """Clear cached audit-log callback instances. Call on config reload."""
     _audit_log_callback_cache.clear()

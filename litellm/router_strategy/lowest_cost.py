@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import require_get, subscript
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 
 
 def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float | None]:
@@ -93,7 +94,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 # ------------
                 # Update usage
@@ -173,7 +174,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 # ------------
                 # Update usage

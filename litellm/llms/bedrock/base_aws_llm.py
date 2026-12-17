@@ -49,6 +49,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams, AwsSessionTag, BearerPreparedRequest
 
 if TYPE_CHECKING:
+    from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSPreparedRequest
     from botocore.credentials import Credentials
     from types_boto3_sts.type_defs import AssumeRoleResponseTypeDef
@@ -1760,7 +1761,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             _AWS_REQUEST_PARAMS.validate_python(optional_params) if service_name == "bedrock" else None,
         )
 
-        sigv4: Final = SigV4Auth(credentials, service_name, aws_region_name)
+        sigv4: Final = _trimming_only_ascii_whitespace(SigV4Auth)(credentials, service_name, aws_region_name)
         headers = headers or {}
         if not any(header_name.lower() == "content-type" for header_name in headers):
             headers = {"Content-Type": "application/json", **headers}
@@ -1790,6 +1791,20 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             request_headers_dict["Authorization"] = incoming_authorization
 
         return request_headers_dict, request.body
+
+
+_SIGV4_HEADER_WHITESPACE: Final = re.compile(r"[\t\n\v\f\r ]+")
+
+
+@cache
+def _trimming_only_ascii_whitespace(signer: "type[SigV4Auth]") -> "type[SigV4Auth]":
+    class AsciiWhitespaceSigV4Auth(signer):
+        # AWS trims and collapses only ASCII whitespace in a signed header value, while botocore's str.split() also
+        # drops U+0085 and U+00A0, the latin-1 text of bytes inside many UTF-8 letters such as "à" (c3 a0)
+        def _header_value(self, value: str) -> str:
+            return _SIGV4_HEADER_WHITESPACE.sub(" ", value).strip(" ")
+
+    return AsciiWhitespaceSigV4Auth
 
 
 def sign_aws_request(

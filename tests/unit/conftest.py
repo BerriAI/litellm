@@ -140,13 +140,15 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 def run_in_utc() -> None:
     os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
 
 
 run_in_utc()
 
 
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
+import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
@@ -345,6 +347,7 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
 
@@ -366,6 +369,19 @@ def socket_dir(tmp_path: Path) -> Iterator[Path]:
     link.symlink_to(tmp_path, target_is_directory=True)
     yield link
     shutil.rmtree(link_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def symlinks(tmp_path: Path) -> None:
+    """Skips on a Windows account that may not create symlinks, which takes elevation or Developer Mode."""
+    probe: Final = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path, target_is_directory=True)
+    except OSError as error:
+        if os.name != "nt":
+            raise
+        pytest.skip(f"this Windows account cannot create symlinks: {error}")
+    probe.unlink()
 
 
 @pytest.fixture
@@ -647,17 +663,3 @@ def in_operator_error(value: Container[object]) -> str:
     with pytest.raises(TypeError) as native:
         _ = "key" in value
     return str(native.value)
-
-
-@pytest.fixture(autouse=True)
-def _teams_have_no_budget_scopes() -> Iterator[None]:
-    """Team loads and budget edits read LiteLLM_BudgetScope; unit prisma doubles do not model that table."""
-    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
-
-    async def no_scopes(*_args: object) -> tuple[()]:
-        return ()
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(BudgetScopeRepository, "for_team", no_scopes)
-        patch.setattr(BudgetScopeRepository, "for_budget", no_scopes)
-        yield

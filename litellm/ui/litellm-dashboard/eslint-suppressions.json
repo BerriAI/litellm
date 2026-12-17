@@ -581,7 +581,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "no-nested-ternary": {
       "count": 1
@@ -1940,6 +1940,11 @@
       "count": 3
     },
     "react-hooks/set-state-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/team/TeamMemberTab.tsx": {
+    "local/no-complex-jsx-arrow": {
       "count": 1
     }
   },

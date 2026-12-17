@@ -5,6 +5,7 @@ Reference: https://docs.fireworks.ai/inference-api-reference/rerank
 """
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import httpx
@@ -24,6 +25,8 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
+from litellm.utils import catalog_with_runtime_registrations
 
 
 class _FireworksAIUsageFields(LiteLLMBaseModel):
@@ -45,6 +48,34 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
+_PRICE: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
+
+
+def _catalog_name(model: str) -> str:
+    name: Final = model.removeprefix("fireworks_ai/").removeprefix("fireworks/")
+    return name if name.startswith("accounts/") else f"accounts/fireworks/models/{name}"
+
+
+@dataclass(frozen=True, slots=True)
+class _Prices:
+    per_token: float | None = None
+    per_query: float | None = None
+
+
+def _prices(row: Mapping[str, object]) -> _Prices:
+    return _Prices(
+        per_token=_PRICE.validate_python(row.get("input_cost_per_token")),
+        per_query=_PRICE.validate_python(row.get("input_cost_per_query")),
+    )
+
+
+def _catalog_prices(model: str) -> _Prices | None:
+    """The reranker's catalog prices, read without the rows routers register for their deployments."""
+    catalog: Final = catalog_with_runtime_registrations()
+    entries: Final = (catalog.get(name) for name in (model, f"fireworks_ai/{_catalog_name(model)}"))
+    # A row another provider registered under the same bare name is not this reranker's price.
+    entry: Final = next((row for row in entries if row and row.get("litellm_provider") in (None, "fireworks_ai")), None)
+    return _prices(entry) if entry is not None else None
 
 
 class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
@@ -68,6 +99,23 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
                     api_base = join_api_base(api_base, "inference/v1/rerank")
             return api_base
         return "https://api.fireworks.ai/inference/v1/rerank"
+
+    def calculate_rerank_cost(
+        self,
+        model: str,
+        custom_llm_provider: str | None = None,
+        billed_units: RerankBilledUnits | None = None,
+        model_info: ModelInfo | None = None,
+    ) -> tuple[float, float]:
+        row_prices: Final = _prices(model_info) if model_info is not None else _Prices()
+        # A per-token price in a row found under a reranker's name may be another deployment's, so the catalog wins.
+        prices: Final = row_prices if row_prices.per_query is not None else _catalog_prices(model) or row_prices
+        billed_tokens: Final = billed_units.get("search_units") if billed_units else None
+        if billed_tokens is None or billed_tokens < 0:
+            return 0.0, 0.0
+        if prices.per_query is not None:
+            return prices.per_query * billed_tokens, 0.0
+        return (prices.per_token or 0.0) * billed_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return [

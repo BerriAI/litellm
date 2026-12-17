@@ -53,7 +53,7 @@ pub(super) fn caller(
                     .map(|over| Reason::new(Refused::Credential, over))
             };
             match &caller.credential {
-                Credential::MasterKey => team_header(),
+                Credential::MasterKey | Credential::DatabaseUnavailable => team_header(),
                 Credential::Key {
                     via: Via::OwnToken, ..
                 } => team_header().or_else(key_team),
@@ -160,6 +160,10 @@ fn maps_customer_claims(general: &GeneralSettings) -> bool {
 /// nothing, so a caller with a budget goes to Python while reservation is on.
 pub(super) fn budgets(admit: &Admit, authentication: &Authentication) -> Option<Reason> {
     let caller = authentication.as_ref().ok()?;
+    if admit.verified_reads() && !budgets::counters(caller, budgets::Settings::default()).is_empty()
+    {
+        return Some(Reason::new(Refused::Credential, "budget"));
+    }
     let reserves = !admit.config.general_settings.disable_budget_reservation
         && !budgets::counters(caller, budgets::Settings::default()).is_empty();
     reserves.then(|| {

@@ -1,23 +1,50 @@
 import queue
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import httpx2
 import jwt
 import pytest
 import respx
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
 from pydantic import TypeAdapter
 
+import litellm
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.mcp_server.byok_credential_cache import (
+    byok_credential_cache,
+    byok_credential_cache_key,
+    cache_byok_credential,
+)
+from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager, resolve_openapi_tool_auth
 from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCredentialProvider
-from litellm.proxy.mcp_server.upstream import prepare_upstream_client
+from litellm.proxy.mcp_server.upstream import format_byok_openapi_auth_header, prepare_upstream_client
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests._support.mcp_auth_profiles import (
+    BOTS_TOKEN,
+    CALLER_TOKEN,
+    MINTED_PROFILE_TOKEN,
+    ProfileUpstream,
+    call_tickets_add,
+    caller_granted,
+    install_profile_manager,
+    profile_manager,
+    tickets_server,
+)
 from tests._support.mcp_count_tool_upstream import count_tool_upstream, methods_received
 
 
@@ -362,3 +389,1512 @@ async def test_upstream_client_ignores_the_setting_where_the_call_already_lists_
     )
 
     assert client.skip_tool_output_validation is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        pytest.param(None, f"Bearer {CALLER_TOKEN}", id="without-a-grant-the-callers-header-still-wins"),
+        pytest.param("bots", f"Bearer {BOTS_TOKEN}", id="a-selected-profile-is-not-overridden-by-the-callers-header"),
+        pytest.param(
+            "ops", f"Bearer {MINTED_PROFILE_TOKEN}", id="a-minted-token-is-not-overridden-by-the-callers-header"
+        ),
+    ],
+)
+@pytest.mark.parametrize("per_server", [False, True], ids=["global-header", "per-server-header"])
+async def test_a_callers_auth_header_does_not_replace_a_selected_profiles_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, expected: str, per_server: bool
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server()
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    await call_tickets_add(
+        server,
+        caller_granted(granted),
+        mcp_auth_header=None if per_server else f"Bearer {CALLER_TOKEN}",
+        mcp_server_auth_headers={"tickets": {"Authorization": f"Bearer {CALLER_TOKEN}"}} if per_server else None,
+    )
+
+    assert upstream.credentials_seen() == {expected}
+
+
+class _ApiKeyUpstream(ProfileUpstream):
+    def __init__(self) -> None:
+        super().__init__()
+        self.api_keys: Final[list[str | None]] = []  # mutable-ok: the fake records what it was sent
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            self.api_keys.append(request.headers.get("x-api-key"))
+        return super().__call__(request)
+
+
+class _HookAddingAnApiKey(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],  # mutable-ok: overrides CustomLogger's signature
+        call_type: str,
+    ) -> dict[str, object]:  # mutable-ok: overrides CustomLogger's signature
+        return {**data, "extra_headers": {"X-API-Key": "hook-key"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        pytest.param(None, {"hook-key"}, id="without-a-grant-the-hook-header-reaches-the-upstream"),
+        pytest.param("keys", {"profile-key"}, id="a-selected-api-key-profile-is-not-replaced-by-the-hook-header"),
+    ],
+)
+async def test_a_hook_header_does_not_replace_a_selected_api_key_profiles_credential(
+    monkeypatch: pytest.MonkeyPatch, granted: str | None, expected: AbstractSet[str]
+) -> None:
+    upstream: Final = _ApiKeyUpstream()
+    server: Final = tickets_server(profiles=({"id": "keys", "auth_type": "api_key", "auth_value": "profile-key"},))
+    manager: Final = profile_manager(server, upstream)
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(litellm, "callbacks", [_HookAddingAnApiKey()])
+
+    await manager.call_tool(
+        server_name="tickets",
+        name="add",
+        arguments={},
+        user_api_key_auth=caller_granted(granted),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert set(upstream.api_keys) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_selected_api_key_profile_strips_injected_authorization_and_cookie_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _HookInjectingSecondCredentials(CustomLogger):
+        async def async_pre_call_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            cache: DualCache,
+            data: dict[str, object],  # mutable-ok: overrides CustomLogger's signature
+            call_type: str,
+        ) -> dict[str, object]:  # mutable-ok: overrides CustomLogger's signature
+            return {
+                **data,
+                "extra_headers": {
+                    "Authorization": " ".join(("Bearer", "injected-jwt")),
+                    "Cookie": "session=injected-cookie",
+                    "X-Trace": "keep-me",
+                },
+            }
+
+    class _HeaderRecordingUpstream(ProfileUpstream):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_headers: Final[list[dict[str, str]]] = []
+
+        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            self.seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+            return super().__call__(request)
+
+    upstream: Final = _HeaderRecordingUpstream()
+    server: Final = tickets_server(profiles=({"id": "keys", "auth_type": "api_key", "auth_value": "profile-key"},))
+    manager: Final = profile_manager(server, upstream)
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(litellm, "callbacks", [_HookInjectingSecondCredentials()])
+
+    await manager.call_tool(
+        server_name="tickets",
+        name="add",
+        arguments={},
+        user_api_key_auth=caller_granted("keys"),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert upstream.seen_headers
+    for lowered in upstream.seen_headers:
+        assert lowered.get("x-api-key") == "profile-key"
+        assert "authorization" not in lowered
+        assert "cookie" not in lowered
+        assert lowered.get("x-trace") == "keep-me"
+
+
+_ISSUER: Final = "https://login.example/tenant/v2.0"
+_AUDIENCE: Final = "api://billing-mcp"
+_SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_OTHER_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class _IdpJwks:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        key: Final = jwt.algorithms.RSAAlgorithm.to_jwk(_SIGNING_KEY.public_key(), as_dict=True)
+        return httpx.Response(200, json={"keys": [{**key, "kid": "k1"}]}, request=httpx.Request("GET", url))
+
+
+@pytest.fixture
+def _idp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://login.example/keys")
+    monkeypatch.setenv("JWT_ISSUER", _ISSUER)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _IdpJwks())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+
+
+def _bearer(token: str) -> str:
+    return f"Bearer {token}"
+
+
+_FUTURE: Final = 4_102_444_800
+_PAST: Final = 1_000_000_000
+
+
+def _token(claims: Mapping[str, object], key: rsa.RSAPrivateKey = _SIGNING_KEY) -> str:
+    defaults: Final = {"iss": _ISSUER, "aud": _AUDIENCE, "exp": _FUTURE, "sub": "agent-1"}
+    payload: Final = {name: value for name, value in {**defaults, **claims}.items() if value is not None}
+    return jwt.encode(payload, key, algorithm="RS256", headers={"kid": "k1"})
+
+
+_CALLER_KEY: Final = "caller-key-stub"
+_SERVER: Final = {"url": "https://upstream.example/mcp", "transport": "http", "auth_type": "true_passthrough"}
+
+
+async def _forward(credential: str | None, server_fields: Mapping[str, object]) -> str | None:
+    return await _forward_to(
+        MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **server_fields}), credential
+    )
+
+
+async def _forward_to(server: MCPServer, credential: str | None) -> str | None:
+    client: Final = await prepare_upstream_client(
+        server,
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        extra_headers=None if credential is None else {"Authorization": credential},
+    )
+    return (await client.prepare_request_auth()).headers.get("Authorization")
+
+
+_CHECKED: Final = {"accepted_audiences": [_AUDIENCE], "accepted_scopes": ["Billing.Read"]}
+_BYOK: Final = {**_CHECKED, "is_byok": True}
+_INVALID: Final = (401, 'Bearer error="invalid_token"')
+_INSUFFICIENT: Final = (403, 'Bearer error="insufficient_scope", scope="Billing.Read"')
+_REQUIRED: Final = {"accepted_audiences": [_AUDIENCE], "required_scopes": ["Billing.Read", "Billing.Write"]}
+_NESTED_ROLES: Final = {**_CHECKED, "scopes_jwt_field": "realm_access.roles"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("credential", "server_fields"),
+    [
+        (_bearer("opaque-upstream-token"), {}),
+        (None, {}),
+        (_bearer(_token({"scp": "Billing.Read Billing.Write"})), _CHECKED),
+        (_bearer(_token({"roles": ["Billing.Read"]})), {**_CHECKED, "scopes_jwt_field": "roles"}),
+        ("bearer " + _token({"scope": "Billing.Read"}), _CHECKED),
+        (_bearer(_token({"aud": ["other-app", _AUDIENCE]})), {"accepted_audiences": [_AUDIENCE]}),
+        (_bearer(_token({"scp": "Billing.Read"})), _BYOK),
+        (None, {**_CHECKED, "auth_type": "none"}),
+        (
+            _bearer(_token({"scp": "openid Billing.Admin"})),
+            {**_CHECKED, "accepted_scopes": ["Billing.Read", "Billing.Admin"]},
+        ),
+        (_bearer(_token({"scp": "Billing.Write Billing.Read"})), _REQUIRED),
+        (_bearer(_token({"scp": "Billing.Read Billing.Write"})), {**_CHECKED, **_REQUIRED}),
+        (_bearer(_token({"realm_access": {"roles": ["Billing.Read"]}})), _NESTED_ROLES),
+        (_bearer(_token({"permissions": ["Billing.Read"]})), {**_CHECKED, "scopes_jwt_field": "permissions"}),
+        (
+            _bearer(_token({"https://billing.example.com/roles": ["Billing.Read"]})),
+            {**_CHECKED, "scopes_jwt_field": "https://billing.example.com/roles"},
+        ),
+        (_bearer(_token({"scp": "Billing.Read"})), {**_CHECKED, "scopes_jwt_field": " "}),
+        (
+            _bearer(_token({"realm_access": {"roles": []}, "realm_access.roles": ["Billing.Read"]})),
+            _NESTED_ROLES,
+        ),
+        (
+            _bearer(_token({"resource_access": {"billing-api": {"roles": ["Billing.Read"]}}})),
+            {**_CHECKED, "scopes_jwt_field": "resource_access.billing-api.roles"},
+        ),
+        (
+            _bearer(_token({"metadata": {"roles": ["Billing.Read"]}, "roles": []})),
+            {**_CHECKED, "scopes_jwt_field": "metadata.roles"},
+        ),
+        (
+            _bearer(_token({"https://billing.example.com": {"roles": ["Billing.Read"]}})),
+            {**_CHECKED, "scopes_jwt_field": "https://billing.example.com.roles"},
+        ),
+    ],
+    ids=[
+        "unchecked-opaque",
+        "unchecked-absent",
+        "scp",
+        "entra-app-roles",
+        "scope",
+        "one-of-many-audiences",
+        "byok",
+        "not-forwarding",
+        "one-of-many-scopes",
+        "every-required-scope",
+        "required-and-accepted",
+        "nested-scopes-field",
+        "custom-scopes-field",
+        "dotted-claim-name",
+        "blank-scopes-field",
+        "exact-key-before-nested",
+        "keycloak-client-roles",
+        "metadata-claim",
+        "nested-under-dotted-name",
+    ],
+)
+async def test_a_token_meeting_the_server_claims_is_forwarded(
+    credential: str | None, server_fields: Mapping[str, object]
+) -> None:
+    assert await _forward(credential, server_fields) == credential
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("credential", "server_fields", "refusal"),
+    [
+        (None, _CHECKED, _INVALID),
+        (_bearer("opaque-upstream-token"), _CHECKED, _INVALID),
+        ("Basic " + _token({"scp": "Billing.Read"}), _CHECKED, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"iss": "https://login.example/other", "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"scp": "Billing.Read"}, _OTHER_KEY)), _CHECKED, _INVALID),
+        (_bearer(_token({"exp": _PAST, "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"exp": None, "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"scp": "Billing.Write"})), _CHECKED, _INSUFFICIENT),
+        (_bearer(_token({})), _CHECKED, _INSUFFICIENT),
+        (
+            _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})),
+            {"accepted_scopes": ["Billing.Read"]},
+            _INVALID,
+        ),
+        (_bearer(_token({"aud": None, "scp": "Billing.Read"})), {"accepted_scopes": ["Billing.Read"]}, _INVALID),
+        (_bearer("opaque-upstream-token"), {"accepted_scopes": ["Billing.Read"]}, _INVALID),
+        (_bearer(_token({"scp": "Billing.Write"})), {"accepted_scopes": ["Billing.Read"]}, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp"})), {"accepted_audiences": [_AUDIENCE]}, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _BYOK, _INVALID),
+        (
+            _bearer(_token({"scp": "Billing.Read"})),
+            {**_CHECKED, "static_headers": {"authorization": _bearer("svc")}},
+            _INVALID,
+        ),
+        (
+            _bearer(_token({"scp": "Billing.Read"})),
+            _REQUIRED,
+            (403, 'Bearer error="insufficient_scope", scope="Billing.Write"'),
+        ),
+        (
+            _bearer(_token({"scp": "Billing.Write"})),
+            {**_CHECKED, "required_scopes": ["Billing.Write"]},
+            _INSUFFICIENT,
+        ),
+        (
+            _bearer(_token({"scp": "Billing.Admin"})),
+            {**_CHECKED, "required_scopes": ["Billing.Write"]},
+            (403, 'Bearer error="insufficient_scope", scope="Billing.Write Billing.Read"'),
+        ),
+        (_bearer(_token({"scp": "Billing.Read"})), _NESTED_ROLES, _INSUFFICIENT),
+        (_bearer(_token({"roles": ["Billing.Read"]})), _CHECKED, _INSUFFICIENT),
+        (_bearer(_token({"roles": ["Billing.Read"]})), _NESTED_ROLES, _INSUFFICIENT),
+        (
+            _bearer(_token({"scp": "Billing.Admin"})),
+            {**_CHECKED, "accepted_scopes": ["Billing.Write", "Billing.Read"], "required_scopes": ["Billing.Write"]},
+            (403, 'Bearer error="insufficient_scope", scope="Billing.Write"'),
+        ),
+        (
+            _bearer(_token({"scp": "Wiki.Read"})),
+            {**_CHECKED, "accepted_scopes": ["Billing.Read", "Billing.Admin"]},
+            (403, 'Bearer error="insufficient_scope", scope="Billing.Read"'),
+        ),
+        (_bearer(_token({"scp": "Billing.Write"})), {"required_scopes": ["Billing.Read"]}, _INVALID),
+        (
+            _bearer(_token({"realm_access": {"roles": "Billing.Read"}})),
+            {**_CHECKED, "scopes_jwt_field": "realm_access"},
+            _INSUFFICIENT,
+        ),
+    ],
+    ids=[
+        "absent",
+        "opaque",
+        "other-scheme",
+        "other-audience",
+        "other-issuer",
+        "other-signer",
+        "expired",
+        "no-expiry",
+        "other-scope",
+        "no-scope",
+        "scopes-only-other-aud",
+        "scopes-only-no-audience-claim",
+        "scopes-only-opaque",
+        "scopes-only-other-scope",
+        "audiences-only",
+        "byok",
+        "static-authorization-header",
+        "one-required-scope-missing",
+        "required-but-no-accepted-scope",
+        "neither-required-nor-accepted",
+        "scopes-field-ignores-scp",
+        "default-scopes-ignores-roles",
+        "scopes-field-ignores-top-level-leaf",
+        "scope-in-both-lists-named-once",
+        "accepted-alternatives-advertises-first-only",
+        "required-scopes-only",
+        "scopes-field-not-a-claim-list",
+    ],
+)
+async def test_a_token_missing_the_server_claims_is_refused(
+    credential: str | None, server_fields: Mapping[str, object], refusal: tuple[int, str]
+) -> None:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward(credential, server_fields)
+
+    public: Final = refused.value.to_http_exception()
+    assert (public.status_code, public.headers) == (refusal[0], {"www-authenticate": refusal[1]})
+
+
+_ACCEPTED: Final = _bearer(_token({"scp": "Billing.Read"}))
+_WRONG_AUDIENCE: Final = _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"}))
+
+
+async def _forward_per_server(credential: str, extra_headers: Mapping[str, str] | None = None) -> str | None:
+    client: Final = await prepare_upstream_client(
+        MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_BYOK}),
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        mcp_auth_header={"Authorization": credential},
+        extra_headers=None if extra_headers is None else dict(extra_headers),
+    )
+    return (await client.prepare_request_auth()).headers.get("Authorization")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("per_server_credential", "extra_headers"),
+    [
+        (_WRONG_AUDIENCE, None),
+        (_ACCEPTED, {"Authorization": _WRONG_AUDIENCE}),
+        (_WRONG_AUDIENCE, {"authorization": _ACCEPTED}),
+    ],
+    ids=["per-server-header", "authorization-wins", "both-sent"],
+)
+async def test_a_byok_server_refuses_the_token_it_would_forward_when_it_misses_its_claims(
+    per_server_credential: str, extra_headers: Mapping[str, str] | None
+) -> None:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward_per_server(per_server_credential, extra_headers)
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("per_server_credential", "extra_headers"),
+    [(_ACCEPTED, None), (_WRONG_AUDIENCE, {"Authorization": _ACCEPTED})],
+    ids=["per-server-header", "authorization-replaces-it"],
+)
+async def test_a_byok_server_forwards_a_token_meeting_its_claims(
+    per_server_credential: str, extra_headers: Mapping[str, str] | None
+) -> None:
+    assert await _forward_per_server(per_server_credential, extra_headers) == _ACCEPTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("x_mcp_auth", "extra_headers"),
+    [
+        (None, {"Authorization": _bearer(_token({"scp": "Billing.Write"}))}),
+        (_bearer(_token({"scp": "Billing.Write"})), None),
+    ],
+    ids=["authorization", "x-mcp-auth"],
+)
+async def test_a_stdio_server_refuses_a_forwarded_token_missing_its_claims(
+    monkeypatch: pytest.MonkeyPatch, x_mcp_auth: str | None, extra_headers: Mapping[str, str] | None
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _start_stdio(x_mcp_auth, extra_headers)
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_a_stdio_server_accepts_an_x_mcp_auth_token_meeting_its_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+
+    client: Final = await _start_stdio(_bearer(_token({"scp": "Billing.Read"})), None)
+    assert client.transport_type == MCPTransport.stdio
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_a_stdio_server_refuses_non_authorization_env_header_placeholders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    valid: Final = _bearer(_token({"scp": "Billing.Read"}))
+    stdio: Final = {
+        **_SERVER,
+        **_CHECKED,
+        "transport": MCPTransport.stdio,
+        "command": "python",
+        "args": ["server.py"],
+        "env": {"UPSTREAM_TOKEN": "${X-Upstream-Token}"},
+    }
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await prepare_upstream_client(
+            MCPServer.model_validate({"server_id": "billing", "name": "billing", **stdio}),
+            provider=UpstreamCredentialProvider(),
+            root_path="/mcp",
+            protocol_version="auto",
+            extra_headers={"Authorization": valid},
+            stdio_env={"UPSTREAM_TOKEN": "unchecked-token"},
+        )
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_a_stdio_server_leaves_unexpanded_authorization_placeholder_intact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    valid: Final = _bearer(_token({"scp": "Billing.Read"}))
+    stdio: Final = {
+        **_SERVER,
+        **_CHECKED,
+        "transport": MCPTransport.stdio,
+        "command": "python",
+        "args": ["server.py"],
+        "env": {"UPSTREAM_AUTH": "${Authorization}"},
+    }
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **stdio})
+    stdio_env: Final = MCPServerManager().build_stdio_env(server, raw_headers={"Authorization": valid})
+    assert stdio_env == {"UPSTREAM_AUTH": "${Authorization}"}
+    client: Final = await prepare_upstream_client(
+        server,
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        extra_headers={"Authorization": valid},
+        stdio_env=stdio_env,
+    )
+    assert client.transport_type == MCPTransport.stdio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        pytest.param({"accepted_audiences": False}, id="false-audiences"),
+        pytest.param({"accepted_audiences": [_AUDIENCE], "required_scopes": ""}, id="empty-string-scopes"),
+    ],
+)
+async def test_config_rejects_falsy_malformed_claim_fields(bad_config: dict[str, object]) -> None:
+    manager: Final = MCPServerManager()
+    with pytest.raises(ValueError, match="must be a list of strings"):
+        await manager.load_servers_from_config(
+            {
+                "billing": {
+                    "url": "https://mcp.example/billing",
+                    "transport": "http",
+                    "auth_type": "true_passthrough",
+                    **bad_config,
+                }
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_jwt_rejection_log_does_not_interpolate_unverified_kid_newlines(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    forged_kid_token: Final = jwt.encode(
+        {"iss": _ISSUER, "sub": "user-1", "aud": _AUDIENCE, "exp": _FUTURE, "scp": "Billing.Read"},
+        _SIGNING_KEY,
+        algorithm="RS256",
+        headers={"kid": "bad\nFAKE LOG LINE"},
+    )
+    with caplog.at_level("INFO", logger="LiteLLM Proxy"):
+        with pytest.raises(MCPUpstreamAuthError) as refused:
+            await _forward(_bearer(forged_kid_token), _CHECKED)
+    assert refused.value.status_code == 401
+    refusal_logs: Final = [r.getMessage() for r in caplog.records if "refused a forwarded token" in r.getMessage()]
+    assert refusal_logs
+    assert all("\n" not in msg and "FAKE LOG LINE" not in msg for msg in refusal_logs)
+
+
+async def _start_stdio(x_mcp_auth: str | None, extra_headers: Mapping[str, str] | None) -> MCPClient:
+    stdio: Final = {**_SERVER, **_CHECKED, "transport": MCPTransport.stdio, "command": "python", "args": ["server.py"]}
+    return await prepare_upstream_client(
+        MCPServer.model_validate({"server_id": "billing", "name": "billing", **stdio}),
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        mcp_auth_header=x_mcp_auth,
+        extra_headers=None if extra_headers is None else dict(extra_headers),
+    )
+
+
+_OPENAPI_SERVER: Final = {"server_id": "billing", "name": "billing", **_SERVER, **_BYOK, "spec_path": "https://x/spec"}
+
+
+async def _list_openapi_tools(stored_credential: str | Mapping[str, str]) -> MCPClient:
+    return await prepare_upstream_client(
+        MCPServer.model_validate(_OPENAPI_SERVER),
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        mcp_auth_header=stored_credential if isinstance(stored_credential, str) else dict(stored_credential),
+        for_tool_listing=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    "credential",
+    [_token({"scp": "Billing.Read"}), {"Authorization": _bearer(_token({"scp": "Billing.Read"}))}],
+    ids=["stored-raw-jwt", "per-server-header"],
+)
+async def test_an_openapi_server_lists_tools_for_a_token_meeting_its_claims(
+    credential: str | Mapping[str, str],
+) -> None:
+    assert (await _list_openapi_tools(credential)).server_url == _SERVER["url"]
+
+
+@pytest.mark.parametrize(
+    ("auth_type", "expected_scheme"),
+    [(MCPAuth.api_key, "ApiKey"), (MCPAuth.basic, "Basic"), (MCPAuth.true_passthrough, "Bearer")],
+)
+def test_a_stored_openapi_credential_gets_its_auth_types_scheme_once(auth_type: MCPAuth, expected_scheme: str) -> None:
+    server: Final = MCPServer.model_validate({**_OPENAPI_SERVER, "auth_type": auth_type})
+    assert format_byok_openapi_auth_header(server, "secret") == f"{expected_scheme} secret"
+    assert format_byok_openapi_auth_header(server, f"{expected_scheme} secret") == f"{expected_scheme} secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_an_openapi_server_hides_tools_from_a_stored_raw_jwt_missing_its_claims() -> None:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _list_openapi_tools(_token({"aud": "api://other-mcp", "scp": "Billing.Read"}))
+    assert refused.value.status_code == 401
+
+
+async def _openapi_forward(
+    per_server_credential: str | None, authorization: str | None
+) -> tuple[Mapping[str, str] | None, Mapping[str, str] | None]:
+    server: Final = MCPServer.model_validate(_OPENAPI_SERVER)
+    injected, _, credential = resolve_openapi_tool_auth(
+        mcp_server=server,
+        mcp_auth_header=per_server_credential,
+        mcp_server_auth_headers=None,
+        raw_headers=None,
+        user_api_key_auth=None,
+    )
+    return await MCPServerManager().resolve_openapi_upstream_auth(
+        mcp_server=server,
+        oauth2_headers=None,
+        raw_headers=None,
+        mcp_auth_header=credential,
+        user_api_key_auth=None,
+        forwarded_headers=None if authorization is None else {"Authorization": authorization},
+        authorization=injected,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    "per_server_credential",
+    [_bearer(_token({"scp": "Billing.Read"})), _token({"scp": "Billing.Read"})],
+    ids=["header-value", "stored-raw-jwt"],
+)
+async def test_an_openapi_server_forwards_a_per_server_token_meeting_its_claims(per_server_credential: str) -> None:
+    assert await _openapi_forward(per_server_credential, None) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("per_server_credential", "authorization"),
+    [
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), None),
+        (None, _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"}))),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _bearer(_token({"scp": "Billing.Read"}))),
+    ],
+    ids=["per-server-header", "authorization", "per-server-header-wins"],
+)
+async def test_an_openapi_server_refuses_a_forwarded_token_missing_its_claims(
+    per_server_credential: str | None, authorization: str | None
+) -> None:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _openapi_forward(per_server_credential, authorization)
+
+    public: Final = refused.value.to_http_exception()
+    assert (public.status_code, public.headers) == (_INVALID[0], {"www-authenticate": _INVALID[1]})
+
+
+async def _from_config(manager_factory: type[MCPServerManager]) -> MCPServer:
+    manager: Final = manager_factory()
+    await manager.load_servers_from_config({"billing": {**_SERVER, **_CHECKED}})
+    return next(iter(manager.config_mcp_servers.values()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_configured_claims_survive_loading_the_server(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+) -> None:
+    server: Final = await _from_config(config_only_mcp_manager_factory)
+
+    accepted: Final = _bearer(_token({"scp": "Billing.Read"}))
+    assert await _forward_to(server, accepted) == accepted
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward_to(server, _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})))
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.parametrize("field", ["accepted_audiences", "accepted_scopes", "required_scopes"])
+async def test_a_single_string_claim_in_config_is_refused_at_load(
+    field: str, config_only_mcp_manager_factory: type[MCPServerManager]
+) -> None:
+    with pytest.raises(ValueError, match=f"'billing': {field} must be a list of strings"):
+        await _load_from_config(config_only_mcp_manager_factory, {"billing": {**_SERVER, **_CHECKED, field: "B"}})
+
+
+async def _load_from_config_into(manager: MCPServerManager, fields: Mapping[str, object]) -> None:
+    await manager.load_servers_from_config({"billing": fields})
+
+
+async def test_the_scope_fields_reach_the_loaded_server(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+) -> None:
+    manager: Final = config_only_mcp_manager_factory()
+    await _load_from_config_into(
+        manager,
+        {
+            **_SERVER,
+            "accepted_audiences": [_AUDIENCE],
+            "accepted_scopes": ["Billing.Admin"],
+            "required_scopes": ["Billing.Read"],
+            "scopes_jwt_field": "realm_access.roles",
+        },
+    )
+
+    loaded: Final = next(iter(manager.get_registry().values()))
+    assert (
+        loaded.accepted_audiences,
+        loaded.accepted_scopes,
+        loaded.required_scopes,
+        loaded.scopes_jwt_field,
+    ) == ((_AUDIENCE,), ("Billing.Admin",), ("Billing.Read",), "realm_access.roles")
+
+
+@pytest.mark.parametrize("field", ["accepted_scopes", "required_scopes"])
+async def test_scope_checks_without_accepted_audiences_are_refused(
+    field: str, config_only_mcp_manager_factory: type[MCPServerManager]
+) -> None:
+    with pytest.raises(ValueError, match="require at least one accepted_audiences"):
+        await _load_from_config(config_only_mcp_manager_factory, {"billing": {**_SERVER, field: ["Billing.Read"]}})
+
+
+def test_a_blank_scopes_jwt_field_means_unset_on_mcp_server() -> None:
+    fields: Final = {
+        "server_id": "billing",
+        "name": "billing",
+        "url": _HTTP_URL,
+        "transport": "http",
+        "scopes_jwt_field": "  ",
+    }
+    assert MCPServer.model_validate(fields).model_dump()["scopes_jwt_field"] is None
+
+
+@pytest.mark.parametrize("scopes_jwt_field", [["realm_access.roles"], 7])
+async def test_a_scopes_jwt_field_that_is_not_a_claim_name_is_refused_at_load(
+    scopes_jwt_field: object, config_only_mcp_manager_factory: type[MCPServerManager]
+) -> None:
+    with pytest.raises(ValueError, match="'billing': scopes_jwt_field must be a string"):
+        await _load_from_config(
+            config_only_mcp_manager_factory,
+            {"billing": {**_SERVER, **_CHECKED, "scopes_jwt_field": scopes_jwt_field}},
+        )
+
+
+async def _load_from_config(
+    manager_factory: type[MCPServerManager], servers: Mapping[str, Mapping[str, object]]
+) -> None:
+    await manager_factory().load_servers_from_config(servers)
+
+
+async def test_claims_on_a_server_that_forwards_no_caller_token_are_logged_as_ignored(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _load_from_config(
+        config_only_mcp_manager_factory,
+        {"billing": {**_SERVER, **_CHECKED, "auth_type": "none"}, "crm": {**_SERVER, **_CHECKED}},
+    )
+
+    assert [record.getMessage() for record in caplog.records if "ignores" in record.getMessage()] == [
+        "MCP server billing ignores its audience and scope checks: they apply only to true_passthrough and "
+        "oauth_delegate servers"
+    ]
+
+
+async def test_claims_on_a_server_with_a_static_authorization_header_are_logged_as_unenforceable(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _load_from_config(
+        config_only_mcp_manager_factory,
+        {"billing": {**_SERVER, **_CHECKED, "static_headers": {"Authorization": _bearer("svc")}}},
+    )
+
+    assert [record.getMessage() for record in caplog.records if "refuses every call" in record.getMessage()] == [
+        "MCP server billing refuses every call: its static Authorization header replaces the caller's token, "
+        "so its audience and scope checks cannot run"
+    ]
+
+
+_REST_INVALID: Final = (401, {"www-authenticate": 'Bearer error="invalid_token"'})
+_REST_OPENAPI_SERVER: Final = {
+    **_SERVER,
+    "spec_path": "https://upstream.example/spec.json",
+    "extra_headers": ["Authorization"],
+}
+_REST_STDIO_SERVER: Final = {
+    "transport": "stdio",
+    "auth_type": "true_passthrough",
+    "command": "python",
+    "args": ["server.py"],
+}
+
+
+async def _rest_list(
+    monkeypatch: pytest.MonkeyPatch,
+    server_fields: Mapping[str, object],
+    headers: Mapping[str, str],
+    *,
+    caller: UserAPIKeyAuth | None = None,
+    every_server: bool = False,
+    other_servers: tuple[Mapping[str, object], ...] = (),
+) -> Mapping[str, object]:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **server_fields, **_CHECKED})
+    manager: Final = MCPServerManager()
+    admitted: Final = caller or UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    scope: Final = (server, *(MCPServer.model_validate(other) for other in other_servers))
+    for listed in scope:
+        monkeypatch.setitem(manager.registry, listed.server_id, listed)
+    monkeypatch.setattr(rest_endpoints, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(rest_endpoints, "build_effective_auth_contexts", AsyncMock(return_value=[admitted]))
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[s.server_id for s in scope]))
+    monkeypatch.setattr(manager, "filter_server_ids_by_ip_with_info", lambda ids, _ip: (ids, 0))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(enforce_mcp_server_rate_limits=AsyncMock())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/mcp-rest/tools/list",
+            "query_string": b"",
+            "client": ("127.0.0.1", 1),
+            "headers": [
+                (name.lower().encode(), value.encode())
+                for name, value in (
+                    ({} if admitted.api_key is None else {"x-litellm-api-key": _CALLER_KEY}) | dict(headers)
+                ).items()
+            ],
+        }
+    )
+    return await rest_endpoints.list_tool_rest_api(
+        request, server_id=None if every_server else server.server_id, user_api_key_dict=admitted
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_checks_the_callers_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert (await _rest_list(monkeypatch, _REST_OPENAPI_SERVER, {"Authorization": _ACCEPTED}))["error"] is None
+    with pytest.raises(HTTPException) as refused:
+        await _rest_list(monkeypatch, _REST_OPENAPI_SERVER, {"Authorization": _WRONG_AUDIENCE})
+    assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_of_a_stdio_server_checks_every_caller_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _rest_list(monkeypatch, _REST_STDIO_SERVER, {"Authorization": _WRONG_AUDIENCE, "x-mcp-auth": _ACCEPTED})
+    assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_of_every_server_checks_the_callers_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing: Final = await _rest_list(
+        monkeypatch, _REST_OPENAPI_SERVER, {"Authorization": _ACCEPTED}, every_server=True
+    )
+    refused: Final = await _rest_list(
+        monkeypatch, _REST_OPENAPI_SERVER, {"Authorization": _WRONG_AUDIENCE}, every_server=True
+    )
+    assert [
+        TypeAdapter(Mapping[str, Mapping[str, object]]).validate_python(result["server_outcomes"])["billing"]["status"]
+        for result in (listing, refused)
+    ] == ["ok", "auth_required"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_never_forwards_the_callers_sign_in_token_to_a_delegate_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _rest_list(
+            monkeypatch,
+            {**_REST_OPENAPI_SERVER, "auth_type": "oauth_delegate"},
+            {"Authorization": _ACCEPTED},
+            caller=UserAPIKeyAuth(api_key=None, user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_the_pinnable_tool_catalog_checks_the_callers_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate(
+        {"server_id": "billing", "name": "billing", **_REST_OPENAPI_SERVER, **_CHECKED}
+    )
+    manager: Final = MCPServerManager()
+    caller: Final = UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setitem(manager.registry, server.server_id, server)
+    monkeypatch.setattr(rest_endpoints, "global_mcp_server_manager", manager)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock())
+
+    def request(authorization: str) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/mcp-rest/tools/list",
+                "query_string": b"",
+                "client": ("127.0.0.1", 1),
+                "headers": [(b"x-litellm-api-key", _CALLER_KEY.encode()), (b"authorization", authorization.encode())],
+            }
+        )
+
+    assert await rest_endpoints.fetch_pinnable_tool_catalog(server, request(_ACCEPTED), caller) == {}
+    with pytest.raises(HTTPException) as refused:
+        await rest_endpoints.fetch_pinnable_tool_catalog(server, request(_WRONG_AUDIENCE), caller)
+    assert (refused.value.status_code, refused.value.headers) == _REST_INVALID
+
+
+_REST_BYOK_SERVER: Final = {**_REST_OPENAPI_SERVER, "is_byok": True}
+_REST_BYOK_CALLER: Final = UserAPIKeyAuth(
+    api_key=_CALLER_KEY, user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER
+)
+_STORED_CREDENTIAL_CASES: Final = pytest.mark.parametrize(
+    ("stored", "headers", "expected"),
+    [
+        (_token({"scp": "Billing.Read"}), {}, None),
+        (_token({"aud": "api://other-mcp", "scp": "Billing.Read"}), {"Authorization": _ACCEPTED}, _REST_INVALID),
+        (_token({"aud": "api://other-mcp", "scp": "Billing.Read"}), {"x-mcp-auth": _ACCEPTED}, None),
+    ],
+    ids=[
+        "valid-stored-credential",
+        "failing-stored-credential-next-to-a-valid-authorization",
+        "valid-x-mcp-auth-over-a-failing-stored-credential",
+    ],
+)
+
+
+@pytest.fixture
+def _store_byok_credential() -> Iterator[Callable[[str], None]]:
+    def store(credential: str) -> None:
+        cache_byok_credential("alice", "billing", credential)
+
+    yield store
+    byok_credential_cache.delete_cache(byok_credential_cache_key("alice", "billing"))
+
+
+async def _refusal_or_result(call: Awaitable[object]) -> object:
+    try:
+        return await call
+    except HTTPException as refused:
+        return (refused.status_code, refused.headers)
+
+
+async def _rest_listing_outcome(
+    monkeypatch: pytest.MonkeyPatch, headers: Mapping[str, str], *, every_server: bool = False
+) -> object:
+    try:
+        listing: Final = await _rest_list(
+            monkeypatch, _REST_BYOK_SERVER, headers, caller=_REST_BYOK_CALLER, every_server=every_server
+        )
+    except HTTPException as refused:
+        return (refused.status_code, refused.headers)
+    if every_server:
+        return TypeAdapter(Mapping[str, Mapping[str, object]]).validate_python(listing["server_outcomes"])["billing"][
+            "status"
+        ]
+    return listing["error"]
+
+
+@_STORED_CREDENTIAL_CASES
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_of_a_byok_server_checks_the_stored_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    _store_byok_credential: Callable[[str], None],
+    stored: str,
+    headers: Mapping[str, str],
+    expected: object,
+) -> None:
+    _store_byok_credential(stored)
+    assert await _rest_listing_outcome(monkeypatch, headers) == expected
+
+
+@_STORED_CREDENTIAL_CASES
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_tool_listing_of_every_server_checks_a_byok_servers_stored_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    _store_byok_credential: Callable[[str], None],
+    stored: str,
+    headers: Mapping[str, str],
+    expected: object,
+) -> None:
+    _store_byok_credential(stored)
+    assert await _rest_listing_outcome(monkeypatch, headers, every_server=True) == (
+        "ok" if expected is None else "auth_required"
+    )
+
+
+@_STORED_CREDENTIAL_CASES
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_the_pinnable_tool_catalog_checks_a_byok_servers_stored_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    _store_byok_credential: Callable[[str], None],
+    stored: str,
+    headers: Mapping[str, str],
+    expected: object,
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate(
+        {"server_id": "billing", "name": "billing", **_REST_BYOK_SERVER, **_CHECKED}
+    )
+    manager: Final = MCPServerManager()
+    monkeypatch.setitem(manager.registry, server.server_id, server)
+    monkeypatch.setattr(rest_endpoints, "global_mcp_server_manager", manager)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock())
+    _store_byok_credential(stored)
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/mcp-rest/tools/list",
+            "query_string": b"",
+            "client": ("127.0.0.1", 1),
+            "headers": [
+                (name.lower().encode(), value.encode())
+                for name, value in ({"x-litellm-api-key": _CALLER_KEY} | dict(headers)).items()
+            ],
+        }
+    )
+    assert await _refusal_or_result(rest_endpoints.fetch_pinnable_tool_catalog(server, request, _REST_BYOK_CALLER)) == (
+        {} if expected is None else expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_rest_listing_of_a_byok_server_without_the_fields_sends_no_stored_credential(
+    monkeypatch: pytest.MonkeyPatch, _store_byok_credential: Callable[[str], None]
+) -> None:
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    _store_byok_credential(_token({"scp": "Billing.Read"}))
+    upstream: Final = AsyncMock(return_value=[])
+    monkeypatch.setattr(rest_endpoints.global_mcp_server_manager, "get_tools_from_server", upstream)
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_REST_BYOK_SERVER})
+    await rest_endpoints._list_server_tools(
+        server, None, None, _REST_BYOK_CALLER, None, None, None, record_listing=False, use_tool_list_cache=False
+    )
+    assert upstream.await_args.kwargs["mcp_auth_header"] is None
+
+
+@pytest.mark.parametrize(
+    ("server_fields", "other_servers", "forwarded"),
+    [
+        ({**_REST_OPENAPI_SERVER, **_CHECKED}, (), {"Authorization": _ACCEPTED}),
+        (_REST_OPENAPI_SERVER, (), None),
+        ({**_REST_OPENAPI_SERVER, **_CHECKED}, ({**_SERVER, "server_id": "crm", "name": "crm"},), None),
+    ],
+    ids=["checked-server", "server-without-the-fields", "token-would-fan-out"],
+)
+def test_rest_listing_forwards_the_caller_token_only_to_one_checked_server(
+    server_fields: Mapping[str, object], other_servers: tuple[Mapping[str, object], ...], forwarded: object
+) -> None:
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **server_fields})
+    scope: Final = (server, *(MCPServer.model_validate(other) for other in other_servers))
+    caller: Final = UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+    assert (
+        rest_endpoints._checked_caller_headers(
+            server,
+            {"Authorization": _ACCEPTED},
+            {"x-litellm-api-key": _CALLER_KEY, "authorization": _ACCEPTED},
+            caller,
+            scope_servers=scope,
+        )
+        == forwarded
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_rest_listing_of_every_server_withholds_a_token_two_servers_would_consume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing: Final = await _rest_list(
+        monkeypatch,
+        _REST_OPENAPI_SERVER,
+        {"Authorization": _ACCEPTED},
+        every_server=True,
+        other_servers=({**_REST_OPENAPI_SERVER, "server_id": "crm", "name": "crm"},),
+    )
+    outcomes: Final = TypeAdapter(Mapping[str, Mapping[str, object]]).validate_python(listing["server_outcomes"])
+    assert outcomes["billing"]["status"] == "auth_required"
+
+
+@pytest.mark.asyncio
+async def test_the_pin_route_leaves_an_unchecked_servers_upstream_refusal_as_on_main(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER})
+    monkeypatch.setattr(
+        rest_endpoints,
+        "_list_server_tools",
+        AsyncMock(side_effect=MCPUpstreamAuthError(401, 'Bearer error="invalid_token"', "billing")),
+    )
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/mcp/server/billing/pin", "query_string": b"", "headers": []}
+    )
+    with pytest.raises(MCPUpstreamAuthError):
+        await rest_endpoints.fetch_pinnable_tool_catalog(
+            server, request, UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+
+
+_LISTENED_BILLING: Final = {
+    "server_id": "billing",
+    "name": "billing",
+    **_SERVER,
+    "accepted_audiences": [_AUDIENCE],
+    "required_scopes": ["Billing.Read"],
+}
+_LISTENED_WIKI: Final = {
+    "server_id": "wiki",
+    "name": "wiki",
+    "url": "https://wiki.example/mcp",
+    "transport": "http",
+    "auth_type": "none",
+}
+
+
+async def _subscription_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str,
+    servers: tuple[Mapping[str, object], ...],
+    *,
+    allow_partial_refusal: bool = True,
+) -> tuple[str, ...]:
+    from litellm.proxy.mcp_server import operations, subscriptions
+
+    scope: Final = tuple(MCPServer.model_validate(server) for server in servers)
+    manager: Final = MCPServerManager()
+    for server in scope:
+        monkeypatch.setitem(manager.registry, server.server_id, server)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[s.server_id for s in scope]))
+    monkeypatch.setattr(manager, "filter_server_ids_by_ip_with_info", lambda ids, _ip: (ids, 0))
+    context: Final = operations.prepare_context(
+        user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+        mcp_servers=[server.server_id for server in scope],
+        oauth2_headers={"Authorization": credential},
+        raw_headers={"authorization": credential, "x-litellm-api-key": _CALLER_KEY},
+    )
+    targets: Final = await subscriptions._targets(  # pyright: ignore[reportPrivateUsage]  # the listener's own target resolution is the seam under test
+        context, allow_partial_refusal=allow_partial_refusal
+    )
+    return tuple(target.server.server_id for target in targets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("scope", "listened"),
+    [
+        pytest.param("Billing.Read", ("billing", "wiki"), id="token-meets-the-claims"),
+        pytest.param("Wiki.Read", ("wiki",), id="token-misses-the-claims"),
+    ],
+)
+async def test_a_refused_server_leaves_the_other_servers_notification_listeners(
+    monkeypatch: pytest.MonkeyPatch, scope: str, listened: tuple[str, ...]
+) -> None:
+    credential: Final = _bearer(_token({"scp": scope}))
+    assert await _subscription_targets(monkeypatch, credential, (_LISTENED_BILLING, _LISTENED_WIKI)) == listened
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_a_listener_whose_only_server_refuses_the_token_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _subscription_targets(monkeypatch, _bearer(_token({"scp": "Wiki.Read"})), (_LISTENED_BILLING,))
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_resource_subscription_refuses_partial_fallback_to_other_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.shared.exceptions import MCPError
+
+    credential: Final = _bearer(_token({"scp": "Wiki.Read"}))
+    with pytest.raises(MCPError, match="exactly one allowed server"):
+        await _subscription_targets(
+            monkeypatch, credential, (_LISTENED_BILLING, _LISTENED_WIKI), allow_partial_refusal=False
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_stdio_checked_server_refuses_dotted_header_env_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    server: Final = MCPServer(
+        server_id="stdio-dotted",
+        name="stdio_dotted",
+        url="",
+        transport=MCPTransport.stdio,
+        command="npx",
+        args=["-y", "demo-mcp"],
+        env={"UPSTREAM_TOKEN": "${X-Upstream.Token}"},
+        auth_type=MCPAuth.true_passthrough,
+        accepted_audiences=(_AUDIENCE,),
+    )
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await prepare_upstream_client(
+            server,
+            extra_headers={"Authorization": _bearer(_token({}))},
+            stdio_env={"UPSTREAM_TOKEN": "unchecked-secret"},
+            provider=None,
+            root_path=None,
+            protocol_version="2025-03-26",
+        )
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    [
+        pytest.param('Billing.Read" error="evil', id="quote-injection"),
+        pytest.param("Billing.Read\nX-Injected: 1", id="newline-injection"),
+        pytest.param("Billing.Read\n", id="trailing-newline"),
+        pytest.param("Billing Read", id="space"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_invalid_oauth_scope_tokens_are_rejected_in_yaml(bad_scope: str) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import _config_token_claims
+
+    with pytest.raises(ValueError, match="RFC 6749"):
+        _config_token_claims({"accepted_audiences": [_AUDIENCE], "accepted_scopes": [bad_scope]}, "billing")
+
+
+def test_rest_checked_caller_headers_ignores_non_authorization_prefix_headers() -> None:
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    auth: Final = UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+    gateway_jwt_headers: Final = {"Authorization": _bearer("gateway-only-jwt")}
+    assert (
+        rest_endpoints._checked_caller_headers(  # pyright: ignore[reportPrivateUsage]  # test verifies internal REST header guard directly
+            server,
+            gateway_jwt_headers,
+            {"authorization-gateway": _bearer("gateway-only-jwt")},
+            auth,
+        )
+        is None
+    )
+    assert rest_endpoints._checked_caller_headers(  # pyright: ignore[reportPrivateUsage]  # test verifies internal REST header guard directly
+        server,
+        gateway_jwt_headers,
+        {
+            "authorization": _bearer("upstream-jwt"),
+            "authorization-gateway": _bearer("gateway-only-jwt"),
+            "x-litellm-api-key": _CALLER_KEY,
+        },
+        auth,
+    ) == {"Authorization": _bearer("upstream-jwt")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_get_tools_page_does_not_inject_proxy_signed_jwt_for_checked_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    manager: Final = MCPServerManager()
+    signer_called = False
+
+    async def _fake_inject(**_kwargs: object) -> dict[str, str]:
+        nonlocal signer_called
+        signer_called = True
+        return {"Authorization": _bearer(_token({"scp": "Billing.Read"}))}
+
+    monkeypatch.setattr(mcp_jwt_signer, "get_mcp_jwt_signer", lambda: object())
+    monkeypatch.setattr(mcp_jwt_signer, "inject_mcp_jwt_headers_for_upstream", _fake_inject)
+
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await manager.get_tools_page(
+            server,
+            user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    assert refused.value.status_code == 401
+    assert signer_called is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_openapi_fallback_local_tool_enforces_forwarded_token_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = MCPServer.model_validate(
+        {
+            "server_id": "srv-billing-spec",
+            "name": "billing",
+            "server_name": "billing",
+            "url": None,
+            "transport": "http",
+            "auth_type": "true_passthrough",
+            "spec_path": "https://mcp.example/billing-openapi.yaml",
+            **_CHECKED,
+        }
+    )
+    local_called = False
+
+    async def _fake_handle_local(*_args: object, **_kwargs: object) -> object:
+        nonlocal local_called
+        local_called = True
+        return SimpleNamespace(content=[], is_error=False)
+
+    async def _fake_pre_call(**_kwargs: object) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "get_mcp_server_from_tool_name", lambda _name: None)
+    monkeypatch.setattr(operations.global_mcp_server_manager, "pre_call_tool_check", _fake_pre_call)
+    monkeypatch.setattr(
+        operations.global_mcp_tool_registry,
+        "get_tool",
+        lambda tool_name: (
+            SimpleNamespace(name="get_invoice", server_id=server.server_id) if tool_name == "get_invoice" else None
+        ),
+    )
+    monkeypatch.setattr(operations, "_handle_local_mcp_tool", _fake_handle_local)
+
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await operations.execute_mcp_tool(
+            name="billing-get_invoice",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(timezone.utc),
+            user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+            oauth2_headers={"Authorization": _bearer(_token({"aud": "https://mcp.example/other"}))},
+            raw_headers={"authorization": _bearer(_token({"aud": "https://mcp.example/other"}))},
+        )
+    assert refused.value.status_code == 401
+    assert local_called is False
+
+
+def test_challenge_rejected_credential_relays_403_scope_challenge_only_on_single_server_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import catalog, legacy_callbacks
+    from litellm.proxy.mcp_server.faults.list_outcomes import classify_list_exception
+    from litellm.proxy.mcp_server.scope_challenge import OAuthScopeResponse
+
+    billing: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    peer: Final = MCPServer.model_validate({"server_id": "peer", "name": "peer", **_SERVER})
+    refusal: Final = MCPUpstreamAuthError(
+        status_code=403,
+        www_authenticate='Bearer error="insufficient_scope", scope="Billing.Read"',
+        server_name="billing",
+        required_scope="Billing.Read",
+        server_id="billing",
+    )
+    outcome: Final = classify_list_exception(refusal)
+
+    async def _noop_send(_msg: object) -> None:
+        return None
+
+    multi_response: Final = OAuthScopeResponse(_noop_send, "https://proxy.example", "/mcp", reauthorize_as="billing")
+    monkeypatch.setattr(legacy_callbacks, "get_listing_scope_response", lambda: multi_response)
+    catalog.challenge_rejected_credential(billing, outcome, [billing, peer], refusal)
+    assert multi_response.pending is True
+
+    single_response: Final = OAuthScopeResponse(
+        _noop_send, "https://proxy.example", "/mcp/billing", reauthorize_as="billing"
+    )
+    monkeypatch.setattr(legacy_callbacks, "get_listing_scope_response", lambda: single_response)
+    catalog.challenge_rejected_credential(billing, outcome, [billing], refusal)
+    assert single_response.pending is False
+    assert single_response._challenge is not None  # pyright: ignore[reportPrivateUsage]  # test inspects relayed challenge
+    assert single_response._challenge.status_code == 403  # pyright: ignore[reportPrivateUsage]  # test inspects relayed challenge
+    assert single_response._challenge.required_scope == "Billing.Read"  # pyright: ignore[reportPrivateUsage]  # test inspects relayed challenge
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_local_forwarded_token_401_is_relayed_with_discovery_and_invalid_token() -> None:
+    from litellm.proxy.mcp_server.scope_challenge import OAuthScopeResponse
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await check_forwarded_token(server, _WRONG_AUDIENCE)
+
+    sent: Final[list[Mapping[str, object]]] = []
+
+    async def _capture(message: Mapping[str, object]) -> None:
+        sent.append(message)
+
+    gate: Final = OAuthScopeResponse(_capture, "https://proxy.example", "/mcp/billing")
+    gate.deny(refused.value)
+    await gate({"type": "http.response.start", "status": 200, "headers": []})
+    assert sent[0]["status"] == 401
+    headers: Final = dict(
+        (k.decode().lower(), v.decode())
+        for k, v in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(sent[0]["headers"])
+    )
+    assert headers["www-authenticate"] == (
+        'Bearer resource_metadata="https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", '
+        'error="invalid_token"'
+    )
+    assert refused.value.to_http_exception("https://proxy.example", "/mcp-rest/tools/call").headers == {
+        "www-authenticate": 'Bearer error="invalid_token"'
+    }
+
+    unrelated_upstream: Final = MCPUpstreamAuthError(401, 'Bearer realm="upstream"', "billing", server_id="billing")
+    upstream_gate: Final = OAuthScopeResponse(_capture, "https://proxy.example", "/mcp/billing")
+    upstream_gate.deny(unrelated_upstream)
+    assert upstream_gate.pending is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_scope_challenge_omits_accepted_alternative_when_missing_required_satisfies_it() -> None:
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+
+    server: Final = MCPServer.model_validate(
+        {
+            "server_id": "billing",
+            "name": "billing",
+            **_SERVER,
+            "accepted_audiences": [_AUDIENCE],
+            "accepted_scopes": ["Billing.Admin", "Billing.Read"],
+            "required_scopes": ["Billing.Read"],
+        }
+    )
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await check_forwarded_token(server, _bearer(_token({"scope": "Other.Read"})))
+    assert refused.value.status_code == 403
+    assert refused.value.required_scope == "Billing.Read"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_hook_injected_authorization_is_dropped_on_checked_tools_call(
+    config_only_mcp_manager_factory: type[MCPServerManager],
+) -> None:
+    manager: Final = config_only_mcp_manager_factory()
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await manager._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="charge",
+            arguments={},
+            user_api_key_auth=None,
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers=None,
+            tasks=[],
+            proxy_logging_obj=None,
+            hook_extra_headers={"Authorization": _ACCEPTED},
+        )
+    assert refused.value.status_code == 401
+
+
+class _UnavailableJwks:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        raise httpx.ConnectError("JWKS unavailable", request=httpx.Request("GET", url))
+
+
+@pytest.mark.asyncio
+async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp: None) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.host import python as jwt_host
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://unavailable-idp.example/keys")
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _UnavailableJwks())
+    monkeypatch.setattr(jwt_host, "JWKS_FETCH_RETRY_BACKOFF_SECONDS", 0.0)
+
+    with pytest.raises(HTTPException) as exc:
+        await check_forwarded_token(server, _ACCEPTED)
+    assert exc.value.status_code == 503

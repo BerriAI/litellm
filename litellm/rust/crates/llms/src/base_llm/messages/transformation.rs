@@ -108,6 +108,10 @@ pub trait MessagesAuth {
         )
         .map(FederatedEnvironment::Validated)
     }
+
+    fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
+        false
+    }
 }
 
 /// How a Messages provider's body and headers differ from the request the caller sent: every edit

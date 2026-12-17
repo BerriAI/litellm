@@ -45,6 +45,9 @@ pub struct RouterRequest {
     /// The caller's `models` plus `team_models` (`user_api_key_auth`), which narrow a caller
     /// allowed only through access groups to those groups' deployments.
     pub allowed_models: Vec<String>,
+    /// The key's own `models`, which decide that narrowing when they restrict the key and reach
+    /// the model, so a team's wider list does not reopen another access group's deployments.
+    pub key_models: Vec<String>,
     /// For a proxy admin, the model the request names (`model`, else the metadata
     /// `model_group`), which keeps one team's deployments listed under it (`filter_team_based_models`).
     pub admin_model: Option<String>,
@@ -328,6 +331,9 @@ pub struct Served<R> {
     pub response: R,
     /// Prompt plus completion tokens, counted against the deployment's per-minute usage.
     pub total_tokens: u64,
+    /// The prompt tokens of `total_tokens` read from the provider's cache, which a deployment's
+    /// `tpm_counts_cached_tokens` may leave out of its per-minute usage.
+    pub cached_tokens: u64,
     /// A response the provider blocked, which the router may raise to fall back.
     pub blocked: Option<Blocked>,
     /// A stream the host reports the outcome of when it ends ([`crate::Router::report_success`],
@@ -347,6 +353,7 @@ impl<R> Served<R> {
         Self {
             response,
             total_tokens,
+            cached_tokens: 0,
             blocked: None,
             deferred: false,
             tracks_usage: None,

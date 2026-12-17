@@ -465,13 +465,13 @@ def _port_open(port: int) -> bool:
 
 
 def _unix_socket_open(path: Path) -> bool:
-    with socket.socket(socket.AF_UNIX) as probe:
-        probe.settimeout(0.5)
-        try:
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.5)
             probe.connect(str(path))
-        except OSError:
-            return False
-        return True
+            return True
+    except OSError:
+        return False
 
 
 def unix_socket_path(runtime_dir: Path, port: int) -> Path:
@@ -589,7 +589,11 @@ class PgBouncerProcess:
             return PgBouncerError("pgbouncer was stopped before it started")
         if isinstance(process, PgBouncerError):
             return process
-        not_ready: Final = self._wait_ready(process)
+        try:
+            not_ready: Final = self._wait_ready(process)
+        except BaseException:
+            self.stop()
+            raise
         if not_ready is not None:
             self.stop()
             return not_ready
@@ -621,7 +625,14 @@ class PgBouncerProcess:
         if isinstance(process, PgBouncerError):
             self._retry_restart(process.reason)
             return
-        not_ready: Final = self._wait_ready(process)
+        try:
+            not_ready: Final = self._wait_ready(process)
+        except BaseException as check_error:
+            _end(process)
+            if not isinstance(check_error, Exception):
+                raise
+            self._retry_restart(f"the pgbouncer readiness check raised {check_error!r}")
+            return
         if not_ready is None:
             self._watch(process)
             return

@@ -30,6 +30,8 @@ export function LensPrivacyPreference({ userId }: { userId: string }) {
     onSuccess: async (status) => {
       await queryClient.cancelQueries({ queryKey, exact: true });
       queryClient.setQueryData(queryKey, status);
+      void queryClient.invalidateQueries({ queryKey: ["get", "/lens/collection/me"] });
+      void queryClient.invalidateQueries({ queryKey: ["get", "/lens/collection/rules"] });
     },
     onError: () => {
       toast.error(t("lensPrivacy.preferenceSaveFailed"));

@@ -26,6 +26,7 @@ export const productNames = {
   amazonBedrock: "Amazon Bedrock",
   azure: "Azure",
   vertexAI: "Google Vertex AI",
+  anthropic: "Anthropic",
   openAIApi: "OpenAI API",
   openAISdk: "OpenAI SDK",
   openAIPythonSdk: "OpenAI Python SDK",

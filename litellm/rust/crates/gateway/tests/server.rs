@@ -5,7 +5,7 @@ use std::{
 
 use axum::{body::Body, http::Request};
 use litellm_config::{Config, Environment};
-use litellm_db::{Endpoint, PoolLimits, Pools, SslMode};
+use litellm_db::{ConnectOptions, PoolLimits, Pools, SslMode};
 use litellm_gateway::{AppState, Inference, RedisClients, Resources};
 use litellm_gateway_inference::Error;
 use litellm_http::ClientVariant;
@@ -89,16 +89,21 @@ fn without_stores(inference: Inference) -> AppState {
             &Config::default(),
         )
         .unwrap(),
+        services: None,
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
 
+/// What the proxy answers a key that is not its master key when it has no database to look one up.
+const NO_DATABASE_FOR_KEYS: &str = "Authentication Error, Invalid proxy server token passed. The key does not \
+    match the master key, and no database is configured to look up virtual keys. Set DATABASE_URL to use virtual keys.";
+
 #[rstest]
 #[case::authorized("/v1/messages", &[("authorization", "Bearer gateway-key")], Some("gateway-key"), 400, None)]
 #[case::x_api_key("/v1/messages", &[("x-api-key", "gateway-key")], Some("gateway-key"), 400, None)]
-#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some("missing or invalid API key"))]
+#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::missing_token("/v1/messages", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
-#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
+#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::ocr("/ocr", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
 #[case::unknown_path("/unknown", &[], Some("gateway-key"), 404, None)]
 #[case::unknown_path_unconfigured("/unknown", &[], None, 404, None)]
@@ -161,8 +166,15 @@ async fn authenticates_before_serving_mounted_inference_routes(
         assert!(!text.contains("gateway-key"));
         assert!(!text.contains("unconfigured-model"));
         assert_eq!(unauthorized.is_some(), status == 401);
-        if let Some(message) = unauthorized {
-            assert_eq!(text, message);
+        match (unauthorized, path) {
+            (Some(message), "/v1/messages") => {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["type"], "error");
+                assert_eq!(body["error"]["type"], "authentication_error");
+                assert_eq!(body["error"]["message"], message);
+            }
+            (Some(message), _) => assert_eq!(text, message),
+            (None, _) => {}
         }
     }
 
@@ -247,7 +259,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
-    let unreachable = Endpoint {
+    let unreachable = ConnectOptions {
         host: "127.0.0.1".to_owned(),
         port: closed_port,
         socket: None,
@@ -258,6 +270,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {

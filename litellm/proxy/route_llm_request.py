@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from fastapi import HTTPException, status
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 import litellm
-from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -693,7 +694,113 @@ def _get_shared_session_lock() -> asyncio.Lock:
     return _shared_session_lock
 
 
-async def add_shared_session_to_data(data: dict[str, object]) -> None:
+def _parse_keepalive_timeout(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed: Final[float] = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _resolve_keepalive_timeout_for_request(
+    data: Mapping[str, object],
+    llm_router: LitellmRouter | None,
+) -> float | None:
+    if llm_router is None:
+        return None
+    candidate_params: Final = _candidate_deployment_litellm_params(data, llm_router)
+    if candidate_params:
+        resolved: Final[tuple[float | None, ...]] = tuple(
+            _parse_keepalive_timeout(params.get("keepalive_timeout")) for params in candidate_params
+        )
+        first: Final = resolved[0]
+        if first is not None and all(value == first for value in resolved):
+            return first
+        if any(value is not None for value in resolved):
+            return None
+    router_settings: Final = getattr(llm_router, "router_settings", None)
+    if router_settings is not None and hasattr(router_settings, "default_litellm_params"):
+        default_params: Final = as_str_mapping(router_settings.default_litellm_params)
+        if default_params is not None:
+            return _parse_keepalive_timeout(default_params.get("keepalive_timeout"))
+    return None
+
+
+async def _get_or_create_shared_session_for_timeout(
+    configured_timeout: float | None,
+) -> object | None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy import proxy_server
+
+    default_timeout: Final[float] = float(AIOHTTP_KEEPALIVE_TIMEOUT)
+    pooled_sessions: Final = proxy_server.shared_aiohttp_sessions
+
+    def _current_session() -> object | None:
+        if configured_timeout is None:
+            return proxy_server.shared_aiohttp_session
+        existing: Final = pooled_sessions.get(configured_timeout)
+        if existing is None and configured_timeout == default_timeout:
+            return proxy_server.shared_aiohttp_session
+        return existing
+
+    current: Final = _current_session()
+    if current is not None and not getattr(current, "closed", True):
+        if configured_timeout is None:
+            verbose_proxy_logger.info("SESSION REUSE: Attached shared aiohttp session to request (ID: %s)", id(current))
+        else:
+            verbose_proxy_logger.info(
+                "SESSION REUSE: Attached shared aiohttp session to request (ID: %s, keepalive_timeout=%s)",
+                id(current),
+                configured_timeout,
+            )
+        return current
+
+    if configured_timeout is None and current is None:
+        verbose_proxy_logger.info("SESSION REUSE: No shared session available for this request")
+        return None
+
+    async with _get_shared_session_lock():
+        rechecked: Final = _current_session()
+        if rechecked is not None and not getattr(rechecked, "closed", True):
+            return rechecked
+
+        if rechecked is not None:
+            verbose_proxy_logger.warning(
+                "SESSION REUSE: Shared aiohttp session is closed (ID: %s, keepalive_timeout=%s), recreating...",
+                id(rechecked),
+                configured_timeout,
+            )
+        elif configured_timeout is None:
+            verbose_proxy_logger.warning("SESSION REUSE: Shared aiohttp session is None after re-check, recreating...")
+
+        try:
+            new_session: Final = (
+                await proxy_server.initialize_shared_aiohttp_session()
+                if configured_timeout is None
+                else await proxy_server.initialize_shared_aiohttp_session(keepalive_timeout=configured_timeout)
+            )
+        except Exception:
+            verbose_proxy_logger.exception("SESSION REUSE: Exception during shared session recreation")
+            return None
+
+        if new_session is None:
+            verbose_proxy_logger.info(
+                "SESSION REUSE: Failed to recreate shared session, continuing without session reuse"
+            )
+            return None
+
+        target_key: Final[float] = default_timeout if configured_timeout is None else configured_timeout
+        pooled_sessions[target_key] = new_session
+        if target_key == default_timeout:
+            proxy_server.shared_aiohttp_session = new_session
+        return new_session
+
+
+async def add_shared_session_to_data(
+    data: dict[str, object],  # mutable-ok: proxy routing attaches shared_session onto request data in place
+    llm_router: LitellmRouter | None = None,
+) -> None:
     """
     Add shared aiohttp session for connection reuse (prevents cold starts).
     If the session was closed (e.g. due to network interruption or idle timeout),
@@ -704,53 +811,13 @@ async def add_shared_session_to_data(data: dict[str, object]) -> None:
 
     Args:
         data: Dictionary to add the shared session to
+        llm_router: Optional router used to resolve deployment-level keepalive_timeout
     """
     try:
-        from litellm._logging import verbose_proxy_logger
-        from litellm.proxy import proxy_server
-
-        session = proxy_server.shared_aiohttp_session
-
-        if session is not None and not session.closed:
-            data["shared_session"] = session
-            verbose_proxy_logger.info("SESSION REUSE: Attached shared aiohttp session to request (ID: %s)", id(session))
-        elif session is not None and session.closed:
-            # Session was created at startup but has since closed — recreate it
-            # Use lock to prevent concurrent recreation (avoids session/connector leak)
-            lock: Final = _get_shared_session_lock()
-            async with lock:
-                # Double-check under lock — another coroutine may have already recreated it
-                session = proxy_server.shared_aiohttp_session
-                if session is not None and not session.closed:
-                    data["shared_session"] = session
-                    return
-
-                # session could be None here (if another coroutine set it to None)
-                # or closed — either way we need to recreate
-                if session is not None:
-                    verbose_proxy_logger.warning(
-                        "SESSION REUSE: Shared aiohttp session is closed (ID: %s), recreating...", id(session)
-                    )
-                else:
-                    verbose_proxy_logger.warning(
-                        "SESSION REUSE: Shared aiohttp session is None after re-check, recreating..."
-                    )
-                try:
-                    new_session = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                        await proxy_server.initialize_shared_aiohttp_session()
-                    )
-                except Exception:
-                    verbose_proxy_logger.exception("SESSION REUSE: Exception during shared session recreation")
-                    new_session = None
-                if new_session is not None:
-                    proxy_server.shared_aiohttp_session = new_session
-                    data["shared_session"] = new_session
-                else:
-                    verbose_proxy_logger.info(
-                        "SESSION REUSE: Failed to recreate shared session, continuing without session reuse"
-                    )
-        else:
-            verbose_proxy_logger.info("SESSION REUSE: No shared session available for this request")
+        configured_timeout: Final = _resolve_keepalive_timeout_for_request(data, llm_router)
+        session: Final = await _get_or_create_shared_session_for_timeout(configured_timeout)
+        if session is not None:
+            data["shared_session"] = session  # rebind-ok: attaches shared_session onto request dict in place
     except Exception:
         # Continue without session reuse — this outer handler covers import failures
         # and other unexpected errors to avoid breaking the request path.
@@ -1035,7 +1102,7 @@ async def _route_request_single_attempt(
     raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
 
-    await add_shared_session_to_data(data)
+    await add_shared_session_to_data(data, llm_router=llm_router)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
 
     raise_if_mock_testing_params_disallowed(data, allowed=mock_testing_params_allowed())
 

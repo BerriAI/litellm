@@ -157,13 +157,13 @@ NOVA_NEXT_TRANSCRIPTIONS_PER_SECOND: Final = CostTrackingTestCase(
 )
 
 
-# amazon.nova-canvas-next
-AMAZON_NOVA_CANVAS_NEXT_IMAGES_ONE: Final = CostTrackingTestCase(
-    name="amazon-nova-canvas-next-images-one",
+# amazon.titan-image-generator-next
+AMAZON_TITAN_IMAGE_GENERATOR_NEXT_IMAGES_ONE: Final = CostTrackingTestCase(
+    name="amazon-titan-image-generator-next-images-one",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
-    model="amazon.nova-canvas-next",
+    model="amazon.titan-image-generator-next",
     endpoint="/v1/images/generations",
-    deployment=Deployment(model="amazon.nova-canvas-next"),
+    deployment=Deployment(model="amazon.titan-image-generator-next"),
     request={"prompt": "a deterministic bedrock image"},
     response=JsonResponse(content_type="application/json", body={"images": ["AA=="]}),
     expected=ExactExpected(
@@ -2320,7 +2320,7 @@ AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES: Final = bridge_pairs(
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     PERPLEXITY_SONAR_NEXT_OFF_PEAK,
     NOVA_NEXT_TRANSCRIPTIONS_PER_SECOND,
-    AMAZON_NOVA_CANVAS_NEXT_IMAGES_ONE,
+    AMAZON_TITAN_IMAGE_GENERATOR_NEXT_IMAGES_ONE,
     COHERE_EMBEDDINGS_V5,
     BEDROCK_EMBEDDINGS_TITAN_V2,
     BEDROCK_COHERE_EMBEDDINGS_V4,

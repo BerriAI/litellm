@@ -3,6 +3,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, Tag};
+use crate::database::DefaultSchema;
 
 use crate::{Database, Side};
 
@@ -31,9 +32,11 @@ impl TagRepository {
     /// Up to `limit` tag names.
     pub async fn find_names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
-            .run(TAG_NAMES, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_tag_names(session.executor(), limit).await
+            .run(TAG_NAMES, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_tag_names(db, limit).await
+                    })
             })
             .await
     }
@@ -47,9 +50,11 @@ impl TagRepository {
             return Ok(Vec::new());
         }
         self.database
-            .run(FIND_TAGS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_tags(session.executor(), names).await
+            .run(FIND_TAGS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_tags(db, names).await
+                    })
             })
             .await
     }

@@ -508,14 +508,14 @@ def test_multiple_function_call_changed_text_pos():
                 "parts": [
                     {
                         "function_response": {
-                            "name": "test2",
-                            "response": {"content": "15"},
+                            "name": "test",
+                            "response": {"content": "42"},
                         }
                     },
                     {
                         "function_response": {
-                            "name": "test",
-                            "response": {"content": "42"},
+                            "name": "test2",
+                            "response": {"content": "15"},
                         }
                     },
                 ],
