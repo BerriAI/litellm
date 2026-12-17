@@ -201,6 +201,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
     logged_call_details,
+    logged_call_input,
     logged_request_body,
     logged_request_messages,
     logs_provider_request,
@@ -5610,7 +5611,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if callback == "helicone" and heliconeLogger is not None:
                 print_verbose("reaches helicone for logging!")
                 model = self.model  # rebind-ok: each integration branch binds its own
-                messages = call_details_view["input"]  # rebind-ok: each integration branch binds its own
+                messages = logged_call_input(call_details)  # rebind-ok: each integration branch binds its own
                 kwargs = call_details  # rebind-ok: later callbacks see these kwargs
 
                 # this only logs streaming once, complete_streaming_response exists i.e when stream ends
@@ -6694,7 +6695,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 model: Final = self.model
 
-                input: Final = self._model_call_details_view["input"]
+                input: Final = logged_call_input(self.model_call_details)
 
                 _type: Final = "embed" if self.call_type == CallTypes.embedding.value else "llm"
 

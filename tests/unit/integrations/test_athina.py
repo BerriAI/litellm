@@ -242,10 +242,11 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
     logged: Final[list[str]] = []
     messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
     provider_body: Final = {"contents": [{"role": "user", "parts": [{"inline_data": {"data": "iVBORw0KGgo"}}]}]}
+    provider_input: Final = [{"role": "user", "content": json.dumps(provider_body)}]
     kwargs: Final = {
         "model": "gpt-4o",
         "messages": messages,
-        "input": messages,
+        "input": provider_input,
         "stream": False,
         "additional_args": {"api_base": "https://provider.example", "complete_input_dict": provider_body},
         "retried_request_body": provider_body,
@@ -261,7 +262,7 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
     request: Final = body["request"]
     assert body["prompt"] == expected
     assert request["messages"] == expected
-    assert request["input"] == expected
+    assert request["input"] == (expected if strip_files else provider_input)
     assert request["additional_args"] == {
         "api_base": "https://provider.example",
         **({} if strip_files else {"complete_input_dict": provider_body}),

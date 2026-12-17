@@ -7136,6 +7136,9 @@ def test_standard_logging_payload_drops_file_parts_only_under_strip_base64_files
     assert request_messages == [{"role": "user", "content": [image, text, document]}]
 
 
+_FIXED_LOG_TIME: Final = datetime.datetime(2026, 1, 1)
+
+
 @pytest.mark.parametrize("strip", [True, False])
 @pytest.mark.parametrize("moment", ["_log_provider_request_sent", "_log_provider_response_received"])
 def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_logs(
@@ -7155,7 +7158,7 @@ def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_
     ]
     logging_obj.model_call_details = {
         "messages": messages,
-        "input": messages,
+        "input": [{"role": "user", "content": json.dumps({"messages": messages})}],
         "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
         "litellm_params": {
             "proxy_server_request": {
@@ -7172,6 +7175,44 @@ def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_
     logged: Final = breadcrumb.call_args.kwargs["message"]
     assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((4, 0) if strip else (6, 6))
     assert logging_obj.model_call_details["messages"][0]["content"][1]["type"] == "image_url"
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize(
+    ("callback", "logger_global", "recorded_key", "succeeds"),
+    [("helicone", "heliconeLogger", "messages", True), ("lunary", "lunaryLogger", "input", False)],
+)
+def test_string_callback_gets_the_stripped_messages_when_the_call_input_is_the_provider_body_as_text(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, callback: str, logger_global: str, recorded_key: str, succeeds: bool
+) -> None:
+    logger: Final = MagicMock()
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm_logging, logger_global, logger, raising=False)
+    question: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+    messages: Final = [{"role": "user", "content": [question, image]}]
+    provider_input: Final = [{"role": "user", "content": json.dumps({"messages": messages})}]
+    logging_obj: Final = LitellmLogging(
+        model="claude-sonnet-4-5",
+        messages=messages,
+        stream=False,
+        call_type="completion",
+        start_time=_FIXED_LOG_TIME,
+        litellm_call_id="provider-body-input",
+        function_id="provider-body-input",
+        dynamic_success_callbacks=[callback] if succeeds else None,
+        dynamic_failure_callbacks=None if succeeds else [callback],
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": {}}, optional_params={})
+    logging_obj.model_call_details["input"] = provider_input
+
+    if succeeds:
+        logging_obj.success_handler(ModelResponse(), _FIXED_LOG_TIME, _FIXED_LOG_TIME)
+    else:
+        logging_obj.failure_handler(ValueError("refused"), "traceback", _FIXED_LOG_TIME, _FIXED_LOG_TIME)
+
+    (call,) = logger.log_success.call_args_list if succeeds else logger.log_event.call_args_list
+    assert call.kwargs[recorded_key] == ([{"role": "user", "content": [question]}] if strip else provider_input)
 
 
 class _PayloadMessagesRecorder(CustomLogger):

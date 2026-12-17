@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from litellm._uuid import uuid
@@ -198,3 +199,24 @@ def test_deepeval_span_input_drops_attachments_only_when_strip_base64_files_from
     body: Final = DeepEvalLogger()._prepare_trace_api(kwargs, None, _CALL_TIME, _CALL_TIME, is_success=True)
 
     assert body["llmSpans"][0]["input"] == [{"role": "user", "content": logged_content}]
+
+
+@pytest.mark.parametrize("strip_files", [True, False])
+def test_deepeval_span_input_is_the_stripped_messages_when_the_call_input_is_the_provider_body_as_text(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool
+) -> None:
+    monkeypatch.setenv("CONFIDENT_API_KEY", "test-api-key")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
+    provider_input: Final = [{"role": "user", "content": json.dumps({"messages": messages})}]
+    kwargs: Final = {
+        "input": provider_input,
+        "messages": messages,
+        "standard_logging_object": {"id": "span-1", "trace_id": "trace-1", "model": "claude", "response": {}},
+    }
+
+    body: Final = DeepEvalLogger()._prepare_trace_api(kwargs, None, _CALL_TIME, _CALL_TIME, is_success=True)
+
+    assert body["llmSpans"][0]["input"] == (
+        [{"role": "user", "content": [_TEXT_PART]}] if strip_files else provider_input
+    )

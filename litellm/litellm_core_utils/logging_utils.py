@@ -306,6 +306,14 @@ def logs_provider_request() -> bool:
     return litellm.strip_base64_files_from_logs is not True
 
 
+def logged_call_input(details: Mapping[str, object]) -> object:
+    """Return the ``input`` of *details* as loggers record it under ``litellm.strip_base64_files_from_logs``. A handler
+    can set ``input`` to the body it sends the provider, as text, so the caller's messages take its place."""
+    call_input: Final = details["input"]
+    messages: Final = details.get("messages")
+    return logged_request_messages(call_input if logs_provider_request() or messages is None else messages)
+
+
 def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: logged_request_messages(value) if key in _REQUEST_MESSAGE_KEYS else value
@@ -351,7 +359,12 @@ def logged_call_details(
     own format are left out."""
     if logs_provider_request():
         return details
-    return {**_with_logged_messages(details), **_logged_provider_args(details), **_logged_client_request(details)}
+    return {
+        **_with_logged_messages(details),
+        **({"input": logged_call_input(details)} if "input" in details else {}),
+        **_logged_provider_args(details),
+        **_logged_client_request(details),
+    }
 
 
 _StringTree = str | Sequence["_StringTree"] | Mapping[str, "_StringTree"] | None

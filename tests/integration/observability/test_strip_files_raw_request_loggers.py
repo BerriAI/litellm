@@ -11,6 +11,7 @@ from typing import Final
 
 import pytest
 import yaml
+from integration._support.anthropic_sse import error_body, message_json, message_stream, stream_reply
 from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.openai_wire import chat_reply, openai_error
 from integration._support.process import owned_proxy
@@ -22,6 +23,7 @@ from pydantic import JsonValue
 pytestmark: Final = pytest.mark.timeout(420)
 
 _MODEL: Final = "raw-logger-model"
+_CLAUDE: Final = "raw-logger-claude"
 _SETTING: Final = "strip_base64_files_from_logs"
 _REJECTED: Final = "mode=provider-400"
 _RAW_PROVIDER_REQUEST: Final = "llm.openai."
@@ -208,8 +210,19 @@ _GROUPS: Final = (
 )
 
 
+def _claude(request: Request, *, stream: bool) -> Reply:
+    if _REJECTED in request.body.decode():
+        return Reply(status=400, body=error_body(400, "synthetic failure"))
+    identity: Final = "msg_" + uuid.uuid4().hex
+    if stream:
+        return stream_reply(message_stream(identity, "claude-sonnet-4-5", "ok"))
+    return Reply(body=message_json(identity, "claude-sonnet-4-5", "ok"))
+
+
 def _provider(request: Request) -> Reply:
     body: Final = object_value(json.loads(request.body))
+    if request.target.endswith("/messages"):
+        return _claude(request, stream=body.get("stream") is True)
     if _REJECTED in request.body.decode():
         return openai_error(400)
     return chat_reply("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", f"reply to {body['user']}", stream=False)
@@ -236,7 +249,19 @@ class _Rig:
         assert response.status_code == status, response.text
         self.sent.extend(self.provider.drain())
         received: Final = tuple(object_value(json.loads(sent.body)) for sent in self.sent)
-        assert [body["messages"] for body in received if body["user"] == caller] == [messages]
+        assert [body["messages"] for body in received if body.get("user") == caller] == [messages]
+
+    def send_to_claude(self, content: list[JsonValue], *, stream: bool, status: int = 200) -> None:
+        messages: Final[list[JsonValue]] = [{"role": "user", "content": content}]
+        response: Final = self.proxy.request(
+            "POST",
+            "/v1/messages",
+            {"model": _CLAUDE, "max_tokens": 16, "stream": stream, "messages": messages, "num_retries": 0},
+        )
+        assert response.status_code == status, response.text
+        self.sent.extend(self.provider.drain())
+        received: Final = tuple(object_value(json.loads(sent.body)) for sent in self.sent)
+        assert [body["messages"] for body in received].count(messages) == 1
 
     def _records(self, logger: _Logger, awaited: str) -> tuple[str, ...]:
         self.delivered.extend(self.sink.drain())
@@ -276,7 +301,15 @@ def _rig(directory: Path, group: _Group, settings: Mapping[str, JsonValue]) -> I
                                 "api_base": provider.url + "/v1",
                                 "api_key": "synthetic-key",
                             },
-                        }
+                        },
+                        {
+                            "model_name": _CLAUDE,
+                            "litellm_params": {
+                                "model": "anthropic/claude-sonnet-4-5",
+                                "api_base": provider.url,
+                                "api_key": "synthetic-key",
+                            },
+                        },
                     ],
                     "litellm_settings": {
                         "log_raw_request_response": True,
@@ -346,6 +379,13 @@ def _attachments(token: str) -> list[JsonValue]:
     ]
 
 
+def _claude_attachments(token: str) -> list[JsonValue]:
+    return [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": token * 40}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": token * 40}},
+    ]
+
+
 def _holding(token: str, recorded: Mapping[str, str]) -> set[str]:
     return {callback for callback, record in recorded.items() if token in record}
 
@@ -402,6 +442,25 @@ def test_every_logger_records_a_provider_rejection_without_the_attachments(strip
     recorded: Final = stripping.recorded_by(stripping.group.failure_loggers, question)
 
     assert _holding(token, recorded) == set(), recorded
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_every_logger_records_a_claude_messages_call_without_the_attachments(stripping: _Rig, stream: bool) -> None:
+    question, token = _unique("ask"), _unique("file")
+    stripping.send_to_claude([_text(question), *_claude_attachments(token)], stream=stream)
+
+    stripping.recorded_by(stripping.group.success_loggers, question)
+
+    assert stripping.paths_holding(token) == set()
+
+
+def test_every_logger_records_a_rejected_claude_messages_call_without_the_attachments(stripping: _Rig) -> None:
+    question, token = f"{_REJECTED} {_unique('ask')}", _unique("file")
+    stripping.send_to_claude([_text(question), *_claude_attachments(token)], stream=False, status=400)
+
+    stripping.recorded_by(stripping.group.failure_loggers, question)
+
+    assert stripping.paths_holding(token) == set()
 
 
 def test_every_logger_records_the_image_when_the_setting_is_absent(unset: _Rig) -> None:
