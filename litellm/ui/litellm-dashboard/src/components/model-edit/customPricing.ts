@@ -83,10 +83,9 @@ export const buildPricingPatch = ({
   for (const field of Object.keys(BASE_PRICING_PARAMS) as BasePricingField[]) {
     if (isFieldTouched(field)) set[BASE_PRICING_PARAMS[field]] = values[field];
   }
-  if (!isFieldTouched("cache_read_cost") && isFieldTouched("input_cost")) {
-    const cacheReadCost = values.cache_read_cost ?? values.input_cost;
-    if (cacheReadCost !== null) set.cache_read_input_token_cost = cacheReadCost;
-  }
+  const cacheReadFollowsInput =
+    !isFieldTouched("cache_read_cost") && isFieldTouched("input_cost") && values.cache_read_cost === null;
+  if (cacheReadFollowsInput && values.input_cost !== null) set.cache_read_input_token_cost = values.input_cost;
 
   const remove: string[] = [];
   for (const [param, rate] of Object.entries(values.long_context_costs ?? {})) {

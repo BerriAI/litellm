@@ -155,6 +155,16 @@ describe("buildPricingPatch", () => {
 
     expect(patch.set).toEqual({ input_cost_per_token: 0.000003, cache_read_input_token_cost: 0.000003 });
   });
+  it("does not turn an untouched cost map cache read price into an override when the input price changes", () => {
+    const patch = buildPricingPatch({
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0.000009, cache_read_cost: 0.00000025 },
+      isFieldTouched: touched("input_cost"),
+      stored,
+    });
+
+    expect(patch.set).toEqual({ input_cost_per_token: 0.000009 });
+  });
 });
 
 describe("withoutPricingOverrides", () => {

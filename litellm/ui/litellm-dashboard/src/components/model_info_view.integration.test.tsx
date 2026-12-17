@@ -2466,7 +2466,7 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params.cache_read_input_token_cost).toBeNull();
     });
 
-    it("keeps a stored cache read cost when only the input cost changes", async () => {
+    it("leaves a stored cache read cost untouched in the patch when only the input cost changes", async () => {
       const withCacheRead = {
         ...defaultModelData,
         litellm_params: { ...defaultModelData.litellm_params, cache_read_input_token_cost: 0.000001 },
@@ -2479,7 +2479,8 @@ describe("ModelInfoView", () => {
       const payload = await save(user);
 
       expect(payload.litellm_params.input_cost_per_token).toBe(0.000002);
-      expect(payload.litellm_params.cache_read_input_token_cost).toBe(0.000001);
+      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
+      expect(payload).not.toHaveProperty("litellm_params_to_remove");
     });
 
     it.fails(
