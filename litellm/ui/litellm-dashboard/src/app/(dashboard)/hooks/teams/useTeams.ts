@@ -120,10 +120,10 @@ export const useTeamsTable = (
 };
 
 export const teamKeys = createQueryKeys("teams");
-export const useTeams = (queryOptions: { enabled?: boolean } = {}): UseQueryResult<Team[]> => {
+export const useTeams = (queryOptions: { enabled?: boolean; scope?: string } = {}): UseQueryResult<Team[]> => {
   const { accessToken, userId, userRole } = useAuthorized();
   const teamsQueryOptions = {
-    queryKey: teamKeys.list({}),
+    queryKey: teamKeys.list(queryOptions.scope ? { filters: { scope: queryOptions.scope } } : {}),
     queryFn: async () => await fetchTeams(accessToken!, userId, userRole, null),
     enabled: Boolean(accessToken) && queryOptions.enabled !== false,
   };

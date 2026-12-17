@@ -1,0 +1,144 @@
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { z } from "zod";
+import { backgroundFetchClient as client } from "@/lib/http/api";
+import { ApiError } from "@/lib/http/client";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import type { components, operations } from "@/lib/http/schema";
+import { parseChangeJson, stringifyChangeJson } from "./changeJson";
+
+export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
+export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
+export type Proposal =
+  operations["propose_agent_change_v1_change_requests_post"]["requestBody"]["content"]["application/json"];
+export type ChangeScope = {
+  scope: string;
+  userId: string;
+  teamsFailed: boolean;
+  retryTeams: () => void;
+};
+
+const readOptions = { retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+const pageOptions = {
+  ...readOptions,
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
+};
+
+export function useChanges(scope: string, resourceId?: string, status?: ChangeSummary["status"], enabled = true) {
+  const options = { ...pageOptions, enabled, queryKey: ["agentChanges", scope, resourceId, status] };
+  return useInfiniteQuery({
+    ...options,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data } = await client.GET("/v1/change_requests", {
+        params: { query: { status: resourceId ? "deployed" : status, resource_id: resourceId, cursor: pageParam } },
+        signal,
+      });
+      if (!data) throw new Error("Missing change request page");
+      return data;
+    },
+  });
+}
+
+export function useChangeDetail(scope: string, id: string) {
+  const options = { ...readOptions, queryKey: ["agentChange", scope, id], structuralSharing: false };
+  return useQuery({
+    ...options,
+    queryFn: async ({ signal }) => {
+      const { data } = await client.GET("/v1/change_requests/{id}", {
+        params: { path: { id } },
+        parseAs: "text",
+        signal,
+      });
+      const detail = data ? (parseChangeJson(data) as ChangeDetail) : null;
+      if (!detail || detail.id !== id) throw new Error("Missing change request detail");
+      return detail;
+    },
+  });
+}
+
+export type Action =
+  | { type: "propose"; body: Proposal }
+  | { type: "withdraw"; id: string }
+  | { type: "decide"; id: string; deploy: boolean; note: string }
+  | { type: "restore"; agentId: string; source: number; expected: number };
+
+function submit(action: Action) {
+  switch (action.type) {
+    case "propose":
+      return client.POST("/v1/change_requests", {
+        body: action.body,
+        bodySerializer: (body) => stringifyChangeJson(body),
+      });
+    case "withdraw":
+      return client.POST("/v1/change_requests/{id}/withdraw", { params: { path: { id: action.id } } });
+    case "decide":
+      return client.POST("/v1/change_requests/{id}/decide", {
+        params: { path: { id: action.id } },
+        body: { deploy: action.deploy, note: action.note },
+      });
+    case "restore":
+      return client.POST("/v1/agents/{agent_id}/rollback", {
+        params: { path: { agent_id: action.agentId } },
+        body: { version: action.source, expected_version: action.expected },
+      });
+  }
+}
+
+const detailFields = {
+  code: z.string(),
+  message: z.string(),
+  field: z.string().optional(),
+  current_version: z.number().optional(),
+};
+const failure = z.object({ detail: z.object(detailFields) });
+
+export function changeFailure(error: unknown) {
+  const status = error instanceof ApiError ? error.status : undefined;
+  const parsed = failure.safeParse(error instanceof ApiError ? error.body : null);
+  return {
+    detail: parsed.data?.detail,
+    conflict: status === 409,
+    uncertain: !status || status >= 500,
+  };
+}
+
+export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ReturnType<typeof changeFailure>>();
+  const active = useRef(false);
+  const locked = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+
+  const send = async (action: Action) => {
+    if (locked.current || error?.conflict || error?.uncertain) return;
+    const sameSession = captureProxySession();
+    locked.current = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { data } = await submit(action);
+      if (!data) throw new Error("Missing write confirmation");
+      if (active.current && sameSession()) onSuccess(data);
+    } catch (reason) {
+      if (active.current && sameSession()) setError(changeFailure(reason));
+    } finally {
+      locked.current = false;
+      if (active.current) setBusy(false);
+    }
+  };
+  return {
+    send,
+    busy,
+    error,
+    blocked: busy || error?.conflict || error?.uncertain,
+    acknowledgeConflict: () => {
+      if (error?.conflict) setError(undefined);
+    },
+  };
+}

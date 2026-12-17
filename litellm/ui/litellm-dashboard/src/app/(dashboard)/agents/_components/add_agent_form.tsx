@@ -138,7 +138,7 @@ interface AddAgentFormProps {
   visible: boolean;
   onClose: () => void;
   accessToken: string | null;
-  onSuccess: () => void;
+  onSuccess: (commit?: { id: string; version: number }) => void;
   teams?: Team[] | null;
 }
 
@@ -348,6 +348,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       requireSameSession();
       const agentResponse = await createAgentCall(accessToken, agentData);
       const agentId: string = agentResponse.agent_id;
+      requireSameSession();
+      onSuccess(
+        typeof agentResponse.version === "number" ? { id: agentId, version: agentResponse.version } : undefined,
+      );
       const agentName: string = agentResponse.agent_name || values.agent_name || agentId;
       setCreatedAgentName(agentName);
 
@@ -373,7 +377,6 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       }
 
       setCurrentStep(4);
-      onSuccess();
     } catch (error) {
       console.error("Error creating agent:", error);
       const errorMessage = error instanceof Error ? error.message : String(error);
