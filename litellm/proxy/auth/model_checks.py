@@ -376,8 +376,12 @@ def _intersect_key_and_team_models(
         else ()
     )
 
+    from litellm.proxy.proxy_server import general_settings_view
+
     internal_to_public: Final = (
-        TeamModelNameTranslator.build_internal_to_public_map(llm_router, {}) if llm_router is not None else {}
+        TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view())
+        if llm_router is not None
+        else {}
     )
     team_public_names: Final = tuple(
         internal_to_public[model] for model in effective_team_models if model in internal_to_public

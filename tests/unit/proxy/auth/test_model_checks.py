@@ -3423,6 +3423,51 @@ def test_get_complete_model_list_matches_key_wildcard_against_team_alias_and_pub
     assert result == ["openai/custom-gpt", "openai/fast"]
 
 
+def test_get_complete_model_list_respects_use_team_public_model_name_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_internal-gpt"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "openai/custom-gpt"},
+            }
+        ]
+    )
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_team_public_model_name": False})
+
+    public_wildcard_result: Final = get_complete_model_list(
+        key_models=["openai/*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert public_wildcard_result == []
+
+    internal_wildcard_result: Final = get_complete_model_list(
+        key_models=["model_name_team-1_*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert internal_wildcard_result == [internal_name]
+
+
 def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_expansion() -> None:
     from litellm import Router
     from litellm.proxy._types import UserAPIKeyAuth
