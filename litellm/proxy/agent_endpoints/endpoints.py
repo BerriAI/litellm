@@ -775,18 +775,6 @@ async def create_agent(
             agent_id=new_agent_id,
         )
 
-        agent_name: Final = result.agent_name
-        agent_id: Final = result.agent_id
-
-        # Also register in memory
-        try:
-            AGENT_REGISTRY.register_agent(agent_config=result)
-            verbose_proxy_logger.info("Successfully registered agent '%s' (ID: %s) in memory", agent_name, agent_id)
-        except Exception as reg_error:
-            verbose_proxy_logger.warning(
-                "Failed to register agent '%s' (ID: %s) in memory: %s", agent_name, agent_id, reg_error
-            )
-
         # The caller is a proxy admin (enforced above); litellm_params
         # secrets are still never echoed back in the response.
         return _redact_sensitive_agent_fields(
@@ -798,8 +786,8 @@ async def create_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Error adding agent to db: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        verbose_proxy_logger.warning("Error adding agent: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Could not save agent.") from e
 
 
 @router.get(
@@ -959,15 +947,7 @@ async def update_agent(
             agent=agent_to_update,
             prisma_client=prisma_client,
             updated_by=updated_by,
-        )
-
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
-
-        verbose_proxy_logger.info(
-            "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
+            validate=lambda current: _validate_managed_identity_request(request, current),
         )
 
         return _redact_sensitive_agent_fields(
@@ -978,8 +958,8 @@ async def update_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Error updating agent: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        verbose_proxy_logger.warning("Error updating agent: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Could not save agent.") from e
 
 
 @router.patch(
@@ -1049,37 +1029,24 @@ async def patch_agent(
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 
-        # Re-merge only when the patch actually touches agent_card_params; a
-        # patch updating just litellm_params/rate limits (``agent_card_params``
-        # omitted) shouldn't rewrite the stored card. An explicitly provided
-        # ``agent_card_params`` — even an empty dict — still goes through the
-        # merge so LiteLLM applies its security schemes and supported
-        # interfaces instead of storing a bare card.
-        patch_payload: PatchAgentRequest = request
-        upstream_card: Final = request.get("agent_card_params")
-        if upstream_card is not None:
-            merged_card: Final = _build_merged_agent_card(
+        def prepare(current: AgentResponse, intent: PatchAgentRequest) -> Mapping[str, object] | None:
+            _validate_managed_identity_request(intent, current)
+            upstream_card: Final = intent.get("agent_card_params")
+            if upstream_card is None:
+                return None
+            return _build_merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
                 http_request=http_request,
-                agent_name=request.get("agent_name"),
+                agent_name=intent.get("agent_name") or current.agent_name,
             )
-            patch_payload = {**request, "agent_card_params": merged_card}
 
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
-            agent=patch_payload,
+            agent=request,
             prisma_client=prisma_client,
             updated_by=updated_by,
-        )
-
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
-
-        verbose_proxy_logger.info(
-            "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
+            prepare=prepare,
         )
 
         return _redact_sensitive_agent_fields(
@@ -1090,8 +1057,8 @@ async def patch_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Error updating agent: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        verbose_proxy_logger.warning("Error updating agent: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Could not save agent.") from e
 
 
 @router.delete(
@@ -1139,16 +1106,16 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
-
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
+        await AGENT_REGISTRY.delete_agent_from_db(
+            agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
+        )
 
         return {"message": f"Agent {agent_id} deleted successfully"}
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Error deleting agent: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        verbose_proxy_logger.warning("Error deleting agent: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Could not delete agent.") from e
 
 
 @router.post(

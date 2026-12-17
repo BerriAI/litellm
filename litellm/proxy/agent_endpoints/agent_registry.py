@@ -26,7 +26,6 @@ from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
-from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
@@ -751,10 +750,10 @@ class AgentRegistry:
         created_by: str,
         agent_id: str | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
-            written, effects = await self.add_agent_in_transaction(agent, tx, created_by, agent_id)
-        await effects.run_after_commit()
-        return written
+        from litellm.proxy.agent_endpoints.versioned_agent_store import Create, save_agent
+
+        command: Final = Create(agent) if agent_id is None else Create(agent, agent_id)
+        return await save_agent(prisma_client, self, command, created_by)
 
     async def add_agent_in_transaction(
         self,
@@ -852,12 +851,18 @@ class AgentRegistry:
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
             return written, AgentWriteEffects(_binding_keys(written.identity))
 
-    async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
-        async with prisma_client.db.tx() as tx:
-            groups: Final = await drop_agent_from_access_groups(tx, agent_id)
-            deleted, effects = await self.delete_agent_in_transaction(agent_id, tx, detached_groups=groups)
-        await effects.run_after_commit()
-        return deleted
+    async def delete_agent_from_db(
+        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str = "unknown"
+    ) -> Mapping[str, object]:
+        from litellm.proxy.agent_endpoints.agent_revision import Refused
+        from litellm.proxy.agent_endpoints.versioned_agent_store import Delete, commit, raise_refusal
+
+        outcome: Final = await commit(prisma_client, self, Delete(agent_id), deleted_by)
+        if isinstance(outcome, Refused):
+            raise_refusal(outcome)
+        if isinstance(outcome.result, AgentResponse):
+            raise TypeError("Invalid deletion result")
+        return outcome.result
 
     async def delete_agent_in_transaction(
         self, agent_id: str, tx: "PrismaTransaction", *, detached_groups: tuple[str, ...]
@@ -886,11 +891,11 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
+        prepare: Callable[[AgentResponse, PatchAgentRequest], Mapping[str, object] | None] | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
-            written, effects = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
-        await effects.run_after_commit()
-        return written
+        from litellm.proxy.agent_endpoints.versioned_agent_store import Patch, save_agent
+
+        return await save_agent(prisma_client, self, Patch(agent_id, agent, prepare), updated_by)
 
     async def patch_agent_in_transaction(
         self,
@@ -977,11 +982,11 @@ class AgentRegistry:
         agent: AgentConfig,
         prisma_client: PrismaClient,
         updated_by: str,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
-            written, effects = await self.update_agent_in_transaction(agent_id, agent, tx, updated_by)
-        await effects.run_after_commit()
-        return written
+        from litellm.proxy.agent_endpoints.versioned_agent_store import Replace, save_agent
+
+        return await save_agent(prisma_client, self, Replace(agent_id, agent, validate), updated_by)
 
     async def update_agent_in_transaction(
         self,

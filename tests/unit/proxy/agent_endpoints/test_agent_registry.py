@@ -6,20 +6,26 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from prisma.models import LiteLLM_AgentsTable
+from fastapi import HTTPException
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentRegistry,
+    AgentWriteEffects,
     GrantMigrationResult,
     _restore_redacted_litellm_params,
     redact_sensitive_agent_litellm_params,
 )
-from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
+from litellm.proxy.agent_endpoints.versioned_agent_store import Written
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_AgentsTable
 
 # Obviously-fake stand-ins for a real AWS credential pair (LIT-6736 regression
 # fixtures) -- never a real key shape, and must never appear in any response.
@@ -27,9 +33,24 @@ SENTINEL_AWS_ACCESS_KEY_ID: Final = "AKIATESTSENTINEL0000"
 SENTINEL_AWS_SECRET_ACCESS_KEY: Final = "test-sentinel-do-not-use-secret-value"
 
 
+@pytest.fixture(autouse=True)
+def _test_history_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+
+
 def _transactional_prisma() -> MagicMock:
+    from tests.unit.proxy.agent_endpoints.test_store_transaction import _FakeTx, _FakeTxState
+
+    async def read_version(sql: str, *params: object) -> Mapping[str, object] | None:
+        if "LiteLLM_RetiredAgent" in sql:
+            return None
+        return {"version": 1, "identity_managed": False, "object_permission_id": None}
+
     client: Final = MagicMock()
+    client.writer_db = client.db
     client.db.execute_raw = AsyncMock(return_value=0)
+    client.db.query_first = read_version
+    client.db.query_raw = _FakeTx(_FakeTxState()).query_raw
     client.db.tx.return_value.__aenter__.return_value = client.db
     return client
 
@@ -577,9 +598,8 @@ async def test_patch_agent_in_db_raises_when_row_deleted_mid_update():
 @pytest.mark.asyncio
 async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
     registry: Final = AgentRegistry()
-    database: Final = MagicMock()
+    database: Final = _transactional_prisma()
     tx: Final = database.db.tx.return_value.__aenter__.return_value
-    tx.query_raw = AsyncMock(return_value=[])
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=None)
     with pytest.raises(ValueError, match="Agent not found, passed agent_id=agent-123"):
         await registry.delete_agent_from_db(agent_id="agent-123", prisma_client=database)
@@ -590,12 +610,11 @@ async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
 @pytest.mark.parametrize("managed", [True, False])
 async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(managed: bool) -> None:
     registry: Final = AgentRegistry()
-    database: Final = MagicMock()
+    database: Final = _transactional_prisma()
     tx: Final = database.db.tx.return_value.__aenter__.return_value
     row: Final = _stored_agent_row({"agent_id": "agent-123", "identity_managed": managed})
     tx.execute_raw = AsyncMock(return_value=2)
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
-    tx.query_raw = AsyncMock(return_value=[])
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
     tx.litellm_retiredagent.upsert = AsyncMock()
     result: Final = await registry.delete_agent_from_db("agent-123", database)
@@ -606,11 +625,10 @@ async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(ma
             where={"original_agent_id": "agent-123"},
             data={"create": {"original_agent_id": "agent-123"}, "update": {}},
         )
-        tx.execute_raw.assert_awaited_once()
-        assert tx.execute_raw.await_args.args[1:] == ("agent-123",)
+        assert [call.args[1:] for call in tx.execute_raw.await_args_list if len(call.args) > 1] == [("agent-123",)]
     else:
         tx.litellm_retiredagent.upsert.assert_not_awaited()
-        tx.execute_raw.assert_not_awaited()
+        assert all(len(call.args) == 1 for call in tx.execute_raw.await_args_list)
 
 
 # ---------- LIT-6736: agent litellm_params secret redaction ----------
@@ -1297,7 +1315,9 @@ async def test_update_agent_in_db_always_writes_access_group_ids(body_access_gro
     assert tuple(mock_update.call_args.kwargs["data"]["access_group_ids"]) == tuple(expected)
 
 
-def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM_AgentsTable:
+def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> "LiteLLM_AgentsTable":
+    from prisma.models import LiteLLM_AgentsTable
+
     fields: Final = vars(values) if isinstance(values, SimpleNamespace) else values
     return LiteLLM_AgentsTable.model_validate(
         {
@@ -1324,6 +1344,43 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
             },
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_late_publication_cannot_resurrect_a_deleted_agent_or_replace_its_successor() -> None:
+    registry: Final = AgentRegistry()
+    primary: Final = MagicMock(litellm_agentstable=MagicMock(find_unique=AsyncMock(return_value=None)))
+    client: Final = MagicMock(writer_db=primary)
+    old: Final = AgentResponse(agent_id="retired", agent_name="shared", agent_card_params={})
+    late: Final = Written(old.agent_id, 3, 4, old, AgentWriteEffects((), False))
+    registry.register_agent_from_db(old.model_dump())
+    await late.after_commit(client, registry)
+    assert registry.get_agent_list() == ()
+
+    replacement: Final = old.model_copy(update={"agent_id": "replacement"})
+    registry.register_agent_from_db(replacement.model_dump())
+    await late.after_commit(client, registry)
+    assert registry.get_agent_list() == (replacement,)
+
+
+@pytest.mark.asyncio
+async def test_delayed_publication_and_periodic_reload_use_the_latest_primary_version() -> None:
+    registry: Final = AgentRegistry()
+    old: Final = AgentResponse(agent_id="agent-123", agent_name="before", agent_card_params={}, rpm_limit=40)
+    latest: Final = _stored_agent_row({"agent_name": "after", "rpm_limit": 50})
+    stale: Final = _stored_agent_row(old.model_dump(exclude_none=True))
+    primary: Final = MagicMock(
+        litellm_agentstable=MagicMock(
+            find_unique=AsyncMock(return_value=latest), find_many=AsyncMock(return_value=[latest])
+        )
+    )
+    replica: Final = MagicMock(litellm_agentstable=MagicMock(find_many=AsyncMock(return_value=[stale])))
+    client: Final = MagicMock(db=RoutingPrismaWrapper(primary, replica), writer_db=primary)
+    registry.register_agent_from_db(old.model_dump())
+    await Written(old.agent_id, 3, 4, old, AgentWriteEffects((), False)).after_commit(client, registry)
+    assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
+    registry.load_agents_from_db_and_config(db_agents=await registry.get_all_agents_from_db(client))
+    assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
 
 
 _KILL_SWITCH: Final = {
@@ -1717,7 +1774,7 @@ async def test_application_registration_preserves_its_existing_owner(operation: 
         }
 
 
-def _bound_row(client_id: str, provider: str = "microsoft_entra") -> LiteLLM_AgentsTable:
+def _bound_row(client_id: str, provider: str = "microsoft_entra") -> "LiteLLM_AgentsTable":
     from prisma.models import LiteLLM_AgentIdentity
 
     return _stored_agent_row(
@@ -1785,14 +1842,13 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
     client.db.litellm_agentstable.create = AsyncMock(return_value=_bound_row("new-client", provider))
     client.db.litellm_agentstable.update = AsyncMock(return_value=_bound_row("new-client", provider))
     tx: Final = client.db.tx.return_value.__aenter__.return_value
-    tx.query_raw = AsyncMock(return_value=[])
     tx.litellm_agentstable.delete = AsyncMock(return_value=_bound_row("old-client", provider))
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
     tx.litellm_retiredagent.upsert = AsyncMock()
     incoming: Final[AgentConfig] = {"agent_name": "Agent", "agent_card_params": AgentCard()}
     patch: Final[PatchAgentRequest] = {"agent_name": "Agent"}
 
-    with nullcontext() if commit else pytest.raises(RuntimeError, match="commit refused"):
+    with nullcontext() if commit else pytest.raises(HTTPException, match="store_unavailable"):
         if operation == "create":
             await registry.add_agent_to_db(incoming, client, created_by="admin")
         elif operation == "delete":
@@ -1913,11 +1969,10 @@ async def test_deleting_an_agent_bound_by_a_newer_release_returns_the_row_and_fo
     key: Final = AuthObject.agent_identity("identity_provider_from_a_newer_release", "tenant", "newer-client")
     await cache.async_set_cache(key=key, value="agent-123")
     row: Final = _bound_row("newer-client", provider="identity_provider_from_a_newer_release")
-    client: Final = MagicMock()
+    client: Final = _transactional_prisma()
     tx: Final = client.db.tx.return_value.__aenter__.return_value
     tx.execute_raw = AsyncMock(return_value=0)
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
-    tx.query_raw = AsyncMock(return_value=[])
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
     tx.litellm_retiredagent.upsert = AsyncMock()

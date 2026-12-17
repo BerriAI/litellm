@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 
-from litellm.proxy.agent_endpoints.agent_revision import Refused
+from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+from litellm.proxy.agent_endpoints.agent_revision import Refused, decrypt_snapshot
 from litellm.proxy.agent_endpoints.store_transaction import run_in_store_transaction
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -59,3 +61,141 @@ async def test_a_returned_refusal_after_mutation_rolls_back_on_the_primary(agent
             ).fetchall()
             == []
         )
+
+
+@pytest.mark.asyncio
+async def test_every_admin_save_records_the_persisted_configuration_but_not_spend(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db(
+            {"agent_name": "initial", "litellm_params": {"api_key": "private-marker"}}, client, "alice"
+        )
+        assert saved.version == 1
+        with psycopg.connect(agent_database) as observer:
+            observer.execute('UPDATE "LiteLLM_AgentsTable" SET spend=42 WHERE agent_id=%s', (saved.agent_id,))
+        patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 0}, client, "bob")
+        assert (patched.version, patched.spend) == (2, 42)
+        replaced: Final = await registry.update_agent_in_db(
+            saved.agent_id, {"agent_name": "renamed", "agent_card_params": {"description": "new"}}, client, "bob"
+        )
+        assert (replaced.agent_name, replaced.version, replaced.litellm_params) == (
+            "renamed",
+            3,
+            {"api_key": "private-marker"},
+        )
+        noop: Final = await registry.patch_agent_in_db(saved.agent_id, {}, client, "bob")
+        assert noop.version == 4
+        await registry.delete_agent_from_db(saved.agent_id, client, "alice")
+        with pytest.raises(HTTPException) as conflict:
+            await registry.add_agent_to_db({"agent_name": "reused"}, client, "alice", saved.agent_id)
+        assert conflict.value.status_code == 409
+    with psycopg.connect(agent_database) as observer:
+        rows: Final = observer.execute(
+            'SELECT version, kind, created_by, config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version',
+            (saved.agent_id,),
+        ).fetchall()
+        assert [row[:3] for row in rows] == [
+            (1, "admin_create", "alice"),
+            (2, "admin_edit", "bob"),
+            (3, "admin_edit", "bob"),
+            (4, "admin_edit", "bob"),
+            (5, "delete", "alice"),
+        ]
+        assert rows[-1][3] is None
+        assert all("private-marker" not in row[3] for row in rows[:-1])
+        configs: Final = tuple(decrypt_snapshot(row[3]) for row in rows[:-1])
+        assert configs[0].rpm_limit is None and configs[1].rpm_limit == 0
+        assert configs[2].agent_name == "renamed" and configs[2] == configs[3]
+        assert all(config.litellm_params == {"api_key": "private-marker"} for config in configs)
+        assert (
+            observer.execute('SELECT * FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (saved.agent_id,)).fetchone()
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_group_detachment_commits_only_with_the_delete_tombstone(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "group-member"}, client, "alice")
+        with psycopg.connect(agent_database, autocommit=True) as db:
+            db.execute(
+                'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, access_agent_ids) '
+                "VALUES ('operations', 'operations', %s)",
+                (["other", saved.agent_id],),
+            )
+            members: Final = 'SELECT access_agent_ids FROM "LiteLLM_AccessGroupTable" WHERE access_group_id=%s'
+            revisions: Final = 'SELECT version, kind FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version'
+            db.execute(
+                'ALTER TABLE "LiteLLM_AgentRevision" ADD CONSTRAINT reject_tombstone '
+                "CHECK (kind <> 'delete') NOT VALID"
+            )
+            try:
+                with pytest.raises(HTTPException) as failure:
+                    await registry.delete_agent_from_db(saved.agent_id, client)
+                assert failure.value.status_code == 503
+                assert db.execute(members, ("operations",)).fetchall() == [(["other", saved.agent_id],)]
+                assert db.execute(revisions, (saved.agent_id,)).fetchall() == [(1, "admin_create")]
+            finally:
+                db.execute('ALTER TABLE "LiteLLM_AgentRevision" DROP CONSTRAINT reject_tombstone')
+            await registry.delete_agent_from_db(saved.agent_id, client)
+            assert db.execute(members, ("operations",)).fetchall() == [(["other"],)]
+            assert db.execute(revisions, (saved.agent_id,)).fetchall() == [(1, "admin_create"), (2, "delete")]
+
+
+@pytest.mark.asyncio
+async def test_put_without_a_card_keeps_the_card_and_only_writes_the_supplied_settings(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db(
+            {"agent_name": "keep-card", "agent_card_params": {"description": "original"}}, client, "alice"
+        )
+        changed: Final = await registry.update_agent_in_db(
+            saved.agent_id, {"agent_name": "keep-card", "rpm_limit": 15}, client, "bob"
+        )
+        assert changed.agent_card_params == saved.agent_card_params == {"description": "original"}
+        assert (changed.version, changed.rpm_limit) == (2, 15)
+    with psycopg.connect(agent_database) as observer:
+        row: Final = observer.execute(
+            'SELECT config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=2', (saved.agent_id,)
+        ).fetchone()
+        assert row is not None
+        assert decrypt_snapshot(row[0]).agent_card_params == saved.agent_card_params
+
+
+@pytest.mark.asyncio
+async def test_first_legacy_save_captures_the_preimage_only_on_success(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry: Final = AgentRegistry()
+    with psycopg.connect(agent_database, autocommit=True) as observer:
+        observer.execute(
+            'INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, created_by, updated_by) '
+            "VALUES ('legacy', 'old', '{}', 'author', 'author')"
+        )
+        select: Final = 'SELECT version, agent_name FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
+        history: Final = 'SELECT version, kind, created_by, config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version'
+        async with connected_proxy_prisma(agent_database) as client:
+            monkeypatch.setenv("LITELLM_SALT_KEY", "")
+            with pytest.raises(HTTPException) as failure:
+                await registry.patch_agent_in_db("legacy", {"agent_name": "proposed"}, client, "admin")
+            assert failure.value.status_code == 500
+            assert observer.execute(select, ("legacy",)).fetchall() == [(0, "old")]
+            assert observer.execute(history, ("legacy",)).fetchall() == []
+            monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+            await registry.patch_agent_in_db("legacy", {"agent_name": "new"}, client, "admin")
+        assert observer.execute(select, ("legacy",)).fetchall() == [(1, "new")]
+        baseline, edit = observer.execute(history, ("legacy",)).fetchall()
+        assert baseline[:3] == (0, "baseline", "author")
+        assert decrypt_snapshot(baseline[3]).agent_name == "old"
+        assert edit[:3] == (1, "admin_edit", "admin")
+        assert decrypt_snapshot(edit[3]).agent_name == "new"

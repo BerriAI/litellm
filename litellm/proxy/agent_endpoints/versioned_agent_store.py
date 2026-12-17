@@ -4,8 +4,9 @@ import json
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final, NoReturn, TypeAlias
 
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry, AgentWriteEffects, ReviewedFields
@@ -22,9 +23,11 @@ from litellm.proxy.agent_endpoints.store_transaction import (
     bump_agent_version,
     ensure_legacy_baseline,
     insert_deployed_revision,
+    map_transaction_error,
     normalize_snapshot,
     project_agent_snapshot,
     require_version,
+    run_in_store_transaction,
     run_post_commit,
 )
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
@@ -208,3 +211,56 @@ async def record_deployment(
             encrypt_snapshot(snapshot) if snapshot is not None else None,
         ),
     )
+
+
+def _admin_error(exc: Exception) -> Refused:
+    if isinstance(exc, (HTTPException, ValueError)):
+        raise exc
+    return map_transaction_error(exc)
+
+
+async def commit(
+    prisma_client: PrismaClient, registry: AgentRegistry, command: Command, actor: str
+) -> Written | Refused:
+    async def save(tx: PrismaTransaction) -> Written | Refused:
+        result: Final = await apply_live(tx, registry, command, actor)
+        if isinstance(result, Written):
+            await record_deployment(tx, result, actor)
+        return result
+
+    first: Final = await run_in_store_transaction(prisma_client, save, map_error=_admin_error)
+    retry: Final = (
+        isinstance(command, Patch)
+        and command.expected_version is None
+        and isinstance(first, Refused)
+        and first.code == "stale_version"
+    )
+    outcome: Final = await run_in_store_transaction(prisma_client, save, map_error=_admin_error) if retry else first
+    if isinstance(outcome, Written):
+        await outcome.after_commit(prisma_client, registry)
+    elif retry and outcome.code == "stale_version":
+        return Refused(
+            409, "save_conflict", "This agent changed again. Reload and retry.", current_version=outcome.current_version
+        )
+    return outcome
+
+
+def raise_refusal(result: Refused) -> NoReturn:
+    detail: Final = {
+        "code": result.code,
+        "message": result.message,
+        **({"field": result.field} if result.field is not None else {}),
+        **({"current_version": result.current_version} if result.current_version is not None else {}),
+    }
+    raise HTTPException(result.http_status, detail=detail)
+
+
+async def save_agent(
+    client: PrismaClient, registry: AgentRegistry, command: Create | Replace | Patch, actor: str
+) -> AgentResponse:
+    outcome: Final = await commit(client, registry, command, actor)
+    if isinstance(outcome, Refused):
+        raise_refusal(outcome)
+    if not isinstance(outcome.result, AgentResponse):
+        raise TypeError("Invalid agent write result")
+    return outcome.result.model_copy(update={"version": outcome.version})
