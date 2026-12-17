@@ -726,6 +726,15 @@ def _stream_output_index(chunk: _StreamEvent) -> int | None:
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
 
 
+def _stream_content_index(chunk: _StreamEvent) -> int:
+    content_index: Final = chunk.get("content_index")
+    return content_index if isinstance(content_index, int) and not isinstance(content_index, bool) else 0
+
+
+_CONTENT_PART_TEXT_EVENTS: Final = (
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value,
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value,
+)
 _TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
@@ -837,7 +846,7 @@ def _reasoning_done_stream_chunk(
     )
 
 
-def _shift_annotation(annotation: ChatCompletionAnnotation, offset: int) -> ChatCompletionAnnotation:
+def _shift_annotation(annotation: Mapping[str, object], offset: int) -> ChatCompletionAnnotation:
     shifted: Final = {
         key: value + offset if key in ("start_index", "end_index") and isinstance(value, int) else value
         for key, value in annotation.items()
@@ -2584,6 +2593,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._streamed_content_length: int = 0
+        self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2626,6 +2637,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item_phase: Phase | None = None,
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
+        annotation_offset: int = 0,
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2638,6 +2650,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
+            annotation_offset: Length of the content streamed before the annotated content part
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -2834,6 +2847,22 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 ],
                 provider_specific_fields={PHASE_FIELD: item_phase} if item_phase is not None else None,
             )
+        elif event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value:
+            annotation: Final = require_attributes(stream_event, _StreamEvent, "get").get("annotation")
+            citation: Final = _STREAM_ITEM.validate_python(annotation) if isinstance(annotation, dict) else None
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(
+                            annotations=[_shift_annotation(citation, annotation_offset)]
+                            if citation is not None and citation.get("type") == "url_citation"
+                            else None
+                        ),
+                        finish_reason=None,
+                    )
+                ]
+            )
         elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
             return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
         elif event_type == "response.reasoning_summary_text.delta":
@@ -2950,7 +2979,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         )
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_text_delta_after_structured_answer(event)
+            if self._is_message_content_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
@@ -2963,8 +2992,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item_phase=self._item_phase(event),
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
+                annotation_offset=self._content_part_offset(event),
             )
         )
+        self._streamed_content_length += sum(len(choice.delta.content or "") for choice in translated.choices)
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
         if self._structured_output and _is_message_item_done(event):
@@ -2986,15 +3017,27 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             return event
         return {**fields, "response": {**response, "usage": filled}}
 
-    def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
+    def _is_message_content_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first message item is the whole answer, so
-        text from any later message item is dropped, matching the non-stream fold."""
+        text and annotations from any later message item are dropped, matching the non-stream fold."""
         return (
             self._structured_output
             and self._first_message_item_done
             and _responses_event_type(chunk)
-            in (ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value, ResponsesAPIStreamEvents.REFUSAL_DELTA.value)
+            in (ResponsesAPIStreamEvents.REFUSAL_DELTA.value, *_CONTENT_PART_TEXT_EVENTS)
         )
+
+    def _content_part_offset(self, chunk: _StreamEvent) -> int:
+        """Annotation indices count from the start of their own content part, while the stream
+        joins every part into one content string, as the non-stream fold does."""
+        if _responses_event_type(chunk) not in _CONTENT_PART_TEXT_EVENTS:
+            return 0
+        part: Final = (_stream_output_index(chunk) or 0, _stream_content_index(chunk))
+        if part not in self._content_part_offsets:
+            self._content_part_offsets = MappingProxyType(
+                {**self._content_part_offsets, part: self._streamed_content_length}
+            )
+        return self._content_part_offsets[part]
 
     @staticmethod
     def _empty_content_chunk() -> "ModelResponseStream":
