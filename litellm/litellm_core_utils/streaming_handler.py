@@ -3562,10 +3562,11 @@ class CustomStreamWrapper:
         read: Final = applied.read if isinstance(applied, httpx.Timeout) else applied
         silence: Final = f" for {read:g}s" if isinstance(read, int | float) else ""
         deployment: Final = "/".join(part for part in (stalled.llm_provider, stalled.model) if part)
-        return (
+        explanation: Final = (
             f". The stream from {deployment} sent no data{silence}, the longest silence this request allows. "
             "Raise `stream_timeout` on the model to allow longer pauses between chunks."
         )
+        return "" if stalled.message.endswith(explanation) else explanation
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """

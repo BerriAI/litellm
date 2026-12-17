@@ -2808,6 +2808,31 @@ async def test_a_timeout_an_inner_stream_already_mapped_is_explained_only_when_t
     )
 
 
+@pytest.mark.asyncio
+async def test_a_stream_that_stalls_while_it_opens_is_explained_once(logging_obj: Logging):
+    async def _stall_while_opening(client: object) -> NoReturn:
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    logging_obj.record_applied_timeout(35)
+    response: Final = CustomStreamWrapper(
+        completion_stream=None,
+        model="gemini-2.5-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="gemini",
+        make_call=_stall_while_opening,
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        "The stream from gemini/gemini-2.5-flash sent no data for 35s, the longest silence this request allows. "
+        "Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
 def _stall_before_the_answer(request: httpx.Request) -> NoReturn:
     raise httpx.ReadTimeout("no answer in time", request=request)
 
