@@ -13,7 +13,7 @@ from litellm.llms.anthropic.common_utils import AnthropicModelInfo, context_mana
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, AnthropicCountTokensConfig
 from litellm.llms.base_llm.base_utils import deployment_timeout, optional_str
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
-from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url
+from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url, is_bedrock_mantle_route
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensRequestError, aws_credentials_error
 from litellm.llms.bedrock.count_tokens.transformation import count_tokens_messages_problem
 from litellm.llms.bedrock_mantle.common_utils import (
@@ -64,6 +64,13 @@ def _count_timeout(litellm_params: Mapping[str, object]) -> float | httpx.Timeou
             pool=_capped_seconds(configured.pool),
         )
     return _capped_seconds(configured)
+
+
+def _inference_workspace(litellm_params: Mapping[str, object]) -> str | None:
+    model: Final = optional_str(litellm_params.get("model")) or ""
+    if not (is_bedrock_mantle_deployment(litellm_params) or is_bedrock_mantle_route(model)):
+        return None
+    return optional_str(litellm_params.get("aws_bedrock_project_id"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,7 +171,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 *context_management_betas(request.get("context_management")),
                 *AnthropicModelInfo().thinking_betas(request_data.get("thinking")),
             )
-            project_id: Final = optional_str(litellm_params.get("aws_bedrock_project_id"))
+            project_id: Final = _inference_workspace(litellm_params)
             verbose_logger.debug("Making bedrock-mantle count_tokens request to: %s", endpoint_url)
             signed_headers: dict[str, object]  # mutable-ok: the callee's own dict
             signed_headers, signed_body = await run_aws_signing(

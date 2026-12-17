@@ -315,23 +315,29 @@ async def test_bedrock_deployments_mantle_count_keeps_the_public_host_and_its_si
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_ambient_mantle_settings")
 @pytest.mark.parametrize(
-    ("project_params", "expected_workspace"),
-    [({"aws_bedrock_project_id": "proj_abc123def456"}, "proj_abc123def456"), ({}, None)],
-    ids=["project-set", "no-project"],
+    ("deployment", "expected_workspace"),
+    [
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"},
+            "proj_abc123def456",
+        ),
+        ({"model": "bedrock_mantle/anthropic.claude-opus-5-5"}, None),
+        (
+            {"model": "bedrock/mantle/anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"},
+            "proj_abc123def456",
+        ),
+        ({"model": "bedrock/us.anthropic.claude-opus-5-5", "aws_bedrock_project_id": "proj_abc123def456"}, None),
+    ],
+    ids=["bedrock-mantle-project-set", "bedrock-mantle-no-project", "bedrock-mantle-route", "bedrock-runtime-claude"],
 )
-async def test_a_bedrock_mantle_count_runs_in_the_workspace_its_inference_uses(
-    project_params: dict[str, str], expected_workspace: str | None
+async def test_a_mantle_count_runs_in_the_workspace_its_deployments_inference_uses(
+    deployment: dict[str, str], expected_workspace: str | None
 ) -> None:
     mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
 
     await BedrockMantleCountTokensHandler().handle_count_tokens_request(
         request_data=dict(REQUEST),
-        litellm_params={
-            **_DEPLOYMENT_CREDENTIALS,
-            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
-            "aws_region_name": "us-east-1",
-            **project_params,
-        },
+        litellm_params={**_DEPLOYMENT_CREDENTIALS, "aws_region_name": "us-east-1", **deployment},
         resolved_model="anthropic.claude-opus-5-5",
         client=_client(mantle),
     )
