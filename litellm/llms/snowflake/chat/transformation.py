@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from typing_extensions import ReadOnly
@@ -63,6 +64,13 @@ _CLAUDE_MODEL_PREFIXES: Final = (
     "claude_",
 )
 
+_CORTEX_MESSAGES_ROUTE: Final = "cortex/v1/messages"
+_CORTEX_CHAT_COMPLETIONS_ROUTE: Final = "cortex/v1/chat/completions"
+_CORTEX_ENDPOINT_SUFFIXES: Final = (
+    f"/{_CORTEX_MESSAGES_ROUTE}",
+    f"/{_CORTEX_CHAT_COMPLETIONS_ROUTE}",
+)
+
 
 class _AnthropicContentBlock(TypedDict, total=False):
     type: ReadOnly[str]
@@ -109,6 +117,14 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _full_cortex_endpoint_url(api_base: str) -> str | None:
+    parts: Final = urlsplit(api_base)
+    normalized_path: Final = parts.path.rstrip("/")
+    if not normalized_path.endswith(_CORTEX_ENDPOINT_SUFFIXES):
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, normalized_path, parts.query, parts.fragment))
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -268,10 +284,13 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        api_base = self._get_api_base(api_base, optional_params)
-        if is_snowflake_claude_model(model):
-            return join_api_base(api_base, "cortex/v1/messages")
-        return join_api_base(api_base, "cortex/v1/chat/completions")
+        if api_base:
+            full_endpoint_url: Final = _full_cortex_endpoint_url(api_base)
+            if full_endpoint_url is not None:
+                return full_endpoint_url
+        resolved_base: Final = self._get_api_base(api_base, optional_params)
+        route: Final = _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
+        return join_api_base(resolved_base, route)
 
     def validate_environment(
         self,
