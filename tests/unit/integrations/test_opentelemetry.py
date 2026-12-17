@@ -3730,6 +3730,72 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         self.assertEqual(parsed[0]["parts"][0]["content"], "Hello back!")
         self.assertEqual(parsed[0]["finish_reason"], "stop")
 
+    def test_output_messages_record_tool_calls_of_a_model_response_as_parts(self):
+        otel: Final = OpenTelemetry()
+        mock_span: Final = MagicMock()
+        kwargs: Final = {
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "standard_logging_object": {"id": "test-id", "call_type": "completion", "metadata": {}},
+        }
+        response_obj: Final = litellm.ModelResponse(
+            id="test-response-id",
+            model="gpt-4",
+            choices=[
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"q": "weather"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+        )
+
+        otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=response_obj)
+
+        output_messages: Final = [
+            json.loads(call[0][1])
+            for call in mock_span.set_attribute.call_args_list
+            if call[0][0] == "gen_ai.output.messages"
+        ]
+        self.assertEqual(
+            output_messages,
+            [
+                [
+                    {
+                        "role": "assistant",
+                        "parts": [{"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": {"q": "weather"}}],
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            ],
+        )
+
+    def test_input_messages_record_assistant_tool_calls_after_the_text_part(self):
+        tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "not json"}}
+
+        transformed: Final = OpenTelemetry()._transform_messages_to_otel_semantic_conventions(
+            [{"role": "assistant", "content": "Checking.", "tool_calls": [tool_call]}]
+        )
+
+        self.assertEqual(
+            transformed[0]["parts"],
+            [
+                {"type": "text", "content": "Checking."},
+                {"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": "not json"},
+            ],
+        )
+
     def test_usage_tokens_use_new_naming_convention(self):
         """
         Test that token usage uses the OTEL 1.38 naming convention:

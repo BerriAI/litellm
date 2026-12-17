@@ -18,6 +18,8 @@ from litellm.cost.shared.uplifts import get_fedramp_uplift_multiplier, get_regio
 from litellm.types.utils import ImageResponse, ModelInfo, Usage
 from litellm.utils import get_model_info
 
+_FULL_CACHE_SPLIT_PROVIDERS: Final = frozenset({"openai", "azure"})
+
 
 def cost_calculator(
     model: str,
@@ -92,17 +94,6 @@ def _rendering_cost(
         verbose_logger.debug("No usage data available for %s, cannot calculate token-based cost", model)
         return flat_image_cost(price_table, image_response)
 
-    # A chat Usage with an explicit output breakdown: cost via generic_cost_per_token.
-    if isinstance(usage, Usage) and usage.completion_tokens_details is not None:
-        return calculate_image_token_cost(
-            model=model,
-            usage=usage,
-            custom_llm_provider=provider,
-            model_info=price_table,
-            report_token_cost=report_token_cost,
-            data_residency=uplift_residency,
-        )
-
     # ImageUsage / ResponseAPIUsage: reuse the shared helper (same path as
     # azure_ai/gemini/vertex_ai). It prices generated output tokens at
     # output_cost_per_image_token, classifying them as image tokens when the provider
@@ -115,6 +106,7 @@ def _rendering_cost(
             model_info=price_table,
             report_token_cost=report_token_cost,
             data_residency=uplift_residency,
+            infer_full_cache_split=provider in _FULL_CACHE_SPLIT_PROVIDERS,
         )
         if token_based_cost is not None:
             return token_based_cost

@@ -68736,6 +68736,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 4.4e-06,
         "input_cost_per_token_above_272k_tokens": 8.8e-06,
@@ -68771,6 +68772,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 4e-06,
         "input_cost_per_token_above_272k_tokens": 8e-06,
@@ -68841,6 +68843,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
     },
     "us.openai.gpt-daybreak-blue-6-sol": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-06,
         "input_cost_per_token_above_272k_tokens": 4.4e-06,
@@ -68876,6 +68879,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-6-sol": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -68946,6 +68950,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.1e-07,
         "input_cost_per_token_above_272k_tokens": 2.2e-07,
@@ -68981,6 +68986,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
+        "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_above_272k_tokens": 2e-07,

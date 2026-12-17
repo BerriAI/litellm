@@ -3087,6 +3087,65 @@ def test_adaptive_thinking_output_config_effort_preserved_for_claude_model(model
     assert on_the_wire["output_config"] == {"effort": "max"}
 
 
+@pytest.mark.parametrize(
+    "blue_model, red_model",
+    [
+        ("converse/global.openai.gpt-daybreak-blue-6-sol", "converse/global.openai.gpt-6-cyber"),
+        ("global.openai.gpt-daybreak-blue-6-sol", "global.openai.gpt-6-cyber"),
+    ],
+)
+def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reasoning_effort(
+    blue_model: str, red_model: str, local_model_cost_map: None
+) -> None:
+    """Claude Code sends ``thinking: {"type": "adaptive"}`` plus ``output_config.effort``. For a GPT target the
+    adapter turns that into ``reasoning_effort``, and Converse has to send it as ``reasoning.effort``. Daybreak
+    Blue used to get an Anthropic ``thinking`` block instead (Bedrock 400) while Red, whose row is identical
+    except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
+
+    The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+    from litellm.utils import get_optional_params
+
+    def converse_reasoning_fields(model: str) -> Mapping[str, object]:
+        anthropic_request: Final = AnthropicMessagesRequest(
+            model=model,
+            max_tokens=32000,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "adaptive", "display": "omitted"},
+            output_config={"effort": "high"},
+            tools=[
+                {
+                    "name": "Read",
+                    "description": "Read a file from the local filesystem.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                        "required": ["file_path"],
+                    },
+                }
+            ],
+        )
+        openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            anthropic_message_request=anthropic_request
+        )
+        request_kwargs: Final = {
+            key: openai_request[key]
+            for key in ("reasoning_effort", "thinking", "output_config", "tools")
+            if key in openai_request
+        }
+        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
+        return additional_request_params
+
+    blue: Final = converse_reasoning_fields(blue_model)
+
+    assert "thinking" not in blue
+    assert blue["reasoning"] == {"effort": "high"}
+    assert blue == converse_reasoning_fields(red_model)
+
+
 def test_adaptive_thinking_format_only_output_config_not_forwarded_for_claude_model():
     """When `output_config` carries only `format`, nothing effort-bearing remains, so the
     translator must not forward an empty `output_config` dict."""
