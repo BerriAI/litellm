@@ -300,6 +300,32 @@ async def test_custom_code_sandbox_merges_caller_metadata_with_litellm_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_custom_code_sandbox_never_sees_the_live_user_api_key_auth_object(metadata_key: str) -> None:
+    """The proxy also writes a live UserAPIKeyAuth object into this same metadata bucket for MCP
+    access control. Guardrail code must never reach it: a pydantic model's own public methods
+    (its deprecated, pickle-backed parse_raw among them) aren't visible to the sandbox's attribute
+    guard, so handing the object itself through would hand those methods through too."""
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    code = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    auth = request_data['metadata'].get('user_api_key_auth')\n"
+        "    return flag('check', metadata={'auth_is_reachable': auth is not None})\n"
+    )
+    guardrail = _compile(code)
+    request_data = {
+        "model": "m",
+        metadata_key: {"user_api_key_auth": UserAPIKeyAuth(api_key="fake-key", user_id="someone")},
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry = request_data[metadata_key]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"]["auth_is_reachable"] is False
+
+
+@pytest.mark.asyncio
 async def test_custom_code_sandbox_ignores_top_level_identity_fields():
     """Only the proxy-owned metadata buckets carry identity; user_api_key_* keys at the top level
     of the request body are caller-controlled on ordinary routes and must never become ids."""
@@ -567,9 +593,7 @@ async def test_caller_headers_pass_through_untouched_when_url_validation_is_disa
 @pytest.mark.parametrize(("method", "body"), [("PUT", "put"), ("DELETE", "deleted"), ("PATCH", "patched")])
 async def test_http_request_other_methods_reach_an_allowlisted_host(local_server, monkeypatch, method, body):
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [f"127.0.0.1:{local_server.port}"])
-    guardrail = _reporting_guardrail(
-        f'http_request("http://127.0.0.1:{local_server.port}/marker", method="{method}")'
-    )
+    guardrail = _reporting_guardrail(f'http_request("http://127.0.0.1:{local_server.port}/marker", method="{method}")')
 
     reason = await _block_reason(guardrail)
 
