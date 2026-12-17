@@ -80,19 +80,18 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             mirrored_messages: Final = (
                 {"messages": [{"role": "user", "content": guardrailed_prompt}]} if messages else {}
             )
-            data.update({"prompt": guardrailed_prompt} | mirrored_messages)
 
             verbose_proxy_logger.debug(
                 "OpenAI Image Generation: Applied guardrail to prompt. Original length: %d, New length: %d",
                 len(text),
                 len(guardrailed_prompt),
             )
-        else:
-            verbose_proxy_logger.debug(
-                "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
-                type(prompt),
-            )
+            return {**data, "prompt": guardrailed_prompt, **mirrored_messages}
 
+        verbose_proxy_logger.debug(
+            "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
+            type(prompt),
+        )
         return data
 
     async def process_output_response(
