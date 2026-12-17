@@ -64,7 +64,11 @@ attributes! {
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
     gemini_audio_only_live: bool,
+    /// What a Gemini model does on every API that serves it.
+    gemini_model_config: GeminiModelConfig,
     gemini_native_audio: bool,
+    /// What depends on Google AI Studio serving the model.
+    gemini_provider_config: GeminiProviderConfig,
     gemini_requires_thought_signature: bool,
     gemini_supports_function_call_id: bool,
     gemini_supports_integer_enums: bool,
@@ -150,6 +154,8 @@ attributes! {
     use_openai_responses_path: bool,
     uses_embed_content: bool,
     vertex_ai_audio_api: VertexAiAudioApi,
+    /// What depends on Vertex AI serving the model.
+    vertex_ai_provider_config: VertexAiProviderConfig,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
@@ -166,6 +172,47 @@ pub struct TokenCountModel {
     pub litellm_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+}
+
+/// A row's `gemini_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Default, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiModelConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_only_live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_thought_signature: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_function_call_id: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_integer_enums: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_penalty_parameters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_response_json_schema: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses_thinking_level: Option<bool>,
+}
+
+/// A row's `gemini_provider_config`. An absent key leaves that behavior to the row's flat field or the model name.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Default, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiProviderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses_v1alpha_api: Option<bool>,
+}
+
+/// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Default, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct VertexAiProviderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_api: Option<VertexAiAudioApi>,
 }
 
 /// Free grounded search requests per period, shared across the models of one group.
@@ -378,6 +425,16 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::gemini_model_config("gemini_model_config", json!({"native_audio": true, "uses_thinking_level": false}), true)]
+    #[case::gemini_model_config_empty("gemini_model_config", json!({}), true)]
+    #[case::gemini_model_config_unknown_key("gemini_model_config", json!({"uses_thinking": false}), false)]
+    #[case::gemini_model_config_not_a_flag("gemini_model_config", json!({"uses_thinking_level": "yes"}), false)]
+    #[case::gemini_model_config_not_an_object("gemini_model_config", json!(true), false)]
+    #[case::gemini_provider_config("gemini_provider_config", json!({"uses_v1alpha_api": true}), true)]
+    #[case::gemini_provider_config_model_key("gemini_provider_config", json!({"uses_thinking_level": true}), false)]
+    #[case::vertex_ai_provider_config("vertex_ai_provider_config", json!({"audio_api": "lyria_predict"}), true)]
+    #[case::vertex_ai_provider_config_unknown_api("vertex_ai_provider_config", json!({"audio_api": "lyria"}), false)]
+    #[case::vertex_ai_provider_config_gemini_key("vertex_ai_provider_config", json!({"uses_v1alpha_api": true}), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
