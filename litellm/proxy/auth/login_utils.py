@@ -486,9 +486,9 @@ async def _sign_in(
             )
 
         # Share one account-level failed-attempt counter across email and alias logins for the same user
-        # so knowing both identifiers does not double the password-guess budget.
+        # in a dedicated "account" namespace so submitted usernames cannot collide with or clear it.
         account_attempt: Final = (
-            await attempt.throttle.attempt(f"user_id:{user_id}")
+            await attempt.throttle.attempt(user_id, key_namespace="account")
             if isinstance(getattr(attempt, "throttle", None), LoginThrottle)
             and isinstance(user_id, str)
             and user_id

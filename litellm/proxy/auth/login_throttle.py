@@ -312,23 +312,23 @@ class LoginThrottle:
             enabled=not exempt and not _rate_limit_disabled(),
         )
 
-    def _keys(self, username: str) -> _Keys:
+    def _keys(self, username: str, *, key_namespace: Literal["user", "account"] = "user") -> _Keys:
         group: Final = source_group(self.client_ip)
         user: Final = hashlib.sha256(username.casefold().encode("utf-8")).hexdigest()
         return _Keys(
-            pair_counter=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:user:{user}",
-            pair_block=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:block:user:{user}",
+            pair_counter=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:{key_namespace}:{user}",
+            pair_block=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:block:{key_namespace}:{user}",
             source_counter=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:source",
             source_block=f"{LOGIN_THROTTLE_CACHE_KEY_PREFIX}:{{{group}}}:block:source",
         )
 
-    async def attempt(self, username: str) -> LoginAttempt:
+    async def attempt(self, username: str, *, key_namespace: Literal["user", "account"] = "user") -> LoginAttempt:
         """Refuses a blocked key before any credential is looked at; otherwise hands back the attempt to settle."""
         if not self.enabled:
-            return LoginAttempt(throttle=self, username=username)
-        block: Final = await self._active_block(self._keys(username))
+            return LoginAttempt(throttle=self, username=username, key_namespace=key_namespace)
+        block: Final = await self._active_block(self._keys(username, key_namespace=key_namespace))
         if block is None:
-            return LoginAttempt(throttle=self, username=username)
+            return LoginAttempt(throttle=self, username=username, key_namespace=key_namespace)
         verbose_proxy_logger.warning(
             "Admin UI sign-in refused: the %s is blocked for %s more seconds; username=%r source=%s",
             block.scope,
@@ -371,8 +371,8 @@ class LoginThrottle:
         return max(math.ceil(expires_at - time.time()), 0)
 
     @with_service_target("login_throttle")
-    async def record_failure(self, username: str) -> _BlockTtls:
-        keys: Final = self._keys(username)
+    async def record_failure(self, username: str, *, key_namespace: Literal["user", "account"] = "user") -> _BlockTtls:
+        keys: Final = self._keys(username, key_namespace=key_namespace)
         source_limit: Final = self.source_limit or 0
         if self.redis_cache is not None:
             try:
@@ -399,8 +399,8 @@ class LoginThrottle:
         return self.block_seconds
 
     @with_service_target(_LOGIN_THROTTLE_TARGET)
-    async def clear_pair(self, username: str) -> None:
-        pair_counter: Final = self._keys(username).pair_counter
+    async def clear_pair(self, username: str, *, key_namespace: Literal["user", "account"] = "user") -> None:
+        pair_counter: Final = self._keys(username, key_namespace=key_namespace).pair_counter
         if self.redis_cache is not None:
             try:
                 await self.redis_cache.async_delete_cache(pair_counter)
@@ -430,20 +430,21 @@ class LoginThrottle:
 class LoginAttempt:
     throttle: LoginThrottle
     username: str
+    key_namespace: Literal["user", "account"] = "user"
 
     async def refuse_if_blocked_while_waiting(self) -> None:
         """Refuses a login that waited in line while failures ahead of it blocked this key."""
-        await self.throttle.attempt(self.username)
+        await self.throttle.attempt(self.username, key_namespace=self.key_namespace)
 
     async def succeeded(self) -> None:
         if not self.throttle.enabled:
             return
-        await self.throttle.clear_pair(self.username)
+        await self.throttle.clear_pair(self.username, key_namespace=self.key_namespace)
 
     async def failed(self) -> None:
         if not self.throttle.enabled:
             return
-        user_block, source_block = await self.throttle.record_failure(self.username)
+        user_block, source_block = await self.throttle.record_failure(self.username, key_namespace=self.key_namespace)
         if user_block == 0 and source_block == 0:
             return
         verbose_proxy_logger.warning(
