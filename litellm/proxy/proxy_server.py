@@ -154,7 +154,9 @@ from litellm.proxy._types import (
     CommonProxyErrors,
     ConfigFieldDelete,
     ConfigFieldInfo,
+    ConfigFieldStatusResponse,
     ConfigFieldUpdate,
+    ConfigFieldUpdateResponse,
     ConfigGeneralSettings,
     ConfigList,
     ConfigYAML,
@@ -1251,6 +1253,7 @@ litellm.suppress_debug_info = True
 import json
 
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     File,
@@ -21419,14 +21422,31 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
     openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
-    include_in_schema=False,
+    responses={200: {"model": ConfigFieldUpdateResponse | ConfigFieldStatusResponse}},
 )
 async def update_config_general_settings(
-    data: ConfigFieldUpdate,
+    data: Annotated[
+        ConfigFieldUpdate,
+        Body(
+            openapi_examples={
+                "claude_code_gateway_managed_settings": {
+                    "summary": "Claude Code managed settings",
+                    "value": {
+                        "config_type": "general_settings",
+                        "field_name": "claude_code_gateway_managed_settings",
+                        "field_value": {"permissions": {"defaultMode": "plan"}},
+                    },
+                }
+            }
+        ),
+    ],
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Update a specific field in litellm general settings
+    Store one `general_settings` field in the database, replacing its stored value. Proxy admin only.
+
+    A field set in config.yaml is owned by the file and cannot be changed here. Other workers, other pods and restarts
+    load the stored value only when `general_settings.store_model_in_db` is true.
     """
     global prisma_client
     ## VALIDATION ##

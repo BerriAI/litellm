@@ -3041,6 +3041,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/claude_code_gateway/managed/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Managed Settings
+         * @description The organization-wide Claude Code managed settings the gateway serves to signed-in Claude Code clients.
+         *
+         *     Set them with `general_settings.claude_code_gateway_managed_settings` in config.yaml, or store them in the database
+         *     as a proxy admin with `POST /config/field/update`. The response carries an ETag.
+         */
+        get: operations["managed_settings_claude_code_gateway_managed_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/cloudzero/delete": {
         parameters: {
             query?: never;
@@ -3535,7 +3558,10 @@ export interface paths {
         put?: never;
         /**
          * Update Config General Settings
-         * @description Update a specific field in litellm general settings
+         * @description Store one `general_settings` field in the database, replacing its stored value. Proxy admin only.
+         *
+         *     A field set in config.yaml is owned by the file and cannot be changed here. Other workers, other pods and restarts
+         *     load the stored value only when `general_settings.store_model_in_db` is true.
          */
         post: operations["update_config_general_settings_config_field_update_post"];
         delete?: never;
@@ -33407,6 +33433,17 @@ export interface components {
              */
             max_images: number;
         };
+        /** ClaudeCodeManagedSettings */
+        ClaudeCodeManagedSettings: {
+            /** Checksum */
+            checksum: string;
+            /** Settings */
+            settings: {
+                [key: string]: unknown;
+            };
+            /** Uuid */
+            uuid: string;
+        };
         /**
          * Click
          * @description A click action.
@@ -33862,6 +33899,16 @@ export interface components {
              */
             source: "config" | "db" | "env" | "default" | "unset";
         };
+        /** ConfigFieldStatusResponse */
+        ConfigFieldStatusResponse: {
+            /** Message */
+            message: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "success";
+        };
         /** ConfigFieldUpdate */
         ConfigFieldUpdate: {
             /**
@@ -33873,6 +33920,19 @@ export interface components {
             field_name: string;
             /** Field Value */
             field_value: unknown;
+        };
+        /** ConfigFieldUpdateResponse */
+        ConfigFieldUpdateResponse: {
+            /** Last Run At */
+            last_run_at: string | null;
+            /** Param Name */
+            param_name: string;
+            /** Param Value */
+            param_value: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /** Reload Revision */
+            reload_revision: number;
         };
         /**
          * ConfigGeneralSettings
@@ -63919,6 +63979,40 @@ export interface operations {
             };
         };
     };
+    managed_settings_claude_code_gateway_managed_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeManagedSettings"];
+                };
+            };
+            /** @description `If-None-Match` matches the current ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The gateway is disabled or no managed settings are set */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     delete_cloudzero_settings_cloudzero_delete_delete: {
         parameters: {
             query?: never;
@@ -64675,7 +64769,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ConfigFieldUpdateResponse"] | components["schemas"]["ConfigFieldStatusResponse"];
                 };
             };
             /** @description Validation Error */

@@ -2486,6 +2486,22 @@ class ConfigFieldUpdate(LiteLLMPydanticObjectBase):
     config_type: Literal["general_settings"]
 
 
+class ConfigFieldUpdateResponse(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    param_name: str
+    param_value: Mapping[str, JsonValue] | None
+    last_run_at: datetime | None
+    reload_revision: int
+
+
+class ConfigFieldStatusResponse(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    message: str
+    status: Literal["success"]
+
+
 class ConfigFieldDelete(LiteLLMPydanticObjectBase):
     config_type: Literal["general_settings"]
     field_name: str

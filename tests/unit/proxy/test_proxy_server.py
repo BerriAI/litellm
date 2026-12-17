@@ -4867,6 +4867,19 @@ def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
     assert f"general_settings.{key} can only be set in the YAML config file" in response.text
 
 
+def test_swagger_example_for_claude_code_managed_settings_passes_field_update_validation() -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigFieldUpdate, ConfigGeneralSettings
+
+    operation: Final = proxy_server.app.openapi()["paths"]["/config/field/update"]["post"]
+    examples: Final = operation["requestBody"]["content"]["application/json"]["examples"]
+    update: Final = ConfigFieldUpdate.model_validate(examples["claude_code_gateway_managed_settings"]["value"])
+
+    proxy_server._reject_yaml_only_general_settings_update((update.field_name,))
+    stored: Final = ConfigGeneralSettings.model_validate({update.field_name: update.field_value})
+    assert getattr(stored, update.field_name) == update.field_value
+
+
 def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
     from fastapi import HTTPException
 

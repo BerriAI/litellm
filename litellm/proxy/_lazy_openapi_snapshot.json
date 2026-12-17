@@ -7893,9 +7893,68 @@
   },
   "claude_code_gateway": {
     "components": {
-      "schemas": {}
+      "schemas": {
+        "ClaudeCodeManagedSettings": {
+          "properties": {
+            "checksum": {
+              "title": "Checksum",
+              "type": "string"
+            },
+            "settings": {
+              "additionalProperties": true,
+              "title": "Settings",
+              "type": "object"
+            },
+            "uuid": {
+              "title": "Uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "uuid",
+            "checksum",
+            "settings"
+          ],
+          "title": "ClaudeCodeManagedSettings",
+          "type": "object"
+        }
+      }
     },
-    "paths": {}
+    "paths": {
+      "/claude_code_gateway/managed/settings": {
+        "get": {
+          "description": "The organization-wide Claude Code managed settings the gateway serves to signed-in Claude Code clients.\n\nSet them with `general_settings.claude_code_gateway_managed_settings` in config.yaml, or store them in the database\nas a proxy admin with `POST /config/field/update`. The response carries an ETag.",
+          "operationId": "managed_settings_claude_code_gateway_managed_settings_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ClaudeCodeManagedSettings"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "304": {
+              "description": "`If-None-Match` matches the current ETag"
+            },
+            "404": {
+              "description": "The gateway is disabled or no managed settings are set"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Managed Settings",
+          "tags": [
+            "claude_code_gateway"
+          ]
+        }
+      }
+    }
   },
   "claude_code_marketplace": {
     "components": {
