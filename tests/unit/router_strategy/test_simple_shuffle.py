@@ -5,8 +5,9 @@ import pytest
 from pydantic import ValidationError
 
 from litellm import Router
+from litellm.router_api import ChangeSet
 from litellm.router_strategy.simple_shuffle import simple_shuffle
-from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
+from litellm.types.router import Deployment, DeploymentTypedDict, LiteLLMParamsTypedDict
 
 DRAWS = 200
 
@@ -194,4 +195,27 @@ def test_router_skips_a_stored_deployment_with_a_negative_weight_and_serves_the_
 
     picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
 
+    assert picked == {"valid"}
+
+
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+@pytest.mark.parametrize("ignore_invalid_deployments", [True, False])
+def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
+    metric: str, ignore_invalid_deployments: bool
+) -> None:
+    router = Router(
+        model_list=[_deployment("valid", {metric: 1})],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        ignore_invalid_deployments=ignore_invalid_deployments,
+    )
+    change = ChangeSet(upsert=[Deployment.model_validate(_deployment("invalid", {metric: -1}))])
+
+    if ignore_invalid_deployments:
+        assert router.apply(change).upserted == [None]
+    else:
+        with pytest.raises(ValidationError, match="must be a finite number >= 0"):
+            router.apply(change)
+
+    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
     assert picked == {"valid"}

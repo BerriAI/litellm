@@ -1554,6 +1554,8 @@ class HostRegistry(HostModelInfo):
             and self._core_has_model_id(deployment.model_info.id)
         ):
             return {"skip": True}
+        for metric in ("weight", "rpm", "tpm"):
+            assign_litellm_param_strictly(deployment.litellm_params, metric, getattr(deployment.litellm_params, metric))
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
