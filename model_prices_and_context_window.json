@@ -32153,6 +32153,33 @@
         "output_cost_per_billable_unit": 0.01,
         "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
     },
+    "fal_ai/tripo3d/h3.5/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/text-to-3d"
+    },
+    "fal_ai/tripo3d/h3.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.5/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/multiview-to-3d"
+    },
     "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d": {
         "litellm_provider": "fal_ai",
         "metadata": {
@@ -89808,14 +89835,14 @@
         "input_cost_per_token_flex": 8.4e-07,
         "input_cost_per_token_priority": 2.94e-06,
         "litellm_provider": "bedrock_converse",
-        "max_input_tokens": 1000000,
+        "max_input_tokens": 872000,
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 5.28e-06,
         "output_cost_per_token_batches": 2.64e-06,
         "output_cost_per_token_flex": 2.64e-06,
         "output_cost_per_token_priority": 9.24e-06,
-        "source": "https://aws.amazon.com/bedrock/pricing/",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -89843,14 +89870,14 @@
         "input_cost_per_token_flex": 9.24e-07,
         "input_cost_per_token_priority": 3.234e-06,
         "litellm_provider": "bedrock_converse",
-        "max_input_tokens": 1000000,
+        "max_input_tokens": 872000,
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 5.808e-06,
         "output_cost_per_token_batches": 2.904e-06,
         "output_cost_per_token_flex": 2.904e-06,
         "output_cost_per_token_priority": 1.0164e-05,
-        "source": "https://aws.amazon.com/bedrock/pricing/",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5-3.html",
         "supports_audio_input": false,
         "supports_function_calling": true,
         "supports_native_structured_output": true,
@@ -91885,6 +91912,23 @@
             "/v1/images/generations",
             "/v1/images/edits",
             "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
+    },
+    "meta/muse-image-2.0": {
+        "litellm_provider": "meta",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
         ],
         "supported_modalities": [
             "text",
@@ -109004,6 +109048,26 @@
         "supported_endpoints": [
             "/v1/images/generations"
         ]
+    },
+    "fal_ai/meta/muse-image-2": {
+        "litellm_provider": "fal_ai",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://fal.ai/models/meta/muse-image-2",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/meta/muse-image-2/edit": {
+        "litellm_provider": "fal_ai",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://fal.ai/models/meta/muse-image-2/edit",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
     },
     "fal_ai/minimax/h3-max-turbo/extend-video": {
         "litellm_provider": "fal_ai",

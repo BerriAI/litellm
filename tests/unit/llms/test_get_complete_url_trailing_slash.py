@@ -135,6 +135,7 @@ API_BASE_IS_THE_FULL_URL: Final[Mapping[str, str]] = MappingProxyType(
             "base_llm.image_generation.transformation.BaseImageGenerationConfig",
             "base_llm.image_variations.transformation.BaseImageVariationConfig",
             "base_llm.vector_store.transformation.BaseDirectVectorStoreConfig",
+            "bedrock.chat.converse_transformation.AmazonConverseConfig",
             "bedrock.realtime.transformation.BedrockRealtimeConfig",
             "bedrock.search.transformation.AgentCoreSearchConfig",
             "brave.search.transformation.BraveSearchConfig",
