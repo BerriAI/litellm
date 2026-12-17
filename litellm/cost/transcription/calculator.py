@@ -103,7 +103,6 @@ def deployment_row_transcription_cost(
     duration: float,
     service_tier: str | None,
     data_residency: str | None,
-    vertex_location: str | None,
 ) -> tuple[float, float] | None:
     """Price a transcription from the deployment's own row. None means the row prices neither the reported tokens nor seconds."""
     from litellm.cost.shared.audio import cost_per_second as openai_cost_per_second
@@ -121,7 +120,6 @@ def deployment_row_transcription_cost(
             service_tier=service_tier,
             data_residency=data_residency,
             model_info=row,
-            vertex_location=vertex_location,
         )
     if row.get("input_cost_per_second") is None and row.get("output_cost_per_second") is None:
         return None

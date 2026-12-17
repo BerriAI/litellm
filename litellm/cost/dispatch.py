@@ -333,7 +333,6 @@ def _override_row_cost(
             duration=audio_transcription_file_duration,
             service_tier=service_tier,
             data_residency=data_residency,
-            vertex_location=vertex_location,
         )
         if deployment_row is not None and custom_llm_provider is not None and call_type in _TRANSCRIPTION_CALL_TYPES
         else None
