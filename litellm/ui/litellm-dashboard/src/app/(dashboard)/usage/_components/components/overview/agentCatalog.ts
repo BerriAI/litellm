@@ -6,6 +6,7 @@ import githubLogo from "../../../../../../../public/assets/logos/github.svg";
 import hermesLogo from "../../../../../../../public/assets/logos/hermes.png";
 import langchainLogo from "../../../../../../../public/assets/logos/langchain.svg";
 import litellmLogo from "../../../../../../../public/assets/logos/litellm_monogram.svg";
+import moyaiLogo from "../../../../../../../public/assets/moyai/moyai-favicon.svg";
 import openaiLogo from "../../../../../../../public/assets/logos/openai_small.svg";
 import openaiAgentsLogo from "../../../../../../../public/assets/logos/openai-agents.svg";
 import opencodeLogo from "../../../../../../../public/assets/moyai/logos/opencode.svg";
@@ -14,6 +15,7 @@ import xaiLogo from "../../../../../../../public/assets/logos/xai.svg";
 import type { ParseKeys, TFunction } from "i18next";
 import type { components } from "@/lib/http/schema";
 import i18n from "@/i18n/i18n";
+import { productNames } from "@/i18n/untranslated/productNames";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
 import type { UsageMetric } from "./overviewData";
 
@@ -94,6 +96,14 @@ const FAMILIES: readonly AgentFamily[] = [
     kind: "agent",
     logo: openaiLogo.src,
     match: /^codex(?:[ _/-]|$)/i,
+  },
+  {
+    id: "moyai",
+    label: productNames.moyai,
+    description: "usage.agentCatalog.descriptions.moyai",
+    kind: "agent",
+    logo: moyaiLogo.src,
+    match: /^moyai(?:\s|\/|$)/i,
   },
   {
     id: "opencode",
