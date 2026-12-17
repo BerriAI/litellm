@@ -32,7 +32,7 @@ The following arguments are supported:
 * `tpm_limit` - (Optional) Max tokens per minute for this tag
 * `rpm_limit` - (Optional) Max requests per minute for this tag
 * `budget_duration` - (Optional) Duration for budget reset, for example `1h`, `1d`, `30d`
-* `model_max_budget` - (Optional) JSON object string with per-model budget configuration. Read back from the proxy, so a change made outside Terraform shows up as drift. Removing it clears every per-model budget on the tag
+* `model_max_budget` - (Optional) JSON object string with per-model budget configuration. Read back from the proxy, so a change made outside Terraform shows up as drift. Leaving it out keeps whatever the proxy holds, and `"{}"` clears every per-model budget on the tag
 
 ## Attribute Reference
 

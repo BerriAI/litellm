@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -205,6 +206,7 @@ func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 		{"budget cleared outside Terraform", "", configured, true},
 		{"empty object configured and no budget on the proxy", "", "{}", false},
 		{"empty object configured and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "{}", true},
+		{"left out of the config and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := resourceLiteLLMTag()
@@ -213,9 +215,11 @@ func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 			})
 			prior.SetId("prod")
 
-			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
-				"name": "prod", "model_max_budget": tc.configured,
-			}), nil)
+			config := map[string]interface{}{"name": "prod"}
+			if tc.configured != "" {
+				config["model_max_budget"] = tc.configured
+			}
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(config), nil)
 			if err != nil {
 				t.Fatalf("diff failed: %v", err)
 			}
@@ -289,15 +293,29 @@ func TestResourceLiteLLMTagUpdate(t *testing.T) {
 	}
 }
 
-func TestResourceLiteLLMTagUpdate_ModelMaxBudgetRemovedFromConfig(t *testing.T) {
-	const stored = `{"gpt-4":{"budget_duration":"1d","max_budget":10}}`
+func tagRawConfig(attrs map[string]string) cty.Value {
+	raw := map[string]cty.Value{"budget_id": cty.NullVal(cty.String), "model_max_budget": cty.NullVal(cty.String)}
+	for key, value := range attrs {
+		raw[key] = cty.StringVal(value)
+	}
+	return cty.ObjectVal(raw)
+}
+
+func TestResourceLiteLLMTagUpdate_SendsOnlyConfiguredBudgetAttributes(t *testing.T) {
+	const linkedBudgetLimits = `{"gpt-4":{"budget_duration":"1d","max_budget":10}}`
 	for _, tc := range []struct {
-		name      string
-		config    map[string]interface{}
-		wantClear bool
+		name               string
+		config             map[string]string
+		wantBudgetID       interface{}
+		wantModelMaxBudget interface{}
 	}{
-		{"removed", map[string]interface{}{"name": "prod", "description": "Updated description"}, true},
-		{"kept", map[string]interface{}{"name": "prod", "description": "Updated description", "model_max_budget": stored}, false},
+		{"neither configured", map[string]string{}, nil, nil},
+		{"only budget_id configured", map[string]string{"budget_id": "shared-budget"}, "shared-budget", nil},
+		{
+			"model_max_budget configured", map[string]string{"model_max_budget": `{"gpt-4":{"max_budget":20}}`},
+			nil, map[string]interface{}{"gpt-4": map[string]interface{}{"max_budget": float64(20)}},
+		},
+		{"empty model_max_budget configured", map[string]string{"model_max_budget": "{}"}, nil, map[string]interface{}{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var updatePayload map[string]interface{}
@@ -312,29 +330,33 @@ func TestResourceLiteLLMTagUpdate_ModelMaxBudgetRemovedFromConfig(t *testing.T) 
 			defer srv.Close()
 
 			res := resourceLiteLLMTag()
-			prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{"name": "prod", "model_max_budget": stored})
+			prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+				"name": "prod", "budget_id": "shared-budget", "model_max_budget": linkedBudgetLimits,
+			})
 			prior.SetId("prod")
 			state := prior.State()
-			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(tc.config), nil)
+			config := map[string]interface{}{"name": "prod", "description": "Updated description"}
+			for key, value := range tc.config {
+				config[key] = value
+			}
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
 			if err != nil {
 				t.Fatalf("diff failed: %v", err)
 			}
-			d, err := schema.InternalMap(res.Schema).Data(state, diff)
-			if err != nil {
-				t.Fatalf("building resource data failed: %v", err)
+			diff.RawConfig = tagRawConfig(tc.config)
+
+			if _, diags := res.Apply(context.Background(), state, diff, NewClient(srv.URL, "test-key", true)); diags.HasError() {
+				t.Fatalf("apply failed: %+v", diags)
 			}
 
-			if err := resourceLiteLLMTagUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
-				t.Fatalf("update failed: %v", err)
+			if updatePayload["description"] != "Updated description" {
+				t.Fatalf("expected the description update to be sent, got %v", updatePayload)
 			}
-
-			sent, present := updatePayload["model_max_budget"]
-			if tc.wantClear {
-				if cleared, ok := sent.(map[string]interface{}); !ok || len(cleared) != 0 {
-					t.Errorf("expected an empty model_max_budget object to clear the budget, got %v (present=%v)", sent, present)
-				}
-			} else if !reflect.DeepEqual(sent, map[string]interface{}{"gpt-4": map[string]interface{}{"budget_duration": "1d", "max_budget": float64(10)}}) {
-				t.Errorf("expected the configured model_max_budget in the payload, got %v", sent)
+			if got := updatePayload["budget_id"]; got != tc.wantBudgetID {
+				t.Errorf("budget_id in update payload = %v, want %v", got, tc.wantBudgetID)
+			}
+			if got := updatePayload["model_max_budget"]; !reflect.DeepEqual(got, tc.wantModelMaxBudget) {
+				t.Errorf("model_max_budget in update payload = %v, want %v", got, tc.wantModelMaxBudget)
 			}
 		})
 	}

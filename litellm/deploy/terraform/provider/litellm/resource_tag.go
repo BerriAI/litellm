@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -105,6 +106,7 @@ func resourceLiteLLMTag() *schema.Resource {
 			"model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
+				Computed:         true,
 				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
 				Description:      "JSON object string with per-model budget configuration.",
 			},
@@ -122,6 +124,14 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
 }
 
+// d.Get merges state into attributes the config leaves out, so a computed
+// budget_id or model_max_budget read from the proxy must not be sent back as
+// if the config had declared it.
+func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
+	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(key))
+	return !diags.HasError() && raw.IsNull()
+}
+
 func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, error) {
 	tagData := map[string]interface{}{
 		"name": name,
@@ -129,12 +139,15 @@ func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, 
 
 	for _, key := range []string{"description", "models", "budget_id", "max_budget", "soft_budget",
 		"max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+		if key == "budget_id" && tagAttributeNotConfigured(d, key) {
+			continue
+		}
 		if v, ok := d.GetOk(key); ok {
 			tagData[key] = v
 		}
 	}
 
-	if v, ok := d.GetOk("model_max_budget"); ok {
+	if v, ok := d.GetOk("model_max_budget"); ok && !tagAttributeNotConfigured(d, "model_max_budget") {
 		var modelMaxBudget map[string]interface{}
 		if err := json.Unmarshal([]byte(v.(string)), &modelMaxBudget); err != nil {
 			return nil, fmt.Errorf("model_max_budget must be a JSON object: %w", err)
@@ -261,9 +274,6 @@ func resourceLiteLLMTagUpdate(d *schema.ResourceData, m interface{}) error {
 	tagData, err := buildTagData(d, d.Id())
 	if err != nil {
 		return err
-	}
-	if _, ok := tagData["model_max_budget"]; !ok && d.HasChange("model_max_budget") {
-		tagData["model_max_budget"] = map[string]interface{}{}
 	}
 	log.Printf("[DEBUG] Update tag request payload: %+v", tagData)
 
