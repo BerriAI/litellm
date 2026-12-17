@@ -3633,6 +3633,36 @@ def test_a_deployment_whose_id_is_its_model_name_is_billed_like_one_with_an_id_o
     )
 
 
+@pytest.mark.parametrize("call_provider", ("vertex_ai", "perplexity", "xai", "mistral"))
+def test_a_deployment_whose_id_is_its_model_name_borrows_no_rate_from_the_catalog_row_of_that_name(
+    monkeypatch: pytest.MonkeyPatch, call_provider: str
+) -> None:
+    catalog_row: Final = {
+        **_CATALOG_ROW,
+        "litellm_provider": call_provider,
+        "output_cost_per_reasoning_token": 9e-3,
+        "cache_read_input_token_cost": 1e-4,
+        "search_context_cost_per_query": dict(_SEARCH_FEE),
+    }
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    monkeypatch.setitem(litellm.model_cost, f"{call_provider}/{_MODEL_USED_AS_ID}", catalog_row)
+    monkeypatch.setitem(litellm.model_cost, _MODEL_USED_AS_ID, dict(catalog_row))
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=200,
+        total_tokens=1200,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400, web_search_requests=2),
+        completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=50),
+    )
+
+    billed: Final = _cost_on_a_deployment_with_id(_MODEL_USED_AS_ID, call_provider, "completion", {}, usage)
+
+    assert billed > 1.0
+    assert billed == pytest.approx(
+        _cost_on_a_deployment_with_id("an-id-of-its-own", call_provider, "completion", {}, usage)
+    )
+
+
 def _token_reporting_transcription_cost_on_a_deployment_with_id(
     deployment_id: str, seconds: float | None, service_tier: str | None
 ) -> float:

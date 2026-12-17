@@ -14,7 +14,8 @@ from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
     cached_cost_map_key,
@@ -594,6 +595,20 @@ def serving_provider(completion_response: object, model: str | None) -> str | No
     ) or get_provider_for_cost_calc(model or _get_response_model(completion_response))
 
 
+def _without_inherited_rates(info: ModelInfoBase, entry: Mapping[str, object]) -> ModelInfoBase:
+    """``info`` without the rates a catalog row of the same name lent it, which a deployment with an id of its own never gets."""
+    registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
+    if not registered:
+        return info
+    return cast(  # cast-ok: the fields are the ones info has, each holding its own value or None
+        ModelInfoBase,
+        {
+            field: None if field not in registered and ("cost" in field or _is_rate_field(field)) else value
+            for field, value in info.items()
+        },
+    )
+
+
 def foreign_deployment_model_info(
     router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
 ) -> ModelInfo | None:
@@ -610,7 +625,7 @@ def foreign_deployment_model_info(
     info: Final = registered_row_model_info(router_model_id, request_provider)
     if isinstance(info, ModelInfoLookupMiss):
         return None
-    return ModelInfo(**info, supported_openai_params=None)
+    return ModelInfo(**_without_inherited_rates(info, entry), supported_openai_params=None)
 
 
 def own_provider_row(row: ModelInfo | None, request_provider: str | None) -> ModelInfo | None:
