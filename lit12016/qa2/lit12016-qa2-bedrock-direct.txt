@@ -1,0 +1,6 @@
+$ curl -s -m 30 -w "\n[http %{http_code}]\n" -X POST "https://bedrock-runtime.$AWS_REGION_NAME.amazonaws.com/guardrail/qa-probe/version/DRAFT/apply" -H "Authorization: Bearer $AWS_BEARER_TOKEN_BEDROCK" -H "Content-Type: application/json" -d '{"source":"OUTPUT","content":[{"text":{"text":"The quarterly report is due Friday."}}]}'
+{"Message":"Authentication failed: Please make sure your API Key is valid."}
+[http 403]
+$ curl -s -m 30 -w "\n[http %{http_code}]\n" -X POST "https://bedrock-runtime.$AWS_REGION_NAME.amazonaws.com/model/us.anthropic.claude-haiku-4-5-20251001-v1:0/converse" -H "Authorization: Bearer $AWS_BEARER_TOKEN_BEDROCK" -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":[{"text":"hi"}]}]}'
+{"Message":"Authentication failed: Please make sure your API Key is valid."}
+[http 403]
