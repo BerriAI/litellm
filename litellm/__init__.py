@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gc as _gc
+import sys as _sys
 import threading as _threading
+from types import ModuleType as _ModuleType
 from typing import Final as _Final
 
 _gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
@@ -246,6 +248,8 @@ token: Optional[str] = (
 )
 max_tokens: int = DEFAULT_MAX_TOKENS  # OpenAI Defaults
 drop_params = drop_params_env_flag(os.environ, verbose_logger)
+if TYPE_CHECKING:
+    best_effort: bool
 modify_params = env_flag(os.environ, "LITELLM_MODIFY_PARAMS", verbose_logger)
 bedrock_neutralize_orphaned_tool_blocks: bool = True
 use_chat_completions_url_for_anthropic_messages: bool = bool(
@@ -372,6 +376,7 @@ banned_keywords_list: Optional[Union[str, List]] = None
 llm_guard_mode: Literal["all", "key-specific", "request-specific"] = "all"
 guardrail_name_config_map: Dict[str, GuardrailItem] = {}
 include_cost_in_streaming_usage: bool = False
+custom_pricing_overrides_provider_returned_cost: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
@@ -2682,3 +2687,16 @@ mark_litellm_import_complete()
 
 if _gc_paused:
     _gc.set_threshold(*_gc_thresholds)
+
+
+class _LiteLLMModule(_ModuleType):
+    @property
+    def best_effort(self) -> bool:
+        return drop_params
+
+    @best_effort.setter
+    def best_effort(self, value: bool) -> None:
+        self.drop_params = value
+
+
+_sys.modules[__name__].__class__ = _LiteLLMModule
