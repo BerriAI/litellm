@@ -686,6 +686,23 @@ async def test_timeout_retry_policy_governs_a_gemini_stream_that_times_out_befor
 
 
 @pytest.mark.asyncio
+async def test_direct_sdk_call_still_raises_the_transport_error_of_a_dropped_gemini_stream_during_iteration(
+    _httpx_transport: None
+) -> None:
+    with respx.mock() as upstream:
+        _ = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS))
+        )
+        stream: Final = await agenerate_content_stream(
+            model="gemini/gemini-2.0-flash",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="test-key",
+        )
+        with pytest.raises(httpx.ReadError):
+            _ = await anext(stream)
+
+
+@pytest.mark.asyncio
 async def test_router_does_not_retry_a_gemini_stream_dropped_after_its_first_event(_httpx_transport: None) -> None:
     with respx.mock() as upstream:
         route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
