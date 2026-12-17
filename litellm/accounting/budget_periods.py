@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.accounting.projection import Contribution
 from litellm.accounting.tier_clock import TierClock, as_utc, tier_period_start
+from litellm.proxy.db.db_span import db_span
 from litellm.repositories.accounting_delivery_repository import LedgerTransaction
 
 EntityKey: TypeAlias = tuple[str, tuple[tuple[str, str], ...]]
@@ -270,9 +271,10 @@ async def _table_period_starts(
     projected: Sequence[ProjectedDelivery],
     default_customer_budget_id: str | None,
 ) -> tuple[tuple[EntityKey, datetime], ...]:
-    rows: Final = _LOCKED_ROWS.validate_python(
-        await transaction.query_raw(table.lock_sql, *(list(column) for column in zip(*keys)))
-    )
+    async with db_span("lock_budget_period_rows", table.table):
+        rows: Final = _LOCKED_ROWS.validate_python(
+            await transaction.query_raw(table.lock_sql, *(list(column) for column in zip(*keys)))
+        )
     if table.table != _END_USER_TABLE:
         return _row_starts(table, rows)
     created: Final = await _created_customer_rows(

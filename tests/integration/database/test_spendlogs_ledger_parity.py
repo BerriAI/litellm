@@ -1172,6 +1172,83 @@ async def test_a_new_customers_next_request_is_judged_on_the_new_period_once_its
             await database.aclose()
 
 
+_PRE_CREATED_CUSTOMERS: Final = {
+    "on_the_key_tier": (0.0, "reset", "admitted"),
+    "key_joined_the_tier_after_its_reset": (0.7, None, "refused"),
+    "own_budget": (0.7, None, "refused"),
+}
+
+
+@pytest.mark.parametrize("scenario", list(_PRE_CREATED_CUSTOMERS))
+@pytest.mark.asyncio
+async def test_a_customer_created_before_its_first_request_is_reset_by_the_key_tier_its_held_charge_went_through(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """The customer has a row with no budget and no period start, created before its first request, and no proxy-wide
+    default applies. That request goes through a key whose customer budget resets while its delivery is held, so the
+    customer has no daily spend through the key yet. The reset covers the customer through the pending delivery,
+    which keeps the closed charge out of the new period and drops the counter. A key that only names the tier after
+    its reset, or a customer on a budget of its own, was never reset, so the charge keeps counting."""
+    from litellm.accounting.worker import flush_accounting_deliveries
+    from litellm.proxy._types import LitellmUserRoles, NewCustomerRequest
+    from litellm.proxy.auth.auth_checks import check_end_user_budget, get_end_user_object
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+    from litellm.proxy.utils import ProxyUpdateSpend
+
+    spend, period, admission = _PRE_CREATED_CUSTOMERS[scenario]
+    reset_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    counter: Final = end_user_counter("end-user")
+    tier_at_reset: Final = {} if scenario == "key_joined_the_tier_after_its_reset" else {"end_user_budget_id": "budget"}
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute('DELETE FROM "LiteLLM_EndUserTable"')
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET max_budget=0.6, budget_duration='1d', budget_reset_at=%s",
+            (reset_at,),
+        )
+        connection.execute(
+            'INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by) '
+            "VALUES ('other', 0.6, 'test', 'test')"
+        )
+        connection.execute('UPDATE "LiteLLM_VerificationToken" SET metadata=%s::jsonb', (json.dumps(tier_at_reset),))
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
+        database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+        try:
+            await new_end_user(
+                NewCustomerRequest(user_id="end-user", budget_id="other" if scenario == "own_budget" else None),
+                UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+            writer: Final = DBSpendUpdateWriter()
+            await _record_call(writer, "first-request", end_user="end-user", served=reset_at - timedelta(hours=1), cost=0.7)
+            rows: Final = _wire(client.spend_log_transactions)
+            client.spend_log_transactions = []
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_server.proxy_logging_obj, rows)
+            await proxy_server.spend_counter_store.set(counter, 0.7)
+
+            await ResetBudgetJob(
+                proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
+            ).reset_budget_for_litellm_budget_table()
+            with psycopg.connect(parity_database, autocommit=True) as connection:
+                connection.execute(
+                    'UPDATE "LiteLLM_VerificationToken" SET metadata=%s::jsonb',
+                    (json.dumps({"end_user_budget_id": "budget"}),),
+                )
+            await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
+
+            assert _customer_periods(parity_database) == [
+                (spend, reset_at.replace(tzinfo=None) if period == "reset" else None)
+            ]
+            customer: Final = await get_end_user_object(
+                "end-user", client, proxy_server.user_api_key_cache, key_end_user_budget_id="budget"
+            )
+            assert customer is not None
+            assert await _admission(check_end_user_budget(customer, "/chat/completions")) == admission
+        finally:
+            await proxy_server.spend_counter_store.delete((counter,))
+            await database.aclose()
+
+
 _OWN_CLOCKS: Final =("LiteLLM_VerificationToken", "LiteLLM_UserTable", "LiteLLM_TeamTable")
 
 

@@ -299,13 +299,16 @@ class LinkedSpendResetWrites:
 
     table: BatchTable
     batch: PrismaBatch
-    period_start_sql: str
+    relation: str
     rows: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
+    period_start_rows: str = ""
 
     def queue_period_start(self, budget_ids: Sequence[str], period_start: datetime) -> None:
         """Start the new period on the unspent rows. Raw SQL because ``update_many`` sets ``updated_at`` on every row
         it touches, and these rows change in nothing but this stamp."""
-        self.batch.execute_raw(self.period_start_sql, list(budget_ids), _reset_timestamp(period_start))
+        self.batch.execute_raw(
+            _period_start_sql(self.relation, self.period_start_rows), list(budget_ids), _reset_timestamp(period_start)
+        )
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
         self.table.update_many(where={**where, **self.rows}, data={"spend": 0, "budget_period_start": period_start})
@@ -528,36 +531,33 @@ async def budget_cascade_unit_of_work(
             resets=LinkedSpendResetWrites(
                 table=batch.litellm_teammembership,
                 batch=batch,
-                period_start_sql=_period_start_sql("LiteLLM_TeamMembership"),
+                relation="LiteLLM_TeamMembership",
             ),
             batch=batch,
         ),
         keys=LinkedSpendResetWrites(
             table=batch.litellm_verificationtoken,
             batch=batch,
-            period_start_sql=_period_start_sql("LiteLLM_VerificationToken", " AND budget_duration IS NULL"),
+            relation="LiteLLM_VerificationToken",
             rows=_TIER_KEY_ROWS,
+            period_start_rows=" AND budget_duration IS NULL",
         ),
         organizations=LinkedSpendResetWrites(
             table=batch.litellm_organizationtable,
             batch=batch,
-            period_start_sql=_period_start_sql("LiteLLM_OrganizationTable"),
+            relation="LiteLLM_OrganizationTable",
         ),
-        tags=LinkedSpendResetWrites(
-            table=batch.litellm_tagtable, batch=batch, period_start_sql=_period_start_sql("LiteLLM_TagTable")
-        ),
+        tags=LinkedSpendResetWrites(table=batch.litellm_tagtable, batch=batch, relation="LiteLLM_TagTable"),
         model_access_groups=LinkedSpendResetWrites(
             table=batch.litellm_modelaccessgroupbudgettable,
             batch=batch,
-            period_start_sql=_period_start_sql("LiteLLM_ModelAccessGroupBudgetTable"),
+            relation="LiteLLM_ModelAccessGroupBudgetTable",
         ),
-        projects=LinkedSpendResetWrites(
-            table=batch.litellm_projecttable, batch=batch, period_start_sql=_period_start_sql("LiteLLM_ProjectTable")
-        ),
+        projects=LinkedSpendResetWrites(table=batch.litellm_projecttable, batch=batch, relation="LiteLLM_ProjectTable"),
         customer_organizations=LinkedSpendResetWrites(
             table=batch.litellm_customerorganizationtable,
             batch=batch,
-            period_start_sql=_period_start_sql("LiteLLM_CustomerOrganizationTable"),
+            relation="LiteLLM_CustomerOrganizationTable",
         ),
         budgets=BudgetWindowWrites(table=batch.litellm_budgettable, batch=batch),
     )

@@ -555,7 +555,7 @@ async def commit_window_spend_updates(
                         items,
                         now,
                         capture,
-                        _UPSERT_WINDOW_SPEND_SQL if carry_closed_windows else _UPSERT_OPEN_WINDOW_SPEND_SQL,
+                        carry_closed_windows,
                     )
                     for capture, items in groups
                 ]
@@ -568,8 +568,9 @@ async def _write_windows(
     items: tuple[tuple[WindowSpendTransaction, float], ...],
     now: datetime,
     capture: bool,
-    upsert_sql: LiteralString,
+    carry_closed_windows: bool,
 ) -> tuple[CommittedWindowSpend, ...]:
+    upsert_sql: Final = _UPSERT_WINDOW_SPEND_SQL if carry_closed_windows else _UPSERT_OPEN_WINDOW_SPEND_SQL
     if capture:
         return tuple(
             chain.from_iterable(

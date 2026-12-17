@@ -515,17 +515,23 @@ _KEY_DEFAULT_TIERS_QUERY: Final = (
 
 
 _KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
+    """WITH charged AS ("""
+    """SELECT daily.end_user_id AS user_id, daily.api_key FROM "LiteLLM_DailyEndUserSpend" daily """
+    """WHERE daily.end_user_id = ANY($1::text[]) """
+    """UNION """
+    """SELECT held.charged->>'end_user', held.charged->>'api_key' FROM ("""
+    """SELECT accounting_payload->'metadata'->'accounting_entities' AS charged FROM "LiteLLM_SpendLogDelivery" """
+    """WHERE state = 'pending') held WHERE held.charged->>'end_user' = ANY($1::text[])"""
+    """) """
     """SELECT spent.user_id, MIN(spent.budget_id) AS budget_id FROM ("""
-    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
-    """FROM "LiteLLM_DailyEndUserSpend" daily JOIN "LiteLLM_VerificationToken" token ON token.token = daily.api_key """
-    """WHERE daily.end_user_id = ANY($1::text[]) """
+    """SELECT charged.user_id, token.metadata->>'end_user_budget_id' AS budget_id """
+    """FROM charged JOIN "LiteLLM_VerificationToken" token ON token.token = charged.api_key """
     """UNION ALL """
-    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
-    """FROM "LiteLLM_DailyEndUserSpend" daily """
-    """JOIN "LiteLLM_DeletedVerificationToken" former ON former.token = daily.api_key """
+    """SELECT charged.user_id, token.metadata->>'end_user_budget_id' AS budget_id """
+    """FROM charged """
+    """JOIN "LiteLLM_DeletedVerificationToken" former ON former.token = charged.api_key """
     """JOIN "LiteLLM_VerificationToken" token ON token.key_id = former.key_id """
-    """WHERE daily.end_user_id = ANY($1::text[]) """
-    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key) """
+    """WHERE NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = charged.api_key) """
     """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" later """
     """WHERE later.token = former.token AND later.deleted_at > former.deleted_at)"""
     """) spent WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
@@ -1164,7 +1170,9 @@ class ResetBudgetJob:
         """The expiring tier each customer of one page rides. A customer riding none is left out.
 
         A key default is applied at request time and never stored on the customer, so a customer with
-        no budget link rides a key's default tier when they spent through a key that names it. Several
+        no budget link rides a key's default tier when they spent through a key that names it, delivered or
+        still pending: a charge served before the reset but delivered after it would otherwise leave the
+        customer out of the reset, and its late delivery counting in the new period. Several
         expiring at once resolve to the lowest id, so a retried sweep stamps the same window and skips
         the rows already reset. Read from the writer for the reason ``_key_default_tiers`` is.
         """
