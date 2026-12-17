@@ -1,9 +1,12 @@
+import pytest
+
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
     SubtitleToken,
     _merge_tokens_into_words,
     render_subtitle_tokens_as_srt,
     render_subtitle_tokens_as_vtt,
     synthesize_subtitle_document,
+    synthesize_transcription_segments,
 )
 
 
@@ -167,3 +170,22 @@ class TestSynthesizeSubtitleDocument:
     def test_malformed_words_return_none(self):
         assert synthesize_subtitle_document("not words", "srt") is None
         assert synthesize_subtitle_document([{"word": "ok", "start": "not-a-number"}], "srt") is None
+
+
+class TestSynthesizeTranscriptionSegments:
+    def test_segments_break_at_sentence_ends_and_speaker_changes(self):
+        words = [
+            {"word": "Hello", "start": 0.1, "end": 0.4, "speaker": "spk:0"},
+            {"word": "there.", "start": 0.5, "end": 0.9, "speaker": "spk:0"},
+            {"word": "How", "start": 1.0, "end": 1.2, "speaker": "spk:0"},
+            {"word": "so", "start": 1.3, "end": 1.6, "speaker": "spk:1"},
+        ]
+        assert list(synthesize_transcription_segments(words)) == [
+            {"id": 0, "start": 0.1, "end": 0.9, "text": "Hello there."},
+            {"id": 1, "start": 1.0, "end": 1.2, "text": "How"},
+            {"id": 2, "start": 1.3, "end": 1.6, "text": "so"},
+        ]
+
+    @pytest.mark.parametrize("words", [None, [], [{"word": "Hello"}], "not words"])
+    def test_words_without_usable_timings_give_no_segments(self, words):
+        assert synthesize_transcription_segments(words) == ()

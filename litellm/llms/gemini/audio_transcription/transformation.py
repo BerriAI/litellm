@@ -5,7 +5,10 @@ from typing import Final
 from httpx import Headers, Response
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
+from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
+    SUBTITLE_RESPONSE_FORMATS,
+    synthesize_transcription_segments,
+)
 from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
@@ -184,6 +187,22 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
         return response
 
+    def transform_audio_transcription_response_for_request(
+        self,
+        model: str,
+        raw_response: Response,
+        optional_params: Mapping[str, object],
+    ) -> TranscriptionResponse:
+        response: Final = self.transform_audio_transcription_response(raw_response=raw_response)
+        timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+        response_format: Final = optional_params.get("response_format")
+        if not _wants_segments(timestamp_granularities, response_format):
+            return response
+        response["segments"] = list(synthesize_transcription_segments(response.get("words")))
+        if not _wants_words(timestamp_granularities, response_format) and "words" in response:
+            delattr(response, "words")
+        return response
+
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}
 _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
@@ -193,6 +212,13 @@ _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
         "diarization_mode": "speaker",
     },
 }
+_SEGMENT_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
+    "mode": {
+        "type": "verbatim",
+        "timestamp_granularities": ("word",),
+    },
+}
+VERBOSE_JSON_RESPONSE_FORMAT: Final = "verbose_json"
 
 
 def _build_interaction_request(
@@ -223,11 +249,24 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
     return language_config
 
 
+def _wants_words(timestamp_granularities: object, response_format: object) -> bool:
+    return (isinstance(timestamp_granularities, list) and "word" in timestamp_granularities) or (
+        isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS
+    )
+
+
+def _wants_segments(timestamp_granularities: object, response_format: object) -> bool:
+    return (isinstance(timestamp_granularities, list) and "segment" in timestamp_granularities) or (
+        response_format == VERBOSE_JSON_RESPONSE_FORMAT
+    )
+
+
 def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
-    wants_word_timestamps: Final = (
-        isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
-    ) or (isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS)
-    return _WORD_TIMESTAMP_CONFIG if wants_word_timestamps else _EMPTY_TRANSCRIPTION_CONFIG
+    if _wants_words(timestamp_granularities, response_format):
+        return _WORD_TIMESTAMP_CONFIG
+    if _wants_segments(timestamp_granularities, response_format):
+        return _SEGMENT_TIMESTAMP_CONFIG
+    return _EMPTY_TRANSCRIPTION_CONFIG
 
 
 def _build_transcription_config(optional_params: Mapping[str, object]) -> GeminiTranscriptionConfig:

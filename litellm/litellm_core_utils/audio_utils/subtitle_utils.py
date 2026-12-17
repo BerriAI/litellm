@@ -1,7 +1,7 @@
 """Provider-agnostic SRT/WebVTT subtitle synthesis from timestamped transcription tokens."""
 
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, groupby
 from typing import Final
@@ -279,3 +279,16 @@ def synthesize_subtitle_document(words: object, response_format: str) -> str | N
     if not cues:
         return None
     return _render_srt(cues) if response_format == SRT_RESPONSE_FORMAT else _render_vtt(cues)
+
+
+def synthesize_transcription_segments(words: object) -> tuple[Mapping[str, int | float | str], ...]:
+    """
+    Build OpenAI verbose_json-style segments (id/start/end in float seconds/text) from
+    verbose_json-style word dicts, for providers that return word timings only.
+    Segments break where subtitle cues do.
+    """
+    tokens: Final = tuple(_word_to_subtitle_token(word) for word in _parse_word_timings(words))
+    return tuple(
+        {"id": index, "start": cue.start_ms / 1000, "end": cue.end_ms / 1000, "text": cue.text}
+        for index, cue in enumerate(group_subtitle_tokens_into_cues(tokens))
+    )
