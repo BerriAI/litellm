@@ -32153,6 +32153,33 @@
         "output_cost_per_billable_unit": 0.01,
         "source": "https://fal.ai/models/tripo3d/h3.1/multiview-to-3d"
     },
+    "fal_ai/tripo3d/h3.5/text-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "text-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/text-to-3d"
+    },
+    "fal_ai/tripo3d/h3.5/image-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "image-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/image-to-3d"
+    },
+    "fal_ai/tripo3d/h3.5/multiview-to-3d": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "multiview-to-3D, returns a mesh; fal bills $0.01 per credit and reports the credit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.01,
+        "source": "https://fal.ai/models/tripo3d/h3.5/multiview-to-3d"
+    },
     "fal_ai/fal-ai/hunyuan-3d/v3.1/pro/image-to-3d": {
         "litellm_provider": "fal_ai",
         "metadata": {
