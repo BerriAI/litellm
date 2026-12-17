@@ -3662,6 +3662,40 @@ def test_gemini_distinct_text_and_tool_signatures_are_both_preserved():
     assert parts[1]["thoughtSignature"] == "tool_signature"
 
 
+def test_gemini_answer_signature_after_server_side_tool_signatures_stays_on_the_text():
+    """Gemini signs a server-side tool call and its response before the answer, and the answer keeps its own."""
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        gemini_convert_messages_with_history,
+    )
+
+    msg = {
+        "role": "assistant",
+        "content": "Elephant",
+        "provider_specific_fields": {
+            "thought_signatures": ["call_signature", "response_signature", "answer_signature"],
+            "server_side_tool_invocations": [
+                {
+                    "tool_type": "MEDIA_PROCESSING",
+                    "id": "call_1",
+                    "args": None,
+                    "thought_signature": "call_signature",
+                    "response": None,
+                    "response_thought_signature": "response_signature",
+                }
+            ],
+        },
+    }
+
+    parts = gemini_convert_messages_with_history(messages=[msg], model="gemini-2.5-pro")[0]["parts"]
+
+    assert [part.get("thoughtSignature") for part in parts] == [
+        "answer_signature",
+        "call_signature",
+        "response_signature",
+    ]
+    assert parts[0]["text"] == "Elephant"
+
+
 def test_gemini_25_text_signature_survives_replay_to_gemini_3():
     """gemini-2.5 history (signed text, unsigned tool call) replayed to gemini-3 keeps the real
     text signature; the dummy signature synthesized for the unsigned tool call must not suppress it."""

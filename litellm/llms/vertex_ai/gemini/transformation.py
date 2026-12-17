@@ -1014,8 +1014,8 @@ def _assistant_text_thought_signature(
     own_image_signatures: frozenset[str],
     tool_call_signatures: frozenset[str],
 ) -> str | None:
-    first: Final = next((signature for signature in message_signatures if signature not in own_image_signatures), None)
-    return first if first is not None and first not in tool_call_signatures else None
+    claimed: Final = own_image_signatures | tool_call_signatures
+    return next((signature for signature in message_signatures if signature not in claimed), None)
 
 
 def _signed_assistant_images(
