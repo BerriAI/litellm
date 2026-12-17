@@ -27,7 +27,7 @@ it above.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias, get_args
+from typing import Final, Protocol, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
@@ -272,6 +272,12 @@ def model_group_from_metadata(*metadata: object) -> str | None:
     return next((group for group in groups if isinstance(group, str)), None)
 
 
+class RemapLogger(Protocol):
+    def warning(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None: ...
+
+    def info(self, msg: str, /, *args: object, extra: Mapping[str, object] | None = None) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentReasoningEffort:
     value: RequestedReasoningEffort
@@ -286,6 +292,7 @@ def resolve_deployment_reasoning_effort(
     deployment_model_info: object,
     model_group: str | None,
     drop_params: bool,
+    remap_logger: RemapLogger = verbose_logger,
 ) -> DeploymentReasoningEffort:
     requested_level: Final = _requested_level(requested)
     unchanged: Final = DeploymentReasoningEffort(value=requested, deployment_accepts_effort=False)
@@ -305,6 +312,7 @@ def resolve_deployment_reasoning_effort(
     if sent_level == requested_level:
         return DeploymentReasoningEffort(value=requested, deployment_accepts_effort=deployment_accepts_effort)
     _log_remap(
+        remap_logger,
         requested_level=requested_level,
         sent_level=sent_level,
         rounding=rounding,
@@ -334,6 +342,7 @@ def resolve_chat_reasoning(
     deployment_model_info: object,
     model_group: str | None,
     drop_params: bool,
+    remap_logger: RemapLogger = verbose_logger,
 ) -> ChatReasoning:
     def resolve(requested: RequestedReasoningEffort) -> DeploymentReasoningEffort:
         return resolve_deployment_reasoning_effort(
@@ -343,6 +352,7 @@ def resolve_chat_reasoning(
             deployment_model_info=deployment_model_info,
             model_group=model_group,
             drop_params=drop_params,
+            remap_logger=remap_logger,
         )
 
     explicit: Final = resolve(reasoning_effort)
@@ -394,6 +404,7 @@ def _provider_model(model: str, custom_llm_provider: str | None) -> str:
 
 
 def _log_remap(
+    logger: RemapLogger,
     *,
     requested_level: str,
     sent_level: str | None,
@@ -422,7 +433,7 @@ def _log_remap(
         }
     )
     if sent_level is None and requested_level != DEFAULT_REASONING_EFFORT:
-        verbose_logger.warning(
+        logger.warning(
             "Dropping reasoning level %s (drop_params=True) for deployment %s, model group %s, model %s because its "
             "model_info.reasoning_effort_levels does not list that level. List every level the deployment supports.",
             logged_requested_level,
@@ -432,7 +443,7 @@ def _log_remap(
             extra=extra,
         )
         return
-    verbose_logger.info(
+    logger.info(
         "reasoning_effort %s sent as %s (rounding %s) to deployment %s, model group %s, model %s",
         logged_requested_level,
         logged_sent_level,

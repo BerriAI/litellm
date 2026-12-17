@@ -1,15 +1,20 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
-from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountProvider,
+    TokenCountSourceFields,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.utils import LlmProviders, TokenCountResponse
 
 CANNOT_COUNT_MODEL_STATUSES: Final = frozenset({400, 404})
@@ -17,6 +22,21 @@ REGION_DENIED_STATUSES: Final = frozenset({401, 403})
 TOKENIZER_LOAD_WAIT_SECONDS: Final = 5.0
 TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
+_FRAMING_KEYS: Final = (
+    "token_count_framing",
+    "token_count_tool_framing",
+    "token_count_responses_framing",
+    "token_count_responses_tool_framing",
+)
+_THINKING_FRAMING_KEYS: Final = ("token_count_thinking_framing", "token_count_non_thinking_framing")
+_THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
+_THINKING_SWITCHES_KEY: Final = "token_count_thinking_switches"
+_RESPONSES_THINKING_SWITCHES_KEY: Final = "token_count_responses_thinking_switches"
+_THINKING_SWITCHES_KEYS: Final = (_THINKING_SWITCHES_KEY, _RESPONSES_THINKING_SWITCHES_KEY)
+ALL_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset(get_args(TokenCountThinkingSwitch))
+DEFAULT_RESPONSES_THINKING_SWITCHES: Final[frozenset[TokenCountThinkingSwitch]] = frozenset({"reasoning.effort"})
+_LAX_BOOL: Final = TypeAdapter(bool)
+_THINKING_SWITCH_SET: Final = TypeAdapter(frozenset[TokenCountThinkingSwitch])
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -52,6 +72,15 @@ class TokenCountModel:
 
 
 @dataclass(frozen=True, slots=True)
+class ThinkingFraming:
+    thinking: int
+    not_thinking: int
+    thinks_by_default: bool
+    host_switches: frozenset[TokenCountThinkingSwitch] = ALL_THINKING_SWITCHES
+    responses_host_switches: frozenset[TokenCountThinkingSwitch] = DEFAULT_RESPONSES_THINKING_SWITCHES
+
+
+@dataclass(frozen=True, slots=True)
 class TokenCountSettings:
     framing: int | None
     count_model: TokenCountModel | None
@@ -59,6 +88,7 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    thinking: ThinkingFraming | None = None
 
     @property
     def frames_counts(self) -> bool:
@@ -67,11 +97,30 @@ class TokenCountSettings:
             for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
         )
 
-    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool) -> int:
+    @property
+    def counts_thinking(self) -> bool:
+        return self.thinking is not None and self.thinking.thinking != self.thinking.not_thinking
+
+    @property
+    def thinks_by_default(self) -> bool:
+        return self.thinking is not None and self.thinking.thinks_by_default
+
+    @property
+    def host_switches(self) -> frozenset[TokenCountThinkingSwitch]:
+        return ALL_THINKING_SWITCHES if self.thinking is None else self.thinking.host_switches
+
+    @property
+    def responses_host_switches(self) -> frozenset[TokenCountThinkingSwitch]:
+        return DEFAULT_RESPONSES_THINKING_SWITCHES if self.thinking is None else self.thinking.responses_host_switches
+
+    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool, thinking: bool) -> int:
         chat: Final = self.tool_framing if carries_tools else None
         responses: Final = self.responses_tool_framing if carries_tools else self.responses_framing
         narrower: Final = responses if responses_api else chat
-        return (narrower if narrower is not None else self.framing) or 0
+        if self.thinking is None:
+            return (narrower if narrower is not None else self.framing) or 0
+        thinking_tokens: Final = self.thinking.thinking - self.thinking.not_thinking if thinking else 0
+        return max(0, (narrower if narrower is not None else self.thinking.not_thinking) + thinking_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,8 +175,117 @@ def _first_framing(source: Mapping[str, object], keys: tuple[str, ...]) -> int |
 
 
 def _configured_framing(configured: Mapping[str, object], default: Mapping[str, object], *keys: str) -> int | None:
-    operator_sets_one: Final = _first_framing(configured, (*keys, "token_count_framing")) is not None
+    operator_sets_one: Final = (
+        _first_framing(configured, (*keys, "token_count_framing", "token_count_non_thinking_framing")) is not None
+    )
     return _first_framing(configured if operator_sets_one else default, keys)
+
+
+def _has_thinking_total(default: Mapping[str, object]) -> bool:
+    return _framing(default.get("token_count_thinking_framing")) is not None
+
+
+def _flat_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
+    from_deployment: Final = _framing(configured.get("token_count_framing"))
+    if from_deployment is not None or _has_thinking_total(default):
+        return from_deployment
+    return _framing(default.get("token_count_framing"))
+
+
+def _lax_bool(value: object) -> bool | None:
+    try:
+        return _LAX_BOOL.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _thinks_by_default(configured: Mapping[str, object], default: Mapping[str, object]) -> bool:
+    from_deployment: Final = _lax_bool(configured.get(_THINKS_BY_DEFAULT_KEY))
+    return _lax_bool(default.get(_THINKS_BY_DEFAULT_KEY)) is True if from_deployment is None else from_deployment
+
+
+def _deployment_first(configured: Mapping[str, object], default: Mapping[str, object], key: str) -> int | None:
+    from_deployment: Final = _framing(configured.get(key))
+    return _framing(default.get(key)) if from_deployment is None else from_deployment
+
+
+def _cost_map_non_thinking(default: Mapping[str, object]) -> int | None:
+    return (
+        _framing(default.get("token_count_non_thinking_framing"))
+        if _first_framing(default, _THINKING_FRAMING_KEYS) is not None
+        else _framing(default.get("token_count_framing"))
+    )
+
+
+def _non_thinking(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
+    from_deployment: Final = _first_framing(configured, ("token_count_non_thinking_framing", "token_count_framing"))
+    return _cost_map_non_thinking(default) if from_deployment is None else from_deployment
+
+
+def _sets_thinking(configured: Mapping[str, object]) -> bool:
+    return (
+        _first_framing(configured, _THINKING_FRAMING_KEYS) is not None
+        or _lax_bool(configured.get(_THINKS_BY_DEFAULT_KEY)) is not None
+        or any(_thinking_switch_set(configured.get(key)) is not None for key in _THINKING_SWITCHES_KEYS)
+    )
+
+
+def _thinking_key_by_key(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
+    not_thinking: Final = _non_thinking(configured, default)
+    thinking: Final = _deployment_first(configured, default, "token_count_thinking_framing")
+    if thinking is None and not_thinking is None:
+        return None
+    resolved_not_thinking: Final = not_thinking or 0
+    return ThinkingFraming(
+        thinking=resolved_not_thinking if thinking is None else thinking,
+        not_thinking=resolved_not_thinking,
+        thinks_by_default=_thinks_by_default(configured, default),
+    )
+
+
+def _thinking_switch_set(value: object) -> frozenset[TokenCountThinkingSwitch] | None:
+    try:
+        return _THINKING_SWITCH_SET.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _host_switches(
+    configured: Mapping[str, object],
+    default: Mapping[str, object],
+    key: str,
+    fallback: frozenset[TokenCountThinkingSwitch],
+) -> frozenset[TokenCountThinkingSwitch]:
+    from_deployment: Final = _thinking_switch_set(configured.get(key))
+    from_cost_map: Final = _thinking_switch_set(default.get(key))
+    if from_deployment is not None:
+        return from_deployment
+    return fallback if from_cost_map is None else from_cost_map
+
+
+def _framing_by_thinking_state(
+    configured: Mapping[str, object], default: Mapping[str, object]
+) -> ThinkingFraming | None:
+    if _sets_thinking(configured):
+        return _thinking_key_by_key(configured, default)
+    if _first_framing(configured, _FRAMING_KEYS) is not None or not _has_thinking_total(default):
+        return None
+    return _thinking_key_by_key(MappingProxyType({}), default)
+
+
+def _thinking_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> ThinkingFraming | None:
+    framing: Final = _framing_by_thinking_state(configured, default)
+    return (
+        None
+        if framing is None
+        else replace(
+            framing,
+            host_switches=_host_switches(configured, default, _THINKING_SWITCHES_KEY, ALL_THINKING_SWITCHES),
+            responses_host_switches=_host_switches(
+                configured, default, _RESPONSES_THINKING_SWITCHES_KEY, DEFAULT_RESPONSES_THINKING_SWITCHES
+            ),
+        )
+    )
 
 
 def _non_blank(value: object) -> str | None:
@@ -204,7 +362,7 @@ def resolve_token_count_settings(
     configured: Mapping[str, object], default: Mapping[str, object], deployment_region: Callable[[], str]
 ) -> TokenCountSettings:
     return TokenCountSettings(
-        framing=_configured_framing(configured, default, "token_count_framing"),
+        framing=_flat_framing(configured, default),
         count_model=_resolved_count_model(
             configured.get("token_count_model"), default.get("token_count_model"), deployment_region
         ),
@@ -218,6 +376,7 @@ def resolve_token_count_settings(
             "token_count_responses_framing",
             "token_count_tool_framing",
         ),
+        thinking=_thinking_framing(configured, default),
     )
 
 
