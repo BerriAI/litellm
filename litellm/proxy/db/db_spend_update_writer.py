@@ -260,7 +260,11 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 
 
-_3D_SETTLEMENT_CALL_TYPES: Final = (CallTypes.aget_3d_generation.value, CallTypes.aget_3d_generation_content.value)
+_3D_SETTLEMENT_CALL_TYPES: Final = (
+    CallTypes.aget_3d_generation.value,
+    CallTypes.aget_3d_generation_content.value,
+    CallTypes.adelete_3d_generation.value,
+)
 
 
 def _settlement_call_types(call_type: str) -> tuple[str, ...]:

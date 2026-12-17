@@ -5098,10 +5098,15 @@ async def test_update_database_charges_a_batch_only_from_the_retrieve_that_wrote
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("first", "second"),
-    [("aget_3d_generation", "aget_3d_generation_content"), ("aget_3d_generation_content", "aget_3d_generation")],
+    [
+        ("aget_3d_generation", "aget_3d_generation_content"),
+        ("aget_3d_generation_content", "aget_3d_generation"),
+        ("aget_3d_generation", "adelete_3d_generation"),
+        ("adelete_3d_generation", "aget_3d_generation_content"),
+    ],
 )
 @pytest.mark.parametrize("prior_spend", [0.0, 0.25])
-async def test_3d_poll_and_download_cannot_both_charge_one_receipt(first: str, second: str, prior_spend: float):
+async def test_3d_poll_download_and_delete_cannot_both_charge_one_receipt(first: str, second: str, prior_spend: float):
     writer = DBSpendUpdateWriter()
     writer._batch_database_updates = AsyncMock()
     prisma = _spend_logs_prisma(0, SimpleNamespace(call_type=first, status="success", spend=prior_spend))
@@ -5112,7 +5117,7 @@ async def test_3d_poll_and_download_cannot_both_charge_one_receipt(first: str, s
     if prior_spend == 0.0:
         assert prisma.db.litellm_spendlogs.update_many.await_args.kwargs["where"] == {
             "request_id": receipt,
-            "call_type": {"in": ["aget_3d_generation", "aget_3d_generation_content"]},
+            "call_type": {"in": ["aget_3d_generation", "aget_3d_generation_content", "adelete_3d_generation"]},
             "status": "success",
             "spend": 0.0,
         }

@@ -519,8 +519,8 @@ def test_cost_uses_completion_tokens_when_poll_or_download_observes_completion(m
     assert generation_3d_cost(result, "acreate_3d_generation") == 0
 
 
-@pytest.mark.parametrize("call_type", ["aget_3d_generation", "aget_3d_generation_content"])
-def test_poll_and_download_share_one_spend_claim(call_type: str) -> None:
+@pytest.mark.parametrize("call_type", ["aget_3d_generation", "aget_3d_generation_content", "adelete_3d_generation"])
+def test_poll_download_and_delete_share_one_spend_claim(call_type: str) -> None:
     kwargs: Final = {"call_type": call_type, GENERATION_3D_SETTLEMENT_ID: "same-task", "response_cost": 0.4}
     assert charged_3d_generation_id(kwargs, 0.4) == "same-task"
     assert charged_3d_generation_id(kwargs, 0) is None

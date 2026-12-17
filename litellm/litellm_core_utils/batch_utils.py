@@ -538,6 +538,11 @@ def charged_video_id(
     return None if video_id is None else canonical_video_id(video_id)
 
 
+_CHARGING_3D_CALL_TYPES: Final = frozenset(
+    {"aget_3d_generation", "aget_3d_generation_content", "adelete_3d_generation"}
+)
+
+
 def _charged_batch(kwargs: Mapping[str, object], response_obj: object, response_cost: float) -> ChargeOnceJob | None:
     polled: Final = _polled_batch(kwargs, response_obj)
     if polled is None or not polled.cost_is_final or response_cost <= 0:
@@ -550,7 +555,7 @@ def job_to_charge_once(
 ) -> ChargeOnceJob | None:
     """A finished batch or video reports its whole cost on every poll, so it is charged once per counter."""
     call_type: Final = kwargs.get("call_type")
-    if call_type in ("aget_3d_generation", "aget_3d_generation_content"):
+    if call_type in _CHARGING_3D_CALL_TYPES:
         generation_id: Final = charged_3d_generation_id(kwargs, response_cost)
         return ChargeOnceJob(kind="3d_generation", job_id=generation_id) if generation_id is not None else None
     if not is_video_status_call_type(call_type):
@@ -568,7 +573,7 @@ def job_to_charge_once(
 
 
 def charged_3d_generation_id(kwargs: Mapping[str, object], response_cost: object) -> str | None:
-    if kwargs.get("call_type") not in ("aget_3d_generation", "aget_3d_generation_content"):
+    if kwargs.get("call_type") not in _CHARGING_3D_CALL_TYPES:
         return None
     if job_cost_of_poll(response_cost, kwargs.get("standard_logging_object")) <= 0:
         return None
