@@ -167,7 +167,7 @@ _DETACHED_SENDER_CODE: Final = (
 def _spawn_detached_post(url: str, body: bytes) -> None:
     with contextlib.suppress(Exception):
         proc: Final = subprocess.Popen(
-            [sys.executable, "-c", _DETACHED_SENDER_CODE, url, str(CLI_TELEMETRY_TIMEOUT_SECONDS)],
+            [sys.executable, "-I", "-c", _DETACHED_SENDER_CODE, url, str(CLI_TELEMETRY_TIMEOUT_SECONDS)],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
