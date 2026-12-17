@@ -95,7 +95,6 @@ from litellm.litellm_core_utils.ptu_pricing import (
     ptu_config_error,
     ptu_identity_error,
     ptu_terms,
-    zeroed_ptu_pricing,
 )
 from litellm.litellm_core_utils.ptu_shares import ptu_capacity_warning
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -371,8 +370,6 @@ def _inherited_service_tier_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
     """The service-tier rates a custom-priced entry inherits (``_inherit_builtin_service_tier_pricing``)."""
-    if ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled():
-        return {}
     if all(model_info.get(field) is None for field in ("input_cost_per_token", "output_cost_per_token")):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -1513,11 +1510,7 @@ class HostRegistry(HostModelInfo):
         )
         if capacity_warning is not None:
             verbose_router_logger.warning(capacity_warning)
-        zeroed_pricing: Final = zeroed_ptu_pricing(model_info, litellm_params) if config_sourced else None
-        merged_params: Final[Mapping[str, object]] = (
-            litellm_params if zeroed_pricing is None else MappingProxyType({**litellm_params, **zeroed_pricing})
-        )
-        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**merged_params))
+        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**litellm_params))
         declared_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(litellm_params)
         warn_on_provider_credential_mismatch(model_name=model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=model_name, litellm_params=declared_params)
