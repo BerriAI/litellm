@@ -4610,3 +4610,68 @@ async def test_messages_and_chat_completion_calls_with_the_same_parameters_each_
 
     assert await lookup(messages_call, CallTypes.anthropic_messages) == messages_reply
     assert await lookup(chat_call, CallTypes.acompletion) == chat_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.QDRANT_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC)
+)
+async def test_a_messages_call_after_a_chat_call_with_the_same_parameters_gets_a_message_from_a_semantic_cache(
+    cache_type: LiteLLMCacheType, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-upstream",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_upstream",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-4o-mini",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_upstream",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    request: Final = {
+        "model": "openai/gpt-4o-mini",
+        "messages": _unique_messages(),
+        "max_tokens": 16,
+        "stream": False,
+        "api_key": "sk-test",
+    }
+
+    chat: Final = await litellm.acompletion(**request)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    message: Final = await litellm.anthropic.messages.acreate(**request)
+
+    assert chat.choices[0].message.content == "hello"
+    assert "choices" not in message
+    assert message["type"] == "message"
+    assert [block["text"] for block in message["content"]] == ["hello"]
