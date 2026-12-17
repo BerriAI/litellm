@@ -18815,7 +18815,7 @@
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "cohere",
         "max_input_tokens": 128000,
-        "mode": "embedding",
+        "mode": "evaluation",
         "output_cost_per_token": 0.0,
         "output_vector_size": 1536,
         "supports_embedding_image_input": true,
