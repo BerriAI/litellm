@@ -1030,6 +1030,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 },
             ),
             metadata={"tool_type": "headroom_ccr"},
+            bills_every_round=True,
         )
 
     @staticmethod

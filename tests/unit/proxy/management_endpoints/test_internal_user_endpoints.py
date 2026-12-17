@@ -2456,9 +2456,9 @@ async def test_get_users_user_id_partial_match(mocker):
     assert captured_where_conditions["user_id"]["in"] == ["user1", "user2", "user3"]
 
 
-def test_get_users_search_matches_user_id_or_email(mocker):
+def test_get_users_search_matches_user_id_email_or_alias(mocker):
     """
-    `search` ORs a case-insensitive contains match over user_id and user_email on both the rows
+    `search` ORs a case-insensitive contains match over user_id, user_email, and user_alias on both the rows
     query and the count, while the legacy `user_email` param keeps filtering only user_email.
     """
     from litellm.proxy._types import UserAPIKeyAuth
@@ -2504,6 +2504,7 @@ def test_get_users_search_matches_user_id_or_email(mocker):
         expected_or = (
             {"user_id": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
             {"user_email": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
+            {"user_alias": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
         )
         assert find_many_wheres == [{"OR": expected_or}]
         assert count_wheres == [{"OR": expected_or}]
@@ -4516,6 +4517,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_role": "internal_user",
         "spend": 5.0,
         "max_budget": 50.0,
+        "max_parallel_requests": 5,
         "models": ["gpt-3.5-turbo"],
         "budget_duration": "7d",
         "budget_reset_at": datetime(2024, 7, 1, tzinfo=timezone.utc),
@@ -4557,6 +4559,7 @@ async def test_user_info_v2_response_shape(mocker):
         "max_budget",
         "tpm_limit",
         "rpm_limit",
+        "max_parallel_requests",
         "models",
         "budget_duration",
         "budget_reset_at",
@@ -4579,6 +4582,8 @@ async def test_user_info_v2_response_shape(mocker):
     assert response_dict["model_max_budget_usage"] == {
         "gpt-3.5-turbo": {"current_spend": 0.0, "budget_limit": 5.0, "time_period": "30d", "budget_reset_at": None}
     }
+
+    assert response_dict["max_parallel_requests"] == 5
 
     # Verify teams is a list of strings (team IDs), not team objects
     assert isinstance(response.teams, list)

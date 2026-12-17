@@ -11,6 +11,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { AccessGroupDetail } from "./AccessGroupsDetailsPage";
 import { AccessGroupCreateDialog } from "./access-group-create/AccessGroupCreateDialog";
 import { AccessGroupsTable } from "./AccessGroupsTable";
+import { grantedMcpServerIds } from "./mcpServerScope";
 import { AccessGroup } from "./types";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { isProxyAdminRole } from "@/utils/roles";
@@ -21,7 +22,7 @@ function mapResponseToAccessGroup(r: AccessGroupResponse): AccessGroup {
     name: r.access_group_name,
     description: r.description ?? "",
     modelIds: r.access_model_names,
-    mcpServerIds: r.access_mcp_server_ids,
+    mcpServerIds: grantedMcpServerIds(r.access_mcp_server_ids),
     agentIds: r.access_agent_ids,
     skillNames: r.access_skill_names ?? [],
     vectorStoreIds: r.access_vector_store_ids ?? [],

@@ -8714,7 +8714,7 @@ _OPENAI_GPT_6_LUNA_DECISIONS_RESPONSE: Final = JsonResponse(
 )
 
 OPENAI_GPT_6_LUNA_DECISIONS: Final = CostTrackingTestCase(
-    name="openai-gpt-6-luna-decisions-evaluation-pricing",
+    name="openai-gpt-6-luna-decisions-pricing",
     covers="quota_management.spend_tracking.decisions_costs",
     model="gpt-6-luna",
     endpoint="/v1/decisions",

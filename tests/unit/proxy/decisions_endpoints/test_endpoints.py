@@ -8,6 +8,7 @@ import random
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
@@ -27,9 +28,10 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.decisions_endpoints.endpoints import decisions, router, systemone
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from litellm.proxy.proxy_server import (
     app,
@@ -37,6 +39,7 @@ from litellm.proxy.proxy_server import (
     hash_token,
     initialize,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.decisions import DecisionsRequestBody, OpenAIDecisionRequestBody
 from litellm.types.extraction import ExtractionRequestBody
@@ -2434,7 +2437,6 @@ def test_a_multipart_systemone_request_typesafe_would_reject_is_refused_before_c
     assert not upstream.called
 
 
-
 def test_two_asset_parts_sharing_a_name_are_refused_before_any_pre_call_hook_runs(
     client: TestClient,
     typesafe_router: None,
@@ -2463,6 +2465,7 @@ def test_two_asset_parts_sharing_a_name_are_refused_before_any_pre_call_hook_run
     assert "asset-0" in response.text
     assert recorder.calls == 0
     assert not upstream.called
+
 
 def test_a_multipart_body_naming_a_model_outside_the_key_is_refused_by_auth(
     client: TestClient,
@@ -2626,7 +2629,6 @@ def test_a_key_allowed_the_versioned_model_reaches_it_through_its_latest_alias(
     }
 
 
-
 class _RequesterMetadataRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -2654,9 +2656,7 @@ def test_requester_metadata_keeps_only_the_tags_the_caller_sent(
     recorder: Final = _RequesterMetadataRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     user_key: Final = "sk-jev-tagged"
-    _serve_cached_key(
-        monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), metadata={"tags": ["key-tag"]})
-    )
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), metadata={"tags": ["key-tag"]}))
     respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
     request: Final = {**_IMAGE_REQUEST, "metadata": {"tags": ["request-tag"]}}
     headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}", "x-litellm-tags": "header-tag"}
@@ -2669,6 +2669,7 @@ def test_requester_metadata_keeps_only_the_tags_the_caller_sent(
 
     assert response.status_code == 200, response.text
     assert recorder.requester_tags == ["request-tag"]
+
 
 async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
     body_read: Final = asyncio.Event()
@@ -2988,7 +2989,7 @@ def test_proxy_decisions_dispatches_vercel_ai_gateway_deployment(
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/openai/gpt-6-luna-decisions"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -3047,7 +3048,7 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/example/unpriced-decider"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -3073,3 +3074,99 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
     assert response.status_code == 200, response.text
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(response.json()["usage"]["cost"])
     assert response.json()["usage"]["cost"] == pytest.approx(float(gateway_cost))
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/decisions", "adecisions"),
+        ("/v1/systemone", "asystemone"),
+        ("/v1/extraction", "aextraction"),
+    ],
+)
+def test_an_invalid_body_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+class _SpendRowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[list[SpendLogsPayload]] = []  # mutable-ok: collects the rows the callbacks build
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.rows.append(
+            get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
+        )
+
+    async def update_database(
+        self,
+        *,
+        kwargs: dict[str, object],
+        completion_response: object,
+        start_time: datetime,
+        end_time: datetime,
+        **_: object,
+    ) -> None:
+        self.rows.append(
+            get_logging_payload(
+                kwargs=kwargs, response_obj=completion_response, start_time=start_time, end_time=end_time
+            )
+        )
+
+
+@pytest.mark.parametrize("upstream_status", (200, 400))
+@pytest.mark.parametrize(
+    ("endpoint", "request_body"),
+    (
+        ("/v1/systemone", _REQUEST),
+        ("/systemone", _REQUEST),
+        ("/v1/decisions", _OPENAI_FORMAT_REQUEST),
+        ("/decisions", _OPENAI_FORMAT_REQUEST),
+        ("/v1/extraction", _EXTRACTION_REQUEST),
+        ("/extraction", _EXTRACTION_REQUEST),
+    ),
+)
+def test_the_spend_row_of_a_routed_request_names_the_session_and_client_the_proxy_saw(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream_status: int,
+) -> None:
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder, ProxyDBLogger(spend_writer=lambda: recorder)])
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "missing_session_id", "omit")
+    if "extraction" in endpoint:
+        _route_invoice_reader_to_clairic(monkeypatch)
+        upstream: Final = respx_mock.post(_CLAIRIC_UPSTREAM)
+        answer: Final[Mapping[str, object]] = {"result": _CLAIRIC_RESULT, "success": True}
+    else:
+        upstream = respx_mock.post("https://api.perplexity.ai/v1/decisions")
+        answer = _RESPONSE if request_body is _REQUEST else _SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST
+    upstream.respond(upstream_status, json=answer if upstream_status == 200 else {"error": {"message": "rejected"}})
+
+    response: Final = client.post(
+        endpoint,
+        json=request_body,
+        headers={"user-agent": "billing-agent/2.0", "x-litellm-session-id": "refund-conversation"},
+    )
+
+    assert response.status_code == upstream_status, response.text
+    (row,) = recorder.rows
+    metadata: Final = json.loads(row["metadata"])
+    assert (row["session_id"], metadata["user_agent"], metadata["requester_ip_address"]) == (
+        "refund-conversation",
+        "billing-agent/2.0",
+        "testclient",
+    )
