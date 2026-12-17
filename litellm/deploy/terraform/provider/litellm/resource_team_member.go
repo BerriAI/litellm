@@ -123,11 +123,15 @@ func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) erro
 	client := m.(*Client)
 
 	updateData := map[string]interface{}{
-		"user_id":            d.Get("user_id").(string),
-		"user_email":         d.Get("user_email").(string),
-		"team_id":            d.Get("team_id").(string),
-		"role":               d.Get("role").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"user_id":    d.Get("user_id").(string),
+		"user_email": d.Get("user_email").(string),
+		"team_id":    d.Get("team_id").(string),
+		"role":       d.Get("role").(string),
+	}
+	if maxBudget := configuredKeyFloat(d, "max_budget_in_team"); maxBudget != nil {
+		updateData["max_budget_in_team"] = *maxBudget
+	} else if d.HasChange("max_budget_in_team") {
+		updateData["max_budget_in_team"] = nil
 	}
 
 	log.Printf("[DEBUG] Update team member request payload: %+v", updateData)
