@@ -3326,7 +3326,7 @@ def test_rerank_deployment_bills_its_query_price_when_its_id_is_its_model_name()
 @pytest.mark.parametrize(
     ("call_provider", "model", "token_prices", "usage", "audio_seconds", "expected"),
     (
-        pytest.param("groq", "whisper-large-v3", {}, {}, 2.0, 10 * 3e-3, id="groq-minimum-duration"),
+        pytest.param("groq", "whisper-large-v3", {}, {}, 2.0, 2 * 3e-3, id="groq-clip-under-its-catalog-minimum"),
         pytest.param("zoom_ai", _MODEL_USED_AS_ID, {}, {}, 60.0, 60 * 3e-3 + 60 * 4e-4, id="zoom-add-on"),
         pytest.param(
             "deepgram",
@@ -3728,6 +3728,42 @@ def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_depl
     assert billed == pytest.approx(
         _token_reporting_transcription_cost_on_a_deployment_with_id("an-id-of-its-own", seconds, service_tier)
     )
+
+
+def _groq_whisper_clip_cost_on_a_deployment_with_id(deployment_id: str, seconds: float) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-transcription",
+                "litellm_params": {
+                    "model": "groq/whisper-large-v3",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_second": 0.05,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    return completion_cost(
+        completion_response=_transcription_lasting(seconds),
+        model="whisper-large-v3",
+        custom_llm_provider="groq",
+        call_type="atranscription",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+
+@pytest.mark.parametrize("seconds", (2.0, 30.0))
+def test_a_groq_whisper_clip_bills_the_same_seconds_when_the_deployment_id_is_its_model_name(
+    monkeypatch: pytest.MonkeyPatch, seconds: float
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+
+    billed: Final = _groq_whisper_clip_cost_on_a_deployment_with_id("whisper-large-v3", seconds)
+
+    assert billed == pytest.approx(seconds * 0.05)
+    assert billed == pytest.approx(_groq_whisper_clip_cost_on_a_deployment_with_id("an-id-of-its-own", seconds))
 
 
 def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_the_call(

@@ -123,11 +123,10 @@ def deployment_row_transcription_cost(
         )
     if row.get("input_cost_per_second") is None and row.get("output_cost_per_second") is None:
         return None
-    billed_duration: Final = transcription_billed_duration(model_without_prefix, custom_llm_provider, duration)
     prompt_cost, completion_cost = openai_cost_per_second(
-        model=model_without_prefix, custom_llm_provider=custom_llm_provider, duration=billed_duration, row=row
+        model=model_without_prefix, custom_llm_provider=custom_llm_provider, duration=duration, row=row
     )
-    return prompt_cost + _transcription_addon_cost(response, custom_llm_provider, billed_duration), completion_cost
+    return prompt_cost + _transcription_addon_cost(response, custom_llm_provider, duration), completion_cost
 
 
 def transcription_cost(model: str, custom_llm_provider: str | None, duration: float) -> tuple[float, float]:
