@@ -318,6 +318,7 @@ class TestMCPClientUnitTests:
             request_state=None,
             progress_callback=ANY,
             allow_input_required=True,
+            meta=None,
         )
 
 

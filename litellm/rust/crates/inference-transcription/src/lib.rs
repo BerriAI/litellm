@@ -67,7 +67,7 @@ impl AudioTranscriptionRoute {
             let config = audio_transcription_provider(provider.provider).ok_or_else(|| {
                 Error::InvalidProvider(<&str>::from(provider.provider).to_string())
             })?;
-            litellm_inference::diagnostic::provider(
+            litellm_inference::diagnostic::record_provider(
                 provider.model,
                 <&'static str>::from(provider.provider),
             );

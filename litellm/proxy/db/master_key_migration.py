@@ -1,6 +1,6 @@
 import json
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Literal
 
@@ -8,7 +8,11 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.proxy.auth.master_key_boot_check import MIGRATE_FROM_MASTER_KEY_ENV_VAR, SALT_KEY_ENV_VAR
+from litellm.proxy.auth.master_key_boot_check import (
+    MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_SALT_KEY_ENV_VAR,
+    SALT_KEY_ENV_VAR,
+)
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     V2_GCM_PREFIX,
@@ -28,17 +32,23 @@ class _SecretColumn:
     is_json: bool = True
     only_rows_with_marked_ciphertexts: bool = False
     legacy_mcp_format: Literal["credential", "secret_map"] | None = None
+    in_lock_order: bool = False
 
 
+_AUTH_PROFILE_COLUMN: Final = _SecretColumn(
+    "LiteLLM_MCPServerTable", "server_id", "additional_auth", in_lock_order=True
+)
+_CONFIG_COLUMN: Final = _SecretColumn("LiteLLM_Config", "param_name", "param_value")
 _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
     _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
-    _SecretColumn("LiteLLM_Config", "param_name", "param_value"),
+    _CONFIG_COLUMN,
     _SecretColumn("LiteLLM_GuardrailsTable", "guardrail_id", "litellm_params", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_SSOConfig", "id", "sso_settings"),
     _SecretColumn("LiteLLM_CacheConfig", "id", "cache_settings"),
     _SecretColumn("LiteLLM_ConfigOverrides", "config_type", "config_value"),
     _SecretColumn("LiteLLM_MCPServerTable", "server_id", "credentials"),
+    _AUTH_PROFILE_COLUMN,
     _SecretColumn("LiteLLM_MCPServerTable", "server_id", "static_headers", legacy_mcp_format="secret_map"),
     _SecretColumn("LiteLLM_MCPServerTable", "server_id", "env_vars"),
     _SecretColumn("LiteLLM_MCPServerTable", "server_id", "env", legacy_mcp_format="secret_map"),
@@ -107,6 +117,16 @@ async def count_values_encrypted_with_or_none(
         return None
 
 
+def _reencrypting(from_key: str, to_key: str) -> ReplaceCiphertext:
+    def reencrypted(value: str) -> str | None:
+        if from_key == to_key and value.startswith(V2_GCM_PREFIX):
+            return None
+        plaintext: Final = decrypt_if_encrypted_with(value, from_key)
+        return None if plaintext is None else _CIPHERTEXT.validate_python(encrypt_value_helper(plaintext, to_key))
+
+    return reencrypted
+
+
 async def reencrypt_stored_values(
     database: SupportsRawQueries,
     *,
@@ -115,10 +135,7 @@ async def reencrypt_stored_values(
     require_unchanged: bool = False,
     upgrade_legacy_mcp: bool = False,
 ) -> int | None:
-    def reencrypted(value: str) -> str | None:
-        plaintext: Final = decrypt_if_encrypted_with(value, from_key)
-        return None if plaintext is None else _CIPHERTEXT.validate_python(encrypt_value_helper(plaintext, to_key))
-
+    reencrypted: Final = _reencrypting(from_key, to_key)
     migrated = 0  # rebind-ok: count successful writes while stopping on the first conflict during rotation
     for secret_column in await _secret_columns_in(database):
         for row in await _rows_of(database, secret_column):
@@ -129,6 +146,42 @@ async def reencrypt_stored_values(
                 return None
             migrated += count or 0
     return migrated
+
+
+async def _has_auth_profile_column(database: SupportsRawQueries) -> bool:
+    return _AUTH_PROFILE_COLUMN in await _secret_columns_in(database)
+
+
+async def stored_auth_profile_sets(database: SupportsRawQueries) -> tuple[JsonValue, ...]:
+    if not await _has_auth_profile_column(database):
+        return ()
+    return tuple(
+        _STORED_VALUE.validate_python(row[_AUTH_PROFILE_COLUMN.column])
+        for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileRotation:
+    rotated: int
+    conflicts: int
+
+
+async def reencrypt_auth_profile_secrets(
+    database: SupportsRawQueries, *, from_key: str, to_key: str
+) -> ProfileRotation:
+    if not await _has_auth_profile_column(database):
+        return ProfileRotation(rotated=0, conflicts=0)
+    reencrypted: Final = _reencrypting(from_key, to_key)
+    counts: Final = tuple(
+        [
+            await _reencrypt_row(database, _AUTH_PROFILE_COLUMN, row, reencrypted, None)
+            for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+        ]
+    )
+    return ProfileRotation(
+        rotated=sum(count or 0 for count in counts), conflicts=sum(count is None for count in counts)
+    )
 
 
 async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
@@ -150,10 +203,11 @@ async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -
         if secret_column.only_rows_with_marked_ciphertexts
         else ""
     )
+    lock_order: Final = f' ORDER BY "{secret_column.primary_key}" COLLATE "C"' if secret_column.in_lock_order else ""
     return tuple(
         await database.query_raw(
             f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
-            f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}'
+            f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
         )
     )
 
@@ -265,6 +319,37 @@ async def migrate_if_requested(
     return outcome
 
 
+async def migrate_from_salt_key_if_requested(
+    *,
+    environ: Mapping[str, str],
+    master_key: str | None,
+    connected_database: Callable[[], SupportsRawQueries | None],
+    log: Callable[[str], None],
+    raise_unless_tolerated: Callable[[Exception], None],
+) -> MigrationOutcome | None:
+    """Moves stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key to the key get_salt_key() encrypts with."""
+    previous_salt_key: Final = environ.get(MIGRATE_FROM_SALT_KEY_ENV_VAR)
+    encryption_key: Final = environ.get(SALT_KEY_ENV_VAR, master_key)
+    if previous_salt_key is None or encryption_key is None:
+        return None
+    outcome: Final = await _migrate_and_log(
+        _KeyChange(
+            from_key=previous_salt_key,
+            to_key=encryption_key,
+            variable=MIGRATE_FROM_SALT_KEY_ENV_VAR,
+            new_key=_NEW_SALT_KEY if SALT_KEY_ENV_VAR in environ else _CURRENT_MASTER_KEY,
+            refused_when_database_stores_salt_key=True,
+        ),
+        database=connected_database(),
+        log=log,
+    )
+    if isinstance(outcome, MigrationFailed):
+        if isinstance(outcome.error, SaltKeyStoredInDatabaseError):
+            raise outcome.error
+        raise_unless_tolerated(outcome.error)
+    return outcome
+
+
 async def migrate_from_previous_master_key(
     *,
     previous_master_key: str,
@@ -273,97 +358,132 @@ async def migrate_from_previous_master_key(
     database: SupportsRawQueries | None,
     log: Callable[[str], None],
 ) -> MigrationOutcome:
-    outcome: Final = await _migrate_or_failure(
-        previous_master_key=previous_master_key,
-        master_key=master_key,
-        salt_key_is_set=salt_key_is_set,
+    if salt_key_is_set:
+        log(describe_outcome(NothingToMigrate.SALT_KEY_ENCRYPTS_STORED_VALUES))
+        return NothingToMigrate.SALT_KEY_ENCRYPTS_STORED_VALUES
+    return await _migrate_and_log(
+        _KeyChange(
+            from_key=previous_master_key,
+            to_key=master_key,
+            variable=MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+            new_key=_NEW_MASTER_KEY,
+        ),
         database=database,
         log=log,
     )
-    log(describe_outcome(outcome))
+
+
+_NEW_MASTER_KEY: Final = "new master key"
+_NEW_SALT_KEY: Final = "new salt key"
+_CURRENT_MASTER_KEY: Final = "master key"
+
+
+@dataclass(frozen=True, slots=True)
+class _KeyChange:
+    from_key: str = field(repr=False)
+    to_key: str = field(repr=False)
+    variable: str
+    new_key: str
+    refused_when_database_stores_salt_key: bool = False
+
+
+class SaltKeyStoredInDatabaseError(Exception):
+    """The stored LITELLM_SALT_KEY is applied to the process after boot, so it would replace the new salt key."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is set, but the database's stored environment variables hold "
+            f"{SALT_KEY_ENV_VAR}, which would replace the new salt key and leave every migrated value unreadable. "
+            f'Nothing was migrated. Delete {SALT_KEY_ENV_VAR} from the "environment_variables" row of '
+            '"LiteLLM_Config", then start the proxy again.'
+        )
+
+
+async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
+    return any(
+        row[_CONFIG_COLUMN.primary_key] == "environment_variables"
+        and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
+        and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
+        for row in await _rows_of(database, _CONFIG_COLUMN)
+    )
+
+
+async def _migrate_and_log(
+    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
+) -> MigrationOutcome:
+    outcome: Final = await _migrate_or_failure(change, database=database, log=log)
+    log(describe_outcome(outcome, variable=change.variable, new_key=change.new_key))
     return outcome
 
 
 async def _migrate_or_failure(
-    *,
-    previous_master_key: str,
-    master_key: str,
-    salt_key_is_set: bool,
-    database: SupportsRawQueries | None,
-    log: Callable[[str], None],
+    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
 ) -> MigrationOutcome:
     try:
-        return await _migrate(
-            previous_master_key=previous_master_key,
-            master_key=master_key,
-            salt_key_is_set=salt_key_is_set,
-            database=database,
-            log=log,
-        )
+        return await _migrate(change, database=database, log=log)
     except Exception as error:  # noqa: BLE001  # a value, so the boot applies its own database outage rule to it
         return MigrationFailed(error=error)
 
 
 async def _migrate(
-    *,
-    previous_master_key: str,
-    master_key: str,
-    salt_key_is_set: bool,
-    database: SupportsRawQueries | None,
-    log: Callable[[str], None],
+    change: _KeyChange, *, database: SupportsRawQueries | None, log: Callable[[str], None]
 ) -> MigrationOutcome:
-    if salt_key_is_set:
-        return NothingToMigrate.SALT_KEY_ENCRYPTS_STORED_VALUES
     if database is None:
         return NothingToMigrate.NO_DATABASE
-    if previous_master_key == master_key:
+    if change.from_key == change.to_key:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
-    found: Final = await count_values_encrypted_with(database, previous_master_key)
+    if change.refused_when_database_stores_salt_key and await _database_stores_salt_key(database):
+        raise SaltKeyStoredInDatabaseError
+    found: Final = await count_values_encrypted_with(database, change.from_key)
     if found == 0:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
-    log(f"Re-encrypting {found} stored value(s) from the {MIGRATE_FROM_MASTER_KEY_ENV_VAR} key to the new master key.")
+    log(f"Re-encrypting {found} stored value(s) from the {change.variable} key to the {change.new_key}.")
     migrated: Final = Migrated(
-        migrated=await reencrypt_stored_values(database, from_key=previous_master_key, to_key=master_key) or 0,
-        remaining=await count_values_encrypted_with(database, previous_master_key),
+        migrated=await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0,
+        remaining=await count_values_encrypted_with(database, change.from_key),
     )
     another_worker_migrated_everything: Final = migrated == Migrated(migrated=0, remaining=0)
     return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY if another_worker_migrated_everything else migrated
 
 
-def describe_outcome(outcome: MigrationOutcome) -> str:
+def describe_outcome(
+    outcome: MigrationOutcome, *, variable: str = MIGRATE_FROM_MASTER_KEY_ENV_VAR, new_key: str = _NEW_MASTER_KEY
+) -> str:
     match outcome:
         case NothingToMigrate.SALT_KEY_ENCRYPTS_STORED_VALUES:
             return (
-                f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} is set, but {SALT_KEY_ENV_VAR} is what encrypts your stored "
-                f"values, so there is nothing to migrate. You may now delete {MIGRATE_FROM_MASTER_KEY_ENV_VAR}."
+                f"{variable} is set, but {SALT_KEY_ENV_VAR} is what encrypts your stored "
+                f"values, so there is nothing to migrate. You may now delete {variable}."
             )
         case NothingToMigrate.NO_DATABASE:
             return (
-                f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} is set, but no database is connected, so nothing was migrated. If "
-                f"this proxy has no database, you may now delete {MIGRATE_FROM_MASTER_KEY_ENV_VAR}."
+                f"{variable} is set, but no database is connected, so nothing was migrated. If "
+                f"this proxy has no database, you may now delete {variable}."
             )
         case NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY:
             return (
-                f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} is still set, but nothing in the database is left to migrate "
-                f"from that key. You may now delete {MIGRATE_FROM_MASTER_KEY_ENV_VAR}."
+                f"{variable} is still set, but nothing in the database is left to migrate "
+                f"from that key. You may now delete {variable}."
             )
         case Migrated(migrated=migrated, remaining=0):
             return (
-                f"Done re-encrypting {migrated} stored value(s) with the new master key. You may now delete the "
-                f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} environment variable."
+                f"Done re-encrypting {migrated} stored value(s) with the {new_key}. You may now delete the "
+                f"{variable} environment variable."
             )
         case Migrated(migrated=migrated, remaining=remaining):
             return (
                 f"Re-encrypted {migrated} stored value(s), but {remaining} are still encrypted with the previous key "
-                f"because they changed during the migration. Keep {MIGRATE_FROM_MASTER_KEY_ENV_VAR} set and restart "
+                f"because they changed during the migration. Keep {variable} set and restart "
                 "the proxy to migrate them."
             )
+        case MigrationFailed(error=SaltKeyStoredInDatabaseError() as refusal):
+            return str(refusal)
         case MigrationFailed(error=error):
             cause: Final = f"{type(error).__name__}: {error}"[:300]
             return (
-                f"Could not migrate stored values from the {MIGRATE_FROM_MASTER_KEY_ENV_VAR} key ({cause}). Values "
+                f"Could not migrate stored values from the {variable} key ({cause}). Values "
                 "still encrypted with the previous key cannot be read until the migration succeeds. Keep "
-                f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} set and restart the proxy once the database is reachable."
+                f"{variable} set and restart the proxy once the database is reachable."
             )
         case _:
             assert_never(outcome)

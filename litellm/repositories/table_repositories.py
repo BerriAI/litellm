@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.repositories import rust_database
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import RowT_co, TableActions
-from litellm.rust_bridge._native import RustAgentIdentityRepository, RustAuditLogRepository
+from litellm.rust_bridge._rust import RustAgentIdentityRepository, RustAuditLogRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models  # noqa: F401  # used by quoted base-class subscripts
@@ -162,6 +162,10 @@ class InvitationLinkRepository(PrismaTableRepository["prisma_models.LiteLLM_Invi
 
 class MemoryRepository(PrismaTableRepository["prisma_models.LiteLLM_MemoryTable"]):
     table_name = "litellm_memorytable"
+
+
+class ArtifactRepository(PrismaTableRepository["prisma_models.LiteLLM_ArtifactTable"]):
+    table_name = "litellm_artifacttable"
 
 
 class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchToolsTable"]):
@@ -342,6 +346,10 @@ class BackgroundResponseSettlementRepository(
     PrismaTableRepository["prisma_models.LiteLLM_BackgroundResponseSettlement"]
 ):
     table_name = "litellm_backgroundresponsesettlement"
+
+
+class BackgroundResponseCreatorRepository(PrismaTableRepository["prisma_models.LiteLLM_BackgroundResponseCreator"]):
+    table_name = "litellm_backgroundresponsecreator"
 
 
 class RetiredAgentRepository(PrismaTableRepository["prisma_models.LiteLLM_RetiredAgent"]):
