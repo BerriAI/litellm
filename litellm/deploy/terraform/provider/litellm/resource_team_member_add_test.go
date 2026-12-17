@@ -314,7 +314,7 @@ func TestTeamMemberAddReadKeepsOnlyMembersStillOnTheTeam(t *testing.T) {
 		member := raw.(map[string]interface{})
 		got[getMemberKey(member)] = member["role"].(string)
 	}
-	want := map[string]string{"id:user-kept": "admin", "email:kept@example.com": "user", "id:configured-id": "user"}
+	want := map[string]string{"id:user-kept": "admin", "email:kept@example.com": "user", "id:stored-id": "user"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("members in state after read = %v, want %v", got, want)
 	}
@@ -395,5 +395,24 @@ func TestTeamMemberAddReadLeavesUnconfiguredSettingsUnset(t *testing.T) {
 		if got, ok := d.GetOk(key); ok {
 			t.Errorf("%s after read = %#v, want it left unset because the configuration omits it", key, got)
 		}
+	}
+}
+
+func TestTeamMemberAddReadFindsDriftBehindAnInheritedSetting(t *testing.T) {
+	d := readTeamMemberAdd(t, http.StatusOK, `{"team_id":"team-1","team_info":{"members_with_roles":[
+		{"user_id":"user-1","role":"user"},{"user_id":"user-2","role":"user"}
+	]},"team_memberships":[
+		{"user_id":"user-1","litellm_budget_table":{"max_budget":25,"rpm_limit":9}},
+		{"user_id":"user-2","litellm_budget_table":{"max_budget":5,"rpm_limit":9}}
+	]}`, []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+		map[string]interface{}{"user_id": "user-2", "role": "user"},
+	}, map[string]interface{}{"max_budget_in_team": 25.0})
+
+	if got := d.Get("max_budget_in_team"); got != 5.0 {
+		t.Errorf("max_budget_in_team after read = %v, want the second member's changed budget of 5", got)
+	}
+	if got, ok := d.GetOk("rpm_limit"); ok {
+		t.Errorf("rpm_limit after read = %v, want it left unset because the configuration omits it", got)
 	}
 }

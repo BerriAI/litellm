@@ -212,14 +212,33 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		return nil
 	}
 
-	stateSettings := teamMemberSettings{
+	managed := map[string]bool{}
+	for _, key := range []string{"max_budget_in_team", "tpm_limit", "rpm_limit", "budget_duration", "allowed_models"} {
+		managed[key] = isManagedSetting(d, key)
+	}
+	managedValues := func(s teamMemberSettings) map[string]interface{} {
+		values := map[string]interface{}{}
+		for key, value := range map[string]interface{}{
+			"max_budget_in_team": s.MaxBudget,
+			"tpm_limit":          s.TPMLimit,
+			"rpm_limit":          s.RPMLimit,
+			"budget_duration":    s.BudgetDuration,
+			"allowed_models":     append([]string{}, s.AllowedModels...),
+		} {
+			if managed[key] {
+				values[key] = value
+			}
+		}
+		return values
+	}
+	stateValues := managedValues(teamMemberSettings{
 		MaxBudget:      d.Get("max_budget_in_team").(float64),
 		TPMLimit:       d.Get("tpm_limit").(int),
 		RPMLimit:       d.Get("rpm_limit").(int),
 		BudgetDuration: d.Get("budget_duration").(string),
 		AllowedModels:  expandAllowedModels(d.Get("allowed_models").([]interface{})),
-	}
-	settings := stateSettings
+	})
+	refreshed := stateValues
 	configured := d.Get("member").(*schema.Set).List()
 	sort.Slice(configured, func(i, j int) bool {
 		return getMemberKey(configured[i].(map[string]interface{})) < getMemberKey(configured[j].(map[string]interface{}))
@@ -233,29 +252,23 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		if member == nil {
 			continue
 		}
+		if userID != "" && member.UserID != "" {
+			userID = member.UserID
+		}
 		present = append(present, map[string]interface{}{
 			"user_id":    userID,
 			"user_email": userEmail,
 			"role":       member.Role,
 		})
-		if memberSettings := roster.settingsFor(member); reflect.DeepEqual(settings, stateSettings) {
-			settings = memberSettings
+		if reflect.DeepEqual(refreshed, stateValues) {
+			refreshed = managedValues(roster.settingsFor(member))
 		}
 	}
 
 	if err := d.Set("member", present); err != nil {
 		return err
 	}
-	for key, value := range map[string]interface{}{
-		"max_budget_in_team": settings.MaxBudget,
-		"tpm_limit":          settings.TPMLimit,
-		"rpm_limit":          settings.RPMLimit,
-		"budget_duration":    settings.BudgetDuration,
-		"allowed_models":     settings.AllowedModels,
-	} {
-		if _, managed := d.GetOk(key); !managed {
-			continue
-		}
+	for key, value := range refreshed {
 		if err := d.Set(key, value); err != nil {
 			return err
 		}

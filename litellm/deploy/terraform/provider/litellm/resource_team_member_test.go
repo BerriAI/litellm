@@ -9,7 +9,9 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func TestTeamMemberUpdateSendsRole(t *testing.T) {
@@ -304,7 +306,35 @@ func TestTeamMemberReadFallsBackToEmailWhenTheProxyStoredAnotherID(t *testing.T)
 	if err != nil {
 		t.Fatalf("read failed: %v", err)
 	}
-	if d.Id() == "" || d.Get("role") != "admin" {
-		t.Fatalf("ID = %q, role = %v, want the member matched by email and kept in state", d.Id(), d.Get("role"))
+	if d.Id() == "" || d.Get("role") != "admin" || d.Get("user_id") != "stored-id" {
+		t.Fatalf("ID = %q, role = %v, user_id = %v, want the member matched by email and its stored ID in state", d.Id(), d.Get("role"), d.Get("user_id"))
+	}
+}
+
+func TestTeamMemberReadRefreshesAnExplicitZeroBudget(t *testing.T) {
+	srv := newTeamInfoServer(t, "team 1", http.StatusOK, `{"team_info":{"members_with_roles":[
+		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
+	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":5}}]}`)
+	defer srv.Close()
+
+	d := resourceLiteLLMTeamMember().Data(&terraform.InstanceState{
+		ID: "team 1:user-1",
+		Attributes: map[string]string{
+			"team_id": "team 1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": "0",
+		},
+		RawState: cty.ObjectVal(map[string]cty.Value{
+			"id":                 cty.StringVal("team 1:user-1"),
+			"team_id":            cty.StringVal("team 1"),
+			"user_id":            cty.StringVal("user-1"),
+			"user_email":         cty.StringVal("user@example.com"),
+			"role":               cty.StringVal("user"),
+			"max_budget_in_team": cty.NumberIntVal(0),
+		}),
+	})
+	if err := resourceLiteLLMTeamMemberRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("max_budget_in_team"); got != 5.0 {
+		t.Fatalf("max_budget_in_team after read = %v, want the proxy budget of 5 because the configuration sets an explicit 0", got)
 	}
 }

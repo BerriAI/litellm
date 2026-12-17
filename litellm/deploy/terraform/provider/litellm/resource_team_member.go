@@ -107,15 +107,33 @@ func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error 
 	if err := d.Set("role", member.Role); err != nil {
 		return err
 	}
+	if member.UserID != "" {
+		if err := d.Set("user_id", member.UserID); err != nil {
+			return err
+		}
+	}
 	if member.UserEmail != "" {
 		if err := d.Set("user_email", member.UserEmail); err != nil {
 			return err
 		}
 	}
-	if _, managed := d.GetOk("max_budget_in_team"); !managed {
+	if !isManagedSetting(d, "max_budget_in_team") {
 		return nil
 	}
 	return d.Set("max_budget_in_team", roster.settingsFor(member).MaxBudget)
+}
+
+// An omitted optional setting and an explicit zero read the same through GetOk,
+// and only the raw state tells them apart.
+func isManagedSetting(d *schema.ResourceData, key string) bool {
+	if _, ok := d.GetOk(key); ok {
+		return true
+	}
+	raw := d.GetRawState()
+	if raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() || !raw.Type().HasAttribute(key) {
+		return false
+	}
+	return !raw.GetAttr(key).IsNull()
 }
 
 type teamRosterMember struct {
