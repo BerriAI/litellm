@@ -1688,13 +1688,11 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     """
 
     def __init__(
-        self, anthropic_wrapper: AnthropicStreamWrapper, provider_headers: Mapping[str, object] | None = None
+        self, anthropic_wrapper: AnthropicStreamWrapper, bridged_hidden_params: Mapping[str, object] | None = None
     ) -> None:
         self._anthropic_wrapper = anthropic_wrapper
         self._byte_stream: Final[AsyncIterator[bytes]] = anthropic_wrapper.async_anthropic_sse_wrapper()
-        self._hidden_params: dict[str, object] = (
-            {} if provider_headers is None else {"additional_headers": dict(provider_headers)}
-        )
+        self._hidden_params: dict[str, object] = dict(bridged_hidden_params or {})  # mutable-ok: the proxy tags it
 
     @property
     def stream_failure(self) -> Exception | None:
