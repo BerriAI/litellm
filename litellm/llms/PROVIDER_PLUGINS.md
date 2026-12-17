@@ -89,3 +89,35 @@ Choose a unique lowercase prefix starting with a letter, using letters, digits, 
 Export a [CustomLLM](custom_llm.py) instance. Implement the operations you advertise. Chat uses `completion` and `acompletion`, with `streaming` and `astreaming` for streamed responses. The example only supports non-streaming chat. Keep credential lookup, token refresh, and provider-specific behavior inside your package. Use the provider's authorized authentication flow and document any subscription requirements
 
 Test against your supported LiteLLM versions, publish a versioned Python package, and submit the listing above. Keep the title prefix, add the provider name, and update the same listing for new releases. Users can upgrade independently of LiteLLM. To disable the plugin, remove the registration or config entry and restart before uninstalling the package
+
+## Add Model and spend tracking
+
+Enable the package in the gateway's `custom_provider_map` and restart the gateway. In **Model Management → Add Model**, search for the plugin by name, choose its model, set the public name and enter the provider key if required. The dashboard sends the provider prefix and model together. Older plugins appear under their prefix and accept a model name typed by the operator
+
+Plugin authors can define the optional `litellm_provider_metadata` attribute on the exported handler. For example, a package that includes a small PNG beside its Python module can use the following metadata
+
+```python
+import base64
+from pathlib import Path
+
+handler.litellm_provider_metadata = {
+    "display_name": "Example Cloud",
+    "logo": "data:image/png;base64," + base64.b64encode(
+        Path(__file__).with_name("logo.png").read_bytes()
+    ).decode("ascii"),
+    "api_key_required": True,
+    "models": {
+        "chat": {
+            "input_cost_per_token": 0.000001,
+            "output_cost_per_token": 0.000002,
+        },
+        "preview": None,
+    },
+}
+```
+
+Model IDs omit the provider prefix. The gateway adds it when registering rates in USD per token. A model with `None` appears in the picker without a plugin-supplied rate. Set custom pricing on deployments that need operator-defined rates. The inline PNG data URL must fit in 65,536 characters
+
+Return the plugin's model ID and actual prompt, completion and total token counts in `ModelResponse.usage`. For streaming, include the provider's usage in the final `GenericStreamingChunk`. If the adapter wraps another SDK, construct a fresh response with the plugin identity and usage so the upstream model's billing metadata does not determine the charge
+
+Use a virtual key with a budget to test the deployment. Compare its spend log with the input and output token counts multiplied by the two rates. Once recorded spend exceeds the budget, the gateway rejects the next request. A subscription's remaining quota and reset date are separate from this dollar budget

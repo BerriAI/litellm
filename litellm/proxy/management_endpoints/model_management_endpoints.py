@@ -200,6 +200,7 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
     PatchModelRequest,
     UpdateUsefulLinksRequest,
 )
+from litellm.types.proxy.public_endpoints.public_endpoints import ProviderCreateInfo, ProviderCredentialField
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -1914,6 +1915,46 @@ def update_db_model(
         prisma_compatible_model_dict["blocked"] = updated_patch.blocked
 
     return prisma_compatible_model_dict
+
+
+class PluginProviderInfo(ProviderCreateInfo):
+    logo: str | None
+    models: tuple[str, ...]
+
+
+@router.get(
+    "/model/provider_plugins",
+    tags=["model management"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def get_provider_plugins() -> tuple[PluginProviderInfo, ...]:
+    """List enabled provider plugins and their Add Model fields."""
+    from litellm.llms.custom_llm import CustomLLM
+    from litellm.provider_plugins import plugin_metadata
+
+    providers: Final = list[PluginProviderInfo]()
+    for entry in litellm.custom_provider_map:
+        handler = entry["custom_handler"]
+        if not entry.get("is_plugin") or not isinstance(handler, CustomLLM):
+            continue
+        prefix = entry["provider"]
+        metadata = plugin_metadata(handler)
+        providers.append(
+            PluginProviderInfo(
+                provider=prefix,
+                litellm_provider=prefix,
+                provider_display_name=metadata.display_name or prefix,
+                logo=metadata.logo,
+                models=tuple(f"{prefix}/{name}" for name in metadata.models),
+                default_model_placeholder=f"{prefix}/model",
+                credential_fields=[
+                    ProviderCredentialField(
+                        key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
+                    )
+                ],
+            )
+        )
+    return tuple(providers)
 
 
 @router.get(

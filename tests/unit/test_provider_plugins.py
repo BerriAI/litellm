@@ -101,3 +101,32 @@ def test_gateway_rejects_duplicate_prefix_before_import(plugin_first: bool) -> N
     dotted: Final = {"provider": "overlap", "custom_handler": "missing_package.handler"}
     with pytest.raises(ValueError, match="Duplicate plugin provider 'overlap'"):
         _load_provider_map((plugin, dotted) if plugin_first else (dotted, plugin), None)
+
+
+@pytest.mark.asyncio
+async def test_enabled_plugin_exposes_models_and_prices_token_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import get_provider_plugins
+    from litellm.proxy.proxy_server import _load_provider_map
+
+    (tmp_path / "priced_provider.py").write_text(
+        "from litellm import CustomLLM\n"
+        "handler = CustomLLM()\n"
+        "handler.litellm_provider_metadata = {"
+        "'display_name': 'Example Cloud', 'logo': 'data:image/png;base64,AA==', "
+        "'api_key_required': True, 'models': {'chat': {'input_cost_per_token': 0.001, 'output_cost_per_token': 0.002}}}\n"
+    )
+    _install(tmp_path, monkeypatch, "[litellm.providers.v1]\npricedexample = priced_provider:handler\n")
+    providers: Final = _load_provider_map(
+        [{"provider": "pricedexample", "custom_handler": "plugin:test-provider"}], None
+    )
+    monkeypatch.setattr(litellm, "custom_provider_map", list(providers))
+    (entry,) = await get_provider_plugins()
+    assert entry.provider_display_name == "Example Cloud"
+    assert entry.logo == "data:image/png;base64,AA=="
+    assert entry.models == ("pricedexample/chat",)
+    assert entry.credential_fields[0].required
+    assert litellm.completion_cost(
+        model="pricedexample/chat", prompt="test", completion="test", custom_llm_provider="pricedexample"
+    ) == pytest.approx(0.003)

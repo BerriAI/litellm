@@ -4849,6 +4849,7 @@ def _load_provider_map(value: object, config_file_path: str | None) -> tuple[lit
     return tuple(
         {
             "provider": item["provider"],
+            "is_plugin": item["custom_handler"].startswith("plugin:"),
             "custom_handler": (
                 load_provider_plugin(item["provider"], item["custom_handler"].removeprefix("plugin:"))
                 if item["custom_handler"].startswith("plugin:")
