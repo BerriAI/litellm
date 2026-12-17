@@ -65,11 +65,8 @@ from litellm.types.router import (
 )
 
 
-def _row_built_from(db_model):
-    async def write_row(build_update):
-        return build_update(db_model)
-
-    return write_row
+async def _passthrough_row(update_data):
+    return update_data
 
 
 def _join_transaction(prisma):
@@ -349,7 +346,7 @@ async def test_model_creation_fails_closed_when_authoritative_policy_is_unavaila
 
 
 async def _write_empty_row(**kwargs):
-    return await kwargs["write_row"](lambda _: {})
+    return await kwargs["write_row"]({})
 
 
 class MockPrismaClient:
@@ -1674,10 +1671,15 @@ class TestDeletedAutoRouterAvailability:
 
 class _StoredModelDb:
     def __init__(
-        self, row: LiteLLM_ProxyModelTable, committed_before_lock: Mapping[str, object] = MappingProxyType({})
+        self,
+        row: LiteLLM_ProxyModelTable,
+        committed_before_lock: Mapping[str, object] = MappingProxyType({}),
+        commits_before_every_lock: bool = False,
     ) -> None:
         self.row = row
         self.committed_before_lock = committed_before_lock
+        self.commits_before_every_lock = commits_before_every_lock
+        self.locks = 0
         self.db = self
         self.litellm_proxymodeltable = self
         self.team_writes: tuple[Mapping[str, object], ...] = ()
@@ -1703,8 +1705,17 @@ class _StoredModelDb:
 
     async def query_raw(self, query: str, *args: object) -> tuple[()]:
         if query.endswith("FOR UPDATE"):
+            self.locks += 1
             self.row = self.row.model_copy(
-                update={"model_info": {**self.row.model_info, **self.committed_before_lock}}
+                update={
+                    "model_info": {
+                        **self.row.model_info,
+                        **{
+                            key: f"{value}-{self.locks}" if self.commits_before_every_lock else value
+                            for key, value in self.committed_before_lock.items()
+                        },
+                    }
+                }
             )
         return ()
 
@@ -1749,6 +1760,7 @@ class TestUpdateModel:
         request: PatchModelRequest | None = None,
         route: str = "post",
         committed_before_lock: Mapping[str, object] = MappingProxyType({}),
+        commits_before_every_lock: bool = False,
     ) -> "_StoredModelDb":
         db: Final = _StoredModelDb(
             LiteLLM_ProxyModelTable(
@@ -1758,6 +1770,7 @@ class TestUpdateModel:
                 model_info=dict(stored_model_info),
             ),
             committed_before_lock,
+            commits_before_every_lock,
         )
         router: Final = Router(
             model_list=[
@@ -1802,6 +1815,20 @@ class TestUpdateModel:
         )
 
         assert (db.row.model_info["note_a"], db.row.model_info["note_b"]) == ("theirs", "mine")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["post", "patch"])
+    async def test_update_model_gives_up_with_a_conflict_when_the_row_changes_before_every_lock(self, route: str):
+        with pytest.raises(ProxyException) as conflict:
+            await self._update_model(
+                {"id": "m1", "note_a": "old"},
+                ModelInfo(id="m1", note_b="mine"),
+                route=route,
+                committed_before_lock={"note_a": "theirs"},
+                commits_before_every_lock=True,
+            )
+
+        assert conflict.value.code == "409"
 
     @pytest.mark.asyncio
     async def test_update_model_keeps_stored_litellm_params_the_request_does_not_send(self):
@@ -2480,7 +2507,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_row_built_from(db_model),
+                write_row=_passthrough_row,
             )
 
             assert result.get("model_name", "").startswith("model_name_test_team_123_")
@@ -2614,14 +2641,14 @@ class TestTeamModelUpdate:
         def patch_data() -> updateDeployment:
             return updateDeployment(model_name="team-public", model_info=ModelInfo(team_id="team_123"))
 
-        async def refuse_row(build_update):
+        async def refuse_row(update_data):
             events.append("row")
             raise HTTPException(status_code=403, detail="slot held")
 
-        async def accept_row(build_update):
+        async def accept_row(update_data):
             events.append("row")
-            written.update(build_update(db_model))
-            return written
+            written.update(update_data)
+            return update_data
 
         async def team_add(**_):
             events.append("team_model_add")
@@ -2742,7 +2769,7 @@ class TestTeamModelUpdate:
                     patch_data=patch_data,
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=prisma_client,  # type: ignore,
-                    write_row=_row_built_from(db_model),
+                    write_row=_passthrough_row,
                 )
             assert "403" in str(exc_info.value)
 
@@ -3003,7 +3030,7 @@ class TestTeamModelUpdate:
                 patch_data=patch_data,
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,  # type: ignore,
-                write_row=_row_built_from(db_model),
+                write_row=_passthrough_row,
             )
 
         # team ACL must not be touched on a no-op edit
@@ -5227,7 +5254,7 @@ class TestModelInfoCostMapEchoFilter:
                 patch_data=updateDeployment(model_name="team-openai/gpt-5.6", model_info=ModelInfo(**echo)),
                 user_api_key_dict=UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.PROXY_ADMIN),
                 prisma_client=MockPrismaClient(team_exists=True),
-                write_row=_row_built_from(db_model),
+                write_row=_passthrough_row,
                 llm_router=router,
             )
 
