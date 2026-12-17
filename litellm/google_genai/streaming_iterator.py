@@ -200,6 +200,20 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
         raise NotImplementedError("Use AsyncGoogleGenAIGenerateContentStreamingIterator for async iteration")
 
 
+def _first_event_error(error: httpx.TransportError, model: str, custom_llm_provider: str) -> Exception:
+    if isinstance(error, httpx.TimeoutException):
+        return litellm.Timeout(
+            message=f"The stream timed out before its first event. {error}",
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
+    return litellm.InternalServerError(
+        message=f"The stream failed before its first event. {error}",
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
+
+
 class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContentStreamingIterator):
     """
     Async streaming iterator specifically for Google GenAI generate content API.
@@ -232,6 +246,7 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         # Gemini streamGenerateContent uses SSE line framing; aiter_sse_lines keeps
         # large inlineData payloads (e.g. image/jpeg) intact within one event.
         self.stream_iterator = aiter_sse_lines(response.aiter_text())
+        self._prefetched_chunk: bytes | None = None
 
     def __aiter__(self):
         return self
@@ -240,7 +255,30 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
             return await self._next_chunk()
 
+    async def read_first_event(self) -> None:
+        try:
+            with suppress(StopAsyncIteration):
+                self._prefetched_chunk = await self._next_chunk()
+        except BaseException as error:
+            with suppress(Exception):
+                await self.aclose()
+            if not isinstance(error, httpx.TransportError):
+                raise
+            mapped: Final = _first_event_error(error, self.model, self.custom_llm_provider)
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.litellm_logging_obj.dispatch_failure_handlers(
+                    mapped, traceback.format_exc(), prefer_async_handlers=True
+                ),
+                task_name="Google GenAI stream failure log",
+            )
+            raise mapped from error
+
     async def _next_chunk(self) -> bytes:
+        if self._prefetched_chunk is not None:
+            prefetched: Final = self._prefetched_chunk
+            self._prefetched_chunk = None
+            return prefetched
         try:
             chunk: Final = await _anext_google_genai_sse_chunk(self.stream_iterator)
             if self.litellm_logging_obj.completion_start_time is None:

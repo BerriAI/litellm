@@ -93,7 +93,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
-from litellm.cost.shared.response_costs import billed_flat_cost
+from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
@@ -1394,6 +1394,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    bridged_provider_headers: Mapping[str, object] | None = None
     cached_model_prefix: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
@@ -3422,7 +3423,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not custom_pricing
+                and not provider_stated_cost_is_overridden(
+                    custom_pricing=custom_pricing,
+                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+                    call_type=str(self.call_type),
+                )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
             )
@@ -7331,6 +7339,9 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_bridged_provider_headers(self, headers: Mapping[str, object]) -> None:
+        self.bridged_provider_headers = headers
 
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix

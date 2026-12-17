@@ -340,6 +340,7 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "failed_to_download_image": 400,
         "image_file_not_found": 400,
         "invalid_request_error": 400,
+        "InvalidParameter": 400,
         "invalid_api_key": 401,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
@@ -2019,7 +2020,7 @@ def _build_content_part_done_event(
     elif part_type == "reasoning_text":
         part = openai_types.ContentPartDonePartReasoningText(
             type="reasoning_text",
-            reasoning=str(part_payload.get("reasoning") or ""),
+            text=str(part_payload.get("text") or ""),
         )
     else:
         return None
