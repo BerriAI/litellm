@@ -3304,7 +3304,9 @@ class ModelManagementAuthChecks:
 
             caller_is_admin: Final = await get_team_access().allows(user_api_key_dict, team_obj, TEAM_ADMIN_ONLY)
             if member_operation is not None and not caller_is_admin:
-                if incoming_model_params is not None and incoming_model_params.blocked is not None:
+                if member_operation == "create":
+                    _reject_non_admin_blocked_flag_on_create(model_params.blocked, user_api_key_dict)
+                elif incoming_model_params is not None and incoming_model_params.blocked is not None:
                     raise ProxyException(
                         message="Only proxy admins can change a model's blocked flag.",
                         type=ProxyErrorTypes.auth_error.value,
