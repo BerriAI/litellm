@@ -82,7 +82,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     move_guardrails_to_metadata,
+    normalized_metadata_slot,
     resolve_tenant_otel_destinations,
+    strip_caller_system_tags,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
@@ -786,6 +788,44 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
     assert exc_info.value.param == "metadata"
     assert "metadata" not in data
     assert "litellm_metadata" not in data
+
+
+_JSON_STRING_NESTED_3000_LEVELS: Final = '{"a":' * 3000 + "1" + "}" * 3000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_metadata_string_nested_too_deep_answers_400_after_the_auth_tag_strip(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_NESTED_3000_LEVELS}
+    strip_caller_system_tags(data)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_nested_too_deep_normalizes_to_an_empty_object(field):
+    data: dict[str, object] = {field: _JSON_STRING_NESTED_3000_LEVELS}
+
+    assert normalized_metadata_slot(data, field) == {}
+    assert data[field] == {}
+
+
+def test_spend_logs_metadata_header_nested_too_deep_is_ignored():
+    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_NESTED_3000_LEVELS}
+
+    assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
 
 
 @pytest.mark.asyncio

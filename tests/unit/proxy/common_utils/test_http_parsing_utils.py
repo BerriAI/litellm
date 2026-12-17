@@ -134,6 +134,7 @@ def _json_body_nested(depth: int, fallback_only_token: bytes = b"") -> bytes:
         pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b"", id="just-past-the-limit"),
         pytest.param(http_parsing_utils.MAX_JSON_NESTING + 1, b'"n":NaN,', id="past-the-limit-with-nan"),
         pytest.param(3 * http_parsing_utils.MAX_JSON_NESTING, b"", id="far-past-the-limit"),
+        pytest.param(2500, b'"n":NaN,', id="where-the-native-bridge-runs-out-of-stack"),
         pytest.param(50_000, b"", id="past-the-stdlib-recursion-limit"),
     ],
 )
@@ -1934,7 +1935,7 @@ async def test_form_data_metadata_with_lone_surrogate_escape_is_rejected_like_a_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 50_000])
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
 async def test_form_data_metadata_nested_past_the_limit_is_rejected(depth: int) -> None:
     mock_request = MagicMock()
     mock_request.form = AsyncMock(

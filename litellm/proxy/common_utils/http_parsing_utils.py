@@ -404,10 +404,9 @@ def _nested_deeper_than_limit(value: object) -> bool:
     return bool(reduce(lambda level, _: _nested_containers(level), range(MAX_JSON_NESTING), outermost))
 
 
-def _decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
-    """``json.loads`` has no depth limit, so a body ``meteorjson`` refused for its nesting would otherwise reach code
-    that walks it recursively, the native bridge included, whose stack overflow kills the worker. It also accepts lone
-    surrogate escapes that no provider or database can encode, so those are refused too."""
+def decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
+    """``json.loads`` has no depth limit, so JSON nested past ``meteorjson``'s limit would otherwise reach code that
+    walks it recursively, the native bridge included, whose stack overflow kills the worker."""
     try:
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
     except RecursionError:
@@ -416,11 +415,19 @@ def _decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJso
         return UndecodableJson(str(e))
     if _nested_deeper_than_limit(decoded):
         return JsonNestedTooDeep()
+    return DecodedJson(decoded)
+
+
+def _decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
+    """``json.loads`` accepts lone surrogate escapes that no provider or database can encode, so those are refused."""
+    decoded: Final = decode_json_within_nesting_limit(text)
+    if not isinstance(decoded, DecodedJson):
+        return decoded
     try:
-        json.dumps(decoded, ensure_ascii=False).encode("utf-8")
+        json.dumps(decoded.value, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError as e:
         return UndecodableJson(str(e))
-    return DecodedJson(decoded)
+    return decoded
 
 
 def _decode_json_object(body: bytes) -> Mapping[str, object]:
@@ -511,7 +518,7 @@ def parse_form_metadata(raw_metadata: str) -> object:
     """The JSON body path rejects a lone surrogate escape (``"\\ud800"``) with a
     400 because no provider or database can encode it. ``json.loads`` accepts
     the escape, so the multipart ``metadata`` field gets the same check."""
-    match _decode_json_within_nesting_limit(raw_metadata):
+    match _decode_encodable_json_within_nesting_limit(raw_metadata):
         case DecodedJson(value=parsed):
             return parsed
         case UndecodableJson(reason=reason) | JsonNestedTooDeep(reason=reason):
@@ -566,7 +573,7 @@ def _invalid_json_payload(reason: str) -> ProxyException:
 
 
 def _decode_surrogate_repaired_json(body_str: str, primary_error: Exception) -> Mapping[str, object]:
-    match _decode_json_within_nesting_limit(body_str):
+    match _decode_encodable_json_within_nesting_limit(body_str):
         case DecodedJson(value=decoded):
             return _JSON_REQUEST_BODY.validate_python(decoded)
         case JsonNestedTooDeep(reason=reason):

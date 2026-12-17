@@ -139,7 +139,10 @@ from litellm.proxy.common_utils.customer_usage import (
     resolve_customer_usage,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    DecodedJson,
+    JsonNestedTooDeep,
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    decode_json_within_nesting_limit,
     detach_request_parsed_body,
     safe_get_request_headers,
 )
@@ -832,9 +835,20 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     """
     if isinstance(value, dict):
         return value
-    if isinstance(value, str) and isinstance((parsed := _DECODED_JSON.validate_python(safe_json_loads(value))), dict):
-        return parsed
-    raise _invalid_metadata_type_error(field=field, value=value)
+    match decode_json_within_nesting_limit(value) if isinstance(value, str) else None:
+        case DecodedJson(value=parsed) if (metadata := as_str_mapping(parsed)) is not None:
+            return metadata
+        case JsonNestedTooDeep(reason=reason):
+            raise ProxyException(
+                message=f"Invalid '{field}': {reason}", type=ProxyErrorTypes.bad_request_error, param=field, code=400
+            )
+        case _:
+            raise _invalid_metadata_type_error(field=field, value=value)
+
+
+def _metadata_json(text: str) -> object:
+    decoded: Final = decode_json_within_nesting_limit(text)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
 
 
 def _serves_through_db_outage() -> bool:
@@ -881,7 +895,7 @@ def normalized_metadata_slot(
     raw: Final = request_data.get(metadata_variable_name)
     if isinstance(raw, dict):
         return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
+    parsed: Final = _metadata_json(raw) if isinstance(raw, str) else None
     normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
     request_data[metadata_variable_name] = normalized
     return normalized
@@ -890,7 +904,7 @@ def normalized_metadata_slot(
 def _holds_metadata_object(value: object) -> bool:
     if value is None or isinstance(value, dict):
         return True
-    return isinstance(value, str) and isinstance(_DECODED_JSON.validate_python(safe_json_loads(value)), dict)
+    return isinstance(value, str) and isinstance(_metadata_json(value), dict)
 
 
 def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object] | ProxyException:
@@ -2444,11 +2458,9 @@ class LiteLLMProxyRequestSetup:
         """
         Get the `spend_logs_metadata` from the request headers.
         """
-        from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-
         spend_logs_metadata_header: Final = headers.get("x-litellm-spend-logs-metadata", None)
         if spend_logs_metadata_header is not None:
-            return _DECODED_JSON.validate_python(safe_json_loads(spend_logs_metadata_header))
+            return _metadata_json(spend_logs_metadata_header)
         return None
 
     @staticmethod
@@ -3367,9 +3379,7 @@ class LiteLLMProxyRequestSetup:
             return
         raw_caller_metadata: Final = request_data.get("metadata")
         caller_metadata: Final = (
-            _DECODED_JSON.validate_python(safe_json_loads(raw_caller_metadata))
-            if isinstance(raw_caller_metadata, str)
-            else raw_caller_metadata
+            _metadata_json(raw_caller_metadata) if isinstance(raw_caller_metadata, str) else raw_caller_metadata
         )
         caller_tags: Final = caller_metadata.get("tags") if isinstance(caller_metadata, dict) else None
         if not isinstance(caller_tags, list) or not caller_tags:
