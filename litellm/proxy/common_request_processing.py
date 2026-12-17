@@ -2646,6 +2646,7 @@ def _override_openai_response_model(
     log_context: str,
     return_raw_model_name: bool = False,
     litellm_model_prefix: str | None = None,
+    routed_model: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2663,8 +2664,9 @@ def _override_openai_response_model(
 
     Exceptions:
     1. If a fallback to another model group occurred (x-litellm-attempted-fallbacks > 0 and
-       x-litellm-model-group is not the requested model), we preserve the actual model that
-       was used (the fallback model). An order fallback stays in the requested group.
+       x-litellm-model-group is neither the requested model nor routed_model, the group a
+       proxy alias mapped it to), we preserve the actual model that was used (the fallback
+       model). An order fallback stays in the requested group.
     2. If the request was to an Azure Model Router, we preserve the actual model
        that was used (e.g., gpt-5-nano-2025-08-07) instead of the router model.
     3. If this was a fastest_response batch completion, use the winning model's
@@ -2681,7 +2683,11 @@ def _override_openai_response_model(
         fallback_headers: Final = hidden_params.get("additional_headers", {}) or {}
         attempted_fallbacks: Final = fallback_headers.get("x-litellm-attempted-fallbacks", None)
         serving_model_group: Final = fallback_headers.get("x-litellm-model-group")
-        if attempted_fallbacks is not None and attempted_fallbacks > 0 and serving_model_group != requested_model:
+        if (
+            attempted_fallbacks is not None
+            and attempted_fallbacks > 0
+            and serving_model_group not in (requested_model, routed_model or requested_model)
+        ):
             verbose_proxy_logger.debug(
                 "%s: fallback detected (attempted_fallbacks=%d), preserving actual model used instead of overriding to requested model.",
                 log_context,
@@ -2716,6 +2722,11 @@ def _override_openai_response_model(
         return response_obj
 
     return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _routed_model(data: Mapping[str, object]) -> str | None:
+    model: Final = data.get("model")
+    return model if isinstance(model, str) else None
 
 
 def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
@@ -5106,6 +5117,7 @@ class ProxyBaseLLMRequestProcessing:
                     if general_settings.get("return_raw_model_name") is True
                     else None
                 ),
+                routed_model=_routed_model(self.data),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             )
 
         fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))

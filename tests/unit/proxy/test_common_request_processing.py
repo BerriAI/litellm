@@ -4465,16 +4465,21 @@ class TestOverrideOpenAIResponseModel:
         assert response_obj.model == fallback_model
 
     @pytest.mark.parametrize(
-        "requested_model, router_settings, expected_model",
+        "requested_model, routed_model, router_settings, expected_model",
         [
-            pytest.param("group-a", {}, "group-a", id="order fallback inside the requested group"),
+            pytest.param("group-a", "group-a", {}, "group-a", id="order fallback inside the requested group"),
             pytest.param(
+                "proxy-alias", "group-a", {}, "proxy-alias", id="order fallback inside the group a proxy alias maps to"
+            ),
+            pytest.param(
+                "group-a-alias",
                 "group-a-alias",
                 {"model_group_alias": {"group-a-alias": "group-a"}},
                 "group-a-alias",
                 id="order fallback inside the group behind the requested alias",
             ),
             pytest.param(
+                "group-b",
                 "group-b",
                 {"fallbacks": [{"group-b": ["group-a"]}]},
                 "provider-model-a",
@@ -4483,7 +4488,7 @@ class TestOverrideOpenAIResponseModel:
         ],
     )
     async def test_fallback_keeps_the_answering_model_name_only_when_another_group_answered(
-        self, requested_model: str, router_settings: dict[str, object], expected_model: str
+        self, requested_model: str, routed_model: str, router_settings: dict[str, object], expected_model: str
     ) -> None:
         def deployment(group: str, provider_model: str, order: int, mock_response: object) -> dict[str, object]:
             return {
@@ -4506,13 +4511,14 @@ class TestOverrideOpenAIResponseModel:
             num_retries=0,
             **router_settings,
         )
-        response: Final = await router.acompletion(
-            model=requested_model, messages=[{"role": "user", "content": "hi"}]
-        )
+        response: Final = await router.acompletion(model=routed_model, messages=[{"role": "user", "content": "hi"}])
         assert response._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] > 0
 
         stamped: Final = _override_openai_response_model(
-            response_obj=response, requested_model=requested_model, log_context="test_context"
+            response_obj=response,
+            requested_model=requested_model,
+            log_context="test_context",
+            routed_model=routed_model,
         )
 
         assert stamped.model == expected_model
