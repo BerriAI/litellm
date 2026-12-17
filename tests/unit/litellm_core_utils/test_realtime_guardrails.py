@@ -890,17 +890,18 @@ class ModelAndKeyScopedHookGuardrail(CustomGuardrail):
         pytest.param("strict-voice", "intern-key", True, id="policy model and key"),
         pytest.param("open-voice", "intern-key", False, id="other model"),
         pytest.param("strict-voice", "admin-key", False, id="other key"),
+        pytest.param("strict-voice", None, False, id="key with no alias"),
     ],
 )
 async def test_a_pre_call_hook_reads_the_sessions_model_group_and_key_metadata_as_it_does_on_chat(
-    model_group: str, key_alias: str, blocked: bool
+    model_group: str, key_alias: str | None, blocked: bool
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
         ("hello",),
         "user",
         (GuardrailEventHooks.pre_call,),
-        {"litellm_metadata": {"model_group": model_group, "user_api_key_alias": key_alias}},
-        None,
+        {"litellm_metadata": {"model_group": model_group}},
+        UserAPIKeyAuth(api_key="hashed-session-key", key_alias=key_alias),
         (ModelAndKeyScopedHookGuardrail(),),
     )
 

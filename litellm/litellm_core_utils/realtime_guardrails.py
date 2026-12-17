@@ -194,6 +194,18 @@ def _block(guardrail: "CustomGuardrail", reason: str) -> RealtimeGuardrailBlock:
     )
 
 
+def _chat_hook_metadata(session_metadata: Mapping[str, object], auth: "UserAPIKeyAuth | None") -> Mapping[str, object]:
+    if auth is None:
+        return session_metadata
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    return {
+        **session_metadata,
+        **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=auth),
+        "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
+    }
+
+
 async def _pre_call_hook_texts(
     guardrail: "CustomGuardrail",
     texts: tuple[str, ...],
@@ -206,15 +218,16 @@ async def _pre_call_hook_texts(
 
     messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
     session_metadata: Final = _json_object(request_data.get("litellm_metadata")) or {}
+    auth: Final = _session_auth(request_data)
     screened: Final = await guardrail.async_pre_call_hook_on_messages(
         request_data={
             "model": session_metadata.get("model_group"),
-            "metadata": dict(session_metadata),
+            "metadata": dict(_chat_hook_metadata(session_metadata, auth)),
             **{key: value for key, value in request_data.items() if key != _SESSION_AUTH_KEY},
             "stream": True,
         },
         messages=messages,
-        user_api_key_dict=_session_auth(request_data),
+        user_api_key_dict=auth,
     )
     if any(is_advisory_message(message) for message in screened):
         return _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
