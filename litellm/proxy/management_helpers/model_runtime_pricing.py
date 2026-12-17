@@ -155,27 +155,33 @@ def runtime_pricing(
     )
     invoked_model_id: Final = litellm_params.get("model_id")
 
-    def resolve(priced_by_deployment: bool) -> tuple[str, Mapping[str, object]] | None:
-        return pricing_entry_for_cost_calc(
-            model=model_name,
-            completion_response=None,
-            custom_llm_provider=base_model_provider or pricing_provider or provider,
-            custom_pricing=priced_by_deployment,
-            base_model=priced_base_model,
-            router_model_id=model_id,
-            region_name=None,
-            litellm_logging_obj=None,
-            invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
-        )
-
-    resolved: Final = resolve(custom_pricing)
+    resolved: Final = pricing_entry_for_cost_calc(
+        model=model_name,
+        completion_response=None,
+        custom_llm_provider=base_model_provider or pricing_provider or provider,
+        custom_pricing=custom_pricing,
+        base_model=priced_base_model,
+        router_model_id=model_id,
+        region_name=None,
+        litellm_logging_obj=None,
+        invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
+    )
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
     from_deployment: Final = is_deployment_row and resolved is not None and cost_map_entry_prices_anything(resolved[1])
     falls_to_cost_map: Final = is_deployment_row and not from_deployment
     billed: Final = (
-        resolve(False)
+        pricing_entry_for_cost_calc(
+            model=model_name,
+            completion_response=None,
+            custom_llm_provider=pricing_provider or provider,
+            custom_pricing=False,
+            base_model=None,
+            router_model_id=None,
+            region_name=None,
+            litellm_logging_obj=None,
+        )
         if falls_to_cost_map
         else resolved
         if resolved is not None and (from_deployment or not custom_pricing)
@@ -199,7 +205,7 @@ def runtime_pricing(
         inherits_from=cost_map_backend_model(deployment) if deployment is not None else None,
         base_model=base_model,
         pricing_provider=pricing_provider,
-        request_dependent=(not custom_pricing or falls_to_cost_map) and base_model is None,
+        request_dependent=not custom_pricing and base_model is None,
         provider_cost_beats_custom_price=custom_pricing
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,

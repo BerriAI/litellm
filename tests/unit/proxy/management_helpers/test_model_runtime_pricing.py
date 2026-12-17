@@ -126,14 +126,18 @@ def test_a_deployment_that_sets_only_a_cache_price_lists_the_cost_map_rates_its_
     catalog: None, field: str
 ) -> None:
     row: Final = _listed({field: 0.005}, {"id": "rp-cache-only"})
-    plain: Final = _listed({}, {"id": "rp-cache-only-plain"})
 
-    pricing: Final = row["runtime_pricing"]
-    assert pricing["billed_from"] == "cost_map"
-    assert pricing["request_dependent"] is True
-    assert pricing["prices"] == plain["runtime_pricing"]["prices"]
-    assert row["model_info"]["input_cost_per_token"] == plain["model_info"]["input_cost_per_token"]
-    assert row["model_info"]["output_cost_per_token"] == plain["model_info"]["output_cost_per_token"]
+    sources: Final = _sources(row)
+    assert sources["input_cost_per_token"] == (CATALOG_INPUT, "cost_map")
+    assert sources["output_cost_per_token"] == (CATALOG_OUTPUT, "cost_map")
+    assert row["model_info"]["input_cost_per_token"] == CATALOG_INPUT
+    assert row["model_info"]["output_cost_per_token"] == CATALOG_OUTPUT
+
+
+def test_a_cache_only_deployment_lists_its_own_model_rates_over_its_base_model(catalog: None) -> None:
+    row: Final = _listed({"cache_read_input_token_cost": 0.005}, {"id": "rp-cache-base", "base_model": "acme-other"})
+
+    assert _sources(row)["input_cost_per_token"] == (CATALOG_INPUT, "cost_map")
 
 
 def test_a_price_the_row_listed_as_zero_stays_zero_when_no_rate_bills_it(catalog: None) -> None:
