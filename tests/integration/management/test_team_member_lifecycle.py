@@ -1,7 +1,9 @@
 import json
+import os
 import uuid
 from collections.abc import Iterator
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -15,6 +17,7 @@ from tests.integration._support.client import (
     string_value,
 )
 from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.process import OwnedState, owned_proxy
 
 
 class _ObservedRequest(BaseModel):
@@ -504,6 +507,58 @@ def test_member_update_refuses_a_user_id_and_email_of_different_members(gateway:
             member: 150.0,
             other_member: 100.0,
         }, matched.text
+
+
+@pytest.mark.timeout(240)
+def test_member_update_reads_the_writer_while_the_read_replica_lags(gateway: Gateway, tmp_path: Path) -> None:
+    stale_replica: Final = os.environ["DATABASE_URL"]
+    with owned_proxy(
+        gateway, tmp_path, {"DATABASE_URL_READ_REPLICA": stale_replica}, state=OwnedState.PRIVATE
+    ) as lagging:
+        writer: Final = lagging.database_url
+        assert writer is not None and writer != stale_replica
+        suffix: Final = uuid.uuid4().hex
+        member: Final = f"lagging-member-{suffix}"
+        quiet: Final = f"lagging-quiet-{suffix}"
+        member_email: Final = f"{member}@integration.test"
+        quiet_email: Final = f"{quiet}@integration.test"
+        lagging.post("/user/new", {"user_id": member, "user_email": member_email, "auto_create_key": False})
+        lagging.post("/user/new", {"user_id": quiet, "auto_create_key": False})
+        team: Final = string_value(lagging.post("/team/new", {"team_alias": f"lagging-{suffix}"})["team_id"])
+        lagging.post(
+            "/team/member_add",
+            {
+                "team_id": team,
+                "member": {"role": "user", "user_id": member},
+                "max_budget_in_team": 2,
+                "budget_duration": "30d",
+            },
+        )
+        lagging.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": quiet}})
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET user_email = %s WHERE user_id = %s',
+            (quiet_email, quiet),
+            database_url=writer,
+        )
+
+        updates: Final = (
+            {"team_id": team, "user_id": member, "tpm_limit": 100},
+            {"team_id": team, "user_email": member_email, "rpm_limit": 10},
+            {"team_id": team, "user_email": quiet_email, "max_budget_in_team": 5},
+        )
+        responses: Final = tuple(lagging.request("POST", "/team/member_update", update) for update in updates)
+        assert [response.status_code for response in responses] == [200, 200, 200], [r.text for r in responses]
+
+        assert read_rows(
+            "SELECT m.user_id, b.max_budget, b.budget_duration, b.tpm_limit, b.rpm_limit "
+            'FROM "LiteLLM_TeamMembership" m JOIN "LiteLLM_BudgetTable" b ON b.budget_id = m.budget_id '
+            "WHERE m.team_id = %s ORDER BY m.user_id",
+            (team,),
+            database_url=writer,
+        ) == [
+            {"user_id": member, "max_budget": 2.0, "budget_duration": "30d", "tpm_limit": 100, "rpm_limit": 10},
+            {"user_id": quiet, "max_budget": 5.0, "budget_duration": None, "tpm_limit": None, "rpm_limit": None},
+        ]
 
 
 def test_member_add_by_email_provisions_a_new_user_and_resolves_an_existing_one(
