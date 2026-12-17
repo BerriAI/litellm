@@ -3736,6 +3736,8 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         if isinstance(result, ModelResponse) or not isinstance(result, (BaseModel, dict)):
             return None
+        if self.bridged_model_response is not None:
+            return self.bridged_model_response
         try:
             import httpx
 
@@ -7391,7 +7393,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.served_agentic_follow_up = True
 
     def record_bridged_model_response(self, response: ModelResponse) -> None:
-        """The chat completion a /v1/messages response was translated from.
+        """The chat completion a /v1/messages or :generateContent response was translated from.
 
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""

@@ -2809,10 +2809,13 @@ class CustomStreamWrapper:
     def _record_usage_only_chunk(self, model_response: "ModelResponseStream") -> None:
         """
         Keep provider usage-only chunks (e.g. OpenRouter's post-finish chunk, which carries a
-        provider-reported cost) available to cost tracking. They are never returned to the
-        caller; ``stream_options.include_usage`` only controls what the caller sees.
+        provider-reported cost) and charge-only chunks (0G's trailing billing chunk) available to
+        cost tracking. They are never returned to the caller; ``stream_options.include_usage`` only
+        controls what the caller sees.
         """
-        if getattr(model_response, "usage", None) is None:
+        if getattr(model_response, "usage", None) is None and UPSTREAM_USAGE_COST not in (
+            get_hidden_params(model_response) or {}
+        ):
             return
         self.chunks.append(model_response.model_copy(update={"choices": []}))
 

@@ -28,6 +28,14 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
 
 
+def _bridged_completion(adapter_kwargs: Mapping[str, object], completion_response: object) -> ModelResponse:
+    response: Final = cast(ModelResponse, completion_response)  # cast-ok: a non-stream completion is a ModelResponse
+    outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
+    if isinstance(outer_logging_obj, LiteLLMLoggingObj):
+        outer_logging_obj.record_bridged_model_response(response)
+    return response
+
+
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
     match requested:
         case {"include_usage": True}:
@@ -120,29 +128,16 @@ class GenerateContentToCompletionHandler:
             _mark_failure_logged_by_inner_completion(kwargs)
             raise
 
-        if stream:
-            # Check if completion_response is actually a stream or a ModelResponse
-            # This can happen in error cases or when stream is not properly supported
-            if not hasattr(completion_response, "__aiter__"):
-                # If it's not a stream, treat it as a regular response
-                generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                    cast(ModelResponse, completion_response)
-                )
-                return generate_content_response
-            else:
-                # Transform streaming completion response to generate_content format
-                transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
-                    completion_response
-                )
-                if transformed_stream is not None:
-                    return transformed_stream
-                raise ValueError("Failed to transform streaming response")
-        else:
-            # Transform completion response back to generate_content format
-            generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                cast(ModelResponse, completion_response)
+        if stream and hasattr(completion_response, "__aiter__"):
+            transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
+                completion_response
             )
-            return generate_content_response
+            if transformed_stream is not None:
+                return transformed_stream
+            raise ValueError("Failed to transform streaming response")
+        return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
+            _bridged_completion(kwargs, completion_response)
+        )
 
     @staticmethod
     def generate_content_handler(
@@ -184,26 +179,13 @@ class GenerateContentToCompletionHandler:
             _mark_failure_logged_by_inner_completion(kwargs)
             raise
 
-        if stream:
-            # Check if completion_response is actually a stream or a ModelResponse
-            # This can happen in error cases or when stream is not properly supported
-            if not hasattr(completion_response, "__iter__"):
-                # If it's not a stream, treat it as a regular response
-                generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                    cast(ModelResponse, completion_response)
-                )
-                return generate_content_response
-            else:
-                # Transform streaming completion response to generate_content format
-                transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
-                    completion_response
-                )
-                if transformed_stream is not None:
-                    return transformed_stream
-                raise ValueError("Failed to transform streaming response")
-        else:
-            # Transform completion response back to generate_content format
-            generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                cast(ModelResponse, completion_response)
+        if stream and hasattr(completion_response, "__iter__"):
+            transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
+                completion_response
             )
-            return generate_content_response
+            if transformed_stream is not None:
+                return transformed_stream
+            raise ValueError("Failed to transform streaming response")
+        return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
+            _bridged_completion(kwargs, completion_response)
+        )

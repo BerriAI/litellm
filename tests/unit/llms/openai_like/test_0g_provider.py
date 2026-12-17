@@ -668,6 +668,62 @@ async def test_0g_spend_is_the_charge_0g_reports_for_the_provider_that_served_it
     )
 
 
+class _SyncAndAsyncCostRecorder(_CostRecorder):
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook signature
+        self.costs.append(kwargs.get("response_cost"))
+
+
+def _streamed_chat_reply(shape: str, trace: Mapping[str, object]) -> httpx.Response:
+    if shape == "joined":
+        return _chat_reply(trace, stream=True)
+    chunk: Final = {"id": "chatcmpl_0g", "object": "chat.completion.chunk", "created": 1_790_000_000, "model": "m"}
+    return _sse(
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello from 0G"}}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": _CHAT_COMPLETION["usage"]},
+        {**chunk, "choices": [], **_traced(trace)},
+    )
+
+
+async def _received_chunks(kind: str, mode: str, include_usage: bool) -> tuple[object, ...]:
+    request: Final = {
+        "model": "0g/glm-5.3-flash",
+        "stream": True,
+        "api_key": "k",
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+    if kind == "chat":
+        chat_request: Final = {**request, "messages": [{"role": "user", "content": "hi"}]}
+        if mode == "sync":
+            return tuple(litellm.completion(**chat_request))
+        return tuple([chunk async for chunk in await litellm.acompletion(**chat_request)])
+    text_request: Final = {**request, "prompt": "hi"}
+    if mode == "sync":
+        return tuple(litellm.text_completion(**text_request))
+    return tuple([chunk async for chunk in await litellm.atext_completion(**text_request)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("include_usage", (False, True), ids=("plain", "include_usage"))
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("kind", ("chat", "text_completion"))
+@pytest.mark.parametrize("shape", ("joined", "split"))
+async def test_0g_streamed_spend_is_the_charge_0g_reports_in_its_own_trailing_chunk(
+    monkeypatch: pytest.MonkeyPatch, shape: str, kind: str, mode: str, include_usage: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _SyncAndAsyncCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).mock(return_value=_streamed_chat_reply(shape, _trace("777")))
+        received: Final = await _received_chunks(kind, mode, include_usage)
+
+    assert await _logged_cost(recorder, 1) == pytest.approx(777 / 1_000_000)
+    if not include_usage:
+        assert [chunk for chunk in received if not chunk.choices or getattr(chunk, "usage", None) is not None] == []
+
+
 async def _returned(path: str) -> object:
     if path == "chat":
         return await litellm.acompletion(
