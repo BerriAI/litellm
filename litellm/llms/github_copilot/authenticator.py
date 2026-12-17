@@ -208,9 +208,11 @@ class Authenticator:
                     '`python -c "from litellm.llms.github_copilot.authenticator import Authenticator; '
                     'Authenticator().get_access_token()"` and mount the resulting access-token file into '
                     "the proxy, or set GITHUB_COPILOT_TOKEN_DIR to a directory that already holds it. The file "
-                    "does not record where the login happened, so for a GHE.com login also keep "
-                    f"{' or '.join(SHARED_LOGIN_URL_ENV_VARS)} set to that tenant on the proxy. Without it the "
-                    "proxy treats the token as a github.com login."
+                    "does not record where the login happened. For a GHE.com login, run that command with "
+                    "GITHUB_COPILOT_DEVICE_CODE_URL=https://<tenant>.ghe.com/login/device/code and "
+                    "GITHUB_COPILOT_ACCESS_TOKEN_URL=https://<tenant>.ghe.com/login/oauth/access_token, and keep "
+                    f"{' or '.join(SHARED_LOGIN_URL_ENV_VARS)} set to that tenant on the proxy. Without them the "
+                    "login and the proxy both use github.com."
                 ),
                 status_code=401,
             )
