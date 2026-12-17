@@ -3,6 +3,7 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { fireEvent, renderWithProviders, screen, waitFor, within } from "../../../../../../tests/test-utils";
 import { AccessGroupEditModal } from "./AccessGroupEditModal";
 import { AccessGroupResponse } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { NO_MCP_SERVERS_SENTINEL } from "@/components/mcp_tools/constants";
 import * as networking from "@/components/networking";
 
 const mutate = vi.fn();
@@ -342,6 +343,19 @@ describe("AccessGroupEditModal submit payload", () => {
 
     await waitFor(() => expect(mutate).toHaveBeenCalled());
     expect(variables().params.access_mcp_server_ids).toStrictEqual([]);
+  });
+
+  it("keeps a group whose servers were all deleted blocked, without showing the marker as a server", async () => {
+    const user = setup();
+    renderModal({ ...accessGroup, access_mcp_server_ids: [NO_MCP_SERVERS_SENTINEL], mcp_tool_permissions: {} });
+    await screen.findByDisplayValue("Engineering");
+
+    await user.click(screen.getByRole("tab", { name: /MCP Servers/ }));
+    expect(screen.queryByText(NO_MCP_SERVERS_SENTINEL)).not.toBeInTheDocument();
+    await save(user);
+
+    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    expect(variables().params.access_mcp_server_ids).toStrictEqual([NO_MCP_SERVERS_SENTINEL]);
   });
 
   it("keeps 20 selected MCP servers as separate chips instead of one joined string", async () => {

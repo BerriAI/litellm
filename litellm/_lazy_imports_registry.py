@@ -72,7 +72,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "cost_per_token": (".cost.dispatch", "cost_per_token"),
                 "response_cost_calculator": (".cost.entry", "response_cost_calculator"),
                 "Logging": ("litellm.litellm_core_utils.litellm_logging", "Logging"),
-                "modify_integration": ("litellm.litellm_core_utils.litellm_logging", "modify_integration"),
                 "run_server": ("litellm.proxy.proxy_cli", "run_server"),
                 "get_optional_params": (".utils", "get_optional_params"),
                 "get_response_string": (".utils", "get_response_string"),
@@ -158,6 +157,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformConfig": (
                     ".llms.bedrock.claude_platform.transformation",
                     "BedrockClaudePlatformConfig",
+                ),
+                "AnthropicGoogleCloudConfig": (
+                    ".llms.anthropic_google_cloud.chat.transformation",
+                    "AnthropicGoogleCloudConfig",
                 ),
                 "AnthropicTextConfig": (".llms.anthropic.completion.transformation", "AnthropicTextConfig"),
                 "GroqSTTConfig": (".llms.groq.stt.transformation", "GroqSTTConfig"),
@@ -255,6 +258,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformMessagesConfig": (
                     ".llms.bedrock.claude_platform.messages_transformation",
                     "BedrockClaudePlatformMessagesConfig",
+                ),
+                "AnthropicGoogleCloudMessagesConfig": (
+                    ".llms.anthropic_google_cloud.messages.transformation",
+                    "AnthropicGoogleCloudMessagesConfig",
                 ),
                 "AmazonAnthropicClaudeMessagesConfig": (
                     ".llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",

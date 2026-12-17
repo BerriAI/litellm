@@ -115,9 +115,11 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
+    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
+    process_response_headers,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
     require_attributes,
@@ -128,6 +130,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -1999,6 +2002,20 @@ def _responses_error_frames(error_obj: Mapping[str, object]) -> tuple[str, ...]:
     return (ResponsesStreamErrorState().format_error(error_obj),)
 
 
+def _anthropic_proxy_error_sse_frame(proxy_exc: ProxyException) -> AnthropicErrorSseFrame:
+    return anthropic_error_sse_frame(
+        status_code=error_status_code(proxy_exc, status.HTTP_500_INTERNAL_SERVER_ERROR),
+        raw_message=proxy_exc.message,
+        provider_specific_fields=proxy_exc.provider_specific_fields,
+    )
+
+
+def _anthropic_refusal_sse_frame(failure: BaseException) -> AnthropicErrorSseFrame | None:
+    if not isinstance(failure, HTTPException):
+        return None
+    return _anthropic_proxy_error_sse_frame(proxy_exception_from_http_exception(failure, {}))
+
+
 @dataclass(frozen=True, slots=True)
 class LateSseFraming:
     """How a response the keepalive already opened ends once its upstream fails late."""
@@ -2847,6 +2864,30 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
     ):
         return response_cache_key
     return logging_obj.get_preset_cache_key() or response_cache_key
+
+
+_RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        name: sendable
+        for name, value in provider_headers.items()
+        if (sendable := _sendable_header_value(str(value))) is not None
+    }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    recorded: Final = logging_obj.model_call_details.get("response_headers")
+    return _sendable_provider_headers(
+        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
+        if isinstance(recorded, Mapping)
+        else fireworks_provider_headers(logging_obj.bridged_model_response)
+    )
 
 
 def _get_cost_breakdown_from_logging_obj(
@@ -4693,11 +4734,11 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat or image stream's first chunk before create_response watches
-                        # for a disconnect (#51393).
-                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
-                            "cancel_on_disconnect", False
-                        ):
+                        # The router reads a chat, image, or generateContent stream's first chunk before
+                        # create_response watches for a disconnect (#51393).
+                        if (
+                            streams and route_type in ("acompletion", "aimage_edit", "agenerate_content_stream")
+                        ) or general_settings.get("cancel_on_disconnect", False):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4893,10 +4934,7 @@ class ProxyBaseLLMRequestProcessing:
                                 if should_return_raw_model_name(self.data, general_settings)
                                 else requested_model_from_client
                             ),
-                        )
-                        selected_data_generator = wrap_sse_stream_with_keepalive_pings(
-                            stream=selected_data_generator,
-                            ping_interval_seconds=litellm.anthropic_sse_ping_interval_seconds,
+                            keepalive_ping_interval_seconds=litellm.anthropic_sse_ping_interval_seconds,
                         )
                     # Non-streaming response - fall through to normal response handling
                 elif select_data_generator:
@@ -5068,6 +5106,7 @@ class ProxyBaseLLMRequestProcessing:
                 ),
             )
 
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,
@@ -6083,32 +6122,34 @@ class ProxyBaseLLMRequestProcessing:
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
-                detail={"error": error_text},
+                detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=response_headers,
             )
         error_msg: Final = f"{failure}"
-        # Check for AttributeError in the exception chain.
-        # The AttributeError may be wrapped in multiple layers
-        # (e.g. AttributeError -> OpenAIException -> APIConnectionError),
-        # so walk __cause__, __context__, and original_exception recursively.
-        has_attribute_error: Final = _has_attribute_error_in_chain(failure)
-
-        if has_attribute_error and created is None:
-            raise ProxyException(
-                message=f"Invalid request format: {error_msg}",
-                type="invalid_request_error",
-                param=None,
-                code=status.HTTP_400_BAD_REQUEST,
-                headers=response_headers,
-            )
         # Extract status_code from the exception if it carries one.
         # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
         # VertexAIError, etc.) all have a status_code attribute reflecting
         # the upstream API response. Use it to return the correct HTTP code
         # instead of defaulting to 500.
         _exc_status_code: Final = getattr(failure, "status_code", None)
-        if _exc_status_code is not None and isinstance(_exc_status_code, int) and 400 <= _exc_status_code <= 599:
-            _code = _exc_status_code
+        own_status: Final = http_error_status(_exc_status_code) if isinstance(_exc_status_code, int) else None
+        # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
+        # means a malformed request, unless the failure already carries a specific status of its own.
+        if (
+            created is None
+            and own_status in (None, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            and _has_attribute_error_in_chain(failure)
+        ):
+            raise ProxyException(
+                message="Invalid request format: "
+                + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
+                type="invalid_request_error",
+                param=None,
+                code=status.HTTP_400_BAD_REQUEST,
+                headers=response_headers,
+            )
+        if own_status is not None:
+            _code = own_status
         else:
             _code = status.HTTP_500_INTERNAL_SERVER_ERROR
             if should_report_bug(failure):
@@ -6302,6 +6343,7 @@ class ProxyBaseLLMRequestProcessing:
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
         answer_status: Callable[[Exception], Exception] | None = None,
+        serialize_refusal_after_output: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Shared streaming data generator: runs proxy iterator hook, per-chunk hook,
@@ -6339,6 +6381,7 @@ class ProxyBaseLLMRequestProcessing:
         stream_completed = False
         client_disconnected = False
         delivered_chunk = False
+        response_started = False  # rebind-ok: flips once the first yielded frame has sent the response status
         recent_tail = SSE_STREAM_START_TAIL  # rebind-ok: rolling window over the yielded bytes
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
         provider_stream: Final = _ProviderChunkTap(
@@ -6398,6 +6441,7 @@ class ProxyBaseLLMRequestProcessing:
                 ProxyBaseLLMRequestProcessing.record_first_chunk_overhead(
                     timing_sink, chunk_received_at, is_provider_output=chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
                 )
+                response_started = True
                 yield serialized
             held_tail: Final = flush_tail() if flush_tail is not None else b""
             if held_tail:
@@ -6442,17 +6486,21 @@ class ProxyBaseLLMRequestProcessing:
                 failure,
             )
 
-            if isinstance(failure, HTTPException):
+            if isinstance(failure, HTTPException) and not (serialize_refusal_after_output and response_started):
                 if failure is e:
                     raise
                 raise failure from e
             stream_error_status: Final = error_status_code(failure, status.HTTP_500_INTERNAL_SERVER_ERROR)
-            proxy_exception: Final = ProxyException(
-                message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
-                type=openai_error_type(failure, stream_error_status),
-                param=openai_error_param(failure),
-                code=stream_error_status,
-                provider_specific_fields=relayed_provider_specific_fields(failure),
+            proxy_exception: Final = (
+                proxy_exception_from_http_exception(failure, {})
+                if isinstance(failure, HTTPException)
+                else ProxyException(
+                    message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
+                    type=openai_error_type(failure, stream_error_status),
+                    param=openai_error_param(failure),
+                    code=stream_error_status,
+                    provider_specific_fields=relayed_provider_specific_fields(failure),
+                )
             )
             stream_completed = True
             error_frame: Final = serialize_error(proxy_exception)
@@ -6498,6 +6546,7 @@ class ProxyBaseLLMRequestProcessing:
         proxy_logging_obj: ProxyLogging,
         request: Request | None = None,
         restamp_model: str | None = None,
+        keepalive_ping_interval_seconds: float | str | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Anthropic /messages streaming data generator, which requires SSE events.
@@ -6512,21 +6561,22 @@ class ProxyBaseLLMRequestProcessing:
         response reports.
         """
         restamper: Final = AnthropicStreamModelRestamper(restamp_model) if restamp_model else None
-        return ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
-            response=response,
-            user_api_key_dict=user_api_key_dict,
-            request_data=request_data,
-            proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper),
-            serialize_error=lambda proxy_exc: anthropic_error_sse_frame(
-                status_code=error_status_code(proxy_exc, status.HTTP_500_INTERNAL_SERVER_ERROR),
-                raw_message=proxy_exc.message,
-                provider_specific_fields=proxy_exc.provider_specific_fields,
+        return wrap_sse_stream_with_keepalive_pings(
+            stream=ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+                response=response,
+                user_api_key_dict=user_api_key_dict,
+                request_data=request_data,
+                proxy_logging_obj=proxy_logging_obj,
+                serialize_chunk=ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper),
+                serialize_error=_anthropic_proxy_error_sse_frame,
+                request=request,
+                flush_tail=None if restamper is None else restamper.flush,
+                seal_open_frame=seal_open_sse_frame,
+                answer_status=with_answered_status,
+                serialize_refusal_after_output=True,
             ),
-            request=request,
-            flush_tail=None if restamper is None else restamper.flush,
-            seal_open_frame=seal_open_sse_frame,
-            answer_status=with_answered_status,
+            ping_interval_seconds=keepalive_ping_interval_seconds,
+            error_frame_after_start=_anthropic_refusal_sse_frame,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)

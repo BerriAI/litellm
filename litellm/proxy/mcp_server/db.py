@@ -25,6 +25,7 @@ from litellm.proxy._types import (
     NewMCPServerRequest,
     UpdateMCPServerRequest,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     SecretMapDecodeError,
     _get_salt_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -64,6 +65,7 @@ from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProto
 from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_db_models
     from prisma import types as prisma_db_types
 
@@ -1084,13 +1086,35 @@ async def delete_mcp_server_from_virtualkey():
     """
 
 
+async def _delete_server_row(
+    prisma_client: PrismaClient,
+    server_id: str,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None",
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    if drop_grants is None:
+        return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
+    async with prisma_client.tx() as tx:
+        rows: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = getattr(tx, MCPServerRepository.table_name)
+        deleted_server: Final = await rows.delete(where={"server_id": server_id})
+        if deleted_server is not None:
+            await drop_grants(tx, deleted_server)
+    if deleted_server is not None:
+        await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    return deleted_server
+
+
 async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
+    *,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
+
+    drop_grants runs on the transaction that deletes the row, with the row as deleted, so grants
+    that name the server by id, alias or name go away with it or not at all.
 
     The server-row delete is the commit point. Per-user credential and env var
     rows have no FK cascade, so they are cleaned up afterwards on a best-effort
@@ -1107,11 +1131,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
-    )
+    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants)
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
