@@ -13,13 +13,15 @@ from litellm.proxy.agent_endpoints.agent_revision import Refused
 from litellm.proxy.agent_endpoints.change_request_commands import Decision
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
 from litellm.proxy.agent_endpoints.change_request_grants import MEMBERSHIP_REQUIRED
+from litellm.proxy.agent_endpoints.change_request_listing import AgentChangePage, Listing
 from litellm.proxy.agent_endpoints.change_request_reads import (
     FORBIDDEN,
     Actor,
     AgentChangeDetail,
     Status,
 )
-from litellm.proxy.agent_endpoints.change_requests import Command, commit_change
+from litellm.proxy.agent_endpoints.change_requests import Command, commit_change, get
+from litellm.proxy.agent_endpoints.store_transaction import run_in_store_transaction
 from litellm.proxy.agent_endpoints.versioned_agent_store import raise_refusal
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
@@ -118,3 +120,29 @@ async def _body(request: Request, model: type[T]) -> T:
         return model.model_validate_json(b"{}" if model is _Withdraw and not raw else raw, strict=True)
     except ValidationError as exc:
         raise_refusal(_invalid(exc, model))
+
+
+@router.get(_ROOT + "/{id}")
+async def get_agent_change(id: str, context: Context) -> AgentChangeDetail:
+    return _result(await get(context.client, context.actor, id))
+
+
+@router.get(_ROOT)
+async def list_agent_changes(
+    request: Request,
+    context: Context,
+    status: str | None = None,
+    resource_id: str | None = None,
+    limit: str = "50",
+    cursor: str | None = None,
+) -> AgentChangePage:
+    if not limit.isascii() or not limit.isdecimal():
+        raise_refusal(Refused(400, "invalid_page", "Use a page size between 1 and 100.", "limit"))
+    if len(request.query_params.multi_items()) != len(request.query_params):
+        raise_refusal(Refused(400, "invalid_field", "Specify each filter only once.", "query"))
+    try:
+        query: Final = _Filters.model_validate(dict(request.query_params))
+    except ValidationError as exc:
+        raise_refusal(_invalid(exc, _Filters))
+    listing: Final = Listing(context.actor, query.status, query.resource_id, query.limit, query.cursor)
+    return _result(await run_in_store_transaction(context.client, listing.page))

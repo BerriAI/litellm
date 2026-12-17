@@ -22151,6 +22151,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/change_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Agent Changes */
+        get: operations["list_agent_changes_v1_change_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Agent Change */
+        get: operations["get_agent_change_v1_change_requests__id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/chat/completions": {
         parameters: {
             query?: never;
@@ -28503,6 +28537,107 @@ export interface components {
             protected?: string;
             /** Signature */
             signature?: string;
+        };
+        /** AgentChangeDetail */
+        AgentChangeDetail: {
+            /** Actions */
+            actions: ("deploy" | "reject" | "withdraw")[];
+            /** Config */
+            config: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Current Version */
+            current_version: number | null;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Diff */
+            diff: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Made From */
+            made_from: number | null;
+            /** Note */
+            note: string | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Suggested Change */
+            suggested_change: {
+                [key: string]: unknown;
+            } | null;
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
+        /** AgentChangePage */
+        AgentChangePage: {
+            /** Items */
+            items: components["schemas"]["AgentChangeSummary"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** AgentChangeSummary */
+        AgentChangeSummary: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Made From */
+            made_from: number | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
         };
         /** AgentConfig */
         AgentConfig: {
@@ -90981,6 +91116,71 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_changes_v1_change_requests_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                resource_id?: string | null;
+                limit?: string;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_change_v1_change_requests__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
                 };
             };
             /** @description Validation Error */
