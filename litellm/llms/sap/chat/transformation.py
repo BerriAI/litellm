@@ -179,19 +179,19 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     def auth_url(self) -> str:
         if self._auth_url is None:
             self.run_env_setup()
-        return self._auth_url
+        return self._auth_url  # pyright: ignore[reportReturnType]  # run_env_setup set it or raised
 
     @property
     def base_url(self) -> str:
         if self._base_url is None:
             self.run_env_setup()
-        return self._base_url
+        return self._base_url  # pyright: ignore[reportReturnType]  # run_env_setup set it or raised
 
     @property
     def resource_group(self) -> str:
         if self._resource_group is None:
             self.run_env_setup()
-        return self._resource_group
+        return self._resource_group  # pyright: ignore[reportReturnType]  # run_env_setup set it or raised
 
     @property
     def deployment_url(self) -> str:

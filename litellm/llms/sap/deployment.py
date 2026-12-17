@@ -96,7 +96,7 @@ def resolve_deployment_url(
     cache_key: Final[tuple[str, str]] = (auth_url, resource_group)
     now: Final[float] = time.monotonic()
 
-    cached_entry = _deployment_url_cache.get(cache_key)  # rebind-ok: cache lookup before potential fetch
+    cached_entry: Final = _deployment_url_cache.get(cache_key)
     if cached_entry is not None and not _is_expired(cached_entry[1], now):
         return cached_entry[0]
 
