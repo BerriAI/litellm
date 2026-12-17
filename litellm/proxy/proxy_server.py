@@ -2351,14 +2351,14 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
             await _flush_spend_around_logging_drain_on_shutdown()
 
-            oss_telemetry_start.cancel()
-            await asyncio.gather(oss_telemetry_start, return_exceptions=True)
-            await oss_telemetry_runtime.stop(flush_timeout=GracefulShutdownManager.remaining(OSS_HTTP_TIMEOUT_SECONDS))
-
             await close_proxy_callbacks(
                 (*startup_callbacks, *litellm.logging_callback_manager.get_all_callbacks()),
                 timeout=GracefulShutdownManager.remaining(CALLBACK_CLOSE_TIMEOUT_SECONDS),
             )
+
+            oss_telemetry_start.cancel()
+            await asyncio.gather(oss_telemetry_start, return_exceptions=True)
+            await oss_telemetry_runtime.stop(flush_timeout=GracefulShutdownManager.remaining(OSS_HTTP_TIMEOUT_SECONDS))
 
             await proxy_config.stop_config_sync_subscriber()
 
