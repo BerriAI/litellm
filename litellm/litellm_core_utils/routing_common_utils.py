@@ -648,6 +648,18 @@ def warn_on_ignored_model_capability_flags(model_name: str, litellm_params: Mapp
     return warning
 
 
+def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
+    nested: Final = as_str_mapping(litellm_params.get("model_info"))
+    if not nested:
+        return None
+    warning: Final = (
+        f"Deployment '{model_name}' sets model_info under litellm_params, where litellm ignores its {sorted(map(str, nested))}. "
+        "Move model_info out of litellm_params, to the same level as model_name, for litellm to use it."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
     """
     Warn when a deployment carries one provider's credentials but resolves to another.
