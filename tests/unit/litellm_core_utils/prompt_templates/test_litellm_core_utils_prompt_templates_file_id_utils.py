@@ -1,13 +1,17 @@
+import base64
 import os
+import sys
+from typing import Final
 
 import pytest
 
+import litellm
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_file_ids_from_messages,
     get_format_from_file_id,
     update_messages_with_model_file_ids,
 )
-
+from litellm.types.llms.openai import AllMessageValues
 
 UNIFIED_FILE_ID_B64 = (
     "bGl0ZWxsbV9wcm94eTphcHBsaWNhdGlvbi9wZGY7dW5pZmllZF9pZCw2YzBiNTg5MC04OTE0"
@@ -61,6 +65,37 @@ def test_update_messages_with_model_file_ids():
                     },
                 },
             ],
+        }
+    ]
+
+
+def test_update_messages_with_model_file_ids_on_an_sdk_install_without_the_proxy_extras(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # A plain `pip install litellm` has no fastapi. Drop every cached proxy module so the helper's
+    # lazy import of the proxy file-id utilities runs from scratch, as it does in a fresh SDK process.
+    # The re-import also rebinds litellm.proxy, so restore that too, or later tests that patch proxy
+    # modules by dotted path would patch the throwaway copies.
+    if "litellm.proxy" in sys.modules:
+        monkeypatch.setattr(litellm, "proxy", sys.modules["litellm.proxy"])
+    for module_name in [name for name in sys.modules if name == "litellm.proxy" or name.startswith("litellm.proxy.")]:
+        monkeypatch.delitem(sys.modules, module_name)
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    file_id: Final = (
+        base64.urlsafe_b64encode(b"litellm_proxy:application/pdf;unified_id,sdk-only-file").decode().rstrip("=")
+    )
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "file", "file": {"file_id": file_id}}]}
+    ]
+
+    updated_messages: Final = update_messages_with_model_file_ids(
+        messages, "my_model_id", {file_id: {"my_model_id": "provider_file_id"}}
+    )
+
+    assert updated_messages == [
+        {
+            "role": "user",
+            "content": [{"type": "file", "file": {"file_id": "provider_file_id", "format": "application/pdf"}}],
         }
     ]
 
