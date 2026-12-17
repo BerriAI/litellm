@@ -1733,6 +1733,7 @@ def _prices_typed_on_model_info(
             if is_server_derived_pricing_key(k)
             and isinstance(v, (int, float))
             and not isinstance(v, bool)
+            and k not in sent_litellm_params
             and not any(k in entry and entry[k] == v for entry in cost_map_entries)
         }
     )

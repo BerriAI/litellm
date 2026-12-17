@@ -5182,6 +5182,9 @@ class TestModelInfoServerDerivedPricingFilter:
             "output_cost_per_token_above_200k_tokens": 0.75,
         }
         assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=0.25)) == {}
+        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=None)) == {
+            "output_cost_per_token_above_200k_tokens": 0.75
+        }
         assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(rpm=5)) == {
             "input_cost_per_token": 0.5,
             "output_cost_per_token_above_200k_tokens": 0.75,
