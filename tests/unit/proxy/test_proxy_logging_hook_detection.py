@@ -1209,7 +1209,13 @@ async def test_post_call_stream_logs_the_delivered_text_when_a_live_guardrail_sc
     from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
-    monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("BLOCK")])
+    class PassingGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            return inputs
+
+    monkeypatch.setattr(
+        litellm, "callbacks", [PassingGuardrail(guardrail_name="live-pass", event_hook="post_call", default_on=True)]
+    )
     logging_obj = _streaming_logging_obj()
     logged_texts = asyncio.get_running_loop().create_future()
 
