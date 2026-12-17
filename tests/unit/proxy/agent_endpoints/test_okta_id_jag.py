@@ -10,7 +10,7 @@ from litellm.proxy._types import IdJagRequestingApp, LiteLLM_UserTable, ProxyExc
 from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX, ExperimentalUIJWTToken
 from litellm.proxy.auth.jwt import ID_JAG_TYP
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
 from litellm.proxy.mcp_server.gateway_dcr_flow import AssertionIdentity, SubjectIdentity, SubjectTokenRefusal
 from litellm.proxy.mcp_server.id_jag_grant import (
     AssertionRedemption,
@@ -323,7 +323,7 @@ async def test_a_session_naming_a_managed_agent_without_a_revision_is_refused_ne
     _delegated(gateway)
     stamped: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(_session())
     assert stamped is not None
-    older_reader: Final = encrypt_bearer_token(
+    older_reader: Final = encrypt_session_token(
         stamped.model_copy(update={"agent_binding_revision": None}).model_dump_json(exclude_none=True),
         prefix=LITELLM_SESSION_TOKEN_PREFIX,
     )

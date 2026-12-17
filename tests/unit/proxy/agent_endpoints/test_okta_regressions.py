@@ -293,7 +293,7 @@ def test_an_unstamped_session_credential_mints_the_fields_main_mints(plain: Plai
 
 def _legacy_main_session_token() -> str:
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
 
     minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
         LiteLLM_UserTable(user_id=MARIA, user_email=MARIA, user_role="internal_user")
@@ -303,7 +303,7 @@ def _legacy_main_session_token() -> str:
     payload: Final[dict[str, object]] = json.loads(decoded.model_dump_json(exclude_none=True))
     payload.pop("agent_id", None)
     payload.pop("agent_binding_revision", None)
-    return encrypt_bearer_token(json.dumps(payload), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    return encrypt_session_token(json.dumps(payload), prefix=LITELLM_SESSION_TOKEN_PREFIX)
 
 
 def test_a_session_credential_main_minted_still_decodes_to_the_same_fields(plain: Plain) -> None:
