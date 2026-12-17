@@ -1018,7 +1018,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         _response_model: Final = completion_response.get("model") or ""
         model_response.model = f"{_custom_llm_provider}/{_response_model}"
         set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, f"{_custom_llm_provider}/")
-        model_response.id = completion_response["id"]
+        model_response.id = completion_response.get("id") or model_response.id
         model_response.created = completion_response["created"]
         if "system_fingerprint" in completion_response:
             model_response.system_fingerprint = (  # rebind-ok: fills the caller's model_response like id above

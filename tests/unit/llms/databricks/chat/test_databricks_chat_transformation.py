@@ -3679,7 +3679,7 @@ def test_gemini_image_model_returns_generated_images_next_to_the_text(respx_mock
     said: Final = {"type": "text", "text": "Here you go."}
     remote: Final = {"type": "image_url", "image_url": {"url": "https://example.com/not-generated.png"}}
     completion: Final = {
-        "id": "msg_1",
+        "id": None,
         "object": "chat.completion",
         "created": 0,
         "model": "databricks-gemini-3-1-flash-image",
@@ -3711,9 +3711,11 @@ def test_gemini_image_model_returns_generated_images_next_to_the_text(respx_mock
     }
     expected_images: Final = [{**apple, "index": 0}, {**pear, "index": 1}]
 
-    message: Final = litellm.completion(**request).choices[0].message
+    response: Final = litellm.completion(**request)
+    message: Final = response.choices[0].message
     deltas: Final = tuple(chunk.choices[0].delta for chunk in _stream_chunks(request, call) if chunk.choices)
 
+    assert response.id
     assert message.content == "Here you go."
     assert message.images == expected_images
     assert "".join(delta.content or "" for delta in deltas) == "Here you go."
