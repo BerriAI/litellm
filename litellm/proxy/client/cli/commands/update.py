@@ -92,6 +92,14 @@ def upgrade_lock(state_dir: Path, timeout: float = UPGRADE_TIMEOUT_SECONDS) -> B
     return FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=timeout, mode=0o600)
 
 
+def unusable_upgrade_lock_help(lock: BaseFileLock, error: OSError) -> str:
+    """For an upgrade lock lite cannot open, such as one a `sudo lite` run left behind owned by root"""
+    return (
+        f"lite cannot open its upgrade lock {lock.lock_file} ({error.strerror}). "
+        f"If `sudo lite` created it, remove it with `sudo rm {lock.lock_file}` and try again"
+    )
+
+
 def update_state_path(prefix: Path) -> Path:
     """Each install keeps its own daily check, so a pip `lite` that runs first never uses up the check of an
     install-script `lite` in the same home folder"""
@@ -372,16 +380,20 @@ def update() -> None:
     command: Final = upgrade_command(prefix)
     if command is None:
         raise click.ClickException(manual_upgrade_help(prefix))
+    lock: Final = upgrade_lock(lite_state_dir())
     try:
-        with upgrade_lock(lite_state_dir()):
-            returncode: Final = subprocess.run(
-                command, env=package_manager_env(os.environ, prefix), check=False
-            ).returncode
-            compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
-            if compile_files is not None:
-                _run_quietly(compile_files, _without_proxy_credentials(os.environ))
+        lock.acquire()
     except Timeout:
         raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
+    except OSError as e:
+        raise click.ClickException(unusable_upgrade_lock_help(lock, e))
+    try:
+        returncode: Final = subprocess.run(command, env=package_manager_env(os.environ, prefix), check=False).returncode
+        compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
+        if compile_files is not None:
+            _run_quietly(compile_files, _without_proxy_credentials(os.environ))
+    finally:
+        lock.release()
     sys.exit(returncode)
 
 

@@ -99,6 +99,13 @@ def test_an_import_error_with_no_upgrade_running_is_not_retried(tmp_path: Path):
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
 
 
+def test_an_upgrade_lock_lite_cannot_open_leaves_the_original_import_error(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    lock_path.mkdir()
+    with pytest.raises(ModuleNotFoundError):
+        run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+
+
 def test_a_command_that_fails_on_an_import_after_it_started_is_never_run_again(tmp_path: Path):
     lock_path: Final = tmp_path / "upgrade.lock"
     stop: Final = threading.Event()

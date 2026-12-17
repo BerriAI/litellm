@@ -23,7 +23,7 @@ from ..claude_settings import (
 )
 from ..up import BackupRecord as ClaudeBackupRecord
 from ..up import restore_claude_settings, write_backup
-from ..update import lite_state_dir, upgrade_lock
+from ..update import lite_state_dir, unusable_upgrade_lock_help, upgrade_lock
 from .config import AUTOROUTER_MODEL_NAME, master_key_from_config
 from .process import (
     CONFIG_PATH,
@@ -87,7 +87,39 @@ def _wait_out_upgrade() -> BaseFileLock:
             lock.acquire()
         except Timeout:
             raise click.ClickException("A lite upgrade is still running, try again in a few minutes")
+    except OSError as e:
+        raise click.ClickException(unusable_upgrade_lock_help(lock, e))
     return lock
+
+
+def _refuse_when_already_started(port: int) -> None:
+    try:
+        existing_pid: Final = read_pid_record()
+    except ClaudeSettingsError as e:
+        raise click.ClickException(str(e))
+    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
+        raise click.ClickException(
+            "An ephemeral proxy is already running (lite autoroute start looks already active). "
+            "Run `lite autoroute stop` first."
+        )
+
+    if AUTOROUTE_BACKUP_PATH.exists():
+        raise click.ClickException(
+            f"{AUTOROUTE_BACKUP_PATH} already exists -- `lite autoroute start` looks like it's already "
+            "running (or crashed without cleanup). Run `lite autoroute stop` first."
+        )
+
+    if port == 4000:
+        raise click.ClickException(
+            "Port 4000 is the litellm proxy's own default and its launcher silently rebinds it to a random "
+            "port when busy; pick a different --port."
+        )
+
+    if not is_port_available(port):
+        raise click.ClickException(
+            f"Port {port} on 127.0.0.1 is already in use. If a previous `lite autoroute start` is still "
+            "running or crashed, run `lite autoroute stop`; otherwise pick a different port with --port."
+        )
 
 
 def _ensure_master_key() -> str:
@@ -159,34 +191,7 @@ def start(port: int) -> None:
             "LITELLM_CLI_REF=<branch> sh`."
         )
 
-    try:
-        existing_pid: Final = read_pid_record()
-    except ClaudeSettingsError as e:
-        raise click.ClickException(str(e))
-    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
-        raise click.ClickException(
-            "An ephemeral proxy is already running (lite autoroute start looks already active). "
-            "Run `lite autoroute stop` first."
-        )
-
-    if AUTOROUTE_BACKUP_PATH.exists():
-        raise click.ClickException(
-            f"{AUTOROUTE_BACKUP_PATH} already exists -- `lite autoroute start` looks like it's already "
-            "running (or crashed without cleanup). Run `lite autoroute stop` first."
-        )
-
-    if port == 4000:
-        raise click.ClickException(
-            "Port 4000 is the litellm proxy's own default and its launcher silently rebinds it to a random "
-            "port when busy; pick a different --port."
-        )
-
-    if not is_port_available(port):
-        raise click.ClickException(
-            f"Port {port} on 127.0.0.1 is already in use. If a previous `lite autoroute start` is still "
-            "running or crashed, run `lite autoroute stop`; otherwise pick a different port with --port."
-        )
-
+    _refuse_when_already_started(port)
     master_key: Final = _ensure_master_key()
     base_url: Final = f"http://127.0.0.1:{port}"
     stop_event: Final = threading.Event()
@@ -195,6 +200,11 @@ def start(port: int) -> None:
         stop_event.set()
 
     upgrades_held_off: Final = _wait_out_upgrade()
+    try:
+        _refuse_when_already_started(port)
+    except click.ClickException:
+        upgrades_held_off.release()
+        raise
     _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
 

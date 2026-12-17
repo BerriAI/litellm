@@ -267,6 +267,70 @@ class TestStartCommand:
         assert "Waiting for a lite upgrade to finish" in result.output
         assert launched_after_upgrade == [True]
 
+    def test_a_start_that_waited_on_an_upgrade_refuses_when_another_start_took_over_claude_code_meanwhile(
+        self, monkeypatch, tmp_path
+    ):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4100"}}))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        upgrading = threading.Event()
+
+        def upgrade_then_another_start_boots():
+            with upgrade_lock(tmp_path / ".litellm"):
+                upgrading.set()
+                time.sleep(1)
+                write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+
+        other = threading.Thread(target=upgrade_then_another_start_boots)
+        other.start()
+        upgrading.wait()
+        launched = []
+
+        def launch(*args, **kwargs):
+            launched.append(True)
+            return FakeProcess(pid=99999)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", launch)
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr("threading.Event.wait", lambda self, timeout=None: True)
+
+        result = self.runner.invoke(start)
+        other.join()
+
+        assert result.exit_code != 0
+        assert "lite autoroute stop" in result.output
+        assert launched == []
+        assert json.loads(backup_path.read_text())["content"] == {"theme": "dark"}
+        assert _upgrade_lock_held(tmp_path) is False
+
+    def test_start_explains_an_upgrade_lock_it_cannot_open_and_leaves_claude_code_alone(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        lock_path = tmp_path / ".litellm" / "upgrade.lock"
+        lock_path.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        launched = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: launched.append(True))
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 1
+        assert str(lock_path) in result.output
+        assert launched == []
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+        assert not backup_path.exists()
+
     def test_teardown_reports_clean_error_when_backup_is_corrupt(self, monkeypatch, tmp_path):
         """A corrupt backup at teardown time (e.g. a concurrent process wrote garbage to it) must
         not crash the whole command -- _restore_once in up.py handles the identical case in

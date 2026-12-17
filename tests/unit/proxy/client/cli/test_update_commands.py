@@ -413,6 +413,23 @@ def test_lite_update_refuses_to_touch_an_install_it_does_not_own(tmp_path: Path,
     assert "pip install --upgrade 'litellm[cli]'" in result.output
 
 
+def test_lite_update_explains_an_upgrade_lock_it_cannot_open_and_never_upgrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    upgrades: Final = tmp_path / "upgrades"
+    uv: Final = tmp_path / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    uv.write_text(f"#!/bin/sh\necho ran >> {upgrades}\n", encoding="utf-8")
+    uv.chmod(0o755)
+    lock_path: Final = tmp_path / ".litellm" / "upgrade.lock"
+    lock_path.mkdir(parents=True)
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tmp_path, UNPINNED)))
+    result: Final = CliRunner().invoke(cli, ["update"], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty")})
+    assert result.exit_code == 1
+    assert str(lock_path) in result.output
+    assert not upgrades.exists()
+
+
 def test_auto_update_config_defaults_on_and_can_be_turned_off():
     from litellm.proxy.client.cli.commands.config import auto_update_enabled
 
