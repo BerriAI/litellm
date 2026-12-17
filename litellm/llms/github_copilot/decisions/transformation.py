@@ -1,11 +1,13 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig, systemone_keys
 from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
+from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse, UnsupportedDecisionsRequest
 
 from ..common_utils import DEFAULT_GITHUB_COPILOT_API_BASE, get_copilot_default_headers
 from ..per_user_auth import require_github_copilot_user_session
@@ -50,6 +52,17 @@ def _copilot_headers(
     }
 
 
+def _with_unique_question_names(request: DecisionsIRRequest) -> DecisionsIRRequest:
+    """Copilot's /v1/decisions answers a question without a name with a bare 400, so every question gets one."""
+    return replace(
+        request,
+        questions=tuple(
+            replace(question, name=name)
+            for name, question in zip(systemone_keys(request.questions), request.questions, strict=True)
+        ),
+    )
+
+
 class GithubCopilotDecisionsConfig(OpenAIDecisionsConfig):
     """GitHub Copilot decision models served on Copilot's OpenAI-format /v1/decisions route"""
 
@@ -74,6 +87,17 @@ class GithubCopilotDecisionsConfig(OpenAIDecisionsConfig):
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, str]:
         return _copilot_headers(headers, model, api_key, litellm_params)
+
+    def transform_decisions_request(
+        self,
+        model: str,
+        request: DecisionsIRRequest,
+        custom_llm_provider: str,
+    ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
+        return super().transform_decisions_request(model, _with_unique_question_names(request), custom_llm_provider)
+
+    def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
+        return super().parse_response(payload, _with_unique_question_names(request))
 
 
 class GithubCopilotSystemOneConfig(BaseDecisionsConfig):

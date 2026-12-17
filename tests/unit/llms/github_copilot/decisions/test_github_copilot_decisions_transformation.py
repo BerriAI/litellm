@@ -97,6 +97,51 @@ async def test_each_copilot_decision_model_reaches_its_own_copilot_route_from_ei
     await GLOBAL_LOGGING_WORKER.clear_queue()
 
 
+@pytest.mark.usefixtures("copilot_login")
+def test_unnamed_questions_get_wire_names_and_answers_come_back_under_the_callers_names(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(f"{COPILOT_BASE}/v1/decisions").respond(
+        json={
+            "model": "gpt-6-luna",
+            "answers": [
+                {"type": "predicate", "name": "0", "probability": 0.97},
+                {
+                    "type": "choice",
+                    "name": "1",
+                    "choice": "editor",
+                    "probabilities": [{"value": "editor", "probability": 0.9}, {"value": "build", "probability": 0.1}],
+                    "confidence": 0.8,
+                },
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 0, "total_tokens": 40},
+        }
+    )
+
+    response: Final = litellm.decisions(
+        model="github_copilot/gpt-6-luna-decisions",
+        api_base=COPILOT_BASE,
+        num_retries=0,
+        input="App crashes when I click Save.",
+        questions=[
+            {"type": "predicate", "instructions": "Is this a bug report?"},
+            {
+                "type": "choice",
+                "name": "area",
+                "instructions": "Which area?",
+                "choices": [{"value": "editor"}, {"value": "build"}],
+            },
+        ],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [question["name"] for question in sent["questions"]] == ["0", "1"]
+    answers: Final = response.model_dump()["answers"]
+    assert [(answer.get("name"), answer["type"]) for answer in answers] == [(None, "predicate"), ("area", "choice")]
+    assert answers[0]["probability"] == 0.97
+    assert answers[1]["choice"] == "editor"
+
+
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
