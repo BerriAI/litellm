@@ -20,6 +20,10 @@ export const fetchArtifactList = async (
   return data as ArtifactListResponse;
 };
 
+export const enableArtifacts = async (): Promise<void> => {
+  await fetchClient.PATCH("/update/ui_settings", { body: { artifacts_enabled: true } });
+};
+
 export const openArtifact = async (artifactId: string, signedIn: boolean): Promise<OpenedArtifact> => {
   const { data } = signedIn
     ? await backgroundFetchClient.GET("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } })
@@ -48,3 +52,10 @@ export const searchInvitableUsers = async (search: string): Promise<ArtifactReci
 export const deleteArtifact = async (artifactId: string): Promise<void> => {
   await fetchClient.DELETE("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } });
 };
+
+export type ArtifactDomains = components["schemas"]["ArtifactDomains"];
+
+export async function saveArtifactDomains(changes: Partial<ArtifactDomains>) {
+  const body = Object.fromEntries(Object.entries(changes).map(([field, domains]) => [`artifact_${field}`, domains]));
+  await fetchClient.PATCH("/update/ui_settings", { body });
+}

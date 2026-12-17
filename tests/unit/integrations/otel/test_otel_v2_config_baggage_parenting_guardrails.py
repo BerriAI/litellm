@@ -29,7 +29,9 @@ from litellm.integrations.otel.model.baggage import (  # noqa: E402
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
 )
-from litellm.integrations.otel.model.config import excluded_db_systems_from  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    excluded_db_systems_from,
+)
 from litellm.integrations.otel.model.payloads import GuardrailSpanData  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
     LITELLM_PROXY_REQUEST_SPAN_NAME,
@@ -109,6 +111,24 @@ def test_excluded_services_normalize_to_db_system_names(given, expected):
 def test_excluded_services_from_env_csv(monkeypatch):
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis, postgres")
     assert OpenTelemetryV2Config().excluded_services == frozenset({"redis", "postgresql"})
+
+
+def test_exclusion_scope_reads_only_the_namespaced_env_and_logs_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
+    monkeypatch.setenv("excluded_services_scope", "all")
+    assert OpenTelemetryV2Config().excluded_services_scope == "tenant"
+
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", " Operator ")
+    assert OpenTelemetryV2Config().excluded_services_scope == "operator"
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant,operator")
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config()
+    assert config.excluded_services_scope == "tenant"
+    assert "Invalid excluded_services_scope 'tenant,operator'; using tenant" in caplog.text
+    assert config.excluded_services == frozenset({"redis"})
 
 
 @pytest.mark.parametrize("name", ["EXCLUDED_SERVICES", "excluded_services", "Excluded_Services"])

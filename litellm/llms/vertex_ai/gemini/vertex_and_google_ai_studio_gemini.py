@@ -124,9 +124,11 @@ from litellm.utils import (
 
 from ....utils import remove_additional_properties, remove_strict_from_schema
 from ..common_utils import (
+    AnyOfMergeBudget,
     VertexAIError,
     build_json_schema,
     build_vertex_schema,
+    build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
     has_bare_root_union,
@@ -134,6 +136,7 @@ from ..common_utils import (
     parameters_json_schema_for,
     supports_response_json_schema,
     with_enums_that_fit,
+    with_merges_that_fit,
     with_pins_that_fit,
 )
 from ..context_caching.known_cached_contents import known_cached_contents
@@ -1674,7 +1677,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
         return with_pins_that_fit(
             partial(
-                self._build_function_tools,
+                self._build_function_tools_that_fit,
                 value,
                 optional_params,
                 send_integer_enums,
@@ -1685,10 +1688,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
         )
 
-    def _build_function_tools(
+    def _build_function_tools_that_fit(
         self,
-        value: list[dict[str, object]],
-        optional_params: dict,
+        value: Sequence[Mapping[str, object]],
+        optional_params: dict[str, object],  # mutable-ok: _build_function_tools adds toolConfig to it
         send_integer_enums: bool = False,
         pin_consts: bool = True,
         allow_parameters_json_schema: bool = True,
@@ -1696,6 +1699,32 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
     ) -> list[Tools]:
+        return with_merges_that_fit(
+            lambda may_copy_enums: self._build_function_tools(
+                value,
+                optional_params,
+                send_integer_enums,
+                pin_consts,
+                allow_parameters_json_schema,
+                outside_declarations,
+                tool_choice,
+                keep_search_tools_with_functions,
+                may_copy_enums,
+            )
+        )
+
+    def _build_function_tools(
+        self,
+        value: Sequence[Mapping[str, object]],
+        optional_params: dict,
+        send_integer_enums: bool = False,
+        pin_consts: bool = True,
+        allow_parameters_json_schema: bool = True,
+        outside_declarations: JsonValue = None,
+        tool_choice: object = None,
+        keep_search_tools_with_functions: bool = False,
+        may_copy_enums: bool = True,
+    ) -> tuple[list[Tools], AnyOfMergeBudget]:
         """
         Map OpenAI-style tools/functions to Vertex AI format.
 
@@ -1706,9 +1735,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             pin_consts: Whether to send each scalar `const` as a one-value enum
             allow_parameters_json_schema: Whether a tool whose parameters root Vertex cannot take as `parameters`
                 goes as `parametersJsonSchema`
+            may_copy_enums: Whether an `anyOf` merge may add enum values to the request
 
         Returns:
-            List of mapped tools in Vertex AI format
+            List of mapped tools in Vertex AI format, and the merge budget the tools left
 
         Side effects:
             May add 'toolConfig' with 'retrievalConfig' to optional_params if
@@ -1736,6 +1766,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         remove_strict_from_schema(schema_value)
 
         inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
+        merge_budget = AnyOfMergeBudget(  # rebind-ok: the request's tools share one merge budget
+            may_copy_enums=may_copy_enums
+        )
         for index, parameters_json_schema in enumerate(parameters_json_schemas):
             tool = cast(list[dict], inlined_tools)[index]  # cast-ok: a deep copy keeps the caller's tool shape
             openai_function_object: ChatCompletionToolParamFunctionChunk | None = None
@@ -1748,11 +1781,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     and _openai_function_object["parameters"] is not None
                     and isinstance(_openai_function_object["parameters"], dict)
                 ):  # OPENAI accepts JSON Schema, Google accepts OpenAPI schema.
-                    _openai_function_object["parameters"] = build_vertex_schema(
+                    built_parameters, merge_budget = build_vertex_schema_within(
                         _openai_function_object["parameters"],
+                        merge_budget,
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
                     )
+                    _openai_function_object["parameters"] = built_parameters
 
                 openai_function_object = _openai_function_object
 
@@ -1894,7 +1929,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["toolConfig"] = {}
             optional_params["toolConfig"]["retrievalConfig"] = google_maps_retrieval_config
 
-        return _tools_list
+        return _tools_list, merge_budget
 
     def map_function(
         self,
@@ -1911,25 +1946,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         send_integer_enums: bool = False,
         pin_consts: bool = True,
     ) -> Mapping[str, object]:
-        old_schema = deepcopy(value)
-        if isinstance(old_schema, list):
-            for item in old_schema:
-                if isinstance(item, dict):
-                    item = build_vertex_schema(
-                        parameters=item,
-                        add_property_ordering=True,
-                        send_integer_enums=send_integer_enums,
-                        pin_consts=pin_consts,
-                    )
-
-        elif isinstance(old_schema, dict):
-            old_schema = build_vertex_schema(
-                parameters=old_schema,
-                add_property_ordering=True,
-                send_integer_enums=send_integer_enums,
-                pin_consts=pin_consts,
-            )
-        return old_schema
+        return build_vertex_schema(
+            parameters=value,
+            add_property_ordering=True,
+            send_integer_enums=send_integer_enums,
+            pin_consts=pin_consts,
+        )
 
     def apply_response_schema_transformation(
         self,
@@ -2399,7 +2421,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keep_search_tools_with_functions: bool,
     ) -> Callable[[bool, bool], Sequence[Tools]]:
         return partial(
-            self._build_function_tools,
+            self._build_function_tools_that_fit,
             cast(list[dict], request_params[param]),  # cast-ok: the caller checked it is a non-empty tools list
             optional_params,
             allow_parameters_json_schema=allow_parameters_json_schema,
@@ -4153,6 +4175,7 @@ async def make_call(
     request_body: RequestBody,
     hop_headers: Callable[[], Awaitable[Mapping[str, str]]],
     timeout: float | httpx.Timeout | None = None,
+    logged_request_body: str | None = None,
 ):
     if gemini_client is not None:
         client = gemini_client
@@ -4213,7 +4236,7 @@ async def make_call(
         input=messages,
         api_key="",
         original_response="first stream response received",
-        additional_args={"complete_input_dict": data},
+        additional_args={"complete_input_dict": logged_request_body if logged_request_body is not None else data},
     )
 
     return completion_stream
@@ -4231,6 +4254,7 @@ def make_sync_call(
     request_body: RequestBody,
     hop_headers: Callable[[], Mapping[str, str]],
     timeout: float | httpx.Timeout | None = None,
+    logged_request_body: str | None = None,
 ):
     if gemini_client is not None:
         client = gemini_client
@@ -4285,7 +4309,7 @@ def make_sync_call(
         input=messages,
         api_key="",
         original_response="first stream response received",
-        additional_args={"complete_input_dict": data},
+        additional_args={"complete_input_dict": logged_request_body if logged_request_body is not None else data},
     )
 
     return completion_stream
@@ -4395,13 +4419,16 @@ class VertexLLM(VertexBase):
             vertex_auth_header=auth_header,
         )
         rebuild, uncached = cache_rebuilds(transform, messages, optional_params)
-        request_body: Final = await build_with_accepted_thought_signatures_async(
-            transform, with_placeholder_thought_signatures, uncached
+        logged_request_body, request_body = await build_with_accepted_thought_signatures_async(
+            transform,
+            with_placeholder_thought_signatures,
+            uncached,
+            logging_obj=logging_obj,
+            model=model,
         )
 
         ## LOGGING
-        log_request: Final = partial(_log_generate_request, logging_obj, messages, api_base, headers)
-        log_request(request_body)
+        _log_generate_request(logging_obj, messages, api_base, headers, logged_request_body)
 
         open_stream: Final = partial(
             make_call,
@@ -4420,6 +4447,7 @@ class VertexLLM(VertexBase):
                 custom_llm_provider,
             ),
             timeout=timeout,
+            logged_request_body=json.dumps(logged_request_body),
         )
 
         async def open_with_fresh_cache(client: AsyncHTTPHandler | None) -> ModelResponseIterator:
@@ -4431,9 +4459,10 @@ class VertexLLM(VertexBase):
                 placeholders=with_placeholder_thought_signatures,
                 uncached=uncached,
                 post=post,
-                log_request=log_request,
+                logging_obj=logging_obj,
+                model=model,
             )
-            return (await post_with_fresh_cache_async(request_body, rebuild, accepted, log_request))[1][1]
+            return (await post_with_fresh_cache_async(request_body, rebuild, accepted, logging_obj, model))[1][1]
 
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=None,
@@ -4508,8 +4537,12 @@ class VertexLLM(VertexBase):
             vertex_auth_header=auth_header,
         )
         rebuild, uncached = cache_rebuilds(transform, messages, optional_params)
-        request_body: Final = await build_with_accepted_thought_signatures_async(
-            transform, with_placeholder_thought_signatures, uncached
+        logged_request_body, request_body = await build_with_accepted_thought_signatures_async(
+            transform,
+            with_placeholder_thought_signatures,
+            uncached,
+            logging_obj=logging_obj,
+            model=model,
         )
 
         _async_client_params: Final = {}
@@ -4520,8 +4553,7 @@ class VertexLLM(VertexBase):
         else:
             client = client
         ## LOGGING
-        log_request: Final = partial(_log_generate_request, logging_obj, messages, api_base, headers)
-        log_request(request_body)
+        _log_generate_request(logging_obj, messages, api_base, headers, logged_request_body)
 
         fresh_headers: Final = partial(
             self._fresh_headers_async, headers, extra_headers, vertex_credentials, vertex_project, custom_llm_provider
@@ -4556,16 +4588,19 @@ class VertexLLM(VertexBase):
             placeholders=with_placeholder_thought_signatures,
             uncached=uncached,
             post=post,
-            log_request=log_request,
+            logging_obj=logging_obj,
+            model=model,
         )
-        _, (sent_body, first_response) = await post_with_fresh_cache_async(request_body, rebuild, accepted, log_request)
+        _, (sent_body, first_response) = await post_with_fresh_cache_async(
+            request_body, rebuild, accepted, logging_obj, model
+        )
         return _transform_long_decode_hops(
             model=model,
             hops=await collect_hops_async(parse_body(first_response), sent_body, post),
             first_response=first_response,
             model_response=model_response,
             logging_obj=logging_obj,
-            request_body=sent_body,
+            request_body=logged_request_body,
             messages=messages,
             wraps_raw_audio_as_wav=returns_wav_chat_audio(
                 cast(Mapping[str, object], optional_params)  # cast-ok: completion keys optional params by name
@@ -4707,13 +4742,16 @@ class VertexLLM(VertexBase):
             vertex_auth_header=auth_header,
         )
         rebuild, uncached = cache_rebuilds(transform, messages, optional_params)
-        data: Final = build_with_accepted_thought_signatures_sync(
-            transform, with_placeholder_thought_signatures, uncached
+        logged_data, data = build_with_accepted_thought_signatures_sync(
+            transform,
+            with_placeholder_thought_signatures,
+            uncached,
+            logging_obj=logging_obj,
+            model=model,
         )
 
         ## LOGGING
-        log_request: Final = partial(_log_generate_request, logging_obj, messages, url, headers)
-        log_request(data)
+        _log_generate_request(logging_obj, messages, url, headers, logged_data)
 
         fresh_headers: Final = partial(
             self._fresh_headers, headers, caller_headers, vertex_credentials, vertex_project, custom_llm_provider
@@ -4731,6 +4769,7 @@ class VertexLLM(VertexBase):
                 headers=headers,
                 hop_headers=fresh_headers,
                 timeout=timeout,
+                logged_request_body=json.dumps(logged_data),
             )
 
             def open_with_fresh_cache(client: HTTPHandler | None) -> ModelResponseIterator:
@@ -4742,9 +4781,10 @@ class VertexLLM(VertexBase):
                     placeholders=with_placeholder_thought_signatures,
                     uncached=uncached,
                     post=post,
-                    log_request=log_request,
+                    logging_obj=logging_obj,
+                    model=model,
                 )
-                return post_with_fresh_cache_sync(data, rebuild, accepted, log_request)[1][1]
+                return post_with_fresh_cache_sync(data, rebuild, accepted, logging_obj, model)[1][1]
 
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=None,
@@ -4793,16 +4833,17 @@ class VertexLLM(VertexBase):
             placeholders=with_placeholder_thought_signatures,
             uncached=uncached,
             post=post,
-            log_request=log_request,
+            logging_obj=logging_obj,
+            model=model,
         )
-        _, (sent_body, first_response) = post_with_fresh_cache_sync(data, rebuild, accepted, log_request)
+        _, (sent_body, first_response) = post_with_fresh_cache_sync(data, rebuild, accepted, logging_obj, model)
         return _transform_long_decode_hops(
             model=model,
             hops=collect_hops_sync(parse_body(first_response), sent_body, post),
             first_response=first_response,
             model_response=model_response,
             logging_obj=logging_obj,
-            request_body=sent_body,
+            request_body=logged_data,
             messages=messages,
             wraps_raw_audio_as_wav=returns_wav_chat_audio(
                 cast(Mapping[str, object], optional_params)  # cast-ok: completion keys optional params by name

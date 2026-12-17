@@ -73,6 +73,7 @@ from ...anthropic.chat.transformation import (
     AnthropicConfig,
     tools_without_unsupported_tool_search,
 )
+from ...openai.chat.gpt_transformation import names_claude
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import DATABRICKS_HOSTED_MODEL_PREFIXES, DatabricksBase, DatabricksException
 
@@ -609,6 +610,11 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         # every request doesn't have to be transformed for to OpenAI and Anthropic request formats.
         return messages, tools
 
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return names_claude(model, litellm_params)
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops" if "claude" in model else "forwards"
 
@@ -1055,6 +1061,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> "DatabricksChatResponseIterator":
         return self.get_model_response_iterator(
             streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode

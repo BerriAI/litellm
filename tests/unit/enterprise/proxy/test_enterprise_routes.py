@@ -51,7 +51,6 @@ def test_enterprise_routes_all_imports_exist():
                 
                 # Convert relative import to file path
                 # e.g., "audit_logging_endpoints" -> "audit_logging_endpoints.py"
-                # e.g., "vector_stores.endpoints" -> "vector_stores/endpoints.py"
                 module_path = module.replace(".", os.sep) if module else ""
                 
                 # Check both .py file and package directory

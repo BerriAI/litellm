@@ -34,7 +34,7 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
@@ -1263,7 +1263,7 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
     backend_model: Final = "perplexity/box-isolation-check"
     catalog_row: Final = {
         "litellm_provider": "perplexity",
-        "mode": "evaluation",
+        "mode": "decisions",
         **({} if catalog_flag is None else {"supports_box_questions": catalog_flag}),
     }
     model_keys: Final = {

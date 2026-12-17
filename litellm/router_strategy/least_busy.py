@@ -4,8 +4,10 @@ import logging
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
+from itertools import chain
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 IN_FLIGHT_COUNT_TTL_SECONDS: Final = 60 * 60
+IN_FLIGHT_BUCKET_SECONDS: Final = IN_FLIGHT_COUNT_TTL_SECONDS // 2
+_LIVE_BUCKETS_BEHIND: Final = 1 + IN_FLIGHT_COUNT_TTL_SECONDS // IN_FLIGHT_BUCKET_SECONDS
+_SHARED_KEYS_PER_DEPLOYMENT: Final = _LIVE_BUCKETS_BEHIND + 3
 SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 SELECTION_RESERVATION_MAX_KEYS: Final = 20_000
 _RESERVATIONS_LOCK: Final = threading.Lock()
@@ -90,6 +95,7 @@ class _Start(NamedTuple):
     started_at: float
     attempt_id: str | None
     pass_through: bool
+    bucket: int
 
 
 _STARTS: Final[TypeAdapter[tuple[_Start, ...] | None]] = TypeAdapter(tuple[_Start, ...] | None)
@@ -101,6 +107,27 @@ _PICKED_DEPLOYMENTS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tu
 
 def _request_count_key(model_group: str, deployment_id: str) -> str:
     return f"{model_group}_request_count:{deployment_id}"
+
+
+def _shared_count_key(ref: tuple[str, str], bucket: int | None) -> str:
+    """A request adds to and later subtracts from the counter of the time bucket it started in.
+
+    Each counter still expires a fixed time after it was created, so a count a dead worker never
+    subtracted cannot outlive it. A request that finishes after its counter expired can then only
+    touch that expired counter, never one holding the requests that started since.
+
+    A call with no id cannot be matched to its start, so it counts in the one counter without a
+    bucket, which is also where workers from before the buckets count."""
+    return _request_count_key(*ref) if bucket is None else f"{_request_count_key(*ref)}:{bucket}"
+
+
+def _bucket_keys(ref: tuple[str, str], buckets: tuple[int, ...]) -> tuple[str, ...]:
+    return (_shared_count_key(ref, None), *(_shared_count_key(ref, bucket) for bucket in buckets))
+
+
+def _live_buckets(bucket: int) -> tuple[int, ...]:
+    """Every bucket whose counter can still exist, and the next one for a worker whose clock runs ahead."""
+    return tuple(range(bucket + 1, bucket - _LIVE_BUCKETS_BEHIND - 1, -1))
 
 
 def _model_group(metadata: _Metadata | None) -> str | None:
@@ -195,6 +222,14 @@ def _as_counts(values: Sequence[float | None]) -> tuple[int, ...]:
     return tuple(0 if value is None else int(value) for value in values)
 
 
+def _deployment_totals(values: Sequence[float | None], deployments: int) -> tuple[int, ...]:
+    counts: Final = _as_counts(values)
+    return tuple(
+        sum(counts[index : index + _SHARED_KEYS_PER_DEPLOYMENT])
+        for index in range(0, deployments * _SHARED_KEYS_PER_DEPLOYMENT, _SHARED_KEYS_PER_DEPLOYMENT)
+    )
+
+
 def _local_counts(raw: object, keys: tuple[str, ...]) -> tuple[int, ...]:
     values: Final = _MEMORY_COUNTS.validate_python(raw)
     if values is None or len(values) != len(keys):
@@ -270,9 +305,12 @@ def _release_call_on(store: _ReservationStore, deployment_id: str, call_id: str)
     _put(store, _reservation_key(deployment_id), kept, SELECTION_RESERVATION_TTL_SECONDS)
 
 
-def _end_started_attempt(store: _ReservationStore, attempt_id: str, *, every: bool) -> tuple[str, str, int] | None:
+def _end_started_attempt(
+    store: _ReservationStore, attempt_id: str, *, every: bool
+) -> tuple[tuple[str, str], tuple[int, ...]] | None:
     """Under ``_RESERVATIONS_LOCK``: end one of the attempt's own starts (a call retried inside one
-    attempt starts more than once), or ``every`` one still open. Returns the deployment and how many ended."""
+    attempt starts more than once), or ``every`` one still open. Returns the deployment and the
+    bucket each ended start counted in."""
     started: Final = _STARTED_ATTEMPT.validate_python(store.get_cache(_started_attempt_key(attempt_id)))
     if started is None:
         return None
@@ -289,25 +327,27 @@ def _end_started_attempt(store: _ReservationStore, attempt_id: str, *, every: bo
     )
     if len(ending) == len(own):
         store.delete_cache(_started_attempt_key(attempt_id))
-    return (model_group, deployment_id, len(ending)) if ending else None
+    if not ending:
+        return None
+    return (model_group, deployment_id), tuple(starts[index].bucket for index in sorted(ending))
 
 
 def _end_first_start(
     store: _ReservationStore, cache: DualCache, call_id: str, ref: tuple[str, str], *, pass_through_only: bool
-) -> bool:
+) -> int | None:
     key: Final = _started_attempts_key(call_id, ref)
     started: Final = _starts(store, key)
     index: Final = next(
         (index for index, start in enumerate(started) if start.pass_through or not pass_through_only), None
     )
     if index is None:
-        return False
+        return None
     attempt_id: Final = started[index].attempt_id
     if attempt_id is not None:
         store.delete_cache(_started_attempt_key(attempt_id))
     _put(store, key, (*started[:index], *started[index + 1 :]), IN_FLIGHT_COUNT_TTL_SECONDS)
     _count_locally(cache, _request_count_key(*ref), -1)
-    return True
+    return started[index].bucket
 
 
 def _count_locally(cache: DualCache, key: str, delta: int) -> None:
@@ -330,6 +370,11 @@ async def _async_count_shared(cache: DualCache, key: str, delta: int) -> None:
         _warn_unwritable(key, e)
 
 
+async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets: tuple[int, ...]) -> None:
+    for bucket, count in Counter(buckets).items():
+        await _async_count_shared(cache, _shared_count_key(ref, bucket), -count)
+
+
 def release_started_attempt(store: _ReservationStore, cache: DualCache, attempt_id: str) -> "asyncio.Task[None] | None":
     """End a routed attempt that never reached its success or failure callback (refused, failed
     without logging, or cancelled): its in-flight count drops now, the shared one in the background."""
@@ -337,9 +382,9 @@ def release_started_attempt(store: _ReservationStore, cache: DualCache, attempt_
         ended: Final = _end_started_attempt(store, attempt_id, every=True)
         if ended is None:
             return None
-        model_group, deployment_id, count = ended
-        _count_locally(cache, _request_count_key(model_group, deployment_id), -count)
-    return release_in_background(_async_count_shared(cache, _request_count_key(model_group, deployment_id), -count))
+        ref, buckets = ended
+        _count_locally(cache, _request_count_key(*ref), -len(buckets))
+    return release_in_background(_async_uncount_shared(cache, ref, buckets))
 
 
 def release_unstarted_picks(store: _ReservationStore, call_id: str | None) -> None:
@@ -374,10 +419,12 @@ class LeastBusyLoggingHandler(CustomLogger):
         router_cache: DualCache,
         clock: Callable[[], float] = time.monotonic,
         reservation_store: _ReservationStore | None = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.router_cache = router_cache
         self.router_cache_id = str(id(router_cache))
         self._clock = clock
+        self._wall_clock = wall_clock
         self._reservations: Final[_ReservationStore] = (
             reservation_store
             if reservation_store is not None
@@ -422,7 +469,10 @@ class LeastBusyLoggingHandler(CustomLogger):
                     self._record_pick(tag, deployment_ids[index])
         return healthy_deployments[index]
 
-    def _start_attempt(self, ref: tuple[str, str], call_id: str | None, pass_through: bool) -> None:
+    def _bucket(self) -> int:
+        return int(self._wall_clock() // IN_FLIGHT_BUCKET_SECONDS)
+
+    def _start_attempt(self, ref: tuple[str, str], call_id: str | None, pass_through: bool, bucket: int) -> None:
         attempt_id: Final = current_attempt_id()
         with _RESERVATIONS_LOCK:
             now: Final = self._clock()
@@ -430,7 +480,7 @@ class LeastBusyLoggingHandler(CustomLogger):
             _count_locally(self.router_cache, _request_count_key(*ref), 1)
             if call_id is not None:
                 key: Final = _started_attempts_key(call_id, ref)
-                started: Final = (*_starts(self._reservations, key), _Start(now, attempt_id, pass_through))
+                started: Final = (*_starts(self._reservations, key), _Start(now, attempt_id, pass_through, bucket))
                 _put(self._reservations, key, started, IN_FLIGHT_COUNT_TTL_SECONDS)
                 if attempt_id is not None:
                     _put(
@@ -440,33 +490,36 @@ class LeastBusyLoggingHandler(CustomLogger):
                         IN_FLIGHT_COUNT_TTL_SECONDS,
                     )
 
-    def _end_attempt(self, ref: tuple[str, str], call_id: str | None) -> tuple[str, str] | None:
+    def _end_attempt(self, ref: tuple[str, str], call_id: str | None) -> str | None:
+        """End one start of the call on this worker and return the shared counter it counted in."""
         if call_id is None:
             with _RESERVATIONS_LOCK:
                 _count_locally(self.router_cache, _request_count_key(*ref), -1)
-            return ref
+            return _shared_count_key(ref, None)
         attempt_id: Final = current_attempt_id()
         if attempt_id is not None:
             with _RESERVATIONS_LOCK:
                 ended: Final = _end_started_attempt(self._reservations, attempt_id, every=False)
                 if ended is not None:
-                    _count_locally(self.router_cache, _request_count_key(ended[0], ended[1]), -1)
-            return None if ended is None else (ended[0], ended[1])
+                    _count_locally(self.router_cache, _request_count_key(*ended[0]), -1)
+            return None if ended is None else _shared_count_key(ended[0], ended[1][0])
         with _RESERVATIONS_LOCK:
-            started: Final = _end_first_start(
+            bucket: Final = _end_first_start(
                 self._reservations, self.router_cache, call_id, ref, pass_through_only=False
             )
-            if not started:
+            if bucket is None:
                 self._take_reservation(ref[1], call_id, self._clock())
-        return ref if started else None
+        return None if bucket is None else _shared_count_key(ref, bucket)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         ref: Final = _deployment_ref(kwargs)
         if ref is None:
             return
-        self._start_attempt(ref, call_id_of(kwargs), kwargs.get("call_type") == CallTypes.pass_through.value)
-        self._count_shared(_request_count_key(*ref), 1)
+        call_id: Final = call_id_of(kwargs)
+        bucket: Final = self._bucket()
+        self._start_attempt(ref, call_id, kwargs.get("call_type") == CallTypes.pass_through.value, bucket)
+        self._count_shared(_shared_count_key(ref, None if call_id is None else bucket), 1)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(
@@ -515,12 +568,12 @@ class LeastBusyLoggingHandler(CustomLogger):
         if ref is None or call_id is None:
             return
         with _RESERVATIONS_LOCK:
-            started: Final = _end_first_start(
+            bucket: Final = _end_first_start(
                 self._reservations, self.router_cache, call_id, ref, pass_through_only=True
             )
-        if started:
+        if bucket is not None:
             await released(
-                (release_in_background(_async_count_shared(self.router_cache, _request_count_key(*ref), -1)),)
+                (release_in_background(_async_count_shared(self.router_cache, _shared_count_key(ref, bucket), -1)),)
             )
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -537,7 +590,9 @@ class LeastBusyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is not None:
             try:
-                shared: Final = _as_counts(redis_cache.batch_get_counts(list(keys)))
+                shared: Final = _deployment_totals(
+                    redis_cache.batch_get_counts(list(self._shared_keys(refs))), len(refs)
+                )
             except Exception as e:
                 _warn_unreadable(model_group, e)
             else:
@@ -558,26 +613,30 @@ class LeastBusyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is not None:
             try:
-                shared: Final = _as_counts(await redis_cache.async_batch_get_counts(list(keys)))
+                shared: Final = _deployment_totals(
+                    await redis_cache.async_batch_get_counts(list(self._shared_keys(refs))), len(refs)
+                )
             except Exception as e:
                 _warn_unreadable(model_group, e)
             else:
                 return self._select(healthy_deployments, deployment_ids, keys, shared, reserve, call_id)
         return self._select(healthy_deployments, deployment_ids, keys, None, reserve, call_id)
 
+    def _shared_keys(self, refs: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
+        buckets: Final = _live_buckets(self._bucket())
+        return tuple(chain.from_iterable(_bucket_keys(ref, buckets) for ref in refs))
+
     def _settle(self, kwargs: Mapping[str, object]) -> None:
         ref: Final = _deployment_ref(kwargs)
         ended: Final = None if ref is None else self._end_attempt(ref, call_id_of(kwargs))
         if ended is not None:
-            self._count_shared(_request_count_key(*ended), -1)
+            self._count_shared(ended, -1)
 
     async def _async_settle(self, kwargs: Mapping[str, object]) -> None:
         ref: Final = _deployment_ref(kwargs)
         ended: Final = None if ref is None else self._end_attempt(ref, call_id_of(kwargs))
         if ended is not None:
-            await released(
-                (release_in_background(_async_count_shared(self.router_cache, _request_count_key(*ended), -1)),)
-            )
+            await released((release_in_background(_async_count_shared(self.router_cache, ended, -1)),))
 
     def _this_workers_counts(self, keys: tuple[str, ...]) -> tuple[int, ...]:
         return _local_counts(self.router_cache.batch_get_cache(list(keys), local_only=True), keys)

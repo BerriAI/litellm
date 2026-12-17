@@ -371,16 +371,19 @@ async def test_order_tiers_run_before_a_plain_list_or_the_default_chain(
 # --- default fallbacks ---------------------------------------------------------------------------
 
 
-def test_default_fallbacks_are_appended_to_the_process_fallbacks_list_in_place(
+@pytest.mark.asyncio
+async def test_a_later_router_does_not_fall_back_on_another_routers_default_fallbacks(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    process_fallbacks: list[object] = [{"a": ["b"]}]
-    host.set_dynamic(fallbacks=process_fallbacks)
+    host.set_dynamic(fallbacks=[{"b": ["c"]}])
+    build(make_core, default_fallbacks=["c"])
+    later = build(make_core)
+    host.answer("openai/a", rate_limit())
 
-    core = build(make_core, default_fallbacks=["c"])
+    with pytest.raises(litellm.RateLimitError):
+        await complete(later)
 
-    assert core.settings().fallbacks == [{"a": ["b"]}, {"*": ["c"]}]
-    assert process_fallbacks == [{"a": ["b"]}, {"*": ["c"]}]
+    assert host.deployments_called("acompletion") == ["a"]
 
 
 def test_default_fallbacks_leave_the_constructor_fallbacks_list_unchanged(make_core: MakeCore) -> None:

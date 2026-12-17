@@ -449,3 +449,17 @@ async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
     assert cache.get_cache("window") is not None
     now["t"] += 2
     assert cache.get_cache("window") is None
+
+
+@pytest.mark.asyncio
+async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> None:
+    now: Final = {"t": 1_797_000_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+    cache.set_cache("window", 1, ttl=60)
+    cache.set_cache("gone", 1, ttl=10)
+
+    now["t"] += 15
+
+    assert await cache.async_get_ttl("window") == 45
+    assert await cache.async_get_ttl("gone") is None
+    assert await cache.async_get_ttl("never_set") is None

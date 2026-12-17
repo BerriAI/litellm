@@ -26,7 +26,6 @@ import litellm
 from litellm import Router
 from litellm._internal_context import nested_tool_call_failure
 from litellm.caching.caching import DualCache
-from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import (
     DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE,
@@ -53,7 +52,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     RateLimitDescriptor,
     RateLimitedModel,
     RateLimitStatus,
-    ReservationOperation,
     ResponsesWebSocketClose,
     TagRateLimit,
     _merge_ratelimit_statuses_into_additional_headers,  # pyright: ignore[reportPrivateUsage]  # the header merge has no public entry point
@@ -73,7 +71,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     should_rate_limit,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3_native import limiter_policy
-from litellm.proxy.spend_tracking.input_tokens import models_counted_for
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.redis.stores.rate_limits import (
@@ -84,7 +81,6 @@ from litellm.redis.stores.rate_limits import (
     RateLimitEntry,
     RateLimitGauge,
     RateLimitScope,
-    RateLimitStore,
 )
 from litellm.responses.streaming_iterator import (
     ResponsesWsTokenLimits,
@@ -114,7 +110,6 @@ from tests._support.rust_parallel_request_limiter import (
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as _PROXY_MaxParallelRequestsHandler,
 )
-from tests.unit.redis.stores.fake_rate_limits import FakeRateLimits
 
 
 class TimeController:
@@ -156,26 +151,6 @@ def _gauge_in_flight(handler: _PROXY_MaxParallelRequestsHandler, raw_value: Loca
         cutoff: Final = current_time(handler).timestamp() - PARALLEL_REQUEST_SLOT_TTL_SECONDS
         return sum(1 for ts in raw_value.values() if ts >= cutoff)
     return max(0, int(raw_value))
-
-
-def _increment_of(operation: ReservationOperation) -> CounterIncrement:
-    return operation if isinstance(operation, CounterIncrement) else operation.increment
-
-
-def _capture_token_increments(fakes: FakeRateLimits) -> list[dict[str, object]]:
-    """Answers the TTL-preserving token increment script and records main's ``(key, increment_value, ttl)``."""
-    captured: Final[list[dict[str, object]]] = []
-
-    async def token_increment(keys: list[str], args: list[float]) -> list[float]:
-        amounts: Final = args[::2]
-        captured.extend(
-            {"key": key, "increment_value": amount, "ttl": ttl}
-            for key, amount, ttl in zip(keys[1::2], amounts, args[1::2])
-        )
-        return amounts
-
-    fakes.token_increment_script = token_increment
-    return captured
 
 
 @pytest.fixture(autouse=True)
@@ -2898,12 +2873,6 @@ async def test_a_request_logging_a_failure_and_a_success_settles_its_reservation
     assert int(_local(handler, tokens_key) or 0) == used_tokens
 
 
-class _YieldingIncrementInMemoryCache(InMemoryCache):
-    async def async_increment(self, key: str, value: float, **kwargs: object) -> float:
-        await asyncio.sleep(0)
-        return await super().async_increment(key, value, **kwargs)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("second_call_type", "second_model"),
@@ -4806,6 +4775,37 @@ async def test_release_max_parallel_requests_on_disconnect_v3():
 
 
 @pytest.mark.asyncio
+async def test_a_realtime_slot_freed_at_hang_up_admits_a_reconnect_the_hung_up_sessions_log_cannot_free_v3():
+    api_key: Final = hash_token("sk-realtime-hang-up")
+    cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+    auth: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+    hung_up: Final = contextvars.Context()
+
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth, cache=cache, data={"model": "gpt-realtime"}, call_type="_arealtime"
+        )
+
+    async def log_session() -> None:
+        await handler.async_log_success_event(
+            kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": api_key}}},
+            response_obj=ModelResponse(usage=Usage(prompt_tokens=133, completion_tokens=49, total_tokens=182)),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+
+    await asyncio.create_task(admit(), context=hung_up)
+    await asyncio.create_task(handler.release_realtime_session_slot(auth), context=hung_up)
+    await asyncio.create_task(admit(), context=contextvars.Context())
+    await asyncio.create_task(log_session(), context=hung_up)
+
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.create_task(admit(), context=contextvars.Context())
+    assert refused.value.status_code == 429
+
+
+@pytest.mark.asyncio
 async def test_release_on_disconnect_works_when_key_config_changed_v3():
     """
     The disconnect release must be driven by the stashed acquisition, not the
@@ -6629,117 +6629,6 @@ async def test_success_hook_leaves_stash_untouched_for_non_batch_responses():
     assert get_request_stash().batch_enqueued_reservation == reservation
 
 
-_SCRIPT_NAMES: Final = (
-    "batch_rate_limiter_script",
-    "batch_counter_read_script",
-    "check_and_increment_by_n_script",
-    "window_guarded_token_increment_script",
-    "parallel_acquire_script",
-    "parallel_release_script",
-    "parallel_count_script",
-    "token_increment_script",
-)
-_CONNECTION_REFUSED: Final = "Error 61 connecting to 127.0.0.1:6379. Connection refused."
-
-
-def _raising_redis(error: Exception) -> FakeRateLimits:
-    async def refused(keys: list[str], args: list[object]) -> object:
-        raise error
-
-    return FakeRateLimits(**{name: refused for name in _SCRIPT_NAMES})
-
-
-def _open_breaker_redis() -> FakeRateLimits:
-    from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
-
-    return _raising_redis(RedisCircuitBreakerOpenError("Redis circuit breaker is open"))
-
-
-def _unreachable_redis() -> FakeRateLimits:
-    return _raising_redis(ConnectionError(_CONNECTION_REFUSED))
-
-
-class _ScriptedRedis:
-    def __init__(
-        self,
-        failing_script: str | None = None,
-        failing_batch_call: int | None = None,
-        stored_counter_value: int = 0,
-    ):
-        self.failing_script = failing_script
-        self.failing_batch_call = failing_batch_call
-        self.stored_counter_value = stored_counter_value
-        self.released_slots: list[tuple[list[str], list[str]]] = []
-        self.batch_calls = 0
-        self.batch_call_keys: list[list[str]] = []
-        self.batch_call_args: list[list[object]] = []
-        self.guarded_increments: list[tuple[list[str], list[object]]] = []
-        self.fakes: Final = FakeRateLimits(**{name: self._script(name) for name in _SCRIPT_NAMES})
-
-    @property
-    def increments(self) -> list[tuple[str, float]]:
-        return [(key, amount) for key, amount, _ttl in self.fakes.redis_increments]
-
-    def store(self) -> RateLimitStore:
-        return self.fakes.store()
-
-    def _script(self, name: str):
-        async def run(keys: list[str], args: list[object]) -> object:
-            if name == self.failing_script:
-                raise ConnectionError(_CONNECTION_REFUSED)
-            if name == "window_guarded_token_increment_script":
-                self.guarded_increments.append((list(keys), list(args)))
-                return [1, 0] * (len(keys) // 2)
-            if name == "batch_rate_limiter_script":
-                self.batch_calls += 1
-                self.batch_call_keys.append(list(keys))
-                self.batch_call_args.append(list(args))
-                if self.batch_calls == self.failing_batch_call:
-                    raise ConnectionError(_CONNECTION_REFUSED)
-                return [args[0], self.batch_calls] * (len(keys) // 2)
-            if name == "batch_counter_read_script":
-                return [int(time.time()) if key.endswith(":window") else self.stored_counter_value for key in keys]
-            if name == "parallel_count_script":
-                return [0 for _ in keys]
-            if name == "parallel_acquire_script":
-                return [0, *[1 for _ in keys]]
-            if name == "parallel_release_script":
-                self.released_slots.append((list(keys), list(args)))
-                return [0 for _ in keys]
-            raise AssertionError(f"unexpected script: {name}")
-
-        return run
-
-
-def _handler_with_redis(
-    redis: _ScriptedRedis | FakeRateLimits,
-    fail_closed: bool | None = None,
-    force_hash_tag_grouping: bool | None = None,
-):
-    internal_usage_cache = InternalUsageCache(DualCache())
-    store: Final = redis.store()
-    if fail_closed is None and force_hash_tag_grouping is None:
-        return PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=internal_usage_cache, rate_limit_store=store)
-    if fail_closed is None:
-        return PROXY_MaxParallelRequestsHandler_v3(
-            internal_usage_cache=internal_usage_cache,
-            force_hash_tag_grouping_resolver=lambda: force_hash_tag_grouping,
-            rate_limit_store=store,
-        )
-    if force_hash_tag_grouping is None:
-        return PROXY_MaxParallelRequestsHandler_v3(
-            internal_usage_cache=internal_usage_cache,
-            fail_closed_resolver=lambda: fail_closed,
-            rate_limit_store=store,
-        )
-    return PROXY_MaxParallelRequestsHandler_v3(
-        internal_usage_cache=internal_usage_cache,
-        fail_closed_resolver=lambda: fail_closed,
-        force_hash_tag_grouping_resolver=lambda: force_hash_tag_grouping,
-        rate_limit_store=store,
-    )
-
-
 _GROUPING_COUNTERS: Final = (
     _counter("api_key", "sk-abc", "requests"),
     _counter("team", "t1", "requests"),
@@ -7202,25 +7091,6 @@ async def test_request_capacity_releases_exact_parallel_slot(exit_mode):
             await task
     async with request_capacity(handler, auth, "test-model"):
         pass
-
-
-class _DelayedCapacityRedis:
-    def __init__(self):
-        self.acquired = asyncio.Event()
-        self.finish_admission = asyncio.Event()
-        self.releasing = asyncio.Event()
-        self.finish_release = asyncio.Event()
-        self.fakes: Final = FakeRateLimits(parallel_acquire_script=self._acquire, parallel_release_script=self._release)
-
-    async def _acquire(self, keys: list[str], args: list[object]) -> list[int]:
-        self.acquired.set()
-        await self.finish_admission.wait()
-        return [0, *[1 for _ in keys]]
-
-    async def _release(self, keys: list[str], args: list[object]) -> list[int]:
-        self.releasing.set()
-        await self.finish_release.wait()
-        return [0 for _ in keys]
 
 
 @pytest.mark.asyncio
@@ -8053,11 +7923,6 @@ def _ptu_response(usage: Usage) -> ModelResponse:
     )
 
 
-def _ptu_increment(handler: _PROXY_MaxParallelRequestsHandler, ops: list) -> float | None:
-    ptu_key = _counter("model_per_team_ptu", "t:test-model")
-    return next((_increment_of(op).amount for op in ops if _increment_of(op).counter == ptu_key), None)
-
-
 async def _reserve_a_ptu_minute(
     cache: DualCache, call_id: str, clock: list[datetime] | None = None
 ) -> tuple[_PROXY_MaxParallelRequestsHandler, str]:
@@ -8381,19 +8246,6 @@ async def test_a_successful_extraction_counts_its_input_tokens_toward_the_key_tp
             call_type="aextraction",
         )
     assert refused.value.status_code == 429
-
-
-_MULTILINGUAL_REQUEST: Final[dict[str, object]] = {
-    "messages": [{"role": "user", "content": "日本語のテキストとहिन्दी पाठ और русский текст. " * 20}]
-}
-
-
-def _project_itpm_estimate(router: Router, model: str) -> int:
-    handler: Final = _PROXY_MaxParallelRequestsHandler(
-        internal_usage_cache=InternalUsageCache(DualCache()),
-        counted_models_resolver=lambda model, team_id: models_counted_for(model, router, team_id),
-    )
-    return estimate_precise_input_tokens(handler, _MULTILINGUAL_REQUEST, model, "acompletion")
 
 
 @pytest.mark.asyncio
