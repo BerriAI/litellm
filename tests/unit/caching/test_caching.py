@@ -632,13 +632,17 @@ def test_semantic_cache_end_user_scope_keeps_a_caller_chosen_cache_key_per_end_u
 
 
 @pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+@pytest.mark.parametrize("caller_key_field", ["cache_key", "preset_cache_key"])
 async def test_semantic_cache_writes_an_empty_cache_key_inside_the_callers_tenant(
-    cache_type: LiteLLMCacheType,
+    cache_type: LiteLLMCacheType, caller_key_field: str
 ) -> None:
     cache: Final = _semantic_cache_over_a_keyed_backend(cache_type)
 
     def empty_key(identity: Mapping[str, object]) -> dict[str, object]:
-        return {"model": "gpt-5.6", "messages": _SKY_QUESTION, "cache_key": "", "metadata": dict(identity)}
+        caller_key: Final = (
+            {"cache_key": ""} if caller_key_field == "cache_key" else {"litellm_params": {"preset_cache_key": ""}}
+        )
+        return {"model": "gpt-5.6", "messages": _SKY_QUESTION, "metadata": dict(identity), **caller_key}
 
     team_a: Final = _identity("hash-a", "team-a")
     team_b: Final = _identity("hash-b", "team-b")
