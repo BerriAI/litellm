@@ -18350,6 +18350,10 @@
         "prompt_cache_min_tokens": 1024,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
+    "clinepass/deepseek-v4-flash": {
+        "litellm_provider": "clinepass",
+        "mode": "chat"
+    },
     "cloudflare/clef-omni": {
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "cloudflare",

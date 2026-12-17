@@ -284,6 +284,7 @@ describe("provider_info_helpers", () => {
         Providers.Bespoke,
         Providers.BYTEZ,
         Providers.CLARIFAI,
+        Providers.CLINEPASS,
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,
