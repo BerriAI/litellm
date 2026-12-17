@@ -14,7 +14,7 @@ from .authenticator import (
 )
 
 _GHE_SUBDOMAIN_PATTERN: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_SHARED_LOGIN_URL_ENV_VARS: Final = ("GITHUB_COPILOT_ACCESS_TOKEN_URL", "GITHUB_COPILOT_API_KEY_URL")
+SHARED_LOGIN_URL_ENV_VARS: Final = ("GITHUB_COPILOT_ACCESS_TOKEN_URL", "GITHUB_COPILOT_API_KEY_URL")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +57,7 @@ def _github_host_of_url(url: str) -> str | None:
 
 
 def shared_login_github_host() -> str:
-    urls: Final = (os.getenv(name) for name in _SHARED_LOGIN_URL_ENV_VARS)
+    urls: Final = (os.getenv(name) for name in SHARED_LOGIN_URL_ENV_VARS)
     hosts: Final = (_github_host_of_url(url) for url in urls if url)
     return next((host for host in hosts if host is not None), GITHUB_COPILOT_DEFAULT_HOST)
 
