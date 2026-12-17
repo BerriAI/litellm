@@ -1189,6 +1189,14 @@ class _LoggedReply:
     reply: object
 
 
+def _with_hooked_reply(unhooked: object, reply: object) -> object:
+    if isinstance(unhooked, ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent) and isinstance(
+        reply, ResponsesAPIResponse
+    ):
+        return unhooked.model_copy(update={"response": reply})
+    return reply
+
+
 def _with_logged_reply(
     details: Mapping[str, object], logged: _LoggedReply
 ) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
@@ -3041,7 +3049,9 @@ class Logging(LiteLLMLoggingBaseClass):
         fingerprint: Final = logged_content_fingerprint(details, result)
         rewrites_content: Final = subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
         hook_input: Final = (
-            with_served_output_texts(result, details.get(SERVED_OUTPUT_TEXTS_KEY)) if rewrites_content else result
+            with_served_output_texts(self._served_reply(result), details.get(SERVED_OUTPUT_TEXTS_KEY))
+            if rewrites_content
+            else result
         )
         logged_before: Final = _logged_content(details, hook_input) if rewrites_content else None
         run: Final = _LogHookRun(details=details, result=hook_input)
@@ -3097,9 +3107,9 @@ class Logging(LiteLLMLoggingBaseClass):
         after: Final = _logged_content(details, reply)
         masked_messages: Final = after.messages != before.messages
         masked_reply: Final = after.reply != before.reply
-        logged_reply: Final = self._loggable_reply(reply) if masked_reply else None
+        hooked_result: Final = _with_hooked_reply(unhooked_result, reply) if masked_reply else unhooked_result
+        logged_reply: Final = self._loggable_reply(reply, hooked_result) if masked_reply else None
         logged_details: Final = details if logged_reply is None else _with_logged_reply(details, logged_reply)
-        hooked_result: Final = reply if masked_reply else unhooked_result
         payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
         if payload is None or (not masked_messages and logged_reply is None):
             return logged_details, hooked_result
@@ -3121,9 +3131,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self.truncated_messages_for_logging = logged
         return {"messages": logged}
 
-    def _loggable_reply(self, reply: object) -> _LoggedReply | None:
+    def _served_reply(self, result: object) -> object:
+        if not isinstance(result, ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent):
+            return result
+        return self._as_served_chat_response(result.response)
+
+    def _loggable_reply(self, reply: object, hooked_result: object) -> _LoggedReply | None:
         if self.stream is not True:
-            return _LoggedReply(reply)
+            return _LoggedReply(hooked_result)
         if isinstance(reply, ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse):
             return _LoggedReply(self._client_facing_streaming_response(reply))
         return None

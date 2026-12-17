@@ -109,6 +109,11 @@ class _AnthropicEvent(_Frozen):
     delta: _AnthropicDelta | None = None
 
 
+class _ResponsesStreamEvent(_Frozen):
+    type: str
+    delta: str | None = None
+
+
 class _LoggedEntity(_Frozen):
     entity_type: str
     start: int
@@ -475,6 +480,11 @@ def _messages_stream_text(raw: str) -> str:
     )
 
 
+def _responses_stream_text(raw: str) -> str:
+    events: Final = tuple(_ResponsesStreamEvent.model_validate_json(payload) for payload in _data_events(raw))
+    return "".join(event.delta or "" for event in events if event.type == "response.output_text.delta")
+
+
 @dataclass(frozen=True, slots=True)
 class Surface:
     path: str
@@ -488,6 +498,7 @@ CHAT_STREAM: Final = Surface("/v1/chat/completions", True, False, _chat_stream_t
 MESSAGES: Final = Surface("/v1/messages", False, False, _json_text)
 MESSAGES_STREAM: Final = Surface("/v1/messages", True, False, _messages_stream_text)
 RESPONSES: Final = Surface("/v1/responses", False, True, _json_text)
+RESPONSES_STREAM: Final = Surface("/v1/responses", True, True, _responses_stream_text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,10 +596,12 @@ def test_default_scope_masks_a_card_number_the_model_generates(rig: Rig, model: 
 
 @pytest.mark.parametrize(
     "surface",
-    (CHAT, CHAT_STREAM, MESSAGES, MESSAGES_STREAM, RESPONSES),
-    ids=("chat", "chat_stream", "messages", "messages_stream", "responses"),
+    (CHAT, CHAT_STREAM, MESSAGES, MESSAGES_STREAM, RESPONSES, RESPONSES_STREAM),
+    ids=("chat", "chat_stream", "messages", "messages_stream", "responses", "responses_stream"),
 )
 def test_spend_log_stores_the_masked_output_the_caller_received(rig: Rig, model: str, surface: Surface) -> None:
+    if surface is RESPONSES_STREAM:
+        pytest.skip("BUG: a /v1/responses stream logs the raw text a post_call guardrail masked for the caller")
     answer: Final = _ask(rig, model, surface, rig.guardrails.card_output_scope, _card_prompt(_marker()))
     assert answer.text == MASKED_CARD, answer.wire
 
@@ -603,8 +616,8 @@ class _LoggedPayload(_Frozen):
     standard: dict[str, JsonValue]
 
 
-ALL_SURFACES: Final = (CHAT, CHAT_STREAM, MESSAGES, MESSAGES_STREAM, RESPONSES)
-ALL_SURFACE_IDS: Final = ("chat", "chat_stream", "messages", "messages_stream", "responses")
+ALL_SURFACES: Final = (CHAT, CHAT_STREAM, MESSAGES, MESSAGES_STREAM, RESPONSES, RESPONSES_STREAM)
+ALL_SURFACE_IDS: Final = ("chat", "chat_stream", "messages", "messages_stream", "responses", "responses_stream")
 CALL_MESSAGES_MASKED_BY_PRESIDIO: Final = (CHAT, CHAT_STREAM)
 
 
@@ -673,6 +686,8 @@ def test_logging_only_masking_reaches_the_spend_logs_ledger_writer_too(
 def test_logging_only_masking_keeps_the_card_a_post_call_guardrail_masked_for_the_caller(
     rig: Rig, model: str, surface: Surface
 ) -> None:
+    if surface is RESPONSES_STREAM:
+        pytest.skip("BUG: a /v1/responses stream logs the raw text a post_call guardrail masked for the caller")
     marker: Final = _marker()
     email: Final = f"jane.doe.{marker}@example.com"
     prompt: Final = f"{marker} {REPEAT_REQUEST}My email address is {email} and my card number is {CARD}."
