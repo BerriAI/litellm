@@ -3301,8 +3301,9 @@ class TestPIIMaskingScenario:
         assert result.words[0]["word"] == "（项目）"
 
     @pytest.mark.asyncio
-    async def test_a_reply_that_also_keeps_a_fullwidth_bracket_tight_adds_no_space_to_the_tight_one(self):
-        captions: Final = (" Dana took the iPhone （iPhone） home.", " Marcus agreed.")
+    @pytest.mark.parametrize("iphone", ["（iPhone）", "(iPhone)"])
+    async def test_a_reply_that_also_keeps_a_fullwidth_bracket_tight_adds_no_space_to_the_tight_one(self, iphone: str):
+        captions: Final = (f" Dana took the iPhone {iphone} home.", " Marcus agreed.")
         reply: Final = "（ PERSON） took the iPhone （iPhone） home. （ PERSON） agreed."
         response: Final = TranscriptionResponse(
             text="".join(captions).strip(),
@@ -3323,11 +3324,12 @@ class TestPIIMaskingScenario:
     @pytest.mark.parametrize(
         ("captions", "reply", "masked_captions"),
         [
-            (("我见到了约翰。", "他说没问题。"), "我见到了[PERSON] 。他说没问题 。", ["我见到了[PERSON]。", "他说没问题。"]),
+            (("我见到了约翰。", "他说没问题。"), "我见到了[PERSON] 。他说没问题 。", ["我见到了[PERSON] 。", "他说没问题 。"]),
             (("我见到了约翰", "他说没问题。"), "我见到了（ 人 名 ）他说没问题。", ["我见到了（人名）", "他说没问题。"]),
+            (("我见到了约翰。", "他说没问题。"), "我见到了[PERSON] 。他说没问题。", ["我见到了[PERSON]。", "他说没问题。"]),
         ],
     )
-    async def test_a_text_reply_that_spaces_chinese_marks_keeps_those_spaces_when_captions_break_without_one(
+    async def test_captions_copy_the_space_a_text_reply_puts_before_a_chinese_mark_only_when_it_always_does(
         self, captions: tuple[str, ...], reply: str, masked_captions: list[str]
     ):
         spoken: Final = ("我", "见", "到了", "约", "翰", "他", "说", "没", "问题。")
@@ -3346,6 +3348,204 @@ class TestPIIMaskingScenario:
 
         assert result.text == reply
         assert [segment["text"] for segment in result.segments] == masked_captions
+        assert result.words[-1]["word"] == "问题。"
+
+    @pytest.mark.asyncio
+    async def test_a_space_a_text_reply_adds_after_a_chinese_full_stop_stays_in_the_text(self):
+        captions: Final = ("我见到了约翰。", "他说没问题。")
+        response: Final = TranscriptionResponse(
+            text="".join(captions),
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("我见到了[PERSON]。 他说没问题。")
+        )
+
+        assert result.text == "我见到了[PERSON]。 他说没问题。"
+        assert [segment["text"] for segment in result.segments] == ["我见到了[PERSON]。", "他说没问题。"]
+
+    @pytest.mark.asyncio
+    async def test_a_text_reply_that_spaces_a_glued_caption_break_keeps_each_word_in_its_caption(self):
+        captions: Final = ("We met Dana.", "Marcus agreed.")
+        response: Final = TranscriptionResponse(
+            text="".join(captions),
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("We met [PERSON]. Marcus agreed.")
+        )
+
+        assert result.text == "We met [PERSON]. Marcus agreed."
+        assert [segment["text"] for segment in result.segments] == ["We met [PERSON].", "Marcus agreed."]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_to_the_caption_lines_keeps_the_provider_spacing_in_the_text(self):
+        captions: Final = (" Dana called today.", " Marcus agreed.", " Lee left.")
+        response: Final = TranscriptionResponse(
+            text="Dana called today. Marcus agreed. Lee left.",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(" [PERSON] called today.\n Marcus agreed.\n Lee left.")
+        )
+
+        assert result.text == "[PERSON] called today. Marcus agreed. Lee left."
+        assert [segment["text"] for segment in result.segments] == [
+            " [PERSON] called today.",
+            " Marcus agreed.",
+            " Lee left.",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_spaced_like_the_captions_before_a_bracketed_tag_leaves_the_text_unindented(self):
+        captions: Final = (" [Music] Thanks everyone, Dana called earlier today.", " Marcus left.")
+        response: Final = TranscriptionResponse(
+            text="[Music] Thanks everyone, Dana called earlier today. Marcus left.",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(" [Music] Thanks everyone, [PERSON] called earlier today. Marcus left.")
+        )
+
+        assert result.text == "[Music] Thanks everyone, [PERSON] called earlier today. Marcus left."
+        assert [segment["text"] for segment in result.segments] == [
+            " [Music] Thanks everyone, [PERSON] called earlier today.",
+            " Marcus left.",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_text_reply_with_a_note_before_lowercase_words_keeps_the_mask_on_its_own_word(self):
+        response: Final = TranscriptionResponse(
+            text="Call Dana.",
+            words=[{"word": "call", "start": 0.0, "end": 0.3}, {"word": "dana", "start": 0.3, "end": 0.6}],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("Note: content was reviewed. Call [PERSON].")
+        )
+
+        assert result.text == "Note: content was reviewed. Call [PERSON]."
+        assert [word["word"] for word in result.words] == ["Note: content was reviewed. Call", "[PERSON]"]
+
+    @pytest.mark.asyncio
+    async def test_a_guard_that_writes_a_chinese_full_stop_as_a_period_gets_no_second_full_stop(self):
+        spoken: Final = ("我用", "iPhone", "给约翰打电话，他说", "OK")
+        response: Final = TranscriptionResponse(
+            text="我用 iPhone 给约翰打电话，他说 OK。",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("我用 iPhone 给[PERSON].打电话，他说 OK")
+        )
+
+        assert result.text == "我用 iPhone 给[PERSON].打电话，他说 OK"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("captions", "spoken", "reply"),
+        [
+            (
+                (" Send it to the owner, Dana Whitfield, by Friday.", " Then call the lead, at noon."),
+                tuple("Send it to the owner Dana Whitfield by Friday Then call the lead at noon".split()),
+                "Send it to the owner ， [PERSON] ， by Friday 。 Then call the lead ， at noon 。",
+            ),
+            (
+                ("约翰说真的吗？！", "我说是的！"),
+                ("约", "翰", "说", "真的", "吗？！", "我", "说", "是的！"),
+                "[PERSON]说真的吗 ？！我说是的 ！",
+            ),
+        ],
+    )
+    async def test_a_text_reply_that_spaces_every_fullwidth_mark_gives_the_captions_the_same_spaces(
+        self, captions: tuple[str, ...], spoken: tuple[str, ...], reply: str
+    ):
+        response: Final = TranscriptionResponse(
+            text="".join(captions).strip(),
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(reply)
+        )
+
+        assert result.text == reply
+        assert "".join(segment["text"] for segment in result.segments).strip() == reply
+
+    @pytest.mark.asyncio
+    async def test_a_reply_to_the_word_list_adds_no_space_inside_a_bracket_the_provider_wrote_tight(self):
+        spoken: Final = ("王", "小", "明", "说：", "第", "3", "组", "；", "（", "A", "组", "）", "都", "可以。")
+        response: Final = TranscriptionResponse(
+            text="王小明说：第3组；（A组）都可以。",
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(" ".join(("（ PERSON）", *spoken[3:])))
+        )
+
+        assert result.text == "（PERSON）说：第3组；（A组）都可以。"
+
+    @pytest.mark.asyncio
+    async def test_a_reply_to_the_word_list_keeps_the_provider_punctuation_when_the_mask_brings_its_own_brackets(self):
+        spoken: Final = ("Ask", "or", "email", "Dana", "today")
+        response: Final = TranscriptionResponse(
+            text="Ask (or email) Dana today.",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("Ask or email （已屏蔽） today")
+        )
+
+        assert result.text == "Ask (or email) （已屏蔽） today."
+        assert [word["word"] for word in result.words] == ["Ask", "or", "email", "（已屏蔽）", "today"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply", ["call （ PERSON） today and then call （ PERSON）", "Call （ PERSON） today and then call （ PERSON）"]
+    )
+    async def test_a_lowercase_word_list_masks_the_name_words_instead_of_the_word_before_them(self, reply: str):
+        spoken: Final = ("call", "dana", "whitfield", "today", "and", "then", "call", "marcus")
+        response: Final = TranscriptionResponse(
+            text="Call dana whitfield today and then call marcus",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(reply)
+        )
+
+        assert [word["word"] for word in result.words] == [
+            "call",
+            "（ PERSON）",
+            "",
+            "today",
+            "and",
+            "then",
+            "call",
+            "（ PERSON）",
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

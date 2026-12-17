@@ -12,7 +12,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from itertools import accumulate, chain, groupby, islice, pairwise, product, takewhile
 from types import MappingProxyType
@@ -39,6 +39,7 @@ _SENTENCE_ENDS: Final = ".,;:!?"
 _FULLWIDTH_ENDS: Final = "。、，．！？；："
 _WORD_END_MARKS: Final = _SENTENCE_ENDS + "…" + _FULLWIDTH_ENDS
 _ASCII_MARKS: Final = str.maketrans("，、。．！？；：（）［］｛｝", ",,..!?;:()[]{}")
+_ASCII_ENDS: Final = str.maketrans(_FULLWIDTH_ENDS, ".,,.!?;:")
 _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
@@ -72,24 +73,31 @@ _SPACED_FULLWIDTH_END: Final = re.compile(f"\\s[{_FULLWIDTH_ENDS}]")
 _UNSPACED_MARK: Final = f"[{re.escape(''.join(filter(_UNSPACED.match, ''.join(_BRACKET_PAIRS))))}]"
 _SPACED_LETTER: Final = f"[^\\W_{_UNSPACED_SCRIPTS}]"
 _MARK_BEFORE_LETTER: Final = re.compile(f"(?P<mark>{_UNSPACED_MARK})(?P<gap> *)(?={_SPACED_LETTER})")
+_END_AFTER_TEXT: Final = re.compile(f"(?<=[^\\s{_FULLWIDTH_ENDS}])(?P<gap> *)(?P<mark>[{_FULLWIDTH_ENDS}])")
 
 
 @dataclass(frozen=True, slots=True)
 class _ReplySpacing:
     spaces_fullwidth_ends: bool
     marks_spaced_before_letters: frozenset[str]
+    ends_spaced_after_text: frozenset[str]
 
 
-def _marks_spaced_before_letters(texts: tuple[str, ...]) -> frozenset[str]:
-    found: Final = tuple(chain.from_iterable(map(_MARK_BEFORE_LETTER.finditer, texts)))
-    spaced: Final = frozenset(match["mark"] for match in found if match["gap"])
-    return spaced.difference(match["mark"] for match in found if not match["gap"])
+def _gapped_marks(pattern: re.Pattern[str], texts: tuple[str, ...], spaced: bool) -> frozenset[str]:
+    found: Final = chain.from_iterable(map(pattern.finditer, texts))
+    return frozenset(match["mark"] for match in found if bool(match["gap"]) == spaced)
 
 
-def _reply_spacing(returned_texts: tuple[str, ...]) -> _ReplySpacing:
+def _reply_spacing(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> _ReplySpacing:
+    tight_before_letters: Final = _gapped_marks(_MARK_BEFORE_LETTER, (*sent_texts, *returned_texts), spaced=False)
+    spaced_ends: Final = _gapped_marks(_END_AFTER_TEXT, returned_texts, spaced=True)
     return _ReplySpacing(
         spaces_fullwidth_ends=any(map(_SPACED_FULLWIDTH_END.search, returned_texts)),
-        marks_spaced_before_letters=_marks_spaced_before_letters(returned_texts),
+        marks_spaced_before_letters=_gapped_marks(_MARK_BEFORE_LETTER, returned_texts, spaced=True)
+        - tight_before_letters,
+        ends_spaced_after_text=spaced_ends
+        - _gapped_marks(_END_AFTER_TEXT, returned_texts, spaced=False)
+        - _gapped_marks(_END_AFTER_TEXT, sent_texts, spaced=True),
     )
 
 
@@ -338,7 +346,8 @@ def _opcode_texts(
 def _matched_texts(
     originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int, keep_added: bool
 ) -> tuple[str, ...] | None:
-    opcodes: Final = tuple(SequenceMatcher(None, originals, guardrailed).get_opcodes())
+    folded: Final = (tuple(map(str.casefold, originals)), tuple(map(str.casefold, guardrailed)))
+    opcodes: Final = tuple(SequenceMatcher(None, *folded).get_opcodes())
     if not any(tag == "equal" for tag, _, _, _, _ in opcodes):
         return None
     return tuple(
@@ -1027,24 +1036,22 @@ def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) ->
 
 
 def _runs_and_marks(text: str) -> Mapping[str, int]:
-    return Counter(chain.from_iterable(map(_ALNUM_RUN_OR_MARK.findall, _tokens(text))))
+    return Counter(chain.from_iterable(map(_ALNUM_RUN_OR_MARK.findall, _tokens(text.translate(_ASCII_ENDS)))))
 
 
 def _overlaps(sent: tuple[Mapping[str, int], ...], returned: Mapping[str, int]) -> tuple[int, ...]:
     return tuple(_shared(counts, returned) for counts in sent)
 
 
-def _spaces_apart(gap: str) -> bool:
-    return gap.rstrip(_OPENING_BRACKETS)[-1:].isspace()
+def _space_before(gap: str) -> str:
+    last: Final = gap.rstrip(_OPENING_BRACKETS)[-1:]
+    return last if last.isspace() else ""
 
 
 def _spaced_units(text: str) -> Mapping[str, int]:
     units: Final = tuple(_SPACED_UNIT.finditer(text))
     ends: Final = (0, *(unit.end() for unit in units))
-    return Counter(
-        f" {unit.group()}" if _spaces_apart(text[end : unit.start()]) else unit.group()
-        for end, unit in zip(ends, units)
-    )
+    return Counter(f"{_space_before(text[end : unit.start()])}{unit.group()}" for end, unit in zip(ends, units))
 
 
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
@@ -1055,11 +1062,12 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     sent_tokens: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
     token_overlaps: Final = _overlaps(sent_tokens, Counter(returned))
     piece_overlaps: Final = _overlaps(
-        tuple(Counter(text.split()) for text in sent_texts), Counter(returned_texts[0].split())
+        tuple(Counter(text.split(" ")) for text in sent_texts), Counter(returned_texts[0].split(" "))
     )
     spacing: Final = _overlaps(tuple(map(_spaced_units, sent_texts)), _spaced_units(returned_texts[0]))
     best: Final = max(
-        range(len(sent_texts)), key=lambda index: (run_overlaps[index], spacing[index], piece_overlaps[index])
+        range(len(sent_texts)),
+        key=lambda index: (run_overlaps[index], spacing[index], token_overlaps[index], piece_overlaps[index]),
     )
     if best == 0 or not token_overlaps[best] or token_overlaps[best] < _SOURCE_AGREEMENT * sent_tokens[best].total():
         return 0
@@ -1270,15 +1278,26 @@ def _spaced_before_letters(text: str, spaced_marks: frozenset[str]) -> str:
     )
 
 
+def _spaced_ends(text: str, spaced_ends: frozenset[str]) -> str:
+    return _END_AFTER_TEXT.sub(
+        lambda match: f" {match['mark']}" if match["mark"] in spaced_ends else match.group(), text
+    )
+
+
 def _tidied(original: str, text: str, punctuated: bool, spacing: _ReplySpacing) -> str:
-    if text == original or not original.strip():
+    if not original.strip():
         return text
+    if text == original:
+        return _spaced_ends(text, spacing.ends_spaced_after_text)
     collapsed: Final = _snug_marks(re.sub(" {2,}", " ", text), spacing.spaces_fullwidth_ends)
     unspaced: Final = _UNSPACED.search(original) and not _SPACE_BY_UNSPACED.search(original)
     spaced: Final = _SPACE_BY_UNSPACED.sub("", collapsed) if unspaced else collapsed
-    opened: Final = _spaced_before_letters(
-        _ONE_SIDED_OPENING_SPACE.sub(lambda match: _rebuilt_space(original, match), spaced),
-        spacing.marks_spaced_before_letters,
+    opened: Final = _spaced_ends(
+        _spaced_before_letters(
+            _ONE_SIDED_OPENING_SPACE.sub(lambda match: _rebuilt_space(original, match), spaced),
+            spacing.marks_spaced_before_letters,
+        ),
+        spacing.ends_spaced_after_text,
     )
     trimmed: Final = opened if original[-1].isspace() else opened.rstrip()
     if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
@@ -1315,7 +1334,8 @@ def _guardrailed_entries(
     if applied is None:
         return ()
     joined, derived = applied
-    replacements: Final = _entry_replacements(texts, joined, separator, derived, spacing)
+    entry_spacing: Final = replace(spacing, ends_spaced_after_text=frozenset()) if field == "words" else spacing
+    replacements: Final = _entry_replacements(texts, joined, separator, derived, entry_spacing)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
@@ -1348,7 +1368,7 @@ def _guardrailed_fields(
 def _guardrailed_response_fields(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, object], ...]:
-    spacing: Final = _reply_spacing(returned_texts)
+    spacing: Final = _reply_spacing(sent_texts, returned_texts)
     if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
         filled: Final = iter(returned_texts)
         return _guardrailed_fields(
