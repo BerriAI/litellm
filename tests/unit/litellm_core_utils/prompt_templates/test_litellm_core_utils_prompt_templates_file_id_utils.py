@@ -394,6 +394,31 @@ def test_update_responses_input_with_model_file_ids_decodes_xlitellm_encoded_id(
     assert updated[0]["content"][1]["file_id"] == raw_id
 
 
+def test_update_responses_input_with_model_file_ids_decodes_an_encoded_id_in_a_video_reference():
+    """OpenAI reads a video from an input_video_reference item. The id the proxy returned on
+    upload must reach OpenAI there as the raw file id, and the other fields stay as sent."""
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    raw_id = "file-ExTuCawUqxEMjVFK6xwR9B"
+    video_reference = {
+        "type": "input_video_reference",
+        "execution": "server",
+        "file_id": _xlitellm_encoded(raw_id, "gpt-6.3-astra"),
+    }
+    input_items = [
+        {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Describe the video."}, video_reference],
+        }
+    ]
+
+    updated = update_responses_input_with_model_file_ids(input_items)
+
+    assert updated[0]["content"][1] == {**video_reference, "file_id": raw_id}
+
+
 @pytest.mark.parametrize("unusable_file_id", [[1], {"a": 1}])
 def test_update_responses_input_with_model_file_ids_keeps_a_non_string_file_id_as_sent(unusable_file_id):
     from litellm.litellm_core_utils.prompt_templates.file_id_utils import (

@@ -1812,6 +1812,45 @@ async def test_responses_with_file_access_check():
 
 
 @pytest.mark.asyncio
+async def test_responses_checks_file_access_for_a_video_reference():
+    """
+    A managed file in an input_video_reference item gets the same access check as one in an input_file item.
+    """
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    unified_file_id = "bGl0ZWxsbV9wcm94eTphcHBsaWNhdGlvbi9wZGY7dW5pZmllZF9pZCw2YzBiNTg5MC04OTE0LTQ4ZTAtYjhmNC0wYWU1ZWQzYzE0YTU7dGFyZ2V0X21vZGVsX25hbWVzLGdwdC00bztsbG1fb3V0cHV0X2ZpbGVfaWQsZmlsZS1FQ0JQVzdNTDlnN1hIZHdHZ1VQWmFNO2xsbV9vdXRwdXRfZmlsZV9tb2RlbF9pZCxlMjY0NTNmOWU3NmU3OTkzNjgwZDAwNjhkOThjMWY0Y2MyMDViYmFkMDk2N2EzM2M2NjQ4OTM1NjhjYTc0M2My"
+
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=MagicMock(),
+        prisma_client=AsyncMock(),
+    )
+    proxy_managed_files.can_user_call_unified_file_id = AsyncMock(return_value=False)
+
+    data = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Describe the video."},
+                    {"type": "input_video_reference", "execution": "server", "file_id": unified_file_id},
+                ],
+            }
+        ],
+        "model": "gpt-6.3-astra",
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await proxy_managed_files.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="test_user_123", parent_otel_span=MagicMock()),
+            cache=DualCache(),
+            data=data,
+            call_type="aresponses",
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_store_unified_file_id_with_none_file_object():
     """
     Test that store_unified_file_id works when file_object is None

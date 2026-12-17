@@ -126,6 +126,9 @@ def update_messages_with_model_file_ids(
     return messages
 
 
+RESPONSES_CONTENT_TYPES_WITH_FILE_ID: Final = frozenset({"input_file", "input_video_reference"})
+
+
 def update_responses_input_with_model_file_ids(
     input: object,
     model_id: object = None,
@@ -133,7 +136,7 @@ def update_responses_input_with_model_file_ids(
 ) -> object:
     """
     Updates responses API input with provider-specific file IDs.
-    File IDs are always inside the content array, not as direct input_file items.
+    File IDs are always inside the content array, in input_file or input_video_reference items.
 
     For managed files (unified file IDs), uses model_file_id_mapping if provided,
     otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly.
@@ -161,7 +164,7 @@ def update_responses_input_with_model_file_ids(
         if isinstance(content, list):
             updated_content = []
             for content_item in content:
-                if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                if isinstance(content_item, dict) and content_item.get("type") in RESPONSES_CONTENT_TYPES_WITH_FILE_ID:
                     file_id = content_item.get("file_id")
                     if isinstance(file_id, str) and file_id:
                         provider_file_id = file_id  # Default to original
