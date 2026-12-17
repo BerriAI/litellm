@@ -22,6 +22,15 @@ const KubernetesPodDiscoveryValue = () => {
   );
 };
 
+const ResetFormButton = () => {
+  const form = useFormContext<MountedFormValues>();
+  return (
+    <button type="button" onClick={() => form.reset()}>
+      Reset form
+    </button>
+  );
+};
+
 const renderAdvancedSettings = (includeDiscoveryValue = false) =>
   render(
     <MountedFormHost>
@@ -33,6 +42,7 @@ const renderAdvancedSettings = (includeDiscoveryValue = false) =>
         accessToken="test-token"
       />
       {includeDiscoveryValue && <KubernetesPodDiscoveryValue />}
+      <ResetFormButton />
     </MountedFormHost>,
   );
 
@@ -103,6 +113,21 @@ describe("AdvancedSettings", () => {
     fireEvent.click(customPricing);
 
     expect(await screen.findByText("Custom pricing is not recommended")).toBeInTheDocument();
+  });
+
+  it("drops the custom pricing warning when the form is reset", async () => {
+    renderAdvancedSettings();
+    act(() => {
+      fireEvent.click(screen.getByText("Advanced Settings"));
+    });
+    fireEvent.click(await screen.findByRole("switch", { name: "Custom Pricing" }));
+    expect(await screen.findByText("Custom pricing is not recommended")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset form" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("Custom pricing is not recommended")).not.toBeInTheDocument();
+    });
   });
 
   it("hides every PTU field when PTU cost attribution is disabled", async () => {

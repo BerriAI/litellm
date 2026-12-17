@@ -1,5 +1,7 @@
 import React from "react";
+import { useFormContext, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
+import type { MountedFormValues } from "../common_components/MountedFormField";
 import i18n from "@/i18n/i18n";
 import { CustomPricingWarning } from "@/components/model-edit/CustomPricingWarning";
 import { MultiSelect } from "@/components/shared/MultiSelect";
@@ -104,7 +106,8 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
 }) => {
   const { t } = useTranslation();
   const [jsonRules] = React.useState(() => ({ litellm: createJsonRules(), modelInfo: createJsonRules() }));
-  const [customPricing, setCustomPricing] = React.useState(false);
+  const { control: formControl } = useFormContext<MountedFormValues>();
+  const customPricing = useWatch({ control: formControl, name: "custom_pricing" }) === true;
   const [pricingModel, setPricingModel] = React.useState<"per_token" | "per_second">("per_token");
   const [showCacheControl, setShowCacheControl] = React.useState(false);
   const ptuCostAttributionEnabled = usePtuCostAttributionEnabled();
@@ -132,14 +135,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
               className="mb-4"
             >
               {(control) => (
-                <Switch
-                  id={control.id}
-                  checked={control.value === true}
-                  onCheckedChange={(checked) => {
-                    control.onChange(checked);
-                    setCustomPricing(checked);
-                  }}
-                />
+                <Switch id={control.id} checked={control.value === true} onCheckedChange={control.onChange} />
               )}
             </MountedFormField>
             {customPricing && <CustomPricingWarning className="mb-4" />}
