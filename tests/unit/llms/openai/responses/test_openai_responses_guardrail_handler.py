@@ -383,9 +383,9 @@ class TextAndCallMaskingGuardrail(PersimmonMaskingGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
-        logging_obj: Optional[LiteLLMLoggingObj] = None,
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
         return {**masked, "texts": [text.replace("persimmon", "[MASKED]") for text in inputs.get("texts", [])]}
@@ -4431,9 +4431,9 @@ class RowsCopyingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
-        logging_obj: Optional[Any] = None,
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         return {**inputs, "structured_messages": copy.deepcopy(list(inputs.get("structured_messages") or []))}
 
@@ -4444,9 +4444,9 @@ class RowArgumentsMaskingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
-        logging_obj: Optional[Any] = None,
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         rows: Final = json.dumps(list(inputs.get("structured_messages") or []))
         return {**inputs, "structured_messages": json.loads(rows.replace("persimmon", "[MASKED]"))}
@@ -4458,9 +4458,9 @@ class ToolRowPartsGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
-        logging_obj: Optional[Any] = None,
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         rows: Final = [
             {**m, "content": [{"type": "text", "text": COMPRESSED_MARKER}]} if m.get("role") == "tool" else m
