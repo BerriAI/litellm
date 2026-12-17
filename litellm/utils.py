@@ -4874,13 +4874,14 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
 
 
-def unregistered_key_registration_base(key: str, value: Mapping[str, object]) -> Mapping[str, object]:
-    """The row a ``register_model`` entry starts from when no row answers to ``key`` yet. ``registration_base``
-    starts a key that already has a row of its own from that row."""
+def deployment_row_registered_alone(key: str, value: Mapping[str, object]) -> AliasedCostEntry:
+    """The row a ``register_model`` entry writes when no row answers to ``key`` yet. ``registration_base`` starts a
+    key that already has a row of its own from that row."""
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
-        return {}
-    return dict(_fallback_registration(key=key, provider=provider, value=value, key_has_a_row=False).entry)
+        return model_cost_registration_write(None, {}, value)
+    base: Final = _fallback_registration(key=key, provider=provider, value=value, key_has_a_row=False).entry
+    return model_cost_registration_write(None, base, value)
 
 
 _CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")

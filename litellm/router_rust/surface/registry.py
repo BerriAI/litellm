@@ -153,12 +153,11 @@ from litellm.utils import (
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
+    deployment_row_registered_alone,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_key,
-    model_cost_registration_write,
-    unregistered_key_registration_base,
 )
 
 if TYPE_CHECKING:
@@ -664,9 +663,7 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
     row: Final = rows.get(model_id)
     if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
         return
-    alone: Final = model_cost_registration_write(
-        None, unregistered_key_registration_base(model_id, registered), registered
-    )
+    alone: Final = deployment_row_registered_alone(model_id, registered)
     model_cost_table.write(
         rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
     )
