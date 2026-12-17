@@ -5208,6 +5208,54 @@ def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "reply", "expected"),
+    [
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee\nAnn Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Ann Lee", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Ann Lee"),
+        ("Ann Lee Bob Ray Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Bob Ray"),
+        ("Ann Lee Bob Ray Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Bob Ray"),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1>", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray <PERSON"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON_2", "Ann Lee Bob Ray Bob Ray"),
+        (
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+            "<PERSON_1> <PERSON_2> <PERSON_1> <PERSON",
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+        ),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1> <PERSON", "Ann Lee Ann Lee <PERSON"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cut_off_reused_placeholder_restores_the_repeated_name(
+    names: str, reply: str, expected: str, stream: bool
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    request: Final[dict[str, object]] = {}
+    for message in names.splitlines():
+        guardrail._finalize_presidio_anonymize_numbered_tokens(message, _person_spans(message), request, {})
+    user: Final = UserAPIKeyAuth()
+    if stream:
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            prefix, _, tail = reply.rpartition(" ")
+            yield _chat_text_chunk(prefix + " ")
+            yield _chat_text_chunk(tail, "length")
+
+        chunks: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user, response=upstream(), request_data=request
+        )
+        restored = "".join([chunk.choices[0].delta.content or "" async for chunk in chunks])
+    else:
+        response: Final = ModelResponse(choices=[Choices(message=Message(content=reply), finish_reason="length")])
+        await guardrail.async_post_call_success_hook(data=request, user_api_key_dict=user, response=response)
+        restored = response.choices[0].message.content
+
+    assert restored == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("last_chunks", [[("<PERSON", "length")], [("<PERSON", None)]])
 async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_to_the_name_not_streamed_yet(
     last_chunks: list[tuple[str, str | None]],
