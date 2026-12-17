@@ -864,7 +864,13 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "user_api_key_user_id": "user-1",
         "user_api_key_request_route": "/v1/rerank",
     }
-    metadata: Final = {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": credential}}
+    metadata: Final = {
+        "session_id": "thread-1",
+        "cache_key": "search-results",
+        "token_count": "7",
+        **proxy_identity,
+        "headers": {"authorization": credential},
+    }
     proxy_server_request: Final = {
         "method": "POST",
         "headers": {"x-api-key": credential, "content-type": "application/json"},
@@ -884,6 +890,9 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         documents=documents,
         api_key=credential,
         api_base="https://nim.example",
+        model_info={"access_groups": ["search-team"]},
+        sort_key="score",
+        partition_key="region",
         metadata=metadata,
         proxy_server_request=proxy_server_request,
         extra_headers={"x-gateway-auth": credential},
@@ -897,7 +906,10 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "query": "hello",
         "documents": documents,
         "api_base": "https://nim.example",
-        "metadata": {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": masked}},
+        "model_info": {"access_groups": ["search-team"]},
+        "sort_key": "score",
+        "partition_key": "region",
+        "metadata": {**metadata, "headers": {"authorization": masked}},
         "proxy_server_request": {
             "method": "POST",
             "headers": {"x-api-key": masked, "content-type": "application/json"},

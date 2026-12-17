@@ -31,7 +31,15 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
-_PROXY_IDENTITY_FIELDS: Final = {"user_api_key", *StandardLoggingUserAPIKeyMetadata.__annotations__}
+_NON_CREDENTIAL_FIELDS: Final = {
+    "user_api_key",
+    *StandardLoggingUserAPIKeyMetadata.__annotations__,
+    "access_groups",
+    "cache_key",
+    "partition_key",
+    "sort_key",
+    "token_count",
+}
 
 
 class _RerankCredentialNames(SensitiveDataMasker):
@@ -40,7 +48,7 @@ class _RerankCredentialNames(SensitiveDataMasker):
         key: str,
         excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
     ) -> bool:
-        return super().is_sensitive_key(key, _PROXY_IDENTITY_FIELDS | (excluded_keys or set()))
+        return super().is_sensitive_key(key, _NON_CREDENTIAL_FIELDS | (excluded_keys or set()))
 
 
 _CREDENTIAL_NAMES: Final = _RerankCredentialNames(
