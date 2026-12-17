@@ -146,6 +146,7 @@ from litellm.types.utils import (
     CustomPricingLiteLLMParams,
     LlmProviders,
     LlmProvidersSet,
+    is_server_derived_pricing_key,
     shared_backend_model_info,
 )
 from litellm.utils import (
@@ -157,6 +158,7 @@ from litellm.utils import (
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_key,
+    pricing_with_overrides,
 )
 
 if TYPE_CHECKING:
@@ -189,13 +191,7 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
-_FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
-_NON_FLAT_TOKEN_PRICING_FIELDS: Final = (
-    "cost_per_second",
-    "input_cost_per_second",
-    "output_cost_per_second",
-    "tiered_pricing",
-)
+_TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -426,22 +422,60 @@ def _inherited_base_rates_for_service_tier_only(
     }
 
 
-def _inherited_flat_token_rates(
+def _is_token_rate(field: str) -> bool:
+    return "token" in field and "cost" in field
+
+
+def _inherited_unset_prices(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
-    """The flat input and output rates a custom-priced entry leaves unset, read from the backend model's cost map
-    row. An explicit 0 is a set price and stays."""
-    missing_fields: Final = tuple(field for field in _FLAT_TOKEN_RATE_FIELDS if model_info.get(field) is None)
-    if not missing_fields or declares_ptu(model_info):
-        return {}
-    if any(model_info.get(field) is not None for field in _NON_FLAT_TOKEN_PRICING_FIELDS):
-        return {}
-    if all(model_info.get(field) is None for field in CustomPricingLiteLLMParams.model_fields):
+    """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
+    is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
+    variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
+    never copied beside a token price and an entry that sets one inherits nothing. A set flat rate also stands in for
+    its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
+    rate for its direction's other batch rates."""
+    custom_prices: Final = tuple(
+        field
+        for field, value in model_info.items()
+        if value is not None and is_server_derived_pricing_key(field) and field not in _TIME_WINDOW_PRICING_FIELDS
+    )
+    if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
     if backend_entry is None:
         return {}
-    return {field: backend_entry[field] for field in missing_fields if backend_entry.get(field) is not None}
+    sets_both_flat_rates: Final = all(
+        model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
+    )
+    superseded: Final = base_fields_replaced_by(model_info)
+    modality_rates_of_set_directions: Final = tuple(
+        f"{direction}_cost_per_"
+        for direction in ("input", "output")
+        if model_info.get(f"{direction}_cost_per_token") is not None
+    )
+    batch_rates_of_set_directions: Final = (
+        *(("input_", "cache_") if model_info.get("input_cost_per_token_batches") is not None else ()),
+        *(("output_",) if model_info.get("output_cost_per_token_batches") is not None else ()),
+    )
+    resolved: Final = pricing_with_overrides(
+        {
+            field: value
+            for field, value in backend_entry.items()
+            if (
+                _is_token_rate(field)
+                and not field.startswith(modality_rates_of_set_directions)
+                and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
+            )
+            or (field == "tiered_pricing" and not sets_both_flat_rates)
+        },
+        model_info,
+    )
+    return {
+        field: copy.deepcopy(value)
+        for field, value in resolved.items()
+        if value is not None and model_info.get(field) is None and field not in superseded
+    }
 
 
 def _inherited_tiered_output_rate(
@@ -599,7 +633,7 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
     }
     off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
-    flat: Final = {**off_peak, **_inherited_flat_token_rates(host, off_peak, rates_model, provider)}
+    flat: Final = {**off_peak, **_inherited_unset_prices(host, off_peak, rates_model, provider)}
     cached: Final = (
         {**flat, **_inherited_cache_pricing(host, flat, rates_model, provider)}
         if flat.get("input_cost_per_token") is not None
