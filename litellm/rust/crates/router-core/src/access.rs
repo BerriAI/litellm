@@ -9,7 +9,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use litellm_router_types::{ModelEntry, SpecialModel};
 use serde_json::Value;
 
-use crate::registry::{Deployment, wildcard_matches};
+use crate::registry::Deployment;
 
 /// One `model_info.access_windows` entry (`ModelAccessWindow`), validated when the deployment
 /// was added.
@@ -174,20 +174,11 @@ pub fn filter_by_access_groups(
         list.iter()
             .any(|m| ModelEntry::of(m) == ModelEntry::Special(kind))
     };
-    let named =
+    let whole =
         |list: &[String]| list.iter().any(|m| m == model) || special(list, SpecialModel::Every);
     let key =
         Some(key_models).filter(|key| !key.is_empty() && !special(key, SpecialModel::TeamModels));
-    let whole = match key {
-        Some(key) => {
-            named(key)
-                || key.iter().any(|m| {
-                    matches!(ModelEntry::of(m), ModelEntry::Pattern(p) if wildcard_matches(p, model))
-                })
-        }
-        None => named(allowed_models),
-    };
-    if whole {
+    if whole(key.unwrap_or(allowed_models)) {
         return deployments;
     }
     let model_groups = model_groups();
@@ -200,7 +191,7 @@ pub fn filter_by_access_groups(
     let key_groups = key.map(granted).unwrap_or_default();
     let groups = if !key_groups.is_empty() {
         key_groups
-    } else if named(allowed_models) {
+    } else if whole(allowed_models) {
         return deployments;
     } else {
         granted(allowed_models)

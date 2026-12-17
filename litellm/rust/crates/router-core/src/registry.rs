@@ -1260,7 +1260,7 @@ fn pattern_specificity(pattern: &str) -> (usize, usize) {
 /// Each `*` can be matched greedily at its earliest valid occurrence because any later start that
 /// also reaches a suffix would allow the earlier occurrence to bridge into the same suffix without
 /// crossing `\n`, so existence requires no backtracking.
-pub(crate) fn wildcard_matches(pattern: &str, name: &str) -> bool {
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {

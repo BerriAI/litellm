@@ -488,7 +488,18 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let kept = narrow(model, deployments)?;
+            let groups: BTreeSet<String> = deployments
+                .iter()
+                .flat_map(|d| d.model_info.access_groups.iter().cloned())
+                .collect();
+            let allowed = filter_by_access_groups(
+                model,
+                deployments,
+                caller.key_models,
+                caller.allowed_models,
+                || groups,
+            );
+            let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
         }
@@ -641,9 +652,8 @@ mod tests {
     #[case::a_key_with_no_list_keeps_every_team_group(&[], &["private", "public"], "shared", &["pub", "priv"])]
     #[case::a_key_naming_the_model_keeps_the_whole_group(&["shared"], &["public", "shared"], "shared", &["pub", "priv"])]
     #[case::a_key_allowing_every_model_keeps_the_whole_group(&["*"], &["*", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_pattern_matching_the_model_stays_kept_to_its_group(&["public", "sha*"], &["private", "public", "sha*"], "shared", &["pub"])]
     #[case::a_key_that_does_not_reach_the_model_stays_kept_to_its_teams_group(&["other"], &["other", "public"], "shared", &["pub"])]
-    #[case::a_key_pattern_matching_the_model_keeps_the_whole_group(&["public", "sha*"], &["public", "sha*", "shared"], "shared", &["pub", "priv"])]
-    #[case::a_key_pattern_missing_the_model_stays_kept_to_its_group(&["public", "other/*"], &["other/*", "private", "public"], "shared", &["pub"])]
     fn a_keys_own_access_groups_narrow_before_its_teams(
         shared_group: Registry,
         #[case] key: &[&str],
@@ -776,10 +786,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_key_kept_to_one_group(&["grpA"], &["x"])]
-    #[case::a_key_with_no_list(&[], &["x", "y"])]
+    #[case::a_team_key_kept_to_one_group(&["grpA"], Some("t"), &["x"])]
+    #[case::a_team_key_with_no_list(&[], Some("t"), &["x", "y"])]
+    #[case::an_admin_key_kept_to_one_group(&["grpA"], None, &["x"])]
+    #[case::an_admin_key_with_no_list(&[], None, &["x", "y"])]
     fn a_teams_public_name_is_narrowed_by_the_keys_own_access_group(
         #[case] key: &[&str],
+        #[case] team_id: Option<&str>,
         #[case] expected: &[&str],
     ) {
         let registry = registry(json!([
@@ -791,7 +804,8 @@ mod tests {
         let caller = Caller {
             key_models: &key_models,
             allowed_models: &allowed_models,
-            team_id: Some("t"),
+            team_id,
+            proxy_admin: team_id.is_none(),
             ..Caller::default()
         };
         let resolved = resolve_request(
