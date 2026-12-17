@@ -7074,6 +7074,48 @@ def test_get_usage_as_dict_keeps_chat_counts_of_a_chat_completion_with_both_usag
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == expected, logged
 
 
+@pytest.mark.parametrize(
+    ("details", "expected_cached", "expected_reasoning"),
+    [
+        pytest.param(
+            {"input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 5}},
+            4,
+            5,
+            id="responses-details",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cached_tokens": 4}, "completion_tokens_details": {"reasoning_tokens": 5}},
+            4,
+            5,
+            id="chat-details",
+        ),
+        pytest.param(
+            {
+                "input_tokens_details": {"cached_tokens": 9},
+                "prompt_tokens_details": {"cached_tokens": 4},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+            4,
+            5,
+            id="chat-details-win-over-responses-details",
+        ),
+    ],
+)
+def test_get_usage_as_dict_keeps_token_details_of_a_chat_completion_with_zero_output_tokens_placeholder(
+    details: dict[str, dict[str, int]], expected_cached: int, expected_reasoning: int
+) -> None:
+    response: Final = ModelResponse(
+        model="test-model",
+        usage=Usage(prompt_tokens=16, completion_tokens=28, total_tokens=44, input_tokens=16, output_tokens=0, **details),
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict(response.model_dump())
+
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (16, 28, 44), logged
+    assert logged["prompt_tokens_details"]["cached_tokens"] == expected_cached, logged
+    assert logged["completion_tokens_details"]["reasoning_tokens"] == expected_reasoning, logged
+
+
 def test_get_usage_as_dict():
     """
     Test get_usage_as_dict returns usage as plain dict from response_obj or combined_usage_object.
