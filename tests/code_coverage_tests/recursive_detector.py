@@ -134,6 +134,7 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_read_last_hop",  # image downloads: max depth set (the client's max_redirects); raises TooManyRedirects at the cap.
 ]
 
 

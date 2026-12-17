@@ -15,6 +15,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.image_handling import async_fetch_remote_image, fetch_remote_image
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -66,7 +67,7 @@ def _content_type_or_default(headers: Mapping[str, str]) -> str:
 def _download_image_sync(url: str) -> tuple[bytes, str, str]:
     """Download image from URL synchronously."""
     client: Final = get_httpx_client(params={"ssl_verify": False})
-    response: Final = client.get(url)
+    response: Final = fetch_remote_image(client.client, url)
     response.raise_for_status()
 
     content_type: Final = _content_type_or_default(response.headers)
@@ -81,7 +82,7 @@ async def _download_image_async(url: str) -> tuple[bytes, str, str]:
         llm_provider=LlmProviders.GIGACHAT,
         params={"ssl_verify": False},
     )
-    response: Final = await client.get(url)
+    response: Final = await async_fetch_remote_image(client.client, url)
     response.raise_for_status()
 
     content_type: Final = _content_type_or_default(response.headers)
