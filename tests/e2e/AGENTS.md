@@ -81,6 +81,8 @@ For pagination, use a separate read-only sandbox connection to [Rovo's flat cata
 
 On the trusted setup host only, bind `ATLASSIAN_QA` to the gateway's upstream token. From the repo root, run `PYTHONPATH=tests/e2e E2E_MCP_HOSTED=1 E2E_FIXTURE_MODE=live python tests/e2e/mcp/run_atlassian_pagination.py`. The runner lists Rovo directly and removes the token before it starts pytest. It supplies `E2E_MCP_ATLASSIAN_TOOL_PAGES` for that run only. Do not set it by hand. Both listings must put `getJiraIssue` after page one and agree on every tool before the member calls it. A one-page catalog cannot prove pagination.
 
+For Slack, supply `E2E_MCP_SLACK_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `CHANNEL_ID`, `THREAD_TS`, `REPLY_TS`, and `REPLY_MARKER`. Keep both timestamps as exact Slack strings. Seed the marker as the full text of a reply, not the parent message. The `slack_read_thread` name, `channel_id` and `message_ts` arguments, and response envelope still need verification in the approved sandbox.
+
 Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table
