@@ -71,6 +71,7 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -1437,7 +1438,8 @@ def should_auto_drop_params_for_agentic_cli(
     if caller_set_drop_params:
         return False
     litellm_settings: Final = _request_fields(proxy_config.config.get("litellm_settings"))
-    return normalize_drop_params(litellm_settings.get("drop_params")) is not False
+    configured: Final = litellm_settings.get("drop_params", litellm_settings.get("best_effort"))
+    return normalize_drop_params(configured) is not False
 
 
 def parse_litellm_settings_drop_params(value: object) -> bool:
@@ -3652,6 +3654,7 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
+    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.

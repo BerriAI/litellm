@@ -4,7 +4,7 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat or image stream has its first chunk read inside the attempt, so a stream that fails before
+- a chat, image or generateContent stream has its first chunk read inside the attempt, so a stream that fails before
   any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
@@ -70,6 +70,7 @@ import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
@@ -3091,7 +3092,7 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat or image stream's first chunk is read
+    """What an attempt returns once its stream is wrapped: a chat, image or generateContent stream's first chunk is read
     here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
@@ -3129,7 +3130,7 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
-    if isinstance(response, AsyncImageStream):
+    if isinstance(response, (AsyncImageStream, AsyncGoogleGenAIGenerateContentStreamingIterator)):
         await response.read_first_event()
         return response
     if attempt.op == "aspeech":
