@@ -10,9 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.agent_revision import Refused
-from litellm.proxy.agent_endpoints.change_request_commands import Decision
+from litellm.proxy.agent_endpoints.change_request_commands import Decision, Proposal, Resolve, Restore, Rollback, Submit
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
-from litellm.proxy.agent_endpoints.change_request_grants import MEMBERSHIP_REQUIRED
+from litellm.proxy.agent_endpoints.change_request_grants import MEMBERSHIP_REQUIRED, check_proposer
 from litellm.proxy.agent_endpoints.change_request_listing import AgentChangePage, Listing
 from litellm.proxy.agent_endpoints.change_request_reads import (
     FORBIDDEN,
@@ -26,7 +26,7 @@ from litellm.proxy.agent_endpoints.versioned_agent_store import raise_refusal
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, get_custom_url
 
 router: Final = APIRouter(route_class=ChangeRequestGatedRoute, tags=["Agent change requests"])
 _ROOT: Final = "/v1/change_requests"
@@ -122,6 +122,15 @@ async def _body(request: Request, model: type[T]) -> T:
         raise_refusal(_invalid(exc, model))
 
 
+@router.post(_ROOT, status_code=201, openapi_extra=dict(_schema(Submit)))
+async def propose_agent_change(request: Request, context: Context) -> AgentChangeDetail:
+    intent: Final = await _body(request, Submit)
+    error: Final = intent.validate_intent() or await check_proposer(context.auth, intent.team_id, intent.resource_id)
+    if error:
+        raise_refusal(error)
+    return await context.commit(Proposal(intent, get_custom_url(str(request.base_url))))
+
+
 @router.get(_ROOT + "/{id}")
 async def get_agent_change(id: str, context: Context) -> AgentChangeDetail:
     return _result(await get(context.client, context.actor, id))
@@ -146,3 +155,23 @@ async def list_agent_changes(
         raise_refusal(_invalid(exc, _Filters))
     listing: Final = Listing(context.actor, query.status, query.resource_id, query.limit, query.cursor)
     return _result(await run_in_store_transaction(context.client, listing.page))
+
+
+@router.post(_ROOT + "/{id}/decide", openapi_extra=dict(_schema(Decision)))
+async def decide_agent_change(id: str, request: Request, context: Context) -> AgentChangeDetail:
+    decision: Final = await _body(request, Decision)
+    error: Final = decision.validate_note()
+    if error:
+        raise_refusal(error)
+    return await context.commit(Resolve(id, decision))
+
+
+@router.post(_ROOT + "/{id}/withdraw", openapi_extra=dict(_schema(_Withdraw)))
+async def withdraw_agent_change(id: str, request: Request, context: Context) -> AgentChangeDetail:
+    await _body(request, _Withdraw)
+    return await context.commit(Resolve(id, None))
+
+
+@router.post("/v1/agents/{agent_id}/rollback", openapi_extra=dict(_schema(Restore)))
+async def rollback_agent(agent_id: str, request: Request, context: Context) -> AgentChangeDetail:
+    return await context.commit(Rollback(agent_id, await _body(request, Restore)))
