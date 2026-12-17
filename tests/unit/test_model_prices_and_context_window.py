@@ -933,7 +933,9 @@ BEDROCK_SIGNED_REASONING_FAMILIES: Final = (r"openai\.gpt-(?!oss)", r"xai\.grok-
 
 
 @pytest.mark.parametrize("family", BEDROCK_SIGNED_REASONING_FAMILIES)
-def test_every_bedrock_converse_row_of_a_signed_reasoning_family_names_the_same_signer(prices: dict, family: str):
+def test_every_bedrock_converse_row_of_a_signed_reasoning_family_names_the_same_signer(
+    prices: CostMap, family: str
+) -> None:
     """A row without the signer silently drops that model's reasoning on every follow-up turn."""
     pattern: Final = re.compile(family)
     signers: Final = {
