@@ -138664,5 +138664,23 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "databricks/system.ai.typesafeai-jev-1-16-0": {
+        "cache_creation_input_token_cost": 2.1e-08,
+        "cache_read_input_token_cost": 2.1e-08,
+        "input_cost_per_token": 2.1e-08,
+        "litellm_provider": "databricks",
+        "metadata": {"notes":"TypeSafe AI Jev 1.16.0, provider-hosted by TypeSafe AI and served only through Unity Gateway with the model service name system.ai.typesafeai-jev-1-16-0, queried through the System One API. The Databricks pricing pages list no rate for Jev 1.16 (read 2026-12-17), so the price is TypeSafe's own for jev-1.16.0: the introductory $0.021 per 1M input tokens through December 31, 2026 (UTC), and the standard $0.042 from January 1, 2027 at 00:00 UTC, which is also what Databricks charges for Jev 1.14. Output is free. No cache rates are published, so cache tokens bill at the input rate. Replace the values with the Databricks rate once its pricing page lists Jev 1.16."},
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {"effective_at":"2027-01-01T00:00:00Z","cache_creation_input_token_cost":4.2e-8,"cache_read_input_token_cost":4.2e-8,"input_cost_per_token":4.2e-8,"source":"https://docs.typesafe.ai/models"}
+        ],
+        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supports_vision": true
     }
 }
