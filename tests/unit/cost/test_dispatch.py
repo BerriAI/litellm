@@ -3633,7 +3633,9 @@ def test_a_deployment_whose_id_is_its_model_name_is_billed_like_one_with_an_id_o
     )
 
 
-def _token_reporting_transcription_cost_on_a_deployment_with_id(deployment_id: str, seconds: float | None) -> float:
+def _token_reporting_transcription_cost_on_a_deployment_with_id(
+    deployment_id: str, seconds: float | None, service_tier: str | None
+) -> float:
     litellm.Router(
         model_list=[
             {
@@ -3642,6 +3644,7 @@ def _token_reporting_transcription_cost_on_a_deployment_with_id(deployment_id: s
                     "model": f"groq/{_MODEL_USED_AS_ID}",
                     "api_key": "<API_KEY>",
                     "input_cost_per_audio_token": 1e-3,
+                    "input_cost_per_audio_token_priority": 4e-3,
                     "input_cost_per_second": 0.05,
                 },
                 "model_info": {"id": deployment_id},
@@ -3662,12 +3665,14 @@ def _token_reporting_transcription_cost_on_a_deployment_with_id(deployment_id: s
         call_type="atranscription",
         custom_pricing=True,
         router_model_id=deployment_id,
+        service_tier=service_tier,
     )
 
 
+@pytest.mark.parametrize("service_tier", (None, "priority"))
 @pytest.mark.parametrize("seconds", (12.0, None))
 def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_deployment_id_is_its_model_name(
-    monkeypatch: pytest.MonkeyPatch, seconds: float | None
+    monkeypatch: pytest.MonkeyPatch, seconds: float | None, service_tier: str | None
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
     monkeypatch.setitem(
@@ -3676,11 +3681,13 @@ def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_depl
         {"litellm_provider": "groq", "mode": "audio_transcription", "input_cost_per_second": 1e-5},
     )
 
-    billed: Final = _token_reporting_transcription_cost_on_a_deployment_with_id(_MODEL_USED_AS_ID, seconds)
+    billed: Final = _token_reporting_transcription_cost_on_a_deployment_with_id(
+        _MODEL_USED_AS_ID, seconds, service_tier
+    )
 
     assert billed > 0.05
     assert billed == pytest.approx(
-        _token_reporting_transcription_cost_on_a_deployment_with_id("an-id-of-its-own", seconds)
+        _token_reporting_transcription_cost_on_a_deployment_with_id("an-id-of-its-own", seconds, service_tier)
     )
 
 
