@@ -3,7 +3,7 @@ from functools import cache, lru_cache
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, create_model
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.types.llms.base import HiddenParams
@@ -126,20 +126,6 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
     return _as_hidden_params_mapping(hidden_params)
-
-
-_PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
-
-
-def provider_headers(obj: object) -> Mapping[str, object]:
-    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
-    return dict(_PROVIDER_HEADERS.validate_python(headers)) if isinstance(headers, Mapping) else {}
-
-
-def provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
-    """The hidden params a bridged response keeps from the response it was translated from."""
-    headers: Final = provider_headers(obj)
-    return {"additional_headers": headers} if headers else {}
 
 
 def recorded_model_prefix(obj: object) -> str | None:
