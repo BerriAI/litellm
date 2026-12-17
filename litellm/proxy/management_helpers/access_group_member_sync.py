@@ -11,6 +11,7 @@ from typing import Final
 
 from pydantic import ConfigDict
 
+from litellm.proxy._types import SpecialMCPServerNames
 from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor, raw_executor
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -35,10 +36,19 @@ _LISTS_MCP_SERVER: Final = (
     '(jsonb_typeof("mcp_tool_permissions") = \'object\' AND jsonb_exists("mcp_tool_permissions", $1)))'
 )
 
+# A team reads a group with no servers as "this group does not restrict MCP", so a group that loses
+# its last server keeps the zero-server marker and the team stays scoped to nothing.
+_SERVERS_WITHOUT_DELETED: Final = (
+    'CASE WHEN $1 = ANY("access_mcp_server_ids") AND cardinality(array_remove("access_mcp_server_ids", $1)) = 0 '
+    f"THEN ARRAY['{SpecialMCPServerNames.no_mcp_servers.value}']::text[] "
+    'ELSE array_remove("access_mcp_server_ids", $1) END'
+)
+
 _REMOVE_MCP_SERVER_ID_SQL: Final = (
     f'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE {_LISTS_MCP_SERVER} '
     'ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
-    'UPDATE "LiteLLM_AccessGroupTable" SET "access_mcp_server_ids" = array_remove("access_mcp_server_ids", $1), '
+    'UPDATE "LiteLLM_AccessGroupTable" SET "access_mcp_server_ids" = '
+    f"{_SERVERS_WITHOUT_DELETED}, "
     '"mcp_tool_permissions" = CASE WHEN jsonb_typeof("mcp_tool_permissions") = \'object\' '
     'THEN "mcp_tool_permissions" - $1 ELSE "mcp_tool_permissions" END '
     f'WHERE {_LISTS_MCP_SERVER} AND "access_group_id" IN (SELECT "access_group_id" FROM locked) '

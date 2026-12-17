@@ -2694,18 +2694,24 @@ if MCP_AVAILABLE:
     def _identifiers_no_surviving_server_answers_to(
         server_id: str, deleted: LiteLLM_MCPServerTable | None
     ) -> tuple[str, ...]:
-        """Access groups may list a server by id, alias or name, and a name shared with a live server stays."""
-        survivors: Final = tuple(
-            server
-            for key, server in global_mcp_server_manager.get_registry().items()
-            if deleted is None or key != server_id
+        """Access groups may list a server by id, alias or name, and a name shared with a live server stays.
+
+        A retry finds no row, so the copy this worker has not reloaded yet stands in for it. Only a
+        config server outlives its row, and it keeps every identifier it answers to.
+        """
+        registry: Final = global_mcp_server_manager.get_registry()
+        config_server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
+        survivors: Final = (
+            *(server for key, server in registry.items() if key != server_id),
+            *((config_server,) if config_server is not None else ()),
         )
         claimed: Final = frozenset(
             chain.from_iterable(
                 (server.server_id, server.alias, server.server_name, server.name) for server in survivors
             )
         )
-        candidates: Final = (server_id, *((deleted.alias, deleted.server_name) if deleted is not None else ()))
+        gone: Final = deleted or registry.get(server_id)
+        candidates: Final = (server_id, *((gone.alias, gone.server_name) if gone is not None else ()))
         return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
 
     @router.delete(
