@@ -1613,7 +1613,8 @@ def test_fix_enum_types():
         ),
         ({"enum": [1, 2]}, {"type": "object"}),
         ({"enum": ["alice", 1]}, {"type": "object"}),
-        ({"enum": ["alice", None]}, {"type": "object"}),
+        ({"enum": ["alice", None]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": [None]}, {"type": "object"}),
         ({"enum": []}, {"type": "object"}),
     ],
     ids=[
@@ -1626,7 +1627,8 @@ def test_fix_enum_types():
         "string-enum-beside-properties-stays-an-object",
         "integer-enum-stays-untyped",
         "mixed-enum-stays-untyped",
-        "enum-with-null-stays-untyped",
+        "string-enum-with-null",
+        "null-only-enum-stays-untyped",
         "empty-enum-stays-untyped",
     ],
 )
