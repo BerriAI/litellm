@@ -157,6 +157,8 @@ from litellm.utils import (
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_key,
+    model_cost_registration_write,
+    unregistered_key_registration_base,
 )
 
 if TYPE_CHECKING:
@@ -653,13 +655,21 @@ def _catalog_backend_keys(
     )
 
 
-def _forget_deployment_row(model_id: str) -> None:
-    """Drop the row a deployment registered under its id, so a price it no longer sets is not billed.
+def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
+    """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
+    is not billed. ``register_model`` only adds to the row it finds.
 
-    ``register_model`` writes onto the row it finds. An id that names a catalog row writes onto the catalog's row,
-    which stays."""
-    if model_id not in catalog_with_runtime_registrations():
-        model_cost_table.published().pop(model_id, None)
+    An id that names a catalog row shares the catalog's row, which keeps its fields."""
+    rows: Final = model_cost_table.published()
+    row: Final = rows.get(model_id)
+    if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
+        return
+    alone: Final = model_cost_registration_write(
+        None, unregistered_key_registration_base(model_id, registered), registered
+    )
+    model_cost_table.write(
+        rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
+    )
 
 
 def register_deployment_in_model_cost(
@@ -680,7 +690,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
-        _forget_deployment_row(model_id)
+        registered_before: Final = model_id in model_cost_table.published()
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -688,6 +698,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
+        if registered_before:
+            _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
