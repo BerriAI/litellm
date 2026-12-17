@@ -490,7 +490,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         # Check if token needs refresh
         if self._azure_ad_token_is_expired() or self.azure_auth_token is None:
             verbose_logger.debug("Azure AD token needs refresh")
-            self.azure_auth_token = self.get_azure_ad_token_from_azure_storage(
+            self.azure_auth_token = await asyncio.to_thread(
+                self.get_azure_ad_token_from_azure_storage,
                 tenant_id=self.tenant_id,
                 client_id=self.client_id,
                 client_secret=self.client_secret,

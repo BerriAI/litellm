@@ -303,12 +303,21 @@ async def test_empty_string_service_principal_vars_still_use_the_credential_chai
 
 
 @pytest.mark.asyncio
-async def test_client_secret_auth_still_uses_the_storage_scoped_service_principal(mock_env_vars):
+async def test_storage_scoped_service_principal_yields_to_the_event_loop(mock_env_vars):
+    loop = asyncio.get_running_loop()
+    loop_was_free = threading.Event()
+
+    def provider() -> str:
+        loop.call_soon_threadsafe(loop_was_free.set)
+        if not loop_was_free.wait(timeout=5):
+            raise TimeoutError("service principal token refresh blocked the event loop")
+        return "client-secret-token"
+
     build_provider = MagicMock()
     with (
         patch(  # test-quality-ok: assert the storage scope passed to the shared token factory without making an external auth call
             "litellm.integrations.azure_storage.azure_storage.get_azure_ad_token_from_entra_id",
-            return_value=lambda: "client-secret-token",
+            return_value=provider,
         ) as mock_entra_id
     ):
         logger = AzureBlobStorageLogger(build_credential_chain_token_provider=build_provider)
