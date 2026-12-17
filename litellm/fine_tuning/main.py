@@ -99,7 +99,8 @@ def _operator_set_azure_api_version() -> str | None:
 
 def _user_set_azure_default_api_version() -> str | None:
     default_version: Final = litellm.AZURE_DEFAULT_API_VERSION
-    return None if default_version == AZURE_DEFAULT_API_VERSION else default_version
+    shadowed_by_env: Final = "AZURE_API_VERSION" in os.environ
+    return None if shadowed_by_env or default_version == AZURE_DEFAULT_API_VERSION else default_version
 
 
 def _azure_fine_tuning_api_version(requested: str | None) -> str:

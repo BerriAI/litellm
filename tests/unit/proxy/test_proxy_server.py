@@ -5055,6 +5055,20 @@ async def test_azure_fine_tuning_goes_back_to_its_own_api_version_once_a_saved_a
     assert sent_api_version == "2025-04-01-preview"
 
 
+async def test_azure_fine_tuning_on_the_proxy_ignores_a_changed_azure_default_api_version_as_chat_does(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent_api_version: Final = await _boot_proxy_and_create_azure_fine_tuning_job(
+        True,
+        "https://changed-azure-default.openai.azure.test",
+        respx_mock,
+        monkeypatch,
+        after_boot=lambda: monkeypatch.setattr(litellm, "AZURE_DEFAULT_API_VERSION", "2023-05-15"),
+    )
+
+    assert sent_api_version == "2025-04-01-preview"
+
+
 @pytest.mark.parametrize(
     ("method", "path"),
     [
