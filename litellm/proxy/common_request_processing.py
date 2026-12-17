@@ -66,6 +66,7 @@ from litellm.constants import (
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
+    MAX_MODEL_NAME_HEADER_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
@@ -4446,8 +4447,8 @@ class ProxyBaseLLMRequestProcessing:
         for key in ("litellm_metadata", "metadata"):
             metadata = litellm_params.get(key, {}) or {}
             deployment = metadata.get("deployment")
-            if deployment:
-                return deployment
+            if isinstance(deployment, str) and deployment:
+                return deployment if len(deployment) <= MAX_MODEL_NAME_HEADER_LENGTH else None
         return None
 
     @staticmethod
