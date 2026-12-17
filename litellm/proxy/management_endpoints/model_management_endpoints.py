@@ -2109,23 +2109,32 @@ async def patch_model(
         requested_model_name: Final = patch_data.model_name
         stored_model_name: str | None = None
 
-        async def write_row(update_data: PrismaCompatibleUpdateDBModel) -> _ProxyModelRow | None:
+        async def write_row(
+            build_update: Callable[[Deployment], PrismaCompatibleUpdateDBModel],
+        ) -> _ProxyModelRow | None:
             nonlocal stored_model_name
-            stored_model_name = update_data.get("model_name")
-            update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
-            update_data["updated_at"] = cast(str, get_utc_datetime())
-            written_litellm_params: Final = _STR_OBJECT_DICT.validate_json(update_data.get("litellm_params") or "{}")
+            planned: Final = build_update(db_model)
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
+                lock_model_row=True,
                 router_identity=_strategy_router_identity(
-                    update_data.get("model_name") or db_model.model_name,
+                    planned.get("model_name") or db_model.model_name,
                     effective_params.get("model"),
-                    written_litellm_params.get("tags"),
+                    _STR_OBJECT_DICT.validate_json(planned.get("litellm_params") or "{}").get("tags"),
                 ),
             ) as table:
+                locked_row: Final = await table.find_unique(where={"model_id": model_id})
+                update_data: Final = (
+                    planned
+                    if locked_row is None
+                    else build_update(_dump_model_row(locked_row, exclude_none=True).deployment)
+                )
+                stored_model_name = update_data.get("model_name")
+                update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
+                update_data["updated_at"] = cast(str, get_utc_datetime())
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
         # Handle team model updates with proper alias management
@@ -2492,7 +2501,7 @@ async def _update_team_model_in_db(
     patch_data: updateDeployment,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-    write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
+    write_row: Callable[[Callable[[Deployment], PrismaCompatibleUpdateDBModel]], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
     *,
@@ -2542,9 +2551,7 @@ async def _update_team_model_in_db(
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
-            update_db_model(
-                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
-            )
+            partial(update_db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases)
         )
 
     # Determine public model name
@@ -2567,8 +2574,8 @@ async def _update_team_model_in_db(
         }
     )
     row: Final = await write_row(
-        update_db_model(
-            db_model=db_model,
+        partial(
+            update_db_model,
             updated_patch=team_patch,
             llm_router=llm_router,
             caller_aliases=caller_aliases,
