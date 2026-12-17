@@ -191,7 +191,11 @@ class ScimRoute(APIRoute):
 
         async def answer_errors_as_scim(request: Request) -> Response:
             try:
-                return await handler(request)
+                response: Final = await handler(request)
+                # Assignment replaces any Content-Type already on the response. A header set
+                # through a dependency's injected Response is appended to it, which sent two.
+                response.headers["content-type"] = SCIM_CONTENT_TYPE
+                return response
             except Exception as exc:
                 answered: Final = _scim_error_for(exc)
                 if is_user_create:
