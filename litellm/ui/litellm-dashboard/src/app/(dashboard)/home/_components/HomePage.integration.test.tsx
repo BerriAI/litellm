@@ -1,11 +1,11 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dailyActivityApi";
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
-import { NuqsTestingAdapter } from "nuqs/adapters/testing";
+import { formatDate } from "@/components/networking";
+import { renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
 import HomePage from "./HomePage";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -23,14 +23,10 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => auth })
 
 const network = vi.hoisted(() => ({
   aggregated: vi.fn(),
-  gateway: vi.fn(),
-  userInfo: vi.fn(),
 }));
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
   dailyActivityAggregatedCall: (...args: unknown[]) => network.aggregated(...args),
-  gatewayDailyActivityCall: (...args: unknown[]) => network.gateway(...args),
-  userGetInfoV2: (...args: unknown[]) => network.userInfo(...args),
   getProxyBaseUrl: () => "http://proxy.test",
 }));
 
@@ -60,10 +56,14 @@ const dayResult = (date: string, model: string, tokens: number) => {
   };
 };
 
+const recentDate = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
+const earlierDay = recentDate(2);
+const laterDay = recentDate(1);
+
 const activity: DailyActivityAggregatedResponse = {
   results: [
-    dayResult("2026-10-08", "gpt-6.1-sol", 900),
-    dayResult("2026-10-09", "claude-haiku-5-5", 100),
+    dayResult(earlierDay, "gpt-6.1-sol", 900),
+    dayResult(laterDay, "claude-haiku-5-5", 100),
   ] as unknown as DailyActivityAggregatedResponse["results"],
   metadata: {
     ...EMPTY_DAILY_ACTIVITY_METADATA,
@@ -75,22 +75,18 @@ const activity: DailyActivityAggregatedResponse = {
   },
 };
 
-const renderHome = () =>
-  render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <NuqsTestingAdapter>
-        <HomePage />
-      </NuqsTestingAdapter>
-    </QueryClientProvider>,
-  );
+const renderHome = (searchParams?: string) => {
+  const onUrlUpdate = vi.fn();
+  const rendered = renderWithProviders(<HomePage />, { searchParams, onUrlUpdate });
+  return { ...rendered, onUrlUpdate };
+};
 
 describe("HomePage", () => {
   beforeEach(() => {
+    testQueryClient.clear();
     auth.isViewOnly = false;
     auth.userRole = all_admin_roles[0]!;
     network.aggregated.mockReset().mockResolvedValue(activity);
-    network.gateway.mockReset().mockResolvedValue({ total_successful_requests: 0, total_failed_requests: 0 });
-    network.userInfo.mockReset().mockResolvedValue({ user_info: { max_budget: null } });
     vi.stubGlobal(
       "fetch",
       vi.fn().mockImplementation(() =>
@@ -107,6 +103,9 @@ describe("HomePage", () => {
   it("shows consumption, ranks models and keys by tokens, and converts costs to BRL", async () => {
     renderHome();
     expect(await screen.findByText("$501.74")).toBeInTheDocument();
+    expect(screen.getByText("5,118")).toBeInTheDocument();
+    expect(screen.getByText("99.2%")).toBeInTheDocument();
+    expect(screen.getByText("43 failed")).toBeInTheDocument();
     const tables = screen.getAllByRole("table");
     expect(within(tables[0]!).getAllByRole("row")[1]).toHaveTextContent("gpt-6.1-sol");
     expect(within(tables[1]!).getAllByRole("row")[1]).toHaveTextContent("Key gpt-6.1-sol");
@@ -126,7 +125,11 @@ describe("HomePage", () => {
     network.aggregated.mockImplementation(async (_entity, request) => {
       const results = activity.results.filter((day) => {
         const model = Object.keys(day.breakdown?.models ?? {})[0];
-        return (!request.model || request.model === model) && (!request.apiKey || request.apiKey === model);
+        const withinRequestedDates =
+          day.date >= formatDate(request.startTime) && day.date <= formatDate(request.endTime);
+        const matchesModel = !request.model || request.model === model;
+        const matchesKey = !request.apiKey || request.apiKey === model;
+        return withinRequestedDates && matchesModel && matchesKey;
       });
       return {
         results,
@@ -138,7 +141,7 @@ describe("HomePage", () => {
         },
       };
     });
-    const { container } = renderHome();
+    renderHome();
     await screen.findAllByText("1,000");
     const lineChart = screen.getByRole("heading", { name: "Daily tokens by key" }).closest("section")!;
     const firstLine = lineChart.querySelector("path.recharts-line-curve");
@@ -159,20 +162,69 @@ describe("HomePage", () => {
         model: "gpt-6.1-sol",
       }),
     );
-    await screen.findByRole("combobox", { name: "Filter by day" });
-    const dailyChart = screen.getByRole("heading", { name: "Daily token consumption" }).closest("section")!;
+    await screen.findByRole("table", { name: "Tokens by model" });
+    const dailyChart = screen.getByRole("heading", { name: "Daily activity" }).closest("section")!;
     const dailyBar = dailyChart.querySelector("path.recharts-rectangle");
     expect(dailyBar).not.toBeNull();
     fireEvent.click(dailyBar!);
-    expect(screen.getByRole("button", { name: "Remove filter: 2026-10-08" })).toBeInTheDocument();
-    expect(screen.getByRole("table", { name: "Tokens by key" })).toHaveTextContent("Key gpt-6.1-sol");
+    expect(screen.getByRole("button", { name: `Remove filter: ${earlierDay}` })).toBeInTheDocument();
+    expect(await screen.findByRole("table", { name: "Tokens by key" })).toHaveTextContent("Key gpt-6.1-sol");
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect((await screen.findAllByText("1,000")).length).toBeGreaterThan(0);
-    expect(container.querySelectorAll("path.recharts-line-curve")).toHaveLength(2);
-    fireEvent.change(screen.getByRole("combobox", { name: "Filter by day" }), { target: { value: "2026-10-09" } });
-    expect(screen.getByRole("table", { name: "Tokens by model" })).toHaveTextContent("claude-haiku-5-5");
-    expect(screen.getByRole("table", { name: "Tokens by model" })).not.toHaveTextContent("gpt-6.1-sol");
-    expect(screen.getAllByText("100").length).toBeGreaterThan(0);
+    expect(await screen.findByRole("button", { name: /Key claude-haiku-5-5/ })).toBeInTheDocument();
+  });
+
+  it("queries a specific UTC date outside the presets and keeps it in the URL", async () => {
+    const date = "2025-02-17";
+    network.aggregated.mockImplementation(async (_entity, request) =>
+      formatDate(request.startTime) === date && formatDate(request.endTime) === date
+        ? {
+            results: [dayResult(date, "historical-model", 271)],
+            metadata: {
+              ...EMPTY_DAILY_ACTIVITY_METADATA,
+              total_tokens: 271,
+              total_prompt_tokens: 271,
+              total_spend: 1,
+              total_api_requests: 4,
+              total_successful_requests: 3,
+              total_failed_requests: 1,
+            },
+          }
+        : activity,
+    );
+    const { onUrlUpdate } = renderHome("?homeDays=30");
+    expect(await screen.findByText("$501.74")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Specific date (UTC)"), { target: { value: date } });
+
+    expect(await screen.findByText("75%")).toBeInTheDocument();
+    expect(screen.getByText("1 failed")).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Tokens by model" })).toHaveTextContent("historical-model");
+    expect(screen.queryByRole("button", { name: /Key gpt-6.1-sol/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.get("homeDate")).toBe(date));
+
+    await userEvent.click(screen.getByRole("radio", { name: "7 days" }));
+    expect(await screen.findByText("$501.74")).toBeInTheDocument();
+    expect(screen.getByLabelText("Specific date (UTC)")).toHaveValue("");
+  });
+
+  it("restores the date from a link and shows an empty state when it has no usage", async () => {
+    network.aggregated.mockResolvedValue({
+      results: [],
+      metadata: EMPTY_DAILY_ACTIVITY_METADATA,
+    });
+    renderHome("?homeDate=2025-02-18");
+    expect(await screen.findByText("No activity for these filters.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Specific date (UTC)")).toHaveValue("2025-02-18");
+    expect(screen.getByText("Unavailable")).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Tokens by model" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("radio", { name: "7 days" }));
+    expect(screen.getByLabelText("Specific date (UTC)")).toHaveValue("");
+  });
+
+  it("ignores an invalid date in a shared link", async () => {
+    renderHome("?homeDate=2025-02-30&homeDays=30");
+    expect(await screen.findByText("$501.74")).toBeInTheDocument();
+    expect(screen.getByLabelText("Specific date (UTC)")).toHaveValue("");
+    expect(screen.getByRole("radio", { name: "30 days" })).toBeChecked();
   });
 
   it("lists every returned key even when the ranking chart has more than ten", async () => {
@@ -198,7 +250,7 @@ describe("HomePage", () => {
     );
     expect(screen.getByText(/Published 11\/27\/26/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Refresh exchange rate" }));
-    expect(fetch).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   });
 
   it("loads the selected period and keeps non-admin usage scoped to the signed-in user", async () => {
@@ -209,9 +261,8 @@ describe("HomePage", () => {
     await userEvent.click(screen.getByRole("radio", { name: "30 days" }));
     await screen.findByText("$501.74");
     const request = network.aggregated.mock.lastCall?.[1];
-    expect(request.startTime.getUTCHours()).toBe(0);
-    expect(request.endTime.getTime() - request.startTime.getTime()).toBeGreaterThan(29 * 86400000);
-    expect(request.endTime.getTime() - request.startTime.getTime()).toBeLessThan(30 * 86400000);
+    const utcMidnight = (day: Date) => Date.parse(`${formatDate(day)}T00:00:00Z`);
+    expect(utcMidnight(request.endTime) - utcMidnight(request.startTime)).toBe(29 * 86_400_000);
   });
 
   it("keeps the dated quote visible on refresh failure and allows manual conversion", async () => {

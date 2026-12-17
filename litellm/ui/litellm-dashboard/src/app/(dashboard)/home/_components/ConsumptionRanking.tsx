@@ -1,5 +1,6 @@
 "use client";
 
+import { Cpu, KeyRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { DailyData } from "@/components/UsagePage/types";
 import { BarChart } from "@/components/shared/charts";
@@ -31,6 +32,7 @@ export default function ConsumptionRanking({
   return (
     <Panel
       title={t(dimension === "models" ? "home.consumption.byModel" : "home.consumption.byKey")}
+      icon={dimension === "models" ? Cpu : KeyRound}
       subtitle={t("home.consumption.selectHint")}
     >
       <BarChart
@@ -38,6 +40,9 @@ export default function ConsumptionRanking({
         index="label"
         categories={["tokens"]}
         layout="vertical"
+        colors={dimension === "models" ? ["indigo"] : ["teal"]}
+        maxBarSize={18}
+        className="h-52"
         yAxisWidth={140}
         categoryLabels={{ tokens: t("home.consumption.totalTokens") }}
         valueFormatter={number}
@@ -65,7 +70,10 @@ export default function ConsumptionRanking({
             </thead>
             <tbody>
               {data.map((row) => (
-                <tr key={row.key} className="border-b last:border-0">
+                <tr
+                  key={row.key}
+                  className="border-b last:border-0 hover:bg-muted/40 has-[button[aria-pressed=true]]:bg-accent"
+                >
                   <th scope="row" className="max-w-48 truncate py-3 text-left font-normal" title={label(row.key)}>
                     <button
                       type="button"

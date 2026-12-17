@@ -1,32 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ChangeEvent } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { fetchPtaxQuote, PTAX_SOURCE_URL } from "@/lib/http/ptax";
-import { House, Plus } from "lucide-react";
+import { CalendarDays, ChartNoAxesCombined, House, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { parseAsStringLiteral, useQueryState } from "nuqs";
+import { useQueryStates } from "nuqs";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { BarChart, LineChart } from "@/components/shared/charts";
-import { PageHeader, PageHeaderControls, PageHeaderTitle } from "@/components/shared/PageHeader";
-import { Panel, Segmented } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
+import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
+import { Segmented } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
 import { uiHref } from "@/utils/uiHref";
 import { useHomeUsage } from "./useHomeUsage";
 import ConsumptionRanking from "./ConsumptionRanking";
-
-const PERIODS = ["7", "30", "90"] as const;
-const periodParser = parseAsStringLiteral(PERIODS).withDefault("7");
+import HomeActivityCharts from "./HomeActivityCharts";
+import HomeMetrics from "./HomeMetrics";
+import { homeDateRange, homePeriodParsers, parseHomeDay, PERIODS } from "./homePeriod";
 
 export default function HomePage() {
   const { t, i18n } = useTranslation();
   const { isViewOnly } = useAuthorized();
-  const [period, setPeriod] = useQueryState("homeDays", periodParser);
+  const [{ homeDays: period, homeDate: date }, setPeriod] = useQueryStates(homePeriodParsers);
+  const [metric, setMetric] = useState<"tokens" | "spend" | "requests">("tokens");
   const [model, setModel] = useState<{ key: string; label: string } | null>(null);
   const [apiKey, setApiKey] = useState<{ key: string; label: string } | null>(null);
-  const [date, setDate] = useState<string | null>(null);
   const [currency, setCurrency] = useState<"USD" | "BRL">("USD");
   const [rate, setRate] = useState("");
   const [rateMode, setRateMode] = useState<"automatic" | "manual">("automatic");
@@ -41,47 +40,31 @@ export default function HomePage() {
   const quote = useQuery(quoteOptions);
   const exchangeRate = rateMode === "automatic" ? quote.data?.rate ?? 0 : Number(rate.replace(",", "."));
   const validRate = Number.isFinite(exchangeRate) && exchangeRate > 0;
-  const usage = useHomeUsage(Number(period), model?.key ?? null, apiKey?.key ?? null);
-  const number = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
-  const money = (value: number) => {
-    if (currency === "BRL" && !validRate) return t("home.consumption.rateUnavailable");
-    return new Intl.NumberFormat(i18n.language, { style: "currency", currency, maximumFractionDigits: 4 }).format(
-      value * (currency === "BRL" ? exchangeRate : 1),
-    );
+  const now = new Date();
+  const range = homeDateRange(Number(period), date, now);
+  const today = now.toISOString().slice(0, 10);
+  const usage = useHomeUsage(range, model?.key ?? null, apiKey?.key ?? null);
+  const number = new Intl.NumberFormat(i18n.language).format;
+  const dateFormat = new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeZone: "UTC" });
+  const displayDate = (value: string) => new Date(`${value}T00:00:00Z`);
+  const displayedRange =
+    range.start === range.end
+      ? dateFormat.format(displayDate(range.start))
+      : dateFormat.formatRange(displayDate(range.start), displayDate(range.end));
+  const setDate = (value: string | null) => void setPeriod({ homeDate: value });
+  const onDateChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const value = event.target.value;
+    if (!value) return setDate(null);
+    const selected = parseHomeDay(value, today);
+    if (selected) setDate(selected);
   };
-  const results = date ? usage.results.filter((day) => day.date === date) : usage.results;
-  const selectedDay = date ? results[0] : undefined;
-  const totals = date
-    ? {
-        tokens: selectedDay?.metrics.total_tokens ?? 0,
-        inputTokens: selectedDay?.metrics.prompt_tokens ?? 0,
-        outputTokens: selectedDay?.metrics.completion_tokens ?? 0,
-        spend: selectedDay?.metrics.spend ?? 0,
-      }
-    : usage.totals;
-  const daily = [...usage.results]
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((day) => ({
-      date: day.date,
-      input: day.metrics.prompt_tokens,
-      output: day.metrics.completion_tokens,
-    }));
-  const keys = [...new Set(results.flatMap((day) => Object.keys(day.breakdown.api_keys)))];
-  const keySeries = keys.map((key, index) => ({
-    key,
-    series: `key${index}`,
-    label:
-      results.map((day) => day.breakdown.api_keys[key]?.metadata.key_alias).find(Boolean) ||
-      `${key.slice(0, 6)}…${key.slice(-4)}`,
-  }));
-  const keyDaily = [...results]
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((day) => ({
-      date: day.date,
-      ...Object.fromEntries(
-        keySeries.map(({ key, series }) => [series, day.breakdown.api_keys[key]?.metrics.total_tokens ?? 0]),
-      ),
-    }));
+  const hasFilters = model !== null || apiKey !== null || date !== null;
+  const canDisplayCost = currency === "USD" || validRate;
+  const displayCost = new Intl.NumberFormat(i18n.language, { style: "currency", currency, maximumFractionDigits: 4 });
+  const money = (value: number) =>
+    canDisplayCost
+      ? displayCost.format(value * (currency === "BRL" ? exchangeRate : 1))
+      : t("home.consumption.rateUnavailable");
   const selectModel = (key: string, label: string) =>
     setModel((current) => (current?.key === key ? null : { key, label }));
   const selectKey = (key: string, label: string) =>
@@ -91,49 +74,65 @@ export default function HomePage() {
     setApiKey(null);
     setDate(null);
   };
-  const stats = [
-    { label: t("home.consumption.totalTokens"), value: number(totals.tokens) },
-    { label: t("home.consumption.inputTokens"), value: number(totals.inputTokens) },
-    { label: t("home.consumption.outputTokens"), value: number(totals.outputTokens) },
-    { label: t("home.consumption.cost"), value: money(totals.spend) },
-  ];
-
   return (
     <>
-      <PageHeader>
+      <PageHeader
+        aside={
+          !isViewOnly && (
+            <a className={buttonVariants()} href={uiHref("api-keys?create=true")}>
+              <Plus aria-hidden="true" />
+              {t("home.page.createKey")}
+            </a>
+          )
+        }
+      >
         <PageHeaderTitle>
           <House />
           {t("home.consumption.title")}
         </PageHeaderTitle>
-        {!isViewOnly && (
-          <PageHeaderControls>
-            <Button render={<a href={uiHref("api-keys?create=true")} />}>
-              <Plus />
-              {t("home.page.createKey")}
-            </Button>
-          </PageHeaderControls>
-        )}
+        <PageHeaderDescription className="flex items-center gap-2">
+          <CalendarDays className="size-4 shrink-0" aria-hidden="true" />
+          <span>{t("home.consumption.dateRange", { value: displayedRange })}</span>
+        </PageHeaderDescription>
       </PageHeader>
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <Segmented
-          label={t("home.consumption.period")}
-          value={period}
-          options={PERIODS.map((value) => ({ value, label: t("home.consumption.days", { count: Number(value) }) }))}
-          onChange={(value) => {
-            setDate(null);
-            void setPeriod(value);
-          }}
-        />
-        <div className="flex flex-wrap items-end gap-4">
-          <Segmented
-            label={t("home.consumption.currency")}
-            value={currency}
-            options={[
-              { value: "USD", label: "USD" },
-              { value: "BRL", label: "BRL" },
-            ]}
-            onChange={setCurrency}
-          />
+      <div className="flex flex-wrap items-end justify-between gap-x-5 gap-y-3 rounded-xl border bg-card p-3.5">
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-col items-start gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">{t("home.consumption.period")}</span>
+            <Segmented
+              label={t("home.consumption.period")}
+              value={date ? "" : period}
+              options={PERIODS.map((value) => ({ value, label: t("home.consumption.days", { count: Number(value) }) }))}
+              onChange={(value) => {
+                if (value) void setPeriod({ homeDays: value, homeDate: null });
+              }}
+            />
+          </div>
+          <label className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+            {t("home.consumption.selectDay")}
+            <Input
+              type="date"
+              className="h-8 w-40 max-w-full text-foreground"
+              min="0001-01-01"
+              max={today}
+              value={date ?? ""}
+              onChange={onDateChange}
+            />
+          </label>
+        </div>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-col items-start gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">{t("home.consumption.currency")}</span>
+            <Segmented
+              label={t("home.consumption.currency")}
+              value={currency}
+              options={[
+                { value: "USD", label: "USD" },
+                { value: "BRL", label: "BRL" },
+              ]}
+              onChange={setCurrency}
+            />
+          </div>
           {currency === "BRL" && (
             <Segmented
               label={t("home.consumption.rateMode")}
@@ -168,7 +167,7 @@ export default function HomePage() {
           {rateMode === "automatic" && <AutomaticQuote quote={quote} />}
         </div>
       )}
-      {(model || apiKey || date) && (
+      {hasFilters && (
         <div className="flex flex-wrap items-center gap-2" aria-label={t("home.consumption.activeFilters")}>
           <span className="text-sm text-muted-foreground">{t("home.consumption.activeFilters")}</span>
           {model && (
@@ -206,74 +205,41 @@ export default function HomePage() {
       )}
       {!usage.failed && !usage.loading && (
         <>
-          <dl className="grid grid-cols-2 gap-6 border-y py-6 lg:grid-cols-4">
-            {stats.map((stat) => (
-              <div key={stat.label} className="min-w-0">
-                <dt className="text-sm text-muted-foreground">{stat.label}</dt>
-                <dd className="mt-2 break-words text-2xl font-semibold tabular-nums">{stat.value}</dd>
-              </div>
-            ))}
-          </dl>
-          <Panel title={t("home.consumption.daily")} subtitle={t("home.consumption.utc")}>
-            <BarChart
-              data={daily}
-              index="date"
-              categories={["input", "output"]}
-              categoryLabels={{ input: t("home.consumption.inputTokens"), output: t("home.consumption.outputTokens") }}
-              valueFormatter={number}
-              onValueChange={(day) => setDate((current) => (current === day.date ? null : day.date))}
-            />
-            <label className="flex items-center gap-2 text-sm">
-              {t("home.consumption.selectDay")}
-              <select
-                className="rounded-md border bg-background px-3 py-2"
-                value={date ?? ""}
-                onChange={(event) => setDate(event.target.value || null)}
-              >
-                <option value="">{t("home.consumption.allDays")}</option>
-                {daily.map((day) => (
-                  <option key={day.date} value={day.date}>
-                    {day.date}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </Panel>
-          <Panel title={t("home.consumption.dailyByKey")} subtitle={t("home.consumption.selectLineHint")}>
-            {keySeries.length > 0 ? (
-              <LineChart
-                data={keyDaily}
-                index="date"
-                categories={keySeries.map(({ series }) => series)}
-                categoryLabels={Object.fromEntries(keySeries.map(({ series, label }) => [series, label]))}
-                valueFormatter={number}
-                showLegend={false}
-                showDots
-                onCategoryClick={(series) => {
-                  const selected = keySeries.find((item) => item.series === series);
-                  if (selected) selectKey(selected.key, selected.label);
-                }}
+          <HomeMetrics totals={usage.totals} results={usage.results} number={number} money={money} />
+          {usage.results.length > 0 ? (
+            <>
+              <HomeActivityCharts
+                results={usage.results}
+                number={number}
+                money={canDisplayCost ? money : null}
+                metric={metric}
+                onMetricChange={setMetric}
+                onSelectDate={(day) => setDate(day === date ? null : day)}
+                onSelectKey={selectKey}
               />
-            ) : (
-              <p className="py-8 text-sm text-muted-foreground">{t("home.consumption.noKeyData")}</p>
-            )}
-          </Panel>
-          <div className="grid min-w-0 gap-6 xl:grid-cols-2">
-            <ConsumptionRanking
-              results={results}
-              dimension="models"
-              money={money}
-              selected={model?.key ?? null}
-              onSelect={selectModel}
-            />
-            <ConsumptionRanking
-              results={results}
-              dimension="api_keys"
-              money={money}
-              selected={apiKey?.key ?? null}
-              onSelect={selectKey}
-            />
-          </div>
+              <div className="grid min-w-0 gap-4 xl:grid-cols-2">
+                <ConsumptionRanking
+                  results={usage.results}
+                  dimension="models"
+                  money={money}
+                  selected={model?.key ?? null}
+                  onSelect={selectModel}
+                />
+                <ConsumptionRanking
+                  results={usage.results}
+                  dimension="api_keys"
+                  money={money}
+                  selected={apiKey?.key ?? null}
+                  onSelect={selectKey}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="grid min-h-52 place-content-center justify-items-center gap-3 rounded-xl border border-dashed text-center">
+              <ChartNoAxesCombined className="size-6 text-muted-foreground" aria-hidden="true" />
+              <p className="text-sm font-medium">{t("home.consumption.noUsage")}</p>
+            </div>
+          )}
           {usage.keysTruncated && (
             <p className="text-sm text-muted-foreground">{t("home.consumption.keysTruncated")}</p>
           )}
