@@ -745,33 +745,37 @@ def test_image_generation_missing_prompt_keeps_its_validation_error(monkeypatch:
     assert handler.calls == []
 
 
-def test_image_generation_prompt_list_with_a_non_object_item_is_a_400_naming_the_item(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth())
-    with client:
-        response: Final = client.post("/v1/images/generations", json={"model": "B", "prompt": ["draw a tree"]})
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["param"] == "prompt[0]"
-    assert response.json()["error"]["message"] == (
-        "/images/generations: Invalid type for 'prompt[0]': expected an object, but got a string instead."
-    )
-    assert handler.calls == []
-
-
 @pytest.mark.parametrize(
-    "body",
+    ("body", "param", "received"),
     [
-        {"prompt": [{"type": "text", "text": "draw a tree"}]},
-        {"prompt": "draw a tree", "cache": "no-cache"},
+        ({"prompt": ["draw a tree"]}, "prompt[0]", "a string"),
+        ({"prompt": [{"type": "text", "text": "draw a tree"}, None]}, "prompt[1]", "null"),
+        ({"prompt": "draw a tree", "user_config": "router"}, "user_config", "a string"),
+        ({"prompt": "draw a tree", "cache": "no-cache"}, "cache", "a string"),
     ],
 )
-def test_image_generation_body_shapes_that_worked_before_the_prompt_check_still_reach_the_provider(
-    monkeypatch: pytest.MonkeyPatch, body: dict[str, object]
+def test_image_generation_mistyped_body_param_is_a_400_naming_it(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], param: str, received: str
 ) -> None:
     client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth())
     with client:
         response: Final = client.post("/v1/images/generations", json={"model": "B", **body})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == param
+    assert response.json()["error"]["message"] == (
+        f"/images/generations: Invalid type for '{param}': expected an object, but got {received} instead."
+    )
+    assert handler.calls == []
+
+
+def test_image_generation_prompt_list_of_text_objects_still_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth())
+    with client:
+        response: Final = client.post(
+            "/v1/images/generations", json={"model": "B", "prompt": [{"type": "text", "text": "draw a tree"}]}
+        )
     assert response.status_code == 200, response.text
     assert handler.calls == ["working"]
 

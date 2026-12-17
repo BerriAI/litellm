@@ -286,13 +286,14 @@ async def anthropic_response(
         if isinstance(answered, HTTPException):
             return _anthropic_error_json_response(proxy_exception_from_http_exception(answered, headers), request)
 
+        answered_code: Final = error_status_code(answered, 500)
         return _anthropic_error_json_response(
             ProxyException(
                 message=client_error_message(answered),
-                type=openai_error_type(answered, error_status_code(answered, 500)),
+                type=openai_error_type(answered, answered_code),
                 param=openai_error_param(answered),
-                code=error_status_code(answered, 500),
-                headers={**headers, **no_retry_headers_for_attribute_errors(answered)},
+                code=answered_code,
+                headers={**headers, **no_retry_headers_for_attribute_errors(answered, answered_code)},
                 provider_specific_fields=relayed_provider_specific_fields(answered),
             ),
             request,

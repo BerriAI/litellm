@@ -410,7 +410,9 @@ def with_notice_when_the_create_may_exist(
     )
 
 
-def no_retry_headers_for_attribute_errors(exc: BaseException) -> Mapping[str, str]:
+def no_retry_headers_for_attribute_errors(exc: BaseException, answered_status: int) -> Mapping[str, str]:
+    if answered_status != status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return MappingProxyType({})
     links: Final = tuple(exception_chain(exc))
     wrapped_links: Final = chain.from_iterable(
         exception_chain(link.original_exception)

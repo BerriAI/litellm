@@ -856,6 +856,44 @@ def test_unreachable_provider_500_leaves_sdk_retries_on(
     assert "x-should-retry" not in response.headers, response.headers
 
 
+class _AttributeErrorThenRateLimitProvider(litellm.CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final = iter(
+            (
+                AttributeError("'NoneType' object has no attribute 'get'"),
+                litellm.RateLimitError(message="slow down", model="m", llm_provider="flaky"),
+            )
+        )
+
+    async def acompletion(self, *args: object, **kwargs: object) -> NoReturn:
+        raise next(self.failures)
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/messages", {"messages": list(_USER_HI), "max_tokens": 16}, id="messages"),
+    ],
+)
+def test_rate_limit_on_a_retry_after_an_attribute_error_leaves_sdk_retries_on(
+    client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch, route: str, body: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "flaky", "custom_handler": _AttributeErrorThenRateLimitProvider()}]
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "flaky", "litellm_params": {"model": "flaky/m"}}], num_retries=1, retry_after=0
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    response: Final = client_no_auth.post(route, json={"model": "flaky", **body})
+
+    assert response.status_code == 429, response.text
+    assert "x-should-retry" not in response.headers, response.headers
+
+
 @pytest.fixture
 def bedrock_rerank_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     router: Final = litellm.Router(

@@ -5450,6 +5450,7 @@ class TestHandleLLMApiExceptionDictDetail:
         exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
         proxy_exc: Final = await self._invoke(exc)
         assert proxy_exc.code == "429"
+        assert "x-should-retry" not in (proxy_exc.headers or {})
 
     async def test_a_status_the_response_cannot_use_answers_500_without_retry(self) -> None:
         class StringStatusError(Exception):
