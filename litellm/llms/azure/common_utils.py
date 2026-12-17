@@ -606,7 +606,7 @@ def is_azure_openai_v1_base(api_base: str | None) -> bool:
 def default_azure_api_version(api_base: str | None, env_api_version: str | None) -> str:
     if is_azure_openai_v1_base(api_base):
         return AZURE_V1_API_VERSION
-    return env_api_version or litellm.AZURE_DEFAULT_API_VERSION
+    return env_api_version or _azure_deployment_api_version(api_base) or litellm.AZURE_DEFAULT_API_VERSION
 
 
 class _ParsedAzureDeploymentEndpoint(NamedTuple):
@@ -1107,8 +1107,10 @@ class BaseAzureLLM(BaseOpenAILLM):
             except ValueError:
                 verbose_logger.debug("Azure AD Token Provider could not be used.")
         if api_version is None:
-            api_version = _azure_deployment_api_version(api_base) or os.getenv(
-                "AZURE_API_VERSION", litellm.AZURE_DEFAULT_API_VERSION
+            api_version = (
+                os.getenv("AZURE_API_VERSION")
+                or _azure_deployment_api_version(api_base)
+                or litellm.AZURE_DEFAULT_API_VERSION
             )
 
         _api_key = api_key

@@ -3833,3 +3833,73 @@ def test_azure_openai_client_built_from_deployment_target_uri_requests_single_op
     sent_url: Final = captured_requests[0].url
     assert sent_url.raw_path.split(b"?", 1)[0] == expected_raw_path
     assert dict(sent_url.params) == expected_query
+
+
+@pytest.mark.parametrize(
+    ("case_host", "env_api_version", "explicit_api_version", "expected_api_version"),
+    [
+        pytest.param("url-fallback", None, None, "2024-06-01", id="url-api-version-when-omitted-and-env-unset"),
+        pytest.param(
+            "env-precedence",
+            "2023-12-01-preview",
+            None,
+            "2023-12-01-preview",
+            id="env-api-version-beats-url-api-version",
+        ),
+        pytest.param(
+            "explicit-precedence",
+            "2023-12-01-preview",
+            "2024-10-21",
+            "2024-10-21",
+            id="explicit-api-version-beats-env-and-url",
+        ),
+    ],
+)
+def test_completion_on_azure_deployment_target_uri_follows_api_version_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    case_host: str,
+    env_api_version: str | None,
+    explicit_api_version: str | None,
+    expected_api_version: str,
+) -> None:
+    monkeypatch.setattr(litellm, "api_version", None)
+    if env_api_version is None:
+        monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_API_VERSION", env_api_version)
+
+    target_uri: Final = (
+        f"https://{case_host}.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+    )
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+
+    with httpx.Client(transport=httpx.MockTransport(capture)) as mock_http_client:
+        monkeypatch.setattr(litellm, "client_session", mock_http_client)
+        sdk_params: Final = BaseAzureLLM().initialize_azure_sdk_client(
+            litellm_params={},
+            api_key="test-key",
+            api_base=target_uri,
+            model_name="gpt-4o",
+            api_version=explicit_api_version,
+            is_async=False,
+        )
+        completion_kwargs: Final[dict[str, object]] = {
+            "model": "azure/gpt-4o",
+            "api_base": target_uri,
+            "api_key": "test-key",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        if explicit_api_version is not None:
+            completion_kwargs["api_version"] = explicit_api_version
+        response: Final = litellm.completion(**completion_kwargs)
+
+    assert sdk_params["api_version"] == expected_api_version
+    assert response.choices[0].message.content == "ok"
+    assert len(captured_requests) == 1
+    sent_url: Final = captured_requests[0].url
+    assert sent_url.raw_path.split(b"?", 1)[0] == b"/openai/deployments/gpt-4o/chat/completions"
+    assert dict(sent_url.params) == {"api-version": expected_api_version}
