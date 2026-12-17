@@ -25,6 +25,7 @@ from litellm.exceptions import AuthenticationError, BadRequestError, RateLimitEr
 from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
 from litellm.llms.github_copilot import app_auth
 from litellm.llms.github_copilot.app_auth import APP_FIELDS, AppConfig, AppTokenManager, app_config
+from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
 from litellm.llms.github_copilot.per_user_auth import (
     GithubCopilotUserSession,
     is_github_copilot_per_user_request,
@@ -556,7 +557,8 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     monkeypatch.setattr(app_auth, "APP_TOKEN_MANAGER", AppTokenManager())
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
     monkeypatch.setenv("TEST_APP_KEY", private_key)
-    _ = (tmp_path / "access-token").write_text("gho_device_token")
+    device_token: Final = "device-login-token"
+    _ = (tmp_path / "access-token").write_text(device_token)
     _ = respx_mock.post(_CONFIG.token_url).respond(201, json=token_payload())
     upstream: Final = respx_mock.post(host="api.githubcopilot.com").respond(200, json=_model_payload("chat"))
     app_fields: Final = {
@@ -577,10 +579,10 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     if app:
         assert sent["authorization"] == "Bearer installation-token"
         assert sent.get_list("copilot-integration-id") == ["copilot-developer-cli"]
-        assert "editor-version" in sent
     else:
+        assert sent["authorization"] == f"Bearer {device_token}"
         assert sent.get_list("copilot-integration-id") == ["client-integration"]
-        assert "editor-version" not in sent
+    assert sent["editor-version"] == get_copilot_default_headers("")["editor-version"]
 
 
 @pytest.mark.parametrize("async_call", [False, True])

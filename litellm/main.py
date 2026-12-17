@@ -3267,23 +3267,21 @@ def _complete_custom_openai(
         )
 
         user_session: Final = require_github_copilot_user_session(litellm_params)
-        copilot_headers: Final = get_copilot_default_headers(
+        copilot_defaults: Final = get_copilot_default_headers(
             user_session.token if user_session is not None else Authenticator().get_api_key()
         )
-        is_app_session: Final = user_session is not None and user_session.is_app
-        if headers and is_app_session:
-            copilot_headers.update(
-                cast("dict[str, str]", headers)  # cast-ok: HTTP request headers have string names and values
-            )
-        if extra_headers:
-            copilot_headers.update(
-                cast("dict[str, str]", extra_headers)  # cast-ok: extra_headers is a str-valued request dict
-            )
+        caller_headers: Final = {
+            name: str(value) for name, value in {**(headers or {}), **(extra_headers or {})}.items()
+        }
+        caller_header_names: Final = frozenset(name.lower() for name in caller_headers)
+        copilot_headers: Final = {
+            **{name: value for name, value in copilot_defaults.items() if name.lower() not in caller_header_names},
+            **caller_headers,
+        }
         if user_session is not None:
             pin_session_authorization(copilot_headers, user_session.token, user_session.integration_id)
         extra_headers = copilot_headers
-        if is_app_session:
-            headers = dict[str, object](copilot_headers)  # rebind-ok: pin App headers in both transports
+        headers = dict[str, object](copilot_headers)  # rebind-ok: both transports send the merged Copilot headers
 
     use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers
