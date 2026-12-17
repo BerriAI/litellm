@@ -41,6 +41,8 @@ from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cach
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from prisma import Prisma
 
     from litellm.proxy.utils import PrismaClient
@@ -481,10 +483,54 @@ def test_app_duration_cap_uses_a_separate_current_window_not_lifetime_spend(
     assert next_period[0].counter_key != counters[0].counter_key
 
 
+class _FailingAppDatabase:
+    def __init__(self, error: Exception) -> None:
+        self.error: Final = error
+
+    def __getattr__(self, name: str) -> "_FailingAppDatabase":
+        return self
+
+    async def find_unique(self, where: object, include: object = None) -> None:
+        raise self.error
+
+
+def _unreachable_database_error() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(
+        {"user_facing_error": {"message": "Can't reach database server", "error_code": "P1001", "meta": {}}}
+    )
+
+
+def _disconnected_client_error() -> Exception:
+    from prisma.errors import ClientNotConnectedError
+
+    return ClientNotConnectedError()
+
+
+def _rejected_query_error() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError({"user_facing_error": {"message": "value too long", "error_code": "P2000", "meta": {}}})
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allow_requests", (True, "true", False))
-async def test_unreadable_app_definition_blocks_requests_only_without_the_db_unavailable_opt_in(
-    allow_requests: bool | str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("allow_requests", "database_error", "admitted"),
+    (
+        (True, _unreachable_database_error, True),
+        (True, _disconnected_client_error, True),
+        ("true", _unreachable_database_error, True),
+        (False, _unreachable_database_error, False),
+        (False, _disconnected_client_error, False),
+        (True, _rejected_query_error, False),
+    ),
+)
+async def test_app_lookup_outage_admits_the_request_only_with_the_db_unavailable_opt_in(
+    allow_requests: bool | str,
+    database_error: "Callable[[], Exception]",
+    admitted: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -492,24 +538,26 @@ async def test_unreadable_app_definition_blocks_requests_only_without_the_db_una
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cold)
     monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": allow_requests})
     hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+    error: Final = database_error()
 
     async def resolve() -> CustomerHierarchyAuth | None:
         return await resolve_app_hierarchy(
             hierarchy,
             {},
             {},
-            cast("PrismaClient", SimpleNamespace(db=UnavailableAppDatabase())),  # cast-ok: external database edge
+            cast("PrismaClient", SimpleNamespace(db=_FailingAppDatabase(error))),  # cast-ok: external database edge
             None,
             None,
             "/v1/chat/completions",
             UserAPIKeyAuth(team_id="chat"),
         )
 
-    if allow_requests is False:
-        with pytest.raises(ConnectionError):
-            await resolve()
-    else:
+    if admitted:
         assert await resolve() is hierarchy
+    else:
+        with pytest.raises(type(error)) as raised:
+            await resolve()
+        assert raised.value is error
 
 
 @pytest.mark.asyncio

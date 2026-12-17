@@ -2,6 +2,8 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, NoReturn
 
+from fastapi import HTTPException
+
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.customer_hierarchy_auth import (
@@ -106,10 +108,12 @@ async def resolve_app_hierarchy(
         return await _resolve_app_hierarchy(
             hierarchy, headers, metadata, prisma_client, llm_router, request_model, route, authenticated
         )
+    except (HTTPException, ProxyException, CustomerBudgetExceededError):
+        raise
     except Exception as error:
         if (
             PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
-            and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(error)
+            and PrismaDBExceptionHandler.is_database_outage_in_chain(error)
         ):
             verbose_proxy_logger.warning(
                 "Auth: DB unavailable, skipping app checks (allow_requests_on_db_unavailable=True)"
