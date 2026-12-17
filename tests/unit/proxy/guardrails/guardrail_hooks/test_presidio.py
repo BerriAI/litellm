@@ -6338,6 +6338,61 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
             {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray", "<PERSON_3>": "John Smith"},
             id="spare-number-starts-above-every-earlier-part",
         ),
+        pytest.param(
+            (
+                (
+                    "Ann Lee leads, Bob Ray executes.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 15, "end": 22, "score": 0.85},
+                    ],
+                ),
+                ("Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+            ),
+            ("<PERSON_1> leads, <PERSON_2> executes.", "<PERSON_2> called."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray"},
+            id="same-value-at-another-position-keeps-its-token",
+        ),
+        pytest.param(
+            (
+                ("Ann Lee.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+                (
+                    "Bob Ray and Ann Lee.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 12, "end": 19, "score": 0.85},
+                    ],
+                ),
+                ("Cy Dee.", [{"entity_type": "PERSON", "start": 0, "end": 6, "score": 0.85}]),
+            ),
+            ("<PERSON_1>.", "<PERSON_3> and <PERSON_1>.", "<PERSON_4>."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray", "<PERSON_4>": "Cy Dee"},
+            id="spare-number-skips-a-token-numbered-above-the-map-size",
+        ),
+        pytest.param(
+            (
+                ("Fax 555-0100.", [{"entity_type": "PHONE_NUMBER", "start": 4, "end": 12, "score": 0.9}]),
+                ("Call 555-0100.", [{"entity_type": "PHONE", "start": 5, "end": 13, "score": 0.9}]),
+            ),
+            ("Fax <PHONE_NUMBER_1>.", "Call <PHONE_1>."),
+            {"<PHONE_NUMBER_1>": "555-0100", "<PHONE_1>": "555-0100"},
+            id="reuse-matches-the-exact-entity-type-not-a-prefix",
+        ),
+        pytest.param(
+            (
+                (
+                    "Call Ann Lee. Ann Lee will confirm with Bob Ray.",
+                    [
+                        {"entity_type": "PERSON", "start": 5, "end": 12, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 14, "end": 21, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 40, "end": 47, "score": 0.85},
+                    ],
+                ),
+            ),
+            ("Call <PERSON_1>. <PERSON_1> will confirm with <PERSON_3>.",),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray"},
+            id="value-repeated-in-one-part-keeps-its-first-token",
+        ),
     ],
 )
 def test_numbered_tokens_stay_unique_across_parts_of_one_request(
@@ -6358,6 +6413,18 @@ def test_numbered_tokens_stay_unique_across_parts_of_one_request(
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(" | ".join(masked), expected_tokens) == " | ".join(
         text for text, _ in parts
     )
+
+
+def test_numbered_token_a_client_sent_with_a_non_text_value_does_not_break_masking() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request_data: Final = {"metadata": {"pii_tokens": {"<PERSON_1>": ["Ann Lee"]}}}
+
+    masked: Final = guardrail._finalize_presidio_anonymize_numbered_tokens(
+        "Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}], request_data, {}
+    )
+
+    assert masked == "<PERSON_2> called."
+    assert request_data["metadata"]["pii_tokens"] == {"<PERSON_1>": ["Ann Lee"], "<PERSON_2>": "Bob Ray"}
 
 
 @pytest.mark.asyncio
