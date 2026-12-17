@@ -16561,6 +16561,7 @@
         "claudeCode": "Anthropic 编程智能体",
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
+        "moyai": "智能体工作区与编排",
         "opencode": "开源终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
