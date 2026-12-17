@@ -27,7 +27,11 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_a
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
-from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, charge_skill_hub_publish
+from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    ParallelRequestLimiterHook,
+    charge_skill_hub_publish,
+    skill_hub_publish_rpm,
+)
 from litellm.repositories.plugin_publication import resolve_plugin_version
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -76,7 +80,7 @@ async def draft_scanner(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
 
 
 async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["publish", "scan"]) -> UserAPIKeyAuth:
-    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.proxy_server import general_settings, proxy_logging_obj
 
     error: Final = writer_error(caller)
     if error is not None:
@@ -89,10 +93,13 @@ async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["pu
         f"user:{caller.user_id}" if caller.user_id else f"key:{key_identity}" if key_identity else "local-admin"
     )
     bucket: Final = f"scan:{identity}" if operation == "scan" else identity
-    result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(bucket.encode()).hexdigest())
+    rpm: Final = skill_hub_publish_rpm(general_settings)
+    result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(bucket.encode()).hexdigest(), rpm)
     if result["overall_code"] == "OVER_LIMIT":
         actions: Final = "draft scans" if operation == "scan" else "uploads or imports"
-        raise HTTPException(429, f"Skills Hub allows 10 {actions} per minute per user", headers={"Retry-After": "60"})
+        raise HTTPException(
+            429, f"Skills Hub allows {rpm} {actions} per minute per user", headers={"Retry-After": "60"}
+        )
     return caller
 
 

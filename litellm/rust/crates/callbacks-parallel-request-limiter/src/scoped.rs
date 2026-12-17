@@ -453,11 +453,14 @@ mod tests {
     }
 
     #[rstest]
-    fn the_skill_hub_budget_is_ten_a_minute() {
+    #[case::default(10, 10)]
+    #[case::configured(45, 45)]
+    #[case::nonpositive_falls_back_to_the_default(0, 10)]
+    fn the_skill_hub_budget_uses_the_configured_rpm(#[case] rpm: i64, #[case] expected: i64) {
         assert_eq!(
-            skill_hub_publish_descriptor("h"),
+            skill_hub_publish_descriptor("h", rpm),
             json!({"key": "skill_hub_publish", "value": "h", "rate_limit": {
-                "requests_per_unit": 10, "window_size": 60}})
+                "requests_per_unit": expected, "window_size": 60}})
         );
     }
 }
