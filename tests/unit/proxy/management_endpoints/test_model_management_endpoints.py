@@ -4913,12 +4913,15 @@ class TestModelInfoServerDerivedPricingFilter:
         result = update_db_model(
             db_model=db_model,
             updated_patch=updateDeployment(
-                model_info=ModelInfo(
-                    id="dep-unpriced-0",
-                    access_groups=["prod"],
-                    input_cost_per_token=0.0000008,
-                    output_cost_per_token=0.000004,
-                    cache_read_input_token_cost=0.00000008,
+                model_info=ModelInfo.model_validate(
+                    {
+                        "id": "dep-unpriced-0",
+                        "key": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                        "access_groups": ["prod"],
+                        "input_cost_per_token": 0.0000008,
+                        "output_cost_per_token": 0.000004,
+                        "cache_read_input_token_cost": 0.00000008,
+                    }
                 )
             ),
         )
@@ -5044,6 +5047,155 @@ class TestModelInfoServerDerivedPricingFilter:
         assert "input_cost_per_token_above_200k_tokens" not in info
         assert "cache_creation_input_token_cost_above_1hr_above_200k_tokens" not in info
 
+    @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
+    def test_patch_stores_a_price_sent_only_in_model_info_on_litellm_params(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model", output_cost_per_token=2e-06),
+            model_info=ModelInfo(id="dep-typed-0"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-typed-0", "access_groups": ["prod"], field: 0.5})
+            ),
+        )
+
+        params = json.loads(result["litellm_params"])
+        assert params[field] == 0.5
+        assert params["output_cost_per_token"] == 2e-06
+        assert json.loads(result["model_info"])["access_groups"] == ["prod"]
+
+    def test_patch_prefers_the_litellm_params_price_over_the_model_info_price(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo(id="dep-typed-1"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                litellm_params=updateLiteLLMParams(input_cost_per_token=0.25),
+                model_info=ModelInfo.model_validate(
+                    {"id": "dep-typed-1", "input_cost_per_token": 0.5, "output_cost_per_token": 0.75}
+                ),
+            ),
+        )
+
+        params = json.loads(result["litellm_params"])
+        assert params["input_cost_per_token"] == 0.25
+        assert not params.get("output_cost_per_token")
+
+    @pytest.mark.parametrize("marker", [{"key": "gpt-5.6"}, {"pricing_overrides": []}])
+    def test_patch_does_not_store_a_price_from_a_model_info_response_sent_back(self, marker: dict[str, object]):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="gpt-5.6",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            model_info=ModelInfo(id="dep-echo-price-0"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-echo-price-0", **marker, "input_cost_per_token": 0.5})
+            ),
+        )
+
+        assert "input_cost_per_token" not in json.loads(result["litellm_params"])
+        assert "input_cost_per_token" not in json.loads(result["model_info"])
+
+    def test_patch_does_not_store_the_stored_base_models_cost_map_price(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model = Deployment(
+            model_name="my-deployment",
+            litellm_params=LiteLLM_Params(model="azure/my-deployment"),
+            model_info=ModelInfo(id="dep-echo-price-base", base_model="openai/gpt-5.6"),
+        )
+
+        def patched(price: float) -> dict[str, object]:
+            result = update_db_model(
+                db_model=db_model,
+                updated_patch=updateDeployment(
+                    model_info=ModelInfo.model_validate({"id": "dep-echo-price-base", "input_cost_per_token": price})
+                ),
+            )
+            return json.loads(result["litellm_params"])
+
+        assert "input_cost_per_token" not in patched(shown)
+        assert patched(shown * 3)["input_cost_per_token"] == shown * 3
+
+    def test_patch_does_not_store_a_cost_map_price_sent_without_the_response_markers(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model = Deployment(
+            model_name="gpt-5.6",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            model_info=ModelInfo(id="dep-echo-price-1"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate({"id": "dep-echo-price-1", "input_cost_per_token": shown})
+            ),
+        )
+
+        assert "input_cost_per_token" not in json.loads(result["litellm_params"])
+
+    def test_a_price_shown_for_the_model_the_same_request_switches_to_is_not_stored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo(id="dep-switch-0"),
+        )
+        price: Final = ModelInfo.model_validate({"id": "dep-switch-0", "input_cost_per_token": shown})
+        switch: Final = updateLiteLLMParams(model="openai/gpt-5.6")
+        monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-switch-salt")
+
+        patched: Final = update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(litellm_params=switch, model_info=price)
+        )
+
+        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+
+    def test_a_price_shown_for_any_model_of_a_wildcard_is_not_stored_when_the_save_names_no_row(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model: Final = Deployment(
+            model_name="my-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-wild-0"),
+        )
+        echoed: Final = ModelInfo.model_validate({"id": "dep-wild-0", "input_cost_per_token": shown})
+        typed: Final = ModelInfo.model_validate({"id": "dep-wild-0", "input_cost_per_token": shown * 3.7})
+
+        patched: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed))
+
+        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+        retyped: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=typed))
+        assert json.loads(retyped["litellm_params"])["input_cost_per_token"] == shown * 3.7
+
     def test_output_vector_size_and_client_owned_fields_survive(self):
         """`output_vector_size` sits on the pricing model but is an embedding dimension,
         not a rate. It and the operator-owned keys stay writable."""
@@ -5111,9 +5263,10 @@ class TestModelInfoServerDerivedPricingFilter:
         assert params["input_cost_per_token"] == 0.00000123
 
     @pytest.mark.asyncio
-    async def test_add_new_model_drops_echoed_pricing_and_keeps_identity(self):
-        """The create path filters too, and rebuilding the blob must not mint a fresh id
-        or flip `db_model`, which would detach the row from its router deployment."""
+    async def test_add_new_model_stores_a_model_info_price_on_litellm_params_and_keeps_identity(self):
+        """A price typed on `model_info` is stored where the deployment bills from, and rebuilding
+        the blob must not mint a fresh id or flip `db_model`, which would detach the row from its
+        router deployment."""
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_new_model,
         )
@@ -5164,8 +5317,9 @@ class TestModelInfoServerDerivedPricingFilter:
                 user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
             )
 
-        written = json.loads(mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]["model_info"])
-        assert "input_cost_per_token" not in written
+        created: Final = mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]
+        assert json.loads(created["litellm_params"])["input_cost_per_token"] == 0.0000008
+        written = json.loads(created["model_info"])
         assert written["id"] == model_id, "filtering must not mint a fresh deployment id"
         assert written["access_groups"] == ["prod"]
 
