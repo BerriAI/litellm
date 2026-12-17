@@ -2666,6 +2666,10 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
+ClaudeCodeMarketplaceName: TypeAlias = Annotated[str, Field(pattern=r"^[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?$")]
+CLAUDE_CODE_MARKETPLACE_NAME_SETTING: Final = "claude_code_marketplace_name"
+DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME: Final = "litellm"
+CLAUDE_CODE_MARKETPLACE_NAME_ADAPTER: Final = TypeAdapter[ClaudeCodeMarketplaceName](ClaudeCodeMarketplaceName)
 CLAUDE_CODE_GATEWAY_SETTING: Final = "claude_code_gateway"
 CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
 CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
@@ -3154,6 +3158,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     claude_code_marketplace_auth_required: bool = Field(
         False,
         description="If True, GET /claude-code/marketplace.json requires a LiteLLM key in the Authorization or x-litellm-api-key header (?key= is not accepted) and answers 401 with WWW-Authenticate: Bearer without one, and GET /public/skill_hub returns an empty list. Default is False, which serves the enabled plugins to anyone.",
+    )
+    claude_code_marketplace_name: ClaudeCodeMarketplaceName = Field(
+        DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME,
+        description="The marketplace name GET /claude-code/marketplace.json reports. Claude Code registers the marketplace under it, and users type it after the @ in plugin install ids such as my-plugin@<name>. Letters, digits, '.', '_', and '-', starting with a letter or digit, with no '..'. Default is 'litellm'.",
     )
     disable_requester_ip_address_logging: bool | None = Field(
         None,
