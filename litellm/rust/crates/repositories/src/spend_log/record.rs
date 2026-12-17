@@ -87,6 +87,7 @@ pub struct SpendLogRecord {
     pub agent_id: Option<String>,
     pub proxy_server_request: Option<JsonText>,
     pub litellm_call_id: Option<String>,
+    pub provider_response_id: Option<String>,
     #[serde(serialize_with = "timestamp_text")]
     pub created_at: NaiveDateTime,
     #[serde(serialize_with = "timestamp_text")]

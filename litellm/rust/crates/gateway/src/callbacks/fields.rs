@@ -278,18 +278,19 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
     })
 }
 
-/// The id the call's spend log row is written under, as `get_spend_logs_id` picks it: the
-/// provider's id for the answer, else the call id.
+/// The id the call's spend log row is written under, as `get_spend_logs_id` picks it: an id of
+/// the row's own for a call that has an answer or a call id, with the provider's id for the
+/// answer beside it.
 fn spend_log_id(entries: &CallState) -> SpendLogId {
     let response_id = entries
         .served_call()
-        .and_then(|served| served.response_id.as_deref());
+        .and_then(|served| served.response_id.as_deref())
+        .filter(|id| !id.is_empty());
+    let has_id =
+        response_id.is_some() || entries.call_id.as_deref().is_some_and(|id| !id.is_empty());
     SpendLogId {
-        id: response_id
-            .into_iter()
-            .chain(entries.call_id.as_deref())
-            .find(|id| !id.is_empty())
-            .map(str::to_owned),
+        id: has_id.then(|| uuid::Uuid::new_v4().to_string()),
+        provider_response_id: response_id.map(str::to_owned),
         ..SpendLogId::default()
     }
 }
@@ -727,22 +728,31 @@ mod tests {
 
     #[rstest]
     #[case::the_answers_own_id(Some(served(Some("msg_1"))), Some("msg_1"))]
-    #[case::the_call_id_for_an_answer_that_names_none(Some(served(None)), Some("call-1"))]
-    #[case::the_call_id_for_an_answer_whose_id_is_empty(Some(served(Some(""))), Some("call-1"))]
-    #[case::the_call_id_for_a_failure(None, Some("call-1"))]
-    fn a_spend_log_row_is_written_under_the_answers_id_or_else_the_call_id(
+    #[case::none_for_an_answer_that_names_none(Some(served(None)), None)]
+    #[case::none_for_an_answer_whose_id_is_empty(Some(served(Some(""))), None)]
+    #[case::none_for_a_failure(None, None)]
+    fn a_spend_log_row_gets_an_id_of_its_own_beside_the_answers_id(
         #[case] served: Option<ServedCall>,
-        #[case] id: Option<&str>,
+        #[case] provider_response_id: Option<&str>,
     ) {
-        let logged = on_a_call(|entries| {
+        let (first, second) = on_a_call(|entries| {
             entries.call_id = Some("call-1".to_owned());
             match served {
                 Some(served) => entries.serve(served),
                 None => entries.fail(CallFailure::ClientDisconnected, None),
             }
-            spend_log_id(entries).id
+            (spend_log_id(entries), spend_log_id(entries))
         });
-        assert_eq!(logged.as_deref(), id);
+        let row_id = first.id.clone().expect("the row has an id");
+        assert_eq!(
+            (
+                first.provider_response_id.as_deref(),
+                uuid::Uuid::parse_str(&row_id).is_ok(),
+                [Some("call-1"), Some("msg_1")].contains(&Some(row_id.as_str())),
+                first.id == second.id,
+            ),
+            (provider_response_id, true, false, false)
+        );
     }
 
     #[rstest]

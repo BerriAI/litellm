@@ -343,7 +343,9 @@ def _stored_previous_response_ids(spend_log: Mapping[str, object]) -> tuple[str,
 def _path_through_referenced_rows(
     referenced_rows: Sequence[Mapping[str, object]], request_ids: Sequence[str]
 ) -> tuple[str, ...] | None:
-    """The request ids to replay, root first, ending at the referenced response, or None without a stored path."""
+    """The response ids to replay, root first, ending at the referenced response, or None without a stored path. A
+    path names each turn by the id its response carried, which is the row's ``provider_response_id``, or its
+    ``request_id`` on a row logged before that column existed."""
     stored_path: Final = next(
         (path for path in map(_stored_previous_response_ids, referenced_rows) if path is not None), None
     )
@@ -352,9 +354,18 @@ def _path_through_referenced_rows(
     return tuple(dict.fromkeys((*stored_path, *request_ids)))
 
 
+def _ids_naming(spend_log: Mapping[str, object]) -> tuple[object, ...]:
+    """The ids a response id can name a row by: its ``request_id`` (a row logged before the provider's id had a
+    column of its own) and its ``provider_response_id``."""
+    return (spend_log.get("request_id"), spend_log.get("provider_response_id"))
+
+
 def _in_path_order(spend_logs: Sequence[Mapping[str, object]], path: Sequence[str]) -> Sequence[Mapping[str, object]]:
     position: Final[Mapping[object, int]] = {request_id: index for index, request_id in enumerate(path)}
-    return sorted(spend_logs, key=lambda spend_log: position.get(spend_log.get("request_id"), len(path)))
+    return sorted(
+        spend_logs,
+        key=lambda spend_log: min((position.get(row_id, len(path)) for row_id in _ids_naming(spend_log)), default=0),
+    )
 
 
 def _turns_through_referenced_response(
@@ -364,7 +375,7 @@ def _turns_through_referenced_response(
         (
             index + 1
             for index in range(len(spend_logs) - 1, -1, -1)
-            if spend_logs[index].get("request_id") in referenced_request_ids
+            if any(row_id in referenced_request_ids for row_id in _ids_naming(spend_log=spend_logs[index]))
         ),
         len(spend_logs),
     )
@@ -597,7 +608,7 @@ _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 _REFERENCED_ROWS_QUERY: Final = """
     SELECT *
     FROM "LiteLLM_SpendLogs"
-    WHERE request_id = ANY($1::text[]);
+    WHERE request_id = ANY($1::text[]) OR provider_response_id = ANY($1::text[]);
 """
 
 _SAME_OWNER_AS_REFERENCED: Final = """
@@ -628,7 +639,7 @@ _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
         SELECT session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
-        WHERE request_id = ANY($1::text[])
+        WHERE request_id = ANY($1::text[]) OR provider_response_id = ANY($1::text[])
     )
     SELECT *
     FROM "LiteLLM_SpendLogs" AS logs
@@ -649,7 +660,9 @@ _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
+    same_owner=_SAME_OWNER_AS_REFERENCED.format(
+        same_conversation="(logs.request_id = ANY($2::text[]) OR logs.provider_response_id = ANY($2::text[]))"
+    )
 )
 
 _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
@@ -785,7 +798,10 @@ class ResponsesSessionHandler:
             previous_response_ids=(
                 tuple(
                     _REQUEST_IDS_ADAPTER.validate_python(
-                        [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+                        [
+                            spend_log.get("provider_response_id") or spend_log["request_id"]
+                            for spend_log in all_spend_logs[:replayed_turns]
+                        ]
                     )
                 )
                 if all_spend_logs
@@ -1100,7 +1116,8 @@ class ResponsesSessionHandler:
         siblings and the turns sent after the referenced response. A row written before paths were
         stored falls back to its whole session:
 
-        SELECT session_id, api_key, "user", team_id FROM spend_logs WHERE request_id = previous_response_id, then
+        SELECT session_id, api_key, "user", team_id FROM spend_logs
+        WHERE request_id = previous_response_id OR provider_response_id = previous_response_id, then
         SELECT * FROM spend_logs with that session_id and the same owner
 
         Only rows with the referenced response's owner are returned: the same user and team, and for a key with

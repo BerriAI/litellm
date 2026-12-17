@@ -1395,16 +1395,21 @@ class _SqliteBackedPrismaDB:
         self,
         rows: list[tuple[str, str, str, str, str | None, str | None]],
         metadata: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+        provider_response_ids: Mapping[str, str] = MappingProxyType({}),
     ) -> None:
         self._connection = sqlite3.connect(":memory:")
         self._connection.row_factory = sqlite3.Row
         self._connection.execute(
             'CREATE TABLE "LiteLLM_SpendLogs" '
-            '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, metadata TEXT)'
+            '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, '
+            "metadata TEXT, provider_response_id TEXT)"
         )
         self._connection.executemany(
-            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
+            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None, provider_response_ids.get(row[0]))
+                for row in rows
+            ],
         )
         self.reads: list[tuple[object, ...]] = []
 
@@ -1713,6 +1718,35 @@ async def test_a_turn_continued_along_a_stored_path_takes_the_session_of_the_tur
 
     assert session["previous_response_ids"] == ("root", "child")
     assert session["litellm_session_id"] == "second-session"
+
+
+@pytest.mark.asyncio
+async def test_a_response_id_finds_the_turns_logged_under_ids_of_their_own():
+    """A row's request_id is the proxy's own, so the id a client chains from is the row's provider_response_id."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("row-sibling", "key", "session", "2026-01-01T00:00:03", "", ""),
+        ],
+        metadata={
+            "row-root": _stored_path(),
+            "row-child": _stored_path("resp_root"),
+            "row-sibling": _stored_path("resp_root"),
+        },
+        provider_response_ids={"row-root": "resp_root", "row-child": "resp_child", "row-sibling": "resp_sibling"},
+    )
+    fake_prisma_client.db = sqlite_db
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_child")
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "resp_child"
+        )
+
+    assert [row["request_id"] for row in spend_logs] == ["row-root", "row-child"]
+    assert session["previous_response_ids"] == ("resp_root", "resp_child")
 
 
 @pytest.mark.asyncio
@@ -2179,9 +2213,7 @@ def _kept_in_cold_storage(
     }
 
 
-def _cold_storage_object(
-    declared_name: str, earlier_input: tuple[Mapping[str, object], ...] = ()
-) -> dict[str, object]:
+def _cold_storage_object(declared_name: str, earlier_input: tuple[Mapping[str, object], ...] = ()) -> dict[str, object]:
     return {
         "messages": [*earlier_input, {"role": "user", "content": "Fetch document N-42"}],
         "model_parameters": {
@@ -2428,7 +2460,9 @@ _ARN_ROUTE_THAT_FILLS: Final = {
 
 def _stored_turns(*spend_logs: dict[str, object]) -> StoredTurns:
     return StoredTurns(
-        spend_logs=cast(tuple[SpendLogsPayload, ...], spend_logs),  # cast-ok: rows hold only the fields the replay reads
+        spend_logs=cast(
+            tuple[SpendLogsPayload, ...], spend_logs
+        ),  # cast-ok: rows hold only the fields the replay reads
         proxy_server_requests=tuple(as_str_mapping(spend_log["proxy_server_request"]) for spend_log in spend_logs),
     )
 
@@ -2510,7 +2544,9 @@ async def test_a_stored_blank_user_turn_replays_the_placeholder_its_model_saw(
 
 @pytest.mark.asyncio
 async def test_a_stored_blank_user_turn_replays_as_sent_when_its_model_accepts_a_prefill() -> None:
-    replay: Final = await _replay_of_a_blank_follow_up(_ROUTE_THAT_ACCEPTS_A_PREFILL, [{"role": "user", "content": "   "}])
+    replay: Final = await _replay_of_a_blank_follow_up(
+        _ROUTE_THAT_ACCEPTS_A_PREFILL, [{"role": "user", "content": "   "}]
+    )
 
     assert replay == [("user", "What is 2+2?"), ("assistant", "Four."), ("user", "   "), ("assistant", "Eight.")]
 
@@ -2748,7 +2784,12 @@ async def test_previous_response_refuses_to_replay_a_redacted_turn_kept_in_cold_
     assert not route.called
 
 
-_CODE_WORD_LOOKUP: Final = {"type": "function_call", "call_id": "call_code_word", "name": "read_code_word", "arguments": "{}"}
+_CODE_WORD_LOOKUP: Final = {
+    "type": "function_call",
+    "call_id": "call_code_word",
+    "name": "read_code_word",
+    "arguments": "{}",
+}
 _CODE_WORD_RESULT: Final = {"type": "function_call_output", "call_id": "call_code_word", "output": "PLUM-42"}
 
 
@@ -2785,7 +2826,11 @@ async def test_previous_response_on_turns_stored_redacted_refuses_input_that_res
 @pytest.mark.parametrize(
     "resent_history",
     [
-        [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "What is my code word?"}],
+        [
+            *_CODE_WORD_TURN,
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "What is my code word?"},
+        ],
         [{"role": "user", "content": "Look up my code word."}, _CODE_WORD_LOOKUP, _CODE_WORD_RESULT],
     ],
     ids=["assistant_reply", "tool_call"],
@@ -3119,11 +3164,15 @@ async def test_previous_response_replays_from_a_resend_kept_in_cold_storage_over
     )
     stored: Final = _StoredSpendLogs(
         (
-            _kept_in_cold_storage(_turn_stored_in_full(response_ids[0], [], "Bonjour."), stored_request, "cold/turn-1.json"),
+            _kept_in_cold_storage(
+                _turn_stored_in_full(response_ids[0], [], "Bonjour."), stored_request, "cold/turn-1.json"
+            ),
             _kept_in_cold_storage(
                 _turn_stored_redacted(response_ids[1], "Plan a Tokyo trip."), stored_request, "cold/turn-2.json"
             ),
-            _kept_in_cold_storage(_turn_stored_in_full(response_ids[2], [], "PLUM-42"), stored_request, "cold/turn-3.json"),
+            _kept_in_cold_storage(
+                _turn_stored_in_full(response_ids[2], [], "PLUM-42"), stored_request, "cold/turn-3.json"
+            ),
         )
     )
 

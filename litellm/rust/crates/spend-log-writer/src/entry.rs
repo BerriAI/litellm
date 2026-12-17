@@ -296,6 +296,7 @@ impl QueuedSpendLog {
             session_id: None,
             request_duration_ms: None,
             litellm_call_id: None,
+            provider_response_id: None,
         };
         self.bytes = json::dumps_len(&self.wire()).unwrap_or(0);
         true

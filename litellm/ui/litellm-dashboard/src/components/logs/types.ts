@@ -20,6 +20,7 @@ export type KubernetesPodRouting = {
 export type LogEntry = {
   request_id: string;
   litellm_call_id?: string | null;
+  provider_response_id?: string | null;
   api_key: string;
   team_id: string;
   model: string;

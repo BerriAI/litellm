@@ -61,6 +61,7 @@ struct RowWrite<'a> {
     position: usize,
     request: &'a RowRequest,
     request_id: Option<&'a str>,
+    provider_response_id: Option<&'a str>,
 }
 
 /// Who and what one charged row's counter step charges.
@@ -428,6 +429,10 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             position: 0,
             request: &success.row,
             request_id,
+            provider_response_id: fields
+                .spend_log_id
+                .as_ref()
+                .and_then(|id| id.provider_response_id.as_deref()),
         };
         if self
             .update_and_count(
@@ -459,6 +464,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                     position: write.position,
                     request: &repriced,
                     request_id: guardrail_request_id.as_deref(),
+                    provider_response_id: None,
                 },
                 repeat,
                 &mut None,
@@ -660,12 +666,15 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
     /// The row the builder makes from the row's input, under the typed request id. A call with
     /// no id is written as the Python row writes it, under the builder's `None` id.
     fn build(&self, settings: &Settings, write: &RowWrite<'_>) -> Result<SpendLogRow, Error> {
-        let request_id = write.request_id;
         let mut input = write.request.row.clone();
-        input
+        let fields = input
             .as_object_mut()
-            .ok_or("the row input is not a JSON object")?
-            .insert("request_id".to_owned(), json!(request_id));
+            .ok_or("the row input is not a JSON object")?;
+        fields.insert("request_id".to_owned(), json!(write.request_id));
+        fields.insert(
+            "provider_response_id".to_owned(),
+            json!(write.provider_response_id),
+        );
         let builder = SpendLogRowBuilder::new(
             RowConfig::from(&settings.row_config),
             std::sync::Arc::clone(&self.tokens),
@@ -876,6 +885,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                         position,
                         request,
                         request_id: request_ids.get(position).copied().flatten(),
+                        provider_response_id: None,
                     },
                     costs.get(position).copied().flatten(),
                 )
