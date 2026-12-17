@@ -17,6 +17,7 @@ from typing_extensions import LiteralString
 from litellm._logging import verbose_proxy_logger
 from litellm.models.alert import (
     METRIC_ALERT_TYPES,
+    PERFORMANCE_SUMMARY_ALERT_TYPES,
     Alert,
     AlertBulkUpdate,
     AlertDetection,
@@ -210,7 +211,7 @@ class AlertRepository:
                 ORDER BY a.id DESC LIMIT 5""",
                 after,
                 through,
-                list(METRIC_ALERT_TYPES),
+                list(PERFORMANCE_SUMMARY_ALERT_TYPES),
             )
         return _SUMMARIES.validate_python(rows)
 

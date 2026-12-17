@@ -11,6 +11,7 @@ AlertFilter: TypeAlias = AlertType | Literal["performance"]
 AlertStatus: TypeAlias = Literal["open", "resolved", "dismissed"]
 AlertResourceType: TypeAlias = Literal["gateway", "key", "team", "user", "model", "deployment"]
 METRIC_ALERT_TYPES: Final[tuple[MetricAlertType, ...]] = ("spend", "traffic", "latency", "reliability")
+PERFORMANCE_SUMMARY_ALERT_TYPES: Final[tuple[MetricAlertType, ...]] = ("latency", "reliability")
 MAX_ALERT_ID: Final = 2**63 - 1
 
 

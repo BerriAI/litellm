@@ -451,11 +451,15 @@ async def test_a_dismissed_prompt_cache_incident_stays_the_only_one_for_its_conf
 
 
 @pytest.mark.asyncio
-async def test_daily_summaries_carry_metric_alerts_and_never_prompt_cache_alerts(alerts: Alerts) -> None:
-    spend: Final = await alerts.repository.record(alerts.detection("spend"))
-    cache: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
-    assert [summary.id for summary in await alerts.repository.summaries(int(spend.id) - 1, int(spend.id))] == [spend.id]
-    assert await alerts.repository.summaries(int(cache.id) - 1, int(cache.id)) == ()
+async def test_daily_summaries_carry_only_latency_and_reliability_alerts(alerts: Alerts) -> None:
+    for kind in ("latency", "reliability"):
+        sent = await alerts.repository.record(alerts.detection(kind))
+        assert [summary.id for summary in await alerts.repository.summaries(int(sent.id) - 1, int(sent.id))] == [
+            sent.id
+        ], kind
+    for kind in ("spend", "traffic", "prompt_cache"):
+        left_out = await alerts.repository.record(alerts.detection(kind))
+        assert await alerts.repository.summaries(int(left_out.id) - 1, int(left_out.id)) == (), kind
 
 
 @pytest.mark.asyncio
