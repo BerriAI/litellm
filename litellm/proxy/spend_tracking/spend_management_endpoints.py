@@ -55,7 +55,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import committed_spend_keys
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -3731,45 +3731,46 @@ def _entity_id(row: Mapping[str, object]) -> str:
     raise TypeError(f"expected a text id, got {type(entity_id).__name__}")
 
 
-_COMMITTED_DROP_PAGE_SIZE: Final = 1000
-_CommittedDropEntity: TypeAlias = Literal["key", "team"]
-_COMMITTED_DROP_PAGE_QUERIES: Final[Mapping[_CommittedDropEntity, str]] = MappingProxyType(
+_RESET_COUNTER_PAGE_SIZE: Final = 1000
+_ResetCounterEntity: TypeAlias = Literal["key", "team"]
+_RESET_COUNTER_PAGE_QUERIES: Final[Mapping[_ResetCounterEntity, str]] = MappingProxyType(
     {
         "key": 'SELECT token AS id FROM "LiteLLM_VerificationToken" WHERE token > $1 ORDER BY token LIMIT $2',
         "team": 'SELECT team_id AS id FROM "LiteLLM_TeamTable" WHERE team_id > $1 ORDER BY team_id LIMIT $2',
     }
 )
-_COMMITTED_DROP_COUNTERS: Final[Mapping[_CommittedDropEntity, Callable[[str], str]]] = MappingProxyType(
+_RESET_COUNTERS: Final[Mapping[_ResetCounterEntity, Callable[[str], str]]] = MappingProxyType(
     {"key": key_counter, "team": team_counter}
 )
 
 
-async def _drop_committed_spend_page(
-    prisma_client: PrismaClient, entity: _CommittedDropEntity, after_id: str
+async def _drop_spend_counter_page(
+    prisma_client: PrismaClient, entity: _ResetCounterEntity, after_id: str
 ) -> str | None:
     from litellm.proxy.proxy_server import spend_counter_store
 
     rows: Final = await _query_raw(
-        prisma_client, _COMMITTED_DROP_PAGE_QUERIES[entity], after_id, _COMMITTED_DROP_PAGE_SIZE
+        prisma_client, _RESET_COUNTER_PAGE_QUERIES[entity], after_id, _RESET_COUNTER_PAGE_SIZE
     )
     entity_ids: Final = tuple(_entity_id(row) for row in rows)
-    counter_of: Final = _COMMITTED_DROP_COUNTERS[entity]
-    await drop_committed_spend(spend_counter_store, tuple(counter_of(entity_id) for entity_id in entity_ids))
-    return entity_ids[-1] if len(rows) == _COMMITTED_DROP_PAGE_SIZE else None
+    counters: Final = tuple(_RESET_COUNTERS[entity](entity_id) for entity_id in entity_ids)
+    if counters:
+        await spend_counter_store.delete((*counters, *committed_spend_keys(counters)))
+    return entity_ids[-1] if len(rows) == _RESET_COUNTER_PAGE_SIZE else None
 
 
-async def _drop_committed_spend_pages(prisma_client: PrismaClient, entity: _CommittedDropEntity) -> None:
+async def _drop_spend_counter_pages(prisma_client: PrismaClient, entity: _ResetCounterEntity) -> None:
     after_id: str | None = ""  # rebind-ok: the keyset cursor moves one page at a time
     while after_id is not None:
-        after_id = await _drop_committed_spend_page(prisma_client, entity, after_id)
+        after_id = await _drop_spend_counter_page(prisma_client, entity, after_id)
 
 
-async def _drop_all_key_and_team_committed_spend(prisma_client: PrismaClient) -> None:
+async def _drop_all_key_and_team_spend_counters(prisma_client: PrismaClient) -> None:
     try:
-        await _drop_committed_spend_pages(prisma_client, "key")
-        await _drop_committed_spend_pages(prisma_client, "team")
-    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept twin lasts until charges stop for its TTL
-        verbose_proxy_logger.warning("committed spend drop after a global reset failed: %s", e)
+        await _drop_spend_counter_pages(prisma_client, "key")
+        await _drop_spend_counter_pages(prisma_client, "team")
+    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept counter enforces the old spend until its TTL
+        verbose_proxy_logger.warning("spend counter drop after a global reset failed: %s", e)
 
 
 @router.post(
@@ -3803,8 +3804,7 @@ async def global_spend_reset():
         _ = await transaction.litellm_teamtable.update_many(data={"spend": 0.0}, where={})
         _ = await transaction.query_raw(_LOCK_ALL_KEYS_SQL)
         _ = await transaction.litellm_verificationtoken.update_many(data={"spend": 0.0}, where={})
-    if committed_spend_tracked():
-        await _drop_all_key_and_team_committed_spend(prisma_client)
+    await _drop_all_key_and_team_spend_counters(prisma_client)
 
     return {
         "message": "Spend for all API Keys and Teams reset successfully",

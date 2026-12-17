@@ -9373,32 +9373,29 @@ def _reset_prisma(db: _ResetDb) -> SimpleNamespace:
     return SimpleNamespace(db=db, tx=tx)
 
 
-def _committed_spend(monkeypatch: pytest.MonkeyPatch, twins: Sequence[str]) -> FakeSpendCounters:
-    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(twins, 7.0))
+def _stored_spend(monkeypatch: pytest.MonkeyPatch, counters: Sequence[str]) -> FakeSpendCounters:
+    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(counters, 7.0))
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     return spend
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("registered_callbacks", "twin_after"),
-    [
-        ([MagicMock(spec=PrometheusLogger)], None),
-        ([], 7.0),
-    ],
-)
-async def test_global_spend_reset_drops_the_committed_key_and_team_spend_the_gauges_read(
-    monkeypatch, registered_callbacks, twin_after
+@pytest.mark.parametrize("registered_callbacks", [[MagicMock(spec=PrometheusLogger)], []])
+async def test_global_spend_reset_drops_the_key_and_team_counters_enforcement_and_the_gauges_read(
+    monkeypatch, registered_callbacks
 ):
-    twins: Final = ("spend:committed:key:hashed", "spend:committed:team:t1")
-    spend: Final = _committed_spend(monkeypatch, twins)
+    untouched: Final = ("spend:user:u1", "spend:key:hashed:window:1d")
+    spend: Final = _stored_spend(
+        monkeypatch,
+        ("spend:key:hashed", "spend:team:t1", "spend:committed:key:hashed", "spend:committed:team:t1", *untouched),
+    )
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(_ResetDb()))
     monkeypatch.setattr(litellm, "callbacks", registered_callbacks)
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert [spend.memory.get(twin) for twin in twins] == [twin_after, twin_after]
+    assert spend.memory == dict.fromkeys(untouched, 7.0)
 
 
 class _PagedResetDb(_ResetDb):
@@ -9416,10 +9413,12 @@ class _PagedResetDb(_ResetDb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token_count", [999, 1000, 1001, 2500])
-async def test_global_spend_reset_drops_every_key_twin_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
+async def test_global_spend_reset_drops_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
     db: Final = _PagedResetDb(token_count)
-    twins: Final = tuple(f"spend:committed:key:token-{index}" for index in range(token_count))
-    spend: Final = _committed_spend(monkeypatch, twins)
+    counters: Final = tuple(
+        f"spend:{kind}key:token-{index}" for index in range(token_count) for kind in ("", "committed:")
+    )
+    spend: Final = _stored_spend(monkeypatch, counters)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 
@@ -9431,10 +9430,10 @@ async def test_global_spend_reset_drops_every_key_twin_reading_the_keys_in_bound
 
 
 @pytest.mark.asyncio
-async def test_global_spend_reset_still_succeeds_when_listing_the_committed_counters_fails(monkeypatch):
+async def test_global_spend_reset_still_succeeds_when_listing_the_counters_fails(monkeypatch):
     db: Final = _ResetDb()
     db.query_raw = AsyncMock(side_effect=ConnectionError("db unreachable"))
-    _committed_spend(monkeypatch, ("spend:committed:team:t1",))
+    _stored_spend(monkeypatch, ("spend:committed:team:t1",))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 
