@@ -263,32 +263,32 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
     },
     "typesafe/jev-latest": {
         "litellm_provider": "typesafe",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 4.2e-08,
         "output_cost_per_token": 0.0,
     },
     "typesafe/jev-preview": {
         "litellm_provider": "typesafe",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 8.4e-08,
         "output_cost_per_token": 0.0,
     },
     "fireworks_ai/accounts/fireworks/routers/rune": {
         "litellm_provider": "fireworks_ai",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 4.2e-08,
         "cache_read_input_token_cost": 8.4e-09,
         "output_cost_per_token": 0.0,
     },
     "cloudflare/@cf/cloudflare/clef-flash": {
         "litellm_provider": "cloudflare",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 9e-08,
         "output_cost_per_token": 0.0,
     },
     "databricks/databricks-openjev-qwen35-4b": {
         "litellm_provider": "databricks",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 4.2e-08,
         "cache_read_input_token_cost": 4.2e-08,
         "cache_creation_input_token_cost": 4.2e-08,
@@ -296,7 +296,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
     },
     "openrouter/typesafe/jev-1.13": {
         "litellm_provider": "openrouter",
-        "mode": "evaluation",
+        "mode": "decisions",
         "input_cost_per_token": 4.2e-08,
         "output_cost_per_token": 0.0,
     },
@@ -304,7 +304,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "input_cost_per_token": 2e-08,
         "litellm_provider": "perplexity",
         "max_input_tokens": 262144,
-        "mode": "evaluation",
+        "mode": "decisions",
         "output_cost_per_token": 0.0,
     },
     "deepseek/deepseek-v4-chat": {
@@ -882,7 +882,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "input_cost_per_image_token": 2.2e-06,
         "output_cost_per_image_token": 5.1e-06,
     },
-    "amazon.nova-canvas-next": {
+    "amazon.titan-image-generator-next": {
         "litellm_provider": "bedrock",
         "mode": "image_generation",
         "output_cost_per_image": 0.045,

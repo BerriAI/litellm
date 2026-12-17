@@ -94,12 +94,16 @@ fn without_stores(inference: Inference) -> AppState {
     }
 }
 
+/// What the proxy answers a key that is not its master key when it has no database to look one up.
+const NO_DATABASE_FOR_KEYS: &str = "Authentication Error, Invalid proxy server token passed. The key does not \
+    match the master key, and no database is configured to look up virtual keys. Set DATABASE_URL to use virtual keys.";
+
 #[rstest]
 #[case::authorized("/v1/messages", &[("authorization", "Bearer gateway-key")], Some("gateway-key"), 400, None)]
 #[case::x_api_key("/v1/messages", &[("x-api-key", "gateway-key")], Some("gateway-key"), 400, None)]
-#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some("missing or invalid API key"))]
+#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::missing_token("/v1/messages", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
-#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
+#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::ocr("/ocr", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
 #[case::unknown_path("/unknown", &[], Some("gateway-key"), 404, None)]
 #[case::unknown_path_unconfigured("/unknown", &[], None, 404, None)]
@@ -162,8 +166,15 @@ async fn authenticates_before_serving_mounted_inference_routes(
         assert!(!text.contains("gateway-key"));
         assert!(!text.contains("unconfigured-model"));
         assert_eq!(unauthorized.is_some(), status == 401);
-        if let Some(message) = unauthorized {
-            assert_eq!(text, message);
+        match (unauthorized, path) {
+            (Some(message), "/v1/messages") => {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["type"], "error");
+                assert_eq!(body["error"]["type"], "authentication_error");
+                assert_eq!(body["error"]["message"], message);
+            }
+            (Some(message), _) => assert_eq!(text, message),
+            (None, _) => {}
         }
     }
 

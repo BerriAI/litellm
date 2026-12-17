@@ -3,6 +3,8 @@
 //! is recorded from the Python logger, and `tests/unit/integrations/test_prometheus_rust_families.py`
 //! checks it against the logger as it is.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Deserialize;
 
 use crate::{
@@ -27,13 +29,16 @@ pub(crate) struct Declared {
     #[serde(default)]
     buckets: Vec<f64>,
     #[serde(default)]
+    fixed_labels: bool,
+    #[serde(default)]
     multiprocess_mode: GaugeMode,
 }
 
 #[derive(Deserialize)]
 struct Table {
     families: Vec<Declared>,
-    metric_labels: std::collections::BTreeMap<String, Vec<String>>,
+    metric_labels: BTreeMap<String, Vec<String>>,
+    valid_labels: BTreeSet<String>,
 }
 
 /// A family table that does not describe a store.
@@ -62,54 +67,118 @@ fn stream_labelled(metric: &str, labels: Vec<String>, emit_stream_label: bool) -
     labels.into_iter().chain([STREAM.to_owned()]).collect()
 }
 
-/// Registers each of `families` in `store`, in order, unwrapped, with the `stream` label when
-/// `emit_stream_label` is on.
+/// Registers each of `families` in `store`, in order, with the `stream` label when
+/// `emit_stream_label` is on. A family with fixed labels is wrapped to drop its `excluded_labels`,
+/// and any other family is declared without them.
 pub(crate) fn register(
     store: &Store,
-    families: Vec<Declared>,
+    families: impl IntoIterator<Item = Declared>,
     emit_stream_label: bool,
+    excluded_labels: &BTreeSet<String>,
 ) -> Result<(), FamiliesError> {
     for family in families {
         let kind: Kind = family
             .kind
             .parse()
             .map_err(|_| FamiliesError::Kind(family.kind.clone()))?;
-        let labelnames = stream_labelled(&family.declared, family.labelnames, emit_stream_label);
+        let mut labelnames =
+            stream_labelled(&family.declared, family.labelnames, emit_stream_label);
+        let excluded = if family.fixed_labels {
+            labelnames
+                .iter()
+                .filter(|name| excluded_labels.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            labelnames.retain(|name| !excluded_labels.contains(name));
+            Vec::new()
+        };
         store.register(FamilySpec {
             declared: family.declared,
             documentation: family.documentation,
             kind,
             labelnames,
-            excluded: Vec::new(),
+            is_wrapped: !excluded.is_empty(),
+            excluded,
             buckets: family.buckets,
             mode: family.multiprocess_mode,
-            is_wrapped: false,
             is_overflow_shared: kind != Kind::Gauge,
         })?;
     }
     Ok(())
 }
 
-/// A store holding every family the logger declares with its default settings, which has no
-/// series cap and no excluded label, so no family is wrapped, and with the `stream` label when
-/// `emit_stream_label` is on. With `files`, every series is also written to this process's files
-/// in the multiprocess directory.
+/// Exclusions at registration. An invalid list leaves its field empty and registers no families.
+#[derive(Default)]
+pub struct Exclusions {
+    /// Families omitted from the registry.
+    pub metrics: Option<BTreeSet<String>>,
+    /// Label dimensions removed before samples are stored.
+    pub labels: Option<BTreeSet<String>>,
+}
+
+/// Registers families only for valid exclusions. An absent list here denotes malformed input.
+pub fn configured_store(
+    limits: SeriesLimits,
+    clock: Box<dyn crate::Clock>,
+    files: Option<Files>,
+    emit_stream_label: bool,
+    metrics: Option<&BTreeSet<String>>,
+    labels: Option<&BTreeSet<String>>,
+) -> Result<(Store, Exclusions), FamiliesError> {
+    let table: Table = serde_json::from_str(FAMILIES)?;
+    let exclusions = Exclusions {
+        metrics: metrics
+            .filter(|names| {
+                names
+                    .iter()
+                    .all(|name| table.metric_labels.contains_key(name))
+            })
+            .cloned(),
+        labels: labels
+            .filter(|names| names.is_subset(&table.valid_labels))
+            .cloned(),
+    };
+    let store = Store::new(limits, clock);
+    let (Some(metrics), Some(labels)) = (&exclusions.metrics, &exclusions.labels) else {
+        return Ok((store, exclusions));
+    };
+    if let Some(files) = files {
+        store.share(files);
+    }
+    register(
+        &store,
+        table
+            .families
+            .into_iter()
+            .filter(|family| !metrics.contains(&family.declared)),
+        emit_stream_label,
+        labels,
+    )?;
+    for (metric, declared) in table.metric_labels {
+        let mut names = stream_labelled(&metric, declared, emit_stream_label);
+        names.retain(|name| !labels.contains(name));
+        store.declare_labels(&metric, names);
+    }
+    Ok((store, exclusions))
+}
+
+/// Registers all default families and labels.
 pub fn default_store(
     limits: SeriesLimits,
     clock: Box<dyn crate::Clock>,
     files: Option<Files>,
     emit_stream_label: bool,
 ) -> Result<Store, FamiliesError> {
-    let table: Table = serde_json::from_str(FAMILIES)?;
-    let store = Store::new(limits, clock);
-    if let Some(files) = files {
-        store.share(files);
-    }
-    register(&store, table.families, emit_stream_label)?;
-    for (metric, labels) in table.metric_labels {
-        store.declare_labels(&metric, stream_labelled(&metric, labels, emit_stream_label));
-    }
-    Ok(store)
+    configured_store(
+        limits,
+        clock,
+        files,
+        emit_stream_label,
+        Some(&BTreeSet::new()),
+        Some(&BTreeSet::new()),
+    )
+    .map(|(store, _)| store)
 }
 
 #[cfg(test)]

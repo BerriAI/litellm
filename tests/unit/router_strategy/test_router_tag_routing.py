@@ -3637,3 +3637,13 @@ async def test_without_tag_routing_prefix_unprefixed_caller_tags_still_route(tag
     )
 
     assert await _pool(router, {"tags": tags}) == expected
+
+
+def test_litellm_provisioned_tags_are_not_routing_tags() -> None:
+    from litellm.router_strategy.tag_based_routing import get_routing_tags_from_request_kwargs
+
+    request_kwargs: Final = {
+        "metadata": {"tags": ["region-b", "LITELLM_AI_TOOL:cursor:team:platform", "litellm:ai-tool:cursor"]}
+    }
+
+    assert tuple(get_routing_tags_from_request_kwargs(request_kwargs)) == ("region-b",)
