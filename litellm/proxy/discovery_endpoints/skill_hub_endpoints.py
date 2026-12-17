@@ -291,6 +291,7 @@ def skill_metadata_response(request: Request, metadata: PluginArchiveMetadata) -
                 "has_agent_skill_metadata": metadata.has_agent_skill_metadata,
                 "import_source": import_source.model_dump(exclude_none=True) if import_source is not None else None,
                 "enabled": metadata.enabled,
+                "scope": read_skill_scope(manifest, enabled=metadata.enabled),
                 "created_at": metadata.created_at.isoformat() if metadata.created_at is not None else None,
                 "created_by": metadata.created_by,
                 "approved_by": review.approved_by if review else None,
