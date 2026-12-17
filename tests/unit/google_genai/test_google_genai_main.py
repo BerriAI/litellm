@@ -665,6 +665,25 @@ async def test_router_retries_a_gemini_stream_dropped_before_its_first_event(_ht
 
 
 @pytest.mark.asyncio
+async def test_router_reports_each_gemini_stream_dropped_before_its_first_event_to_failure_callbacks(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = ContentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    with respx.mock() as upstream:
+        _ = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS))
+        )
+        with pytest.raises(litellm.InternalServerError):
+            _ = await _gemini_stream_router().agenerate_content_stream(
+                model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+            )
+    await drain_logging_tasks()
+
+    assert recorder.asynchronous_calls == ("agenerate_content_stream",) * 3
+
+
+@pytest.mark.asyncio
 async def test_timeout_retry_policy_governs_a_gemini_stream_that_times_out_before_its_first_event(
     _httpx_transport: None
 ) -> None:

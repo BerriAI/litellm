@@ -262,9 +262,17 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except BaseException as error:
             with suppress(Exception):
                 await self.aclose()
-            if isinstance(error, httpx.TransportError):
-                raise _first_event_error(error, self.model, self.custom_llm_provider) from error
-            raise
+            if not isinstance(error, httpx.TransportError):
+                raise
+            mapped: Final = _first_event_error(error, self.model, self.custom_llm_provider)
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.litellm_logging_obj.dispatch_failure_handlers(
+                    mapped, traceback.format_exc(), prefer_async_handlers=True
+                ),
+                task_name="Google GenAI stream failure log",
+            )
+            raise mapped from error
 
     async def _next_chunk(self) -> bytes:
         if self._prefetched_chunk is not None:
