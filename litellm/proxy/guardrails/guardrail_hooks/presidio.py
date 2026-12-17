@@ -1308,7 +1308,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
         holders: Final = {
             (match[1], value): token
-            for token, value in reversed(tuple(pii_tokens.items()))
+            for token, value in reversed(tuple(_string_pii_tokens(pii_tokens).items()))
             if (match := _NUMBERED_TOKEN.fullmatch(token))
         }
 

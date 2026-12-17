@@ -6415,6 +6415,18 @@ def test_numbered_tokens_stay_unique_across_parts_of_one_request(
     )
 
 
+def test_numbered_token_a_client_sent_with_a_non_text_value_does_not_break_masking() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request_data: Final = {"metadata": {"pii_tokens": {"<PERSON_1>": ["Ann Lee"]}}}
+
+    masked: Final = guardrail._finalize_presidio_anonymize_numbered_tokens(
+        "Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}], request_data, {}
+    )
+
+    assert masked == "<PERSON_2> called."
+    assert request_data["metadata"]["pii_tokens"] == {"<PERSON_1>": ["Ann Lee"], "<PERSON_2>": "Bob Ray"}
+
+
 @pytest.mark.asyncio
 async def test_analyze_text_chunked_failure_stays_fail_closed():
     """If one chunk still fails, the chunked path raises exactly like a single
