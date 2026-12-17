@@ -202,6 +202,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 from litellm.litellm_core_utils.logging_utils import (
     logged_call_details,
     logged_request_messages,
+    logs_provider_request,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
@@ -2588,7 +2589,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         ),
                         error=None,
                     )
-                    if should_redact_message_logging(self.model_call_details):
+                    if should_redact_message_logging(self.model_call_details) or not logs_provider_request():
                         if not has_attributes(_metadata, _MetadataSlot, "__setitem__"):
                             raise TypeError(f"'{type(_metadata).__name__}' object does not support item assignment")
                         _metadata["raw_request"] = REDACTED_BY_LITELLM

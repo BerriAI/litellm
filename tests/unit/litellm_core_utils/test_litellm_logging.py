@@ -12059,6 +12059,20 @@ def _assert_raw_request_redacted_for_callbacks_only(logging_obj, metadata: dict)
     assert typed_dict["error"] is None
 
 
+@pytest.mark.parametrize("strip", [True, False])
+def test_pre_call_raw_request_is_redacted_for_callbacks_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    metadata: Final = _pre_call_with_raw_request_logging(logging_obj)
+
+    if strip:
+        _assert_raw_request_redacted_for_callbacks_only(logging_obj, metadata)
+    else:
+        assert "PRIVATE-PHRASE" in metadata["raw_request"]
+
+
 def test_pre_call_raw_request_honors_turn_off_message_logging_set_after_import(logging_obj, monkeypatch):
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
 

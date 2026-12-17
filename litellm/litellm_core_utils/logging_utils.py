@@ -299,6 +299,12 @@ def logged_request_messages(messages: _LoggedValue) -> _LoggedValue:
     return cast(_LoggedValue, stripped)  # cast-ok: a list comes back as copies of its entries minus attachments
 
 
+def logs_provider_request() -> bool:
+    """Whether loggers may record the request body in the provider's own format, where attachments take a different
+    shape per provider, so ``litellm.strip_base64_files_from_logs`` leaves the body out instead of filtering it."""
+    return litellm.strip_base64_files_from_logs is not True
+
+
 def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: logged_request_messages(value) if key in _REQUEST_MESSAGE_KEYS else value
@@ -332,7 +338,7 @@ def logged_call_details(
     """Return *details* for a logger that records them whole. Under ``litellm.strip_base64_files_from_logs`` each copy of
     the request messages goes through ``logged_request_messages``, and the copies of the request body in the provider's
     own format are left out."""
-    if litellm.strip_base64_files_from_logs is not True:
+    if logs_provider_request():
         return details
     return {**_with_logged_messages(details), **_logged_provider_args(details), **_logged_client_request(details)}
 

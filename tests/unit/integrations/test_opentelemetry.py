@@ -8739,6 +8739,31 @@ def test_semconv_inference_event_drops_attachments_only_when_strip_base64_files_
     ]
 
 
+@pytest.mark.parametrize("strip", [True, False])
+def test_raw_request_span_leaves_out_the_provider_body_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    contents: Final = [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": "QUJD"}}]}]
+
+    with provider.get_tracer(__name__).start_as_current_span("raw_gen_ai_request") as span:
+        OpenTelemetry(tracer_provider=provider).set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": "gemini"},
+                "additional_args": {"complete_input_dict": {"contents": contents}},
+                "original_response": '{"responseId": "r1"}',
+            },
+            None,
+        )
+
+    (raw,) = exporter.get_finished_spans()
+    assert set(raw.attributes or {}) == {"llm.gemini.responseId"} | (set() if strip else {"llm.gemini.contents"})
+
+
 class _ErrorLogRecorder(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.ERROR)
