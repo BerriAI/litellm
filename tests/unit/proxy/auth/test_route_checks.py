@@ -1145,6 +1145,7 @@ def test_virtual_key_allowed_routes_with_no_member_names_only_explicit():
         ("/v1/models/*", "/v1/models/gemini-text:streamGenerateContent"),
         ("/v1/models*", "/v1/models/gemini-text:countTokens"),
         ("/v1/models/gemini-text*", "/v1/models/gemini-text:generateContent"),
+        ("/v1/models*", "/v1/models/gemini-text:generateContent\n"),
         ("/v1/models/*", "/v1/models/:generateContent"),
         ("/v1/models", "/v1/models/:countTokens"),
         ("internal_user_routes", "/v1/models/gemini-text:generateContent"),

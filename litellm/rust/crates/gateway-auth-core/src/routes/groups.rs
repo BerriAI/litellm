@@ -33,6 +33,8 @@ const GEMINI_V1_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":stre
 /// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
 fn is_gemini_v1_action(route: &str) -> bool {
     route
+        .strip_suffix('\n')
+        .unwrap_or(route)
         .strip_prefix("/v1/models/")
         .and_then(|rest| {
             GEMINI_V1_ACTIONS
@@ -47,7 +49,9 @@ fn is_gemini_v1_action(route: &str) -> bool {
 fn reaches_gemini_v1_action(route: &str, allowed: &str) -> bool {
     allowed == route
         || is_gemini_v1_action(allowed)
-        || !allowed.trim_end_matches('*').starts_with(OPENAI_MODELS_ROUTE)
+        || !allowed
+            .trim_end_matches('*')
+            .starts_with(OPENAI_MODELS_ROUTE)
 }
 
 /// `LiteLLMRoutes` by member name, which the host hands in with its settings.
@@ -222,7 +226,11 @@ mod tests {
         "/v1beta/models/a\nb:generateContent",
         false
     )]
-    #[case::gemini_v1_template("google_routes", "/v1/models/gemini-2.5-flash:generateContent", true)]
+    #[case::gemini_v1_template(
+        "google_routes",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        true
+    )]
     #[case::gemini_v1_exact(
         "/v1/models/gemini-2.5-flash:generateContent",
         "/v1/models/gemini-2.5-flash:generateContent",
@@ -239,8 +247,32 @@ mod tests {
         "/v1/models/gemini-2.5-flash:countTokens",
         false
     )]
+    #[case::model_list_wildcard_is_not_gemini_v1_before_a_final_newline(
+        "/v1/models*",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        false
+    )]
+    #[case::model_id_template_is_not_gemini_v1_before_a_final_newline(
+        "internal_user_routes",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        false
+    )]
+    #[case::gemini_v1_template_before_a_final_newline(
+        "google_routes",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        true
+    )]
+    #[case::model_wildcard_is_not_gemini_v1(
+        "/v1/models/gemini-2.5-flash*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        false
+    )]
     #[case::model_list_wildcard_still_retrieves("/v1/models*", "/v1/models/gpt-4o", true)]
-    #[case::v1_wildcard_reaches_gemini_v1("/v1/*", "/v1/models/gemini-2.5-flash:streamGenerateContent", true)]
+    #[case::v1_wildcard_reaches_gemini_v1(
+        "/v1/*",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        true
+    )]
     fn allowed_routes(#[case] allowed: &str, #[case] route: &str, #[case] expected: bool) {
         assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
     }
