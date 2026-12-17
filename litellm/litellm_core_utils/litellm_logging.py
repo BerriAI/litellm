@@ -204,7 +204,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
+from litellm.litellm_core_utils.ptu_pricing import is_covered_by_ptu, is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
@@ -3312,6 +3312,10 @@ class Logging(LiteLLMLoggingBaseClass):
         ):
             return 0.0
 
+        if self.covered_by_ptu_for(result):
+            self.cost_breakdown = None
+            return 0.0
+
         transformed_result: Final = self._generate_content_result_as_model_response(result)
         response_result: Final[object] = (
             transformed_result if transformed_result is not None else self.billable_result(result)
@@ -3622,6 +3626,8 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
+        if self.covered_by_ptu_for(result):
+            return True
         return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
 
     def prices_zero_token_usage(self, result: object) -> bool:
@@ -3654,16 +3660,17 @@ class Logging(LiteLLMLoggingBaseClass):
         return matches(usage, pricing[1])
 
     def spilled_over_ptu_for(self, result: object) -> bool:
-        result_hidden_params: Final = getattr(result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
-        additional_headers: Final = (
-            result_hidden_params.get("additional_headers")
-            if isinstance(result_hidden_params, dict)
-            else getattr(result_hidden_params, "additional_headers", None)
-        )
         return is_spilled_over_ptu_request(
             model_info=_deployment_model_info(getattr(self, "litellm_params", None)),
             response_headers=self.model_call_details.get("response_headers"),
-            additional_headers=additional_headers,
+            additional_headers=_additional_headers_of(result),
+        )
+
+    def covered_by_ptu_for(self, result: object) -> bool:
+        return is_covered_by_ptu(
+            model_info=_deployment_model_info(getattr(self, "litellm_params", None)),
+            response_headers=self.model_call_details.get("response_headers"),
+            additional_headers=_additional_headers_of(result),
         )
 
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
@@ -8959,6 +8966,16 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     return {}
 
 
+def _additional_headers_of(result: object) -> Mapping[str, object] | None:
+    hidden_params: Final[object] = getattr(result, HIDDEN_PARAMS_ATTR, None)
+    headers: Final[object] = (
+        hidden_params.get("additional_headers")
+        if isinstance(hidden_params, dict)
+        else getattr(hidden_params, "additional_headers", None)
+    )
+    return dict(headers) if isinstance(headers, Mapping) else None
+
+
 def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mapping[str, object]:
     """The router-stamped deployment model_info from whichever metadata field carries it."""
     if litellm_params is None:
@@ -10113,7 +10130,7 @@ def get_standard_logging_object_payload(
         # The router overrides completion_response.model to the model-group alias before this payload is
         # built, so cost-map lookup via that alias misses and the deployment model stands in for base_model.
         # A PTU request Azure spilled onto pay-as-you-go capacity is billed at the served model's rates,
-        # which the deployment's zeroed PTU entry would misreport, so that fallback is skipped there.
+        # not the deployment's own entry, so that fallback is skipped there.
         base_model: Final = (
             metadata.get("deployment") if configured_base_model is None and not spilled_over else configured_base_model
         )
