@@ -2814,6 +2814,35 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
 
 
 @pytest.mark.asyncio
+async def test_scheduled_refresh_reads_host_token_secrets_off_the_event_loop(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.discovery_endpoints import skill_hub_auto_refresh
+
+    hub: Final = scheduled_hub
+    lookup_threads: Final[list[int]] = []  # mutable-ok: records the thread each secret read ran on
+
+    def read_secret(reference: str) -> str:
+        lookup_threads.append(threading.get_ident())
+        return "unit-test-" + reference.removeprefix("os.environ/").lower()
+
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    monkeypatch.setattr(skill_hub_auto_refresh, "get_secret_str", read_secret)
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "skill_hub_refresh_tokens", {"github.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"}
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+
+    assert await skill_hub_auto_refresh.run_scheduled_skill_refresh(
+        proxy_server.prisma_client
+    ) == SkillHubRefreshResult(refreshed=(NAME,))
+    assert hub.upstream.call_args.args[0].headers["authorization"] == "Bearer unit-test-skill_hub_test_host_token"
+    assert lookup_threads and threading.get_ident() not in lookup_threads, (
+        "a secret manager read on the event loop thread stalls every other request on the worker"
+    )
+
+
+@pytest.mark.asyncio
 async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
         run_scheduled_skill_refresh,

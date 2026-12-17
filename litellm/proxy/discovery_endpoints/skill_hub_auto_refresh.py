@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
@@ -159,7 +160,7 @@ async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncCli
     """Re-fetch every public or private skill that was imported from a remote Git source and publish a new
     version of each one whose source changed. A source is read with the token general_settings names for its
     host, and without credentials when there is none"""
-    host_tokens: Final = _configured_host_tokens()
+    host_tokens: Final = await asyncio.to_thread(_configured_host_tokens)
     names: Final = [metadata.name async for metadata in store.all_metadata() if metadata.has_agent_skill_metadata]
     outcomes: Final = [(name, await _refresh_skill_or_reason(name, store, client, host_tokens)) for name in names]
     for name, outcome in outcomes:
