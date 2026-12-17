@@ -42,10 +42,10 @@ NATIVE_TOOL_NAMES: Final = frozenset(
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
-        "litellm_remember",
-        "litellm_search_memory",
-        "litellm_update_memory",
-        "litellm_forget_memory",
+        "save_knowledge",
+        "search_knowledge",
+        "update_knowledge",
+        "delete_knowledge",
     }
 )
 

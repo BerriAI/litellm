@@ -9,9 +9,12 @@ from fastapi import HTTPException
 from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+import litellm
 from litellm._uuid import uuid
 from litellm.exceptions import BudgetExceededError
-from litellm.proxy.common_utils.semantic_text_index import Embedder
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector, router_embedder
+from litellm.proxy.memory.s3_vectors import S3Index, space_tag
 
 Scope: TypeAlias = Literal["personal", "team", "org"]
 Content: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -104,7 +107,8 @@ _SEARCH: Final = (
            strpos(lower(m.value), lower($4)) > 0 AS phrase,
            (SELECT count(DISTINCT word) FROM unnest(string_to_array(lower($4), ' ')) word
              WHERE strpos(lower(m.value), word) > 0) AS matches,
-           CASE WHEN m.embedding_model=$7 AND cardinality(m.embedding)=cardinality($8::text::float8[])
+           CASE WHEN m.vector_key IS NOT NULL THEN ($9::text::jsonb ->> m.vector_key)::float8
+                WHEN m.embedding_model=$7 AND cardinality(m.embedding)=cardinality($8::text::float8[])
                 THEN (SELECT sum(x*y) FROM unnest(m.embedding, $8::text::float8[]) AS pair(x,y))
            END AS similarity
     FROM spaces s JOIN "LiteLLM_MemoryTable" m USING(scope, scope_id)
@@ -125,25 +129,37 @@ LIMIT $5 OFFSET $6
 _INSERT: Final = (
     _SPACES
     + """
-INSERT INTO "LiteLLM_MemoryTable" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding)
-SELECT $2, 'fact/' || $2, $3, scope, scope_id, $1, $1, NOW() AT TIME ZONE 'UTC', $6, $7::text::float8[]
+INSERT INTO "LiteLLM_MemoryTable" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding, vector_key)
+SELECT $2, 'fact/' || $2, $3, scope, scope_id, $1, $1, NOW() AT TIME ZONE 'UTC', $6, $7::text::float8[], $8
 FROM spaces WHERE scope=$4 AND scope_id=$5 RETURNING memory_id
 """
 )
 _EDITABLE: Final = """
  WHERE m.memory_id=$2 AND m.scope=s.scope AND m.scope_id=s.scope_id AND (m.created_by=$1 OR s.admin)
- RETURNING memory_id
 """
-_UPDATE: Final = (
+_FOR_EDIT: Final = (
     _SPACES
     + """
-UPDATE "LiteLLM_MemoryTable" m SET value=$3, updated_by=$1, updated_at=NOW() AT TIME ZONE 'UTC',
-       embedding_model=$4, embedding=$5::text::float8[]
-FROM spaces s
+SELECT s.scope, s.scope_id, s.name FROM "LiteLLM_MemoryTable" m, spaces s
 """
     + _EDITABLE
 )
-_DELETE: Final = _SPACES + 'DELETE FROM "LiteLLM_MemoryTable" m USING spaces s' + _EDITABLE
+_UPDATE: Final = (
+    _SPACES
+    + """
+, prior AS (
+    SELECT m.memory_id, m.vector_key FROM "LiteLLM_MemoryTable" m, spaces s
+"""
+    + _EDITABLE
+    + """
+    FOR UPDATE OF m
+)
+UPDATE "LiteLLM_MemoryTable" m SET value=$3, updated_by=$1, updated_at=NOW() AT TIME ZONE 'UTC',
+       embedding_model=$4, embedding=$5::text::float8[], vector_key=$6
+FROM prior WHERE m.memory_id=prior.memory_id RETURNING prior.vector_key
+"""
+)
+_DELETE: Final = _SPACES + 'DELETE FROM "LiteLLM_MemoryTable" m USING spaces s' + _EDITABLE + " RETURNING m.vector_key"
 
 
 def destination(request: Remember, spaces: tuple[Space, ...]) -> Space | Refused:
@@ -162,20 +178,27 @@ class SemanticSearch:
     model: str
     embed: Embedder
 
-    async def vector(self, text: str) -> tuple[str | None, str]:
+    async def vector(self, text: str) -> Vector:
         try:
             (values,) = await asyncio.wait_for(self.embed((text,)), timeout=4)
             norm: Final = math.hypot(*values)
             if norm and math.isfinite(norm):
-                return self.model, "{" + ",".join(str(x / norm) for x in values) + "}"
+                return tuple(x / norm for x in values)
         except (TimeoutError, HTTPException, OpenAIError, BudgetExceededError, ValueError, OSError):
             # A failed optional embedding must neither lose a save nor retain a stale vector on edit.
-            return None, "{}"
-        return None, "{}"
+            return ()
+        return ()
+
+
+def _local(vector: Vector) -> str:
+    return "{" + ",".join(map(str, vector)) + "}"
 
 
 class Memories:
-    def __init__(self, db: Database, user_id: str, semantic: SemanticSearch | None = None) -> None:
+    def __init__(
+        self, db: Database, user_id: str, semantic: SemanticSearch | None = None, index: S3Index | None = None
+    ) -> None:
+        self.index = index
         self.semantic = semantic
         self.db = db
         self.user_id = user_id
@@ -188,10 +211,19 @@ class Memories:
 
     async def search(self, request: Search) -> Page:
         query: Final = " ".join(request.query.split())
-        vector: Final = (
-            await self.semantic.vector(query) if self.semantic and query and request.semantic else (None, "{}")
-        )
+        vector: Final = await self.semantic.vector(query) if self.semantic and query and request.semantic else ()
+        model: Final = self.semantic.model if vector and self.semantic else None
         spaces: Final = await self.spaces()
+        tags: Final = (
+            tuple(
+                space_tag(s.scope, s.scope_id, model)
+                for s in spaces
+                if request.scope in ("all", s.scope) and (not request.scope_id or request.scope_id == s.scope_id)
+            )
+            if model and self.index
+            else ()
+        )
+        scores: Final = await self.index.query(vector, tags) if self.index and tags else "{}"
         rows: Final = await self.db.query_raw(
             _SEARCH,
             self.user_id,
@@ -200,7 +232,9 @@ class Memories:
             query,
             request.limit + 1,
             request.offset,
-            *vector,
+            model if not self.index else None,
+            _local(vector) if not self.index else "{}",
+            scores,
         )
         return Page(
             spaces=spaces,
@@ -208,20 +242,57 @@ class Memories:
             next_offset=request.offset + request.limit if len(rows) > request.limit else None,
         )
 
+    async def get(self, memory_id: str) -> Fact | None:
+        rows: Final = await self.db.query_raw(
+            _SPACES
+            + """
+SELECT m.memory_id AS id, m.value AS content, s.scope, s.scope_id, s.name,
+       m.updated_at AT TIME ZONE 'UTC' AS updated_at, s.admin OR m.created_by=$1 AS can_edit
+FROM spaces s JOIN "LiteLLM_MemoryTable" m USING(scope, scope_id)
+WHERE m.memory_id=$2
+""",
+            self.user_id,
+            memory_id,
+        )
+        return Fact.model_validate(rows[0]) if rows else None
+
     async def prepare(self, request: Remember | Update | Forget) -> "Change | Refused":
         if isinstance(request, Remember):
             space: Final = destination(request, await self.spaces())
             if isinstance(space, Refused):
                 return space
             return Change(id=str(uuid.uuid4()), action="remembered", space=space)
-        return Change(id=request.id, action="updated" if isinstance(request, Update) else "forgotten")
+        rows: Final = await self.db.query_raw(_FOR_EDIT, self.user_id, request.id)
+        if not rows:
+            return Refused(error="Memory not found or not editable.")
+        return Change(
+            id=request.id,
+            action="updated" if isinstance(request, Update) else "forgotten",
+            space=Space.model_validate(rows[0]),
+        )
+
+    async def _embedding(self, content: str, space: Space) -> tuple[str | None, str, str | None]:
+        if self.semantic is None:
+            return None, "{}", None
+        vector: Final = await self.semantic.vector(content)
+        if not vector:
+            return None, "{}", None
+        if not self.index:
+            return self.semantic.model, _local(vector), None
+        key: Final = str(uuid.uuid4())
+        tag: Final = space_tag(space.scope, space.scope_id, self.semantic.model)
+        if await self.index.put(key, vector, tag):
+            return self.semantic.model, "{}", key
+        return None, "{}", None
 
     async def commit(self, request: Remember | Update | Forget, change: "Change") -> bool:
         if not isinstance(request, (Remember, Update)):
-            return bool(await self.db.query_raw(_DELETE, self.user_id, request.id))
-        vector: Final = await self.semantic.vector(request.content) if self.semantic else (None, "{}")
-        if isinstance(request, Remember):
-            return change.space is not None and bool(
+            rows: Final = await self.db.query_raw(_DELETE, self.user_id, request.id)
+            await self._cleanup(rows)
+            return bool(rows)
+        embedding: Final = await self._embedding(request.content, change.space)
+        try:
+            written: Final = (
                 await self.db.query_raw(
                     _INSERT,
                     self.user_id,
@@ -229,13 +300,43 @@ class Memories:
                     request.content,
                     change.space.scope,
                     change.space.scope_id,
-                    *vector,
+                    *embedding,
                 )
+                if isinstance(request, Remember)
+                else await self.db.query_raw(_UPDATE, self.user_id, request.id, request.content, *embedding)
             )
-        return bool(await self.db.query_raw(_UPDATE, self.user_id, request.id, request.content, *vector))
+        except Exception:
+            if self.index and embedding[2]:
+                await self.index.delete(embedding[2])
+            raise
+        if not written and self.index and embedding[2]:
+            await self.index.delete(embedding[2])
+        await self._cleanup(written)
+        return bool(written)
+
+    async def _cleanup(self, rows: Sequence[Mapping[str, object]]) -> None:
+        old: Final = rows[0].get("vector_key") if rows else None
+        if self.index and isinstance(old, str):
+            await self.index.delete(old)
 
 
 class Change(BaseModel, frozen=True):
     id: str
     action: Literal["remembered", "updated", "forgotten"]
-    space: Space | None = None
+    space: Space
+
+
+def for_caller(db: Database, key: UserAPIKeyAuth) -> Memories:
+    from litellm.proxy import proxy_server
+
+    if not key.user_id:
+        raise HTTPException(403, "Scoped knowledge requires a gateway user.")
+    model: Final = litellm.memory_embedding_model
+    router: Final = proxy_server.llm_router
+    semantic: Final = (
+        SemanticSearch(model, router_embedder(router, model, key, proxy_server.proxy_logging_obj))
+        if model and router is not None
+        else None
+    )
+    index: Final = S3Index(litellm.memory_s3_vector_index) if litellm.memory_s3_vector_index else None
+    return Memories(db, key.user_id, semantic, index)

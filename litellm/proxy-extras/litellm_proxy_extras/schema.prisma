@@ -2029,6 +2029,7 @@ model LiteLLM_ClaudeCodePluginUpload {
 // `user_id` / `team_id` stamp ownership for visibility filtering, but do NOT
 // participate in the unique constraint.
 model LiteLLM_MemoryTable {
+  vector_key      String?
   embedding_model String?
   embedding       Float[] @default([])
   scope       String?

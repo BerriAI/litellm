@@ -471,6 +471,8 @@ class RouteChecks:
             or RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.self_managed_routes.value)
         ):
             pass
+        elif (route == "/v2/memory" or route.startswith("/v2/memory/")) and valid_token.user_id:
+            pass  # Memory v2 checks the caller's current memberships on each read and write.
         elif route.startswith("/v1/mcp/") or route.startswith("/mcp-rest/"):
             pass  # authN/authZ handled by api itself
         elif RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token) or (

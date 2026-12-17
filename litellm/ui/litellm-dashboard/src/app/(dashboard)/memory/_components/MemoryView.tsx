@@ -18,6 +18,7 @@ import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { MemoryDetailDrawer } from "./MemoryDetailDrawer";
 import { MemoryEditModal } from "./MemoryEditModal";
+import { MemorySettings } from "./MemorySettings";
 import { MemoryTable } from "./MemoryTable";
 
 interface MemoryViewProps {
@@ -199,6 +200,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ accessToken }) => {
             />
           </PageHeaderDescription>
           <PageHeaderControls>
+            {accessToken && <MemorySettings />}
             <Button onClick={() => setIsCreateOpen(true)}>
               <Plus />
               {t("memory.view.newMemory")}

@@ -39,6 +39,6 @@ async def test_embedding_failure_and_unusable_vectors_leave_facts_searchable_by_
         return ((0.0, 0.0),) if texts[0] == "empty" else ((3.0, 4.0),)
 
     search = SemanticSearch("example", embed)
-    assert await search.vector("offline") == (None, "{}")
-    assert await search.vector("empty") == (None, "{}")
-    assert await search.vector("available") == ("example", "{0.6,0.8}")
+    assert await search.vector("offline") == ()
+    assert await search.vector("empty") == ()
+    assert await search.vector("available") == (0.6, 0.8)
