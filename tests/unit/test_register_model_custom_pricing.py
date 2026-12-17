@@ -1646,6 +1646,43 @@ def test_router_call_with_request_prices_bills_them_over_the_deployment_rates():
     )
 
 
+@pytest.mark.parametrize(
+    ("prices", "expected_cost"),
+    [
+        ({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, 0.016),
+        ({"input_cost_per_token": 0.001}, 0.016),
+        ({"output_cost_per_token": 0.002}, 0.016),
+        ({"input_cost_per_token": 0.001, "output_cost_per_token": 0.02}, 0.034),
+        ({}, 0.0000027),
+    ],
+)
+def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the_deployment(
+    prices: dict[str, float], expected_cost: float
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "request-prices",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+    response: Final = router.completion(
+        model="request-prices",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.0000027),
+        ),
+        **prices,
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
 def test_direct_call_flat_rates_override_the_catalogs_tiers_per_direction():
     model_key: Final = "openai/lit-tiered-catalog-model"
     litellm.register_model(

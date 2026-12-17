@@ -11,6 +11,17 @@ from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
+_REQUEST_PRICE_FIELDS: Final = "_request_price_fields"
+
+
+def model_info_with_request_prices(
+    model_info: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Remember which rates the caller set before the Router merges deployment defaults into the same kwargs."""
+    fields: Final = tuple(
+        key for key, value in request.items() if value is not None and key in CustomPricingLiteLLMParams.model_fields
+    )
+    return {**model_info, _REQUEST_PRICE_FIELDS: fields} if fields else model_info
 
 
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -36,10 +47,16 @@ def per_call_model_info(
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
     registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+    request_fields: Final = deployment.get(_REQUEST_PRICE_FIELDS) if deployment is not None else None
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
-        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
+        if kwargs.get(field) is not None
+        and (
+            registered is None
+            or registered.get(field) != kwargs[field]
+            or (isinstance(request_fields, tuple) and field in request_fields)
+        )
     }
     if not custom:
         return None
