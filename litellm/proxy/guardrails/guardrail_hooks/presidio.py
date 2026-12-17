@@ -1739,8 +1739,18 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         when multiple tokens share a common prefix.
         """
         for token, original_text in pii_tokens.items():
-            if token in text:
-                text = text.replace(token, original_text)
+            bare_token = (
+                token[1:-1]
+                if len(token) > 2 and token.startswith('<') and token.endswith('>')
+                else None
+            )
+            token_pattern = (
+                rf'{re.escape(token)}|(?<![A-Za-z0-9_]){re.escape(bare_token)}(?![A-Za-z0-9_])'
+                if bare_token
+                else re.escape(token)
+            )
+            if re.search(token_pattern, text):
+                text = re.sub(token_pattern, lambda _, val=original_text: val, text)
             else:
                 # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
                 # Only check at the very end of the text.
