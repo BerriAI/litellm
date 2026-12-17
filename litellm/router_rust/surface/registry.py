@@ -690,7 +690,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
-        registered_before: Final = model_id in model_cost_table.published()
+        row_before: Final = model_cost_table.published().get(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -698,7 +698,7 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
-        if registered_before:
+        if row_before is not None and model_cost_table.published().get(model_id) is not row_before:
             _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
