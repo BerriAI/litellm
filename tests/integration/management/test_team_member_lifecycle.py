@@ -430,6 +430,82 @@ def test_member_update_by_case_variant_email_updates_the_member(
         assert updated_membership.litellm_budget_table.max_budget == 12, repr(updated_membership)
 
 
+def _member_budgets(team_id: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        "SELECT tm.user_id, b.max_budget "
+        'FROM "LiteLLM_TeamMembership" tm '
+        'LEFT JOIN "LiteLLM_BudgetTable" b ON b.budget_id = tm.budget_id '
+        "WHERE tm.team_id = %s ORDER BY tm.user_id",
+        (team_id,),
+    )
+
+
+def _add_member_with_budget(gateway: Gateway, team_id: str, user_id: str) -> None:
+    added: Final = gateway.request(
+        "POST",
+        "/team/member_add",
+        {"team_id": team_id, "member": {"role": "user", "user_id": user_id}, "max_budget_in_team": 100},
+    )
+    assert added.status_code == 200, added.text
+
+
+@pytest.mark.parametrize("outsider_is_a_user", (True, False), ids=("user-off-the-roster", "unknown-user-id"))
+def test_member_update_without_role_refuses_a_user_id_off_the_roster(
+    gateway: Gateway, outsider_is_a_user: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        _remove_default_user(gateway, team)
+        member_email: Final = f"roster-member-{uuid.uuid4().hex}@integration.test"
+        member: Final = scenario.user(user_email=member_email)
+        _add_member_with_budget(gateway, team, member)
+        outsider: Final = scenario.user() if outsider_is_a_user else f"nobody-{uuid.uuid4().hex}@integration.test"
+
+        response: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": outsider, "user_email": member_email, "max_budget_in_team": 150},
+        )
+
+        assert response.status_code == 404, response.text
+        assert outsider in response.text, response.text
+        assert _member_budgets(team) == [{"user_id": member, "max_budget": 100.0}], response.text
+
+
+@pytest.mark.parametrize("role", (None, "user"), ids=("no-role", "with-role"))
+def test_member_update_refuses_a_user_id_and_email_of_different_members(gateway: Gateway, role: str | None) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        _remove_default_user(gateway, team)
+        email: Final = f"roster-member-{uuid.uuid4().hex}@integration.test"
+        member: Final = scenario.user(user_email=email)
+        other_member: Final = scenario.user(user_email=f"other-member-{uuid.uuid4().hex}@integration.test")
+        _add_member_with_budget(gateway, team, member)
+        _add_member_with_budget(gateway, team, other_member)
+        role_field: Final[dict[str, JsonValue]] = {} if role is None else {"role": role}
+        unchanged: Final = _member_budgets(team)
+        assert sorted(row["max_budget"] for row in unchanged) == [100.0, 100.0], repr(unchanged)
+
+        mismatched: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": other_member, "user_email": email, "max_budget_in_team": 150, **role_field},
+        )
+        assert mismatched.status_code == 400, mismatched.text
+        assert _member_budgets(team) == unchanged, mismatched.text
+
+        matched: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": member, "user_email": email, "max_budget_in_team": 150, **role_field},
+        )
+        assert matched.status_code == 200, matched.text
+        assert {string_value(row["user_id"]): row["max_budget"] for row in _member_budgets(team)} == {
+            member: 150.0,
+            other_member: 100.0,
+        }, matched.text
+
+
 def test_member_add_by_email_provisions_a_new_user_and_resolves_an_existing_one(
     gateway: Gateway, upstream: httpx.Client
 ) -> None:
