@@ -187,10 +187,10 @@ async def test_bedrock_embedding_signs_proxy_identity_into_the_request_metadata_
 ) -> None:
     monkeypatch.setattr(litellm, "bedrock_request_metadata_fields", ["user_api_key_alias", "user_api_key_team_alias"])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model}/invoke").mock(
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model}/invoke").mock(
         return_value=httpx.Response(200, json=embed_response)
     )
-    request = {
+    request: Final = {
         "model": f"bedrock/{model}",
         "input": [test_input],
         "aws_access_key_id": "test-access-key-id",
@@ -208,7 +208,7 @@ async def test_bedrock_embedding_signs_proxy_identity_into_the_request_metadata_
     else:
         await litellm.aembedding(**request)
 
-    sent = route.calls.last.request.headers
+    sent: Final = route.calls.last.request.headers
     assert sent.get_list("x-amzn-bedrock-request-metadata") == [
         '{"user_api_key_alias":"prod-key","user_api_key_team_alias":"platform"}'
     ]
@@ -220,7 +220,7 @@ def test_bedrock_embedding_leaves_a_caller_request_metadata_header_alone_when_fo
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "bedrock_request_metadata_fields", None)
-    route = respx_mock.post(
+    route: Final = respx_mock.post(
         "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.titan-embed-text-v2:0/invoke"
     ).mock(return_value=httpx.Response(200, json=titan_embedding_response))
 
@@ -244,7 +244,7 @@ def test_bedrock_embedding_sends_proxy_identity_and_spend_logs_metadata_with_bea
         "bedrock_request_metadata_fields",
         ["user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata"],
     )
-    route = respx_mock.post(
+    route: Final = respx_mock.post(
         "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.titan-embed-text-v2:0/invoke"
     ).mock(return_value=httpx.Response(200, json=titan_embedding_response))
 
