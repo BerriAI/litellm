@@ -2001,7 +2001,7 @@ describe("ModelInfoView", () => {
       await enterEditMode(user);
 
       expect(screen.queryByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}')).not.toBeInTheDocument();
-      expect(screen.getByText(/Read only\. These are all of the data fields/)).toBeInTheDocument();
+      expect(screen.getByText(/They cannot be edited here/)).toBeInTheDocument();
 
       const payload = await save(user);
 
