@@ -1,3 +1,4 @@
+import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,9 +28,9 @@ async def test_dropping_an_agent_reports_the_groups_that_listed_it():
 
 
 @pytest.mark.asyncio
-async def test_dropping_an_mcp_server_reports_each_group_that_listed_any_of_its_identifiers_once():
-    executor: Final = _executor_touching({"server-1": ("ag-1", "ag-2"), "docs-alias": ("ag-2", "ag-3")})
+async def test_dropping_an_mcp_server_asks_for_all_of_its_identifiers_in_one_statement():
+    executor: Final = _executor_touching({json.dumps(["server-1", "docs-alias"]): ("ag-1", "ag-2")})
 
-    touched: Final = await drop_mcp_server_from_access_groups(executor, ("server-1", "docs-alias"))
-
-    assert touched == ("ag-1", "ag-2", "ag-3")
+    assert await drop_mcp_server_from_access_groups(executor, ("server-1", "docs-alias")) == ("ag-1", "ag-2")
+    assert await drop_mcp_server_from_access_groups(executor, ()) == ()
+    assert executor.query_raw.await_count == 1
