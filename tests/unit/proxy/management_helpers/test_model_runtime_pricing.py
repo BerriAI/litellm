@@ -25,6 +25,7 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
             "output_cost_per_token": CATALOG_OUTPUT,
             "cache_read_input_token_cost": CATALOG_CACHE_READ,
         },
+        "acme-image": {"litellm_provider": "openai", "mode": "image_generation", "output_cost_per_image": 0.01},
         "acme-other": {
             "litellm_provider": "openai",
             "mode": "chat",
@@ -135,6 +136,22 @@ def test_provider_total_flag_follows_the_setting_billing_reads(
     row: Final = _listed({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, {"id": "rp-provider-total"})
 
     assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is provider_total_wins
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("openai/acme-image", {"id": "rp-image"}),
+        ("openai/acme-chat", {"id": "rp-video", "mode": "video_generation"}),
+        ("openai/acme-chat", {"id": "rp-base", "base_model": "acme-other"}),
+    ],
+)
+def test_provider_total_never_beats_a_custom_price_billing_keeps(
+    catalog: None, model: str, model_info: Mapping[str, object]
+) -> None:
+    row: Final = _listed({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, model_info, model=model)
+
+    assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is False
 
 
 def test_a_row_with_no_cost_map_entry_is_unresolved_and_lists_no_prices(catalog: None) -> None:

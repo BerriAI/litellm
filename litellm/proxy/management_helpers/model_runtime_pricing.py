@@ -13,8 +13,8 @@ from litellm.cost.shared.response_costs import provider_stated_cost_is_overridde
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.router_rust.surface.registry import cost_map_backend_model
-from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, is_server_derived_pricing_key
-from litellm.utils import get_base_model_from_metadata
+from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
+from litellm.utils import get_base_model_from_metadata, get_model_info
 
 if TYPE_CHECKING:
     from litellm.types.router import Deployment
@@ -54,7 +54,8 @@ class RuntimePricing(BaseModel):
     - request_dependent: true when no price or base_model is set, so the row can change with the
       model, region, or service tier the provider reports on a response
     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
-      provider returns on a response is billed over it (image and video calls keep the deployment's price)
+      provider returns on a response is billed over it. False for an image or video model and for a deployment
+      with a base_model, whose calls keep the deployment's price
     - prices: every price in the billing row with its value and where it came from
     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
       is true when the reservation is valid and PTU cost attribution is on, so the deployment
@@ -96,6 +97,24 @@ def _runtime_ptu(model_info: Mapping[str, object]) -> RuntimePtu | None:
         **{field: model_info.get(field) for field in _PTU_REPORTED_FIELDS},  # pyright: ignore[reportArgumentType]  # validated by the model
         bills_flat_cost=ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled(),
     )
+
+
+_MODE_CALL_TYPES: Final[Mapping[object, str]] = {
+    "image_generation": CallTypes.image_generation.value,
+    "image_edit": CallTypes.image_edit.value,
+    "video_generation": CallTypes.create_video.value,
+}
+
+
+def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> object:
+    if model_info.get("mode") is not None or not isinstance(model, str):
+        return model_info.get("mode")
+    try:
+        return get_model_info(model=model, custom_llm_provider=provider if isinstance(provider, str) else None).get(
+            "mode"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return None
 
 
 def runtime_pricing(
@@ -145,13 +164,14 @@ def runtime_pricing(
         pricing_provider=pricing_provider,
         request_dependent=not custom_pricing and base_model is None,
         provider_cost_beats_custom_price=custom_pricing
+        and base_model is None
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
             custom_cost_per_token=None,
             custom_cost_per_second=None,
             requested_model_info_override=None,
             router_model_id=model_id,
-            call_type=None,
+            call_type=_MODE_CALL_TYPES.get(_served_mode(model, provider, model_info)),
         ),
         prices=prices,
         ptu=_runtime_ptu(model_info),
