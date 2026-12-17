@@ -393,10 +393,27 @@ def _intersect_key_and_team_models(
         if team_model_aliases
         else None
     )
-    team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
-    team_model_set: Final = frozenset(
-        (*effective_team_models, *expanded_team_models, *team_public_names, *team_alias_names)
+    base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
+    team_alias_names: Final = (
+        tuple(
+            alias
+            for alias, target in str_team_aliases.items()
+            if alias in base_team_model_set
+            or target in base_team_model_set
+            or (
+                bool(team_wildcard_patterns)
+                and (
+                    model_matches_any_wildcard_pattern_in_list(model=alias, allowed_model_list=team_wildcard_patterns)
+                    or model_matches_any_wildcard_pattern_in_list(
+                        model=target, allowed_model_list=team_wildcard_patterns
+                    )
+                )
+            )
+        )
+        if str_team_aliases
+        else ()
     )
+    team_model_set: Final = frozenset((*base_team_model_set, *team_alias_names))
 
     def _owning_team_names(model: str) -> tuple[str, ...]:
         if llm_router is None or team_id is None or not model.startswith(f"model_name_{team_id}_"):

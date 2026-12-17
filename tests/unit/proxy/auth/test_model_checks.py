@@ -3588,6 +3588,20 @@ def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_nam
     )
     assert other_team_result == []
 
+    dropped_with_stale_alias_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["other-model"],
+        proxy_model_list=[internal_name, "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"stale-alias": internal_name},
+    )
+    assert dropped_with_stale_alias_result == []
+
 
 def test_get_complete_model_list_keeps_global_model_alias_granted_by_target(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.auth.model_checks import get_complete_model_list
