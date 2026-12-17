@@ -139,6 +139,7 @@ from litellm.proxy.mcp_server.legacy_callbacks import (
     get_client_meta_for_upstream,
     get_scope_response,
     has_active_mcp_request_context,
+    take_scoped_tool_grant,
 )
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
@@ -5037,8 +5038,12 @@ class MCPServerManager:
 
         if connector(server):
             approved: Final = self._scoped_tools(server, params)
-            checked: Final = await self._guard_tool_catalog(server, approved, proxy_logging_obj, user_api_key_auth, raw_headers)
-            return ListToolsResult(tools=self._create_prefixed_tools(checked, server, add_prefix, listing_updates=listing_updates))
+            checked: Final = await self._guard_tool_catalog(
+                server, approved, proxy_logging_obj, user_api_key_auth, raw_headers
+            )
+            return ListToolsResult(
+                tools=self._create_prefixed_tools(checked, server, add_prefix, listing_updates=listing_updates)
+            )
 
         local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
         if local_page is not None:
@@ -7518,7 +7523,9 @@ class MCPServerManager:
         scoped: Final = connector(mcp_server)
         if scoped and (server_auth_header or extra_headers):
             raise HTTPException(403, "Scoped credential overrides are forbidden")
-        assignment: Final = await take_assignment(mcp_server, original_tool_name) if scoped else None
+        assignment: Final = (
+            await take_assignment(mcp_server, original_tool_name, take_scoped_tool_grant()) if scoped else None
+        )
         client: Final = await self.create_mcp_client(
             server=mcp_server,
             assignment=assignment,
@@ -7540,7 +7547,9 @@ class MCPServerManager:
             _, drift = pin_tool_catalog(live.tools, mcp_server.pinned_tools or {})
             if drift and (original_tool_name in drift.changed or original_tool_name in drift.removed):
                 raise HTTPException(403, "Upstream tool differs from the approved schema")
-        persistent_session: Final = None if scoped else await self._upstream_session_for(client, mcp_server, raw_headers)
+        persistent_session: Final = (
+            None if scoped else await self._upstream_session_for(client, mcp_server, raw_headers)
+        )
 
         forwarded_meta: Final = get_client_meta_for_upstream(mcp_server)
         call_tool_params: Final = MCPCallToolRequestParams(

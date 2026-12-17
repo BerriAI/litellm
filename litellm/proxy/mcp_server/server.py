@@ -2698,7 +2698,8 @@ if MCP_AVAILABLE:
             if assertion is not None:
                 from litellm.proxy.mcp_server.scoped_assignment import TOOL_GRANT_KEY, admit_assertion
 
-                scope[TOOL_GRANT_KEY] = await admit_assertion(assertion, body)  # rebind-ok: attach to this ASGI message only
+                grant: Final = await admit_assertion(assertion, body)
+                scope[TOOL_GRANT_KEY] = grant  # rebind-ok: attach to this ASGI message only
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1

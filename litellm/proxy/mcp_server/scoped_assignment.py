@@ -7,12 +7,10 @@ from typing import Final, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
-from starlette.requests import Request
 
 from litellm.proxy.credential_endpoints.exchange import active_grant
 from litellm.proxy.credential_endpoints.scoped import Principal, authenticate, resolve
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets
-from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -80,10 +78,7 @@ async def admit_assertion(header: str, body: bytes) -> ToolGrant:
     return ToolGrant(actor, name)
 
 
-async def take_assignment(server: MCPServer, name: str) -> SecretStr:
-    context: Final = get_active_mcp_request_ctx()
-    request: Final = context.request if context is not None else None
-    grant: Final[object] = request.scope.pop(TOOL_GRANT_KEY, None) if isinstance(request, Request) else None
+async def take_assignment(server: MCPServer, name: str, grant: object) -> SecretStr:
     target: Final = connector(server)
     if not isinstance(grant, ToolGrant) or not target:
         raise HTTPException(403, "Missing authorization for this tool")
