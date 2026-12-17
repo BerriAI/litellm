@@ -1147,13 +1147,15 @@ def _mcp_exchange_as_function_call(
     )
 
 
-def _with_mcp_exchanges_as_function_calls(items: Sequence[object]) -> "ResponseInputParam":
+def _with_mcp_exchanges_as_function_calls(
+    items: Sequence[object], mcp_call_ids: Sequence[str | None]
+) -> "ResponseInputParam":
     """The input with each earlier ``mcp_call`` as the call and output pair guardrails read for any other tool."""
     expanded: Final = chain.from_iterable(
         _mcp_exchange_as_function_call(cast("Mapping[str, object]", item), call_id)  # cast-ok: input items are JSON
         if call_id is not None
         else (item,)
-        for item, call_id in zip(items, _mcp_call_ids(items), strict=True)
+        for item, call_id in zip(items, mcp_call_ids, strict=True)
     )
     return cast("ResponseInputParam", list(expanded))  # cast-ok: the same items, or function call items
 
@@ -1418,6 +1420,16 @@ class _McpRewrites(NamedTuple):
     returned_results: Mapping[object, Mapping[str, object]]
 
 
+def _mcp_result_text(row: Mapping[str, object]) -> str | None:
+    """A rewritten MCP result row as the text an ``mcp_call`` output holds, or ``None`` when it holds more than text."""
+    content: Final = row.get("content")
+    if isinstance(content, str):
+        return content
+    parts: Final = as_object_list(content) or ()
+    texts: Final = tuple(text for part in parts if (text := _tool_output_part_text(part)) is not None)
+    return "".join(texts) if parts and len(texts) == len(parts) else None
+
+
 def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites) -> object | None:
     if call_id is None:
         return item
@@ -1430,9 +1442,8 @@ def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites
     returned_result: Final = rewrites.returned_results.get(call_id)
     if returned_result is None:
         return item if with_arguments is fields else with_arguments
-    result: Final = _rewritten_input_item(_mcp_exchange_as_function_call(fields, call_id)[1], returned_result)
-    output: Final = None if result is None else result.get("output")
-    return {**with_arguments, "output": output} if isinstance(output, str) else None
+    output: Final = _mcp_result_text(returned_result)
+    return None if output is None else {**with_arguments, "output": output}
 
 
 def _row_mcp_call_ids(rows: Sequence[Mapping[str, object]], mcp_ids: frozenset[str]) -> frozenset[str]:
@@ -1631,8 +1642,11 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
+        mcp_call_ids: Final = () if isinstance(input_data, str) else _mcp_call_ids(input_data)
         chat_input: Final = (
-            input_data if isinstance(input_data, str) else _with_mcp_exchanges_as_function_calls(input_data)
+            input_data
+            if isinstance(input_data, str)
+            else _with_mcp_exchanges_as_function_calls(input_data, mcp_call_ids)
         )
         structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
         all_messages: Final = structured_messages or []
@@ -1675,7 +1689,12 @@ class OpenAIResponsesHandler(BaseTranslation):
             if tool_calls_in_guardrail_scope(guardrail_to_apply) and not isinstance(input_data, str)
             else ()
         )
-        history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
+        history_tool_calls: Final = [
+            _scanned_tool_call(
+                item if mcp_call_ids[item_idx] is None else {**item, "id": mcp_call_ids[item_idx]}, item_idx
+            )
+            for item_idx, item in history_tool_call_items
+        ]
         if history_tool_calls:
             extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):

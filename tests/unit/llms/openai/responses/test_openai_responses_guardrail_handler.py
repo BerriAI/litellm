@@ -4139,6 +4139,21 @@ class TestStructuredMessagesWriteBack:
         ]
 
     @pytest.mark.asyncio
+    async def test_mcp_calls_without_an_id_of_their_own_carry_the_same_call_id_in_tool_calls_and_rows(self) -> None:
+        call: Final = {"type": "mcp_call", "server_label": "docs", "name": "f", "arguments": "{}", "output": "ok"}
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+        data: Final = {"model": "gpt-5.6", "input": [{"role": "user", "content": "look it up"}, call, dict(call)]}
+
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        (inputs,) = guardrail.seen_inputs
+        row_call_ids: Final = [
+            tool_call["id"] for row in inputs["structured_messages"] for tool_call in row.get("tool_calls") or []
+        ]
+        assert [tool_call["id"] for tool_call in inputs["tool_calls"]] == row_call_ids
+        assert len(set(row_call_ids)) == 2
+
+    @pytest.mark.asyncio
     async def test_a_rebuilt_request_gives_each_mcp_call_without_an_id_its_own_call_id(self) -> None:
         call: Final = {"type": "mcp_call", "server_label": "docs", "name": "f", "arguments": "{}", "output": "ok"}
         data: Final = {
@@ -4196,21 +4211,19 @@ class TestStructuredMessagesWriteBack:
         assert "persimmon" not in json.dumps(result["input"])
 
     @pytest.mark.asyncio
-    async def test_an_mcp_result_rewritten_as_text_parts_never_puts_a_list_in_the_mcp_call(self) -> None:
+    async def test_an_mcp_result_rewritten_as_text_parts_lands_on_the_mcp_call_as_text(self) -> None:
+        reasoning: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}
+        tools: Final = {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "docs", "tools": []}
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "f", "output": "x"}
+        user: Final = {"role": "user", "content": "thanks"}
         data: Final = {
             "model": "gpt-5.6",
-            "input": [
-                {"role": "user", "content": "look it up"},
-                {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "f", "output": "x"},
-                {"role": "user", "content": "thanks"},
-            ],
+            "input": [{"role": "user", "content": "look it up"}, reasoning, tools, call, user],
         }
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, ToolRowPartsGuardrail())
 
-        mcp_outputs: Final = [item.get("output") for item in result["input"] if item.get("type") == "mcp_call"]
-        assert all(isinstance(output, str) for output in mcp_outputs)
-        assert COMPRESSED_MARKER in json.dumps(result["input"])
+        assert result["input"][1:] == [reasoning, tools, {**call, "output": COMPRESSED_MARKER}, user]
 
     @pytest.mark.asyncio
     async def test_string_input_becomes_rewritten_message_list(self):
