@@ -50,11 +50,11 @@ export interface KeyOverviewProps {
   nowMs: number;
 }
 
-const isLoggingIntegration = (value: unknown): value is LoggingIntegration =>
-  typeof value === "object" &&
-  value !== null &&
-  typeof (value as Record<string, unknown>).callback_name === "string" &&
-  typeof (value as Record<string, unknown>).callback_type === "string";
+const isLoggingIntegration = (value: unknown): value is LoggingIntegration => {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.callback_name === "string" && typeof record.callback_type === "string";
+};
 
 const numberOrNull = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -205,26 +205,24 @@ function BudgetAlertActions({
   if (budget.scope === "Key") {
     if (!onAdjustBudget && !onResetSpend) return null;
     return (
-      <AlertAction>
-        <div className="flex flex-wrap items-center gap-2">
-          {onAdjustBudget ? (
-            <Button variant="outline" size="sm" onClick={onAdjustBudget}>
-              {t("keyDetail.overview.alerts.adjustBudget")}
-            </Button>
-          ) : null}
-          {onResetSpend ? (
-            <Button variant="outline" size="sm" onClick={onResetSpend}>
-              {t("keyDetail.overview.alerts.resetSpend")}
-            </Button>
-          ) : null}
-        </div>
+      <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
+        {onAdjustBudget ? (
+          <Button variant="outline" size="sm" onClick={onAdjustBudget}>
+            {t("keyDetail.overview.alerts.adjustBudget")}
+          </Button>
+        ) : null}
+        {onResetSpend ? (
+          <Button variant="outline" size="sm" onClick={onResetSpend}>
+            {t("keyDetail.overview.alerts.resetSpend")}
+          </Button>
+        ) : null}
       </AlertAction>
     );
   }
 
   if (!href) return null;
   return (
-    <AlertAction>
+    <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
       <Button variant="outline" size="sm" render={<a href={href} />} nativeButton={false}>
         {t(`keyDetail.overview.alerts.open.${scope}` as ParseKeys)}
       </Button>
@@ -250,7 +248,7 @@ function UsedUpAlert({
   const reset = resetSentence(budget, formatBudgetResetTime(effectiveResetAt, t, i18n.language));
   const owner = ownerText(budget, true);
   return (
-    <Alert variant="error">
+    <Alert variant="error" className="has-data-[slot=alert-action]:pr-4">
       <CircleAlert aria-hidden />
       <AlertTitle>{t("keyDetail.overview.alerts.usedUpTitle", { owner: t(owner.key, owner.values) })}</AlertTitle>
       <AlertDescription>
@@ -290,7 +288,7 @@ function NearLimitAlert({
     reset: t(reset.key, reset.values),
   };
   return (
-    <Alert variant="warning">
+    <Alert variant="warning" className="has-data-[slot=alert-action]:pr-4">
       <TriangleAlert aria-hidden />
       <AlertTitle>
         {t("keyDetail.overview.alerts.nearLimitTitle", {

@@ -547,7 +547,7 @@ describe("KeyInfoView budget reset visibility", () => {
       />,
     );
 
-    expect(await screen.findByText("The key budget is at 95% of its budget")).toBeInTheDocument();
+    expect(await screen.findByText("The key budget is at 95% of its limit")).toBeInTheDocument();
     expect(screen.getByText(/Only \$79\.50 left before requests with this key are blocked/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Adjust budget" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset spend" })).toBeInTheDocument();

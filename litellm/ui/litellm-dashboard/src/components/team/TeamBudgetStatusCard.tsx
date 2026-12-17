@@ -85,7 +85,7 @@ export function TeamBudgetAlert({
       reset,
     };
     return (
-      <Alert variant="error" data-testid="team-over-budget-alert">
+      <Alert variant="error" className="has-data-[slot=alert-action]:pr-4" data-testid="team-over-budget-alert">
         <CircleAlert aria-hidden />
         <AlertTitle>{t("teams.teamInfo.overview.overBudgetTitle")}</AlertTitle>
         <AlertDescription>
@@ -93,7 +93,7 @@ export function TeamBudgetAlert({
           {!canAdjustBudget ? ` ${t("teams.teamInfo.overview.askAdminToAdjust")}` : null}
         </AlertDescription>
         {canAdjustBudget ? (
-          <AlertAction>
+          <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
             <Button variant="outline" size="sm" onClick={onAdjustBudget}>
               {t("teams.teamInfo.overview.adjustBudget")}
             </Button>
@@ -110,7 +110,7 @@ export function TeamBudgetAlert({
     reset,
   };
   return (
-    <Alert variant="warning" data-testid="team-near-limit-alert">
+    <Alert variant="warning" className="has-data-[slot=alert-action]:pr-4" data-testid="team-near-limit-alert">
       <TriangleAlert aria-hidden />
       <AlertTitle>
         {t("teams.teamInfo.overview.nearLimitTitle", { percent: Math.round(status.usagePercent ?? 0) })}
@@ -120,7 +120,7 @@ export function TeamBudgetAlert({
         {!canAdjustBudget ? ` ${t("teams.teamInfo.overview.askAdminToAdjust")}` : null}
       </AlertDescription>
       {canAdjustBudget ? (
-        <AlertAction>
+        <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={onAdjustBudget}>
             {t("teams.teamInfo.overview.adjustBudget")}
           </Button>

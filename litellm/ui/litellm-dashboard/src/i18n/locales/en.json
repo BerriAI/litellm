@@ -3325,7 +3325,7 @@
         "unblock": "Unblock",
         "usedUpTitle": "{{owner}} is used up",
         "usedUpDescription": "Requests with this key fail until it resets. {{spend}} of {{limit}} spent. {{reset}}",
-        "nearLimitTitle": "{{owner}} is at {{percent}}% of its budget",
+        "nearLimitTitle": "{{owner}} is at {{percent}}% of its limit",
         "nearLimitBlocksDescription": "Only {{remaining}} left before requests with this key are blocked ({{spend}} of {{limit}} spent). {{reset}}",
         "nearLimitThrottlesDescription": "Only {{remaining}} left before requests with this key are throttled ({{spend}} of {{limit}} spent). {{reset}}",
         "adjustBudget": "Adjust budget",
