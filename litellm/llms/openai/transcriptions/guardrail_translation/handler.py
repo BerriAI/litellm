@@ -441,6 +441,14 @@ def _repunctuated(copy: str, original: str, change: str) -> str:
     return _with_edges(copy, *_edges(original, change))
 
 
+def _carried_marks(copy: str, original: str, change: str) -> str:
+    before, found, after = original.partition(copy)
+    if found:
+        return change.removeprefix(before).removesuffix(after)
+    lead, kept, trail = copy.partition(original)
+    return lead + change + trail if kept else change
+
+
 def _carried_token(copy: str, original: str, change: str) -> str:
     if original == change:
         return copy
@@ -450,6 +458,8 @@ def _carried_token(copy: str, original: str, change: str) -> str:
         return _repunctuated(copy, original, change)
     if change.startswith(original):
         return copy + change.removeprefix(original)
+    if not _letters_and_digits((copy,)):
+        return _carried_marks(copy, original, change)
     copy_lead, copy_trail = _punctuation_around(copy)
     original_lead, original_trail = _punctuation_around(original)
     lead: Final = copy_lead if change.startswith(original_lead) or not original_lead.endswith(copy_lead) else ""
@@ -648,8 +658,19 @@ def _glue_around(
     )
 
 
+def _previous_change(originals: tuple[str, ...], changes: tuple[str, ...], index: int) -> tuple[str, str]:
+    return next(
+        ((originals[before], changes[before]) for before in range(index - 1, -1, -1) if changes[before]), ("", "")
+    )
+
+
 def _reglued(
-    copy: str, original: str, change: str, glue: tuple[Mapping[str, str], Mapping[str, str]], symbols: frozenset[str]
+    copy: str,
+    original: str,
+    change: str,
+    glue: tuple[Mapping[str, str], Mapping[str, str]],
+    previous: tuple[str, str],
+    symbols: frozenset[str],
 ) -> str | None:
     copy_lead, copy_trail = _punctuation_around(copy)
     (original_lead, change_lead), (original_trail, change_trail) = _edges(original, change)
@@ -661,11 +682,12 @@ def _reglued(
     symbol_characters: Final = frozenset("".join(symbols))
     carried: Final = _carried_token(copy[len(lead_glue) : len(copy) - len(trail_glue)], original, change)
     repunctuated: Final = not _changed(original, change)
+    previous_original, previous_change = (original, carried) if carried else previous
     lead_written: Final = (repunctuated and change_lead != original_lead) or (
         carried.startswith(lead_glue) and not original.startswith(lead_glue)
     )
     trail_written: Final = (repunctuated and change_trail != original_trail) or (
-        carried.endswith(trail_glue) and not original.endswith(trail_glue)
+        previous_change.endswith(trail_glue) and not previous_original.endswith(trail_glue)
     )
     return (
         _symbol_glue(lead_glue, before, symbol_characters, lead_written)
@@ -677,7 +699,11 @@ def _reglued(
 def _carried_word(
     copy: str, originals: tuple[str, ...], changes: tuple[str, ...], index: int, symbols: frozenset[str]
 ) -> str:
-    return _reglued(copy, originals[index], changes[index], _glue_around(originals, changes, index), symbols) or ""
+    previous: Final = _previous_change(originals, changes, index)
+    return (
+        _reglued(copy, originals[index], changes[index], _glue_around(originals, changes, index), previous, symbols)
+        or ""
+    )
 
 
 def _carried_span(
