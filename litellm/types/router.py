@@ -29,7 +29,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from openai import Timeout as SDKTimeout
 from pydantic import (
-    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -599,10 +598,19 @@ def _none_when_malformed_outside_strict_validation(
         return None
 
 
-def _reject_negative_or_non_finite_number(value: object) -> object:
-    if isinstance(value, (int, float)) and (not math.isfinite(value) or value < 0):
+def _refuse_negative_or_non_finite_number(
+    value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+) -> object:
+    if not isinstance(value, (int, float)) or (math.isfinite(value) and value >= 0):
+        return _OPAQUE_VALUE.validate_python(handler(value))
+    if info.context is _STRICT_LITELLM_PARAMS:
         raise ValueError("must be a finite number >= 0")
-    return value
+    verbose_logger.warning("Ignoring deployment %s=%r: it must be a finite number >= 0", info.field_name, value)
+    return None
+
+
+def assign_litellm_param_strictly(params: BaseModel, name: str, value: object) -> None:
+    _ = type(params).__pydantic_validator__.validate_assignment(params, name, value, context=_STRICT_LITELLM_PARAMS)
 
 
 _DAILY_RESET_TIME_PATTERN: Final = re.compile(r"\d{2}:\d{2}")
@@ -634,9 +642,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     oauth_client_secret: str | None = Field(default=None, repr=False)
     oauth_scope: str | None = None
     responses_api_version: str | None = None
-    tpm: Annotated[int, Field(ge=0)] | None = None
-    rpm: Annotated[int, Field(ge=0)] | None = None
-    weight: Annotated[object, AfterValidator(_reject_negative_or_non_finite_number)] = None
+    tpm: Annotated[int | None, WrapValidator(_refuse_negative_or_non_finite_number)] = None
+    rpm: Annotated[int | None, WrapValidator(_refuse_negative_or_non_finite_number)] = None
+    weight: Annotated[object, WrapValidator(_refuse_negative_or_non_finite_number)] = None
     itpm: int | None = None
     otpm: int | None = None
     tpd: int | None = None
