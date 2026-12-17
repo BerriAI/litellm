@@ -1082,9 +1082,6 @@ _LIVE_SETUP_FRAME: Final = TypeAdapter(_LiveTranslateSetupFrame)
 async def test_vertex_live_translate_setup_carries_the_client_translation_config(
     monkeypatch: pytest.MonkeyPatch, defer_setup: bool
 ) -> None:
-    """Vertex closes a live-translate session with 1007 ("Input translation config is
-    required for S2ST") unless the one setup frame carries translationConfig, so the
-    client's session.update must reach the setup before any audio does."""
     from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
