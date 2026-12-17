@@ -34,7 +34,12 @@ from litellm.constants import (
     LITELLM_PROXY_ADMIN_NAME,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
@@ -119,6 +124,7 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
     authorize_member_auto_router_team,
     authorize_member_auto_router_write,
     auto_router_environment_reference_error,
+    member_may_manage_auto_routers,
     raise_auto_router_environment_reference_error,
 )
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
@@ -443,9 +449,30 @@ class _DumpedModelRow:
     deployment: Deployment
 
 
+def _stored_deployment(fields: Mapping[str, object]) -> Deployment:
+    """A stored row holds every string param as ciphertext, which a format check rejects, so a string param
+    that fails validation is held out and put back as stored."""
+    try:
+        return Deployment.model_validate(fields)
+    except ValidationError as error:
+        stored_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+        rejected: Final = {
+            name
+            for location in (failure["loc"] for failure in error.errors())
+            if len(location) == 2 and location[0] == "litellm_params" and isinstance(name := location[1], str)
+        }
+        as_stored: Final = {name: value for name in rejected if isinstance(value := stored_params.get(name), str)}
+        if not as_stored:
+            raise
+    validated: Final = Deployment.model_validate(
+        {**fields, "litellm_params": {name: value for name, value in stored_params.items() if name not in as_stored}}
+    )
+    return validated.model_copy(update={"litellm_params": validated.litellm_params.model_copy(update=as_stored)})
+
+
 def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
     fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
-    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
+    return _DumpedModelRow(fields=fields, deployment=_stored_deployment(fields))
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
@@ -581,10 +608,7 @@ def _raise_on_strategy_router_write_violation(
     )
 
 
-def _reject_non_admin_blocked_flag_on_create(
-    blocked: bool | None,
-    user_api_key_dict: UserAPIKeyAuth,
-) -> None:
+def _blocked_flag_refusal_on_create(blocked: bool | None, user_api_key_dict: UserAPIKeyAuth) -> ProxyException | None:
     """Same proxy-admin-only rule patch_model applies to the blocked flag: a team admin passed
     the team-scoped auth check above, but must not be able to create a model already paused out
     from under the proxy admin.
@@ -593,13 +617,25 @@ def _reject_non_admin_blocked_flag_on_create(
     every create already lands in, and dashboards and SDKs send the whole model shape on every
     create, so refusing the flag's presence would turn a working non-admin create into a 403.
     """
-    if blocked and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise ProxyException(
-            message="Only proxy admins can set a model's blocked flag.",
-            type=ProxyErrorTypes.auth_error.value,
-            code=status.HTTP_403_FORBIDDEN,
-            param="blocked",
-        )
+    if not blocked or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return None
+    return ProxyException(
+        message="Only proxy admins can set a model's blocked flag.",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param="blocked",
+    )
+
+
+def _blocked_flag_refusal_on_patch(blocked: bool | None, user_api_key_dict: UserAPIKeyAuth) -> ProxyException | None:
+    if blocked is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return None
+    return ProxyException(
+        message="Only proxy admins can change a model's blocked flag.",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param="blocked",
+    )
 
 
 def _stored_credential_name(existing_litellm_params: GenericLiteLLMParams | None) -> str | None:
@@ -1010,9 +1046,7 @@ async def _auto_router_capability_slot(
                     if current_row is not None
                     else None
                 )
-                current_model: Final = (
-                    Deployment.model_validate(current_row.model_dump()) if current_row is not None else None
-                )
+                current_model: Final = _dump_model_row(current_row).deployment if current_row is not None else None
                 if (
                     current_identity is None
                     or current_identity.created_by != member_write.actor.user_id
@@ -2106,6 +2140,7 @@ async def patch_model(
         )
         remaining_params: Final = db_model.litellm_params.model_copy(update=dict.fromkeys(removals))
         destination_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+        blocked_flag_refusal: Final = _blocked_flag_refusal_on_patch(patch_data.blocked, user_api_key_dict)
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=db_model,
             user_api_key_dict=user_api_key_dict,
@@ -2115,6 +2150,7 @@ async def patch_model(
             member_operation="update",
             incoming_model_params=patch_data,
             destination_team_id=destination_team_id,
+            blocked_flag_refusal=blocked_flag_refusal,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
         member_marker: Final = (
@@ -2150,13 +2186,8 @@ async def patch_model(
         # Pause/resume (`blocked`) is a proxy-admin-only privilege. Team admins
         # passed the auth check above for team-scoped models, but they must not
         # be able to unblock (or block) a model their proxy admin has paused.
-        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            raise ProxyException(
-                message="Only proxy admins can change a model's blocked flag.",
-                type=ProxyErrorTypes.auth_error.value,
-                code=status.HTTP_403_FORBIDDEN,
-                param="blocked",
-            )
+        if blocked_flag_refusal is not None:
+            raise blocked_flag_refusal
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=incoming_params,
@@ -3226,6 +3257,7 @@ class ModelManagementAuthChecks:
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
         destination_team_id: str | None = None,
+        blocked_flag_refusal: ProxyException | None = None,
     ) -> Literal[True] | MemberAutoRouterWrite | LiteLLM_TeamTable:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
@@ -3280,6 +3312,12 @@ class ModelManagementAuthChecks:
 
             caller_is_admin: Final = await get_team_access().allows(user_api_key_dict, team_obj, TEAM_ADMIN_ONLY)
             if member_operation is not None and not caller_is_admin:
+                if (
+                    blocked_flag_refusal is not None
+                    and premium_user
+                    and not member_may_manage_auto_routers(user_api_key_dict=user_api_key_dict, team=team_obj)
+                ):
+                    raise blocked_flag_refusal
                 from litellm.proxy.proxy_server import llm_router
 
                 if llm_router is None or (member_operation == "update" and incoming_model_params is None):
@@ -3617,6 +3655,7 @@ async def add_new_model(
                 status_code=403,
                 detail="Model creation is disabled for internal users by disable_model_add_for_internal_users.",
             )
+        blocked_flag_refusal: Final = _blocked_flag_refusal_on_create(model_params.blocked, user_api_key_dict)
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=model_params,
             user_api_key_dict=user_api_key_dict,
@@ -3624,10 +3663,12 @@ async def add_new_model(
             premium_user=premium_user,
             incoming_params=submitted_litellm_params(model_params.litellm_params),
             member_operation="create",
+            blocked_flag_refusal=blocked_flag_refusal,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
 
-        _reject_non_admin_blocked_flag_on_create(model_params.blocked, user_api_key_dict)
+        if blocked_flag_refusal is not None:
+            raise blocked_flag_refusal
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=model_params.litellm_params,

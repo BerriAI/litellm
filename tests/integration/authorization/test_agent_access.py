@@ -322,6 +322,30 @@ def test_agent_permissions_on_keys_teams_and_access_groups_gate_a2a_send_and_car
         assert wire.drain() == (), emptied_outcomes
 
 
+def test_deleting_an_agent_drops_it_from_unified_access_groups(gateway: Gateway) -> None:
+    marker: Final = "agent-group-" + uuid.uuid4().hex
+    with gateway.scenario() as scenario:
+        kept: Final = _register_agent(gateway, scenario, marker + "-kept", "http://127.0.0.1:9")
+        created_agent: Final = gateway.request(
+            "POST",
+            "/v1/agents",
+            {"agent_name": marker + "-deleted", "agent_card_params": _peer_card("http://127.0.0.1:9", marker)},
+        )
+        assert created_agent.status_code == 200, created_agent.text
+        deleted: Final = created_agent.json()["agent_id"]
+        created_group: Final = gateway.request(
+            "POST", "/v1/access_group", {"access_group_name": marker, "access_agent_ids": [deleted, kept]}
+        )
+        assert created_group.status_code == 201, created_group.text
+        group: Final = created_group.json()["access_group_id"]
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+        removed: Final = gateway.request("DELETE", f"/v1/agents/{deleted}")
+        assert removed.status_code == 200, removed.text
+        stored: Final = gateway.request("GET", f"/v1/access_group/{group}")
+        assert stored.status_code == 200, stored.text
+        assert stored.json()["access_agent_ids"] == [kept], stored.text
+
+
 def test_a2a_refusals_answer_as_jsonrpc_errors_that_echo_the_callers_request_id(gateway: Gateway) -> None:
     marker: Final = "a2arefuse" + uuid.uuid4().hex[:12]
 
