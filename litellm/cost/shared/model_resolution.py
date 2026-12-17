@@ -595,17 +595,17 @@ def serving_provider(completion_response: object, model: str | None) -> str | No
     ) or get_provider_for_cost_calc(model or _get_response_model(completion_response))
 
 
-def _without_inherited_rates(info: ModelInfoBase, entry: Mapping[str, object]) -> ModelInfoBase:
-    """``info`` without the rates a catalog row of the same name lent it, which a deployment with an id of its own never gets."""
+_ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider", "mode"})
+
+
+def _without_inherited_fields(info: ModelInfoBase, entry: Mapping[str, object]) -> ModelInfoBase:
+    """``info`` without what a catalog row of the same name lent it, which a deployment with an id of its own never gets."""
     registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
     if not registered:
         return info
+    kept: Final = registered | _ROW_IDENTITY_FIELDS
     return cast(  # cast-ok: the fields are the ones info has, each holding its own value or None
-        ModelInfoBase,
-        {
-            field: None if field not in registered and ("cost" in field or _is_rate_field(field)) else value
-            for field, value in info.items()
-        },
+        ModelInfoBase, {field: value if field in kept else None for field, value in info.items()}
     )
 
 
@@ -625,7 +625,7 @@ def foreign_deployment_model_info(
     info: Final = registered_row_model_info(router_model_id, request_provider)
     if isinstance(info, ModelInfoLookupMiss):
         return None
-    return ModelInfo(**_without_inherited_rates(info, entry), supported_openai_params=None)
+    return ModelInfo(**_without_inherited_fields(info, entry), supported_openai_params=None)
 
 
 def own_provider_row(row: ModelInfo | None, request_provider: str | None) -> ModelInfo | None:
