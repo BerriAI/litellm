@@ -379,12 +379,14 @@ def _build_scim_metadata(
     enterprise: SCIMEnterpriseUser | None = None,
     entitlements: list[SCIMMultiValuedAttribute] | None = None,
     roles: list[SCIMMultiValuedAttribute] | None = None,
+    user_name: str | None = None,
 ) -> dict[str, object]:
     """Build metadata dictionary with SCIM data."""
     metadata: Final[dict[str, object]] = {
         "scim_metadata": LiteLLM_UserScimMetadata(
             givenName=given_name,
             familyName=family_name,
+            userName=user_name,
         ).model_dump()
     }
 
@@ -1839,7 +1841,11 @@ async def get_users(
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
-        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
+        rewrite_user_name: Final = (
+            matched_user_name
+            if total_count == 1 and len(users) == 1 and ScimTransformations.stored_scim_user_name(users[0]) is None
+            else None
+        )
 
         # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
@@ -1920,6 +1926,7 @@ async def create_user(
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
         )
 
         default_role: Final = _default_scim_user_role()
@@ -2001,6 +2008,7 @@ async def update_user(
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
         )
 
         # SCIM User.groups is readOnly (RFC 7643 4.1.2): IdPs sync membership via /Groups and send
@@ -2291,18 +2299,20 @@ def _handle_active_update(op_type: str, value: object, metadata: dict[str, objec
         metadata["scim_active"] = bool_val
 
 
+_SCIM_NAME_METADATA_KEYS: Final = MappingProxyType(
+    {"name.givenname": "givenName", "name.familyname": "familyName", "username": "userName"}
+)
+
+
 def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: dict[str, object]) -> None:
-    """Handle name field updates (givenName, familyName)."""
-    if path == "name.givenname":
-        if op_type == "remove":
-            scim_metadata.pop("givenName", None)
-        else:
-            scim_metadata["givenName"] = str(value)
-    elif path == "name.familyname":
-        if op_type == "remove":
-            scim_metadata.pop("familyName", None)
-        else:
-            scim_metadata["familyName"] = str(value)
+    """Handle updates of the names kept in SCIM metadata (givenName, familyName, userName)."""
+    key: Final = _SCIM_NAME_METADATA_KEYS.get(path)
+    if key is None:
+        return
+    if op_type == "remove":
+        scim_metadata.pop(key, None)
+    else:
+        scim_metadata[key] = str(value)
 
 
 def _is_group_path(path: str | None) -> bool:
@@ -2638,6 +2648,8 @@ def _apply_patch_ops(
                     _handle_displayname_update(op_type, val, update_data)
                 elif key_lower == "externalid":
                     _handle_externalid_update(op_type, val, update_data)
+                elif key_lower == "username":
+                    _handle_name_update(key_lower, op_type, val, scim_metadata)
                 elif key_lower in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
                     _handle_multi_valued_attribute_update(key_lower, op_type, val, metadata)
                 elif key_lower == "name" and isinstance(val, dict):
@@ -2658,7 +2670,7 @@ def _apply_patch_ops(
             _handle_externalid_update(op_type, value, update_data)
         elif path == "active":
             _handle_active_update(op_type, value, metadata)
-        elif path in ("name.givenname", "name.familyname"):
+        elif path in _SCIM_NAME_METADATA_KEYS:
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
             _handle_multi_valued_attribute_update(path, op_type, value, metadata)
