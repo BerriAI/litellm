@@ -115,7 +115,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
 
   const handlePricingModelChange =
     (onChange: (value: string) => void) =>
-    (value: "per_token" | "per_second" | null): void => {
+    (value: string | null): void => {
       if (value !== null) onChange(value);
     };
 
