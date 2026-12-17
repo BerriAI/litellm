@@ -109129,6 +109129,65 @@
         ],
         "supports_vision": true
     },
+    "fal_ai/meta/muse-video-2/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "per second of generated video, at the rate fal bills, which is half the page rate ($0.08 per second); fal charges x-fal-billable-units times the pricing API unit price $0.04, and one second is 1 unit; 720p is the only resolution; a 4 second 720p call was billed $0.16 by the usage API on 2026-12-17 (ruling fal-ai-muse-video-2-generation-rows-follow-billed-rate-half-of-page)"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.04,
+        "output_cost_per_second_720p": 0.04,
+        "source": "https://fal.ai/models/meta/muse-video-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/meta/muse-video-2/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "per second of generated video, at the rate fal bills, which is half the page rate ($0.08 per second); fal charges x-fal-billable-units times the pricing API unit price $0.04, and one second is 1 unit; 720p is the only resolution; a 4 second 720p call was billed $0.16 by the usage API on 2026-12-17 (ruling fal-ai-muse-video-2-generation-rows-follow-billed-rate-half-of-page)"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.04,
+        "output_cost_per_second_720p": 0.04,
+        "source": "https://fal.ai/models/meta/muse-video-2/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/meta/muse-video-2/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "per second of generated video, at the rate fal bills, which is half the page rate ($0.08 per second); fal charges x-fal-billable-units times the pricing API unit price $0.04, and one second is 1 unit; 720p is the only resolution; a 4 second 720p call was billed $0.16 by the usage API on 2026-12-17 (ruling fal-ai-muse-video-2-generation-rows-follow-billed-rate-half-of-page)"
+        },
+        "mode": "video_generation",
+        "output_cost_per_second": 0.04,
+        "output_cost_per_second_720p": 0.04,
+        "source": "https://fal.ai/models/meta/muse-video-2/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "fal_ai/minimax/h3-max-turbo/extend-video": {
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate"},
@@ -109152,7 +109211,7 @@
     },
     "fal_ai/minimax/h3-max-turbo/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, $0.05 at 480p, $0.08 at 768p, and $0.16 at 1080p on the page as fetched 2026-12-17 (ruling fal-ai-minimax-h3-max-turbo-reference-to-video-follow-page-and-billed-rate); output_cost_per_second is the default resolution 768p rate; reference tokens beyond the included 4,096 cost $0.02 per 1K and are not tracked"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.05 at 480p, $0.08 at 768p, and $0.16 at 1080p on the page as fetched 2026-12-17 and as fal billed 2 second calls on 2026-12-17, $0.10, $0.16, and $0.32 (ruling fal-ai-minimax-h3-max-turbo-reference-to-video-doubled-page-rate-billed); output_cost_per_second is the default resolution 768p rate; reference tokens beyond the included 4,096 cost $0.02 per 1K and are not tracked"},
         "mode": "video_generation",
         "output_cost_per_second": 0.08,
         "output_cost_per_second_1080p": 0.16,
