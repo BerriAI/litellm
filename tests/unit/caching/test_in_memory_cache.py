@@ -463,3 +463,23 @@ async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> Non
     assert await cache.async_get_ttl("window") == 45
     assert await cache.async_get_ttl("gone") is None
     assert await cache.async_get_ttl("never_set") is None
+
+
+def test_updating_existing_key_in_full_cache_does_not_evict_other_entries() -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(max_size_in_memory=2, default_ttl=600, clock=lambda: now["t"])
+    cache.set_cache("a", 1, ttl=600)
+    cache.set_cache("b", 2, ttl=60)
+
+    cache.set_cache("a", 99)
+    assert cache.get_cache("a") == 99
+    assert cache.get_cache("b") == 2
+
+    assert cache.increment_cache("a", 1) == 100
+    assert cache.get_cache("b") == 2
+
+    # Inserting a genuinely new key when full still evicts the earliest-expiring entry ("b")
+    cache.set_cache("c", 3, ttl=120)
+    assert cache.get_cache("a") == 100
+    assert cache.get_cache("b") is None
+    assert cache.get_cache("c") == 3

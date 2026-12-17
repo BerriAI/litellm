@@ -112,19 +112,7 @@ class InMemoryCache(BaseCache):
         self.cache_dict.pop(key, None)
         self.ttl_dict.pop(key, None)
 
-    def evict_cache(self):
-        """
-        Eviction policy:
-        1. First, remove expired items from ttl_dict and cache_dict
-        2. If cache is still at or above max_size_in_memory, evict items with earliest expiration times
-
-
-        This guarantees the following:
-        - 1. When item ttl not set: At minimum each item will remain in memory for the default ttl
-        - 2. When ttl is set: the item will remain in memory for at least that amount of time, unless cache size requires eviction
-        - 3. the size of in-memory cache is bounded
-
-        """
+    def _evict_expired(self) -> None:
         current_time: Final = self._clock()
 
         # Step 1: Remove expired or outdated items
@@ -148,8 +136,23 @@ class InMemoryCache(BaseCache):
             ]
             heapq.heapify(self.expiration_heap)
 
-        # Step 2: Evict if cache is still full
-        while self.expiration_heap and len(self.cache_dict) >= self.max_size_in_memory:
+    def evict_cache(self, *, reserve_slot: bool = True):
+        """
+        Eviction policy:
+        1. First, remove expired items from ttl_dict and cache_dict
+        2. If cache is still at or above target capacity, evict items with earliest expiration times
+
+        When `reserve_slot=True` (default), ensures at least one free slot remains
+        for an incoming key (`len(cache_dict) < max_size_in_memory`). When
+        `reserve_slot=False`, preserves existing entries up to `max_size_in_memory`
+        (e.g. when updating an already-present key in place).
+        """
+        self._evict_expired()
+
+        capacity_limit: Final = max(self.max_size_in_memory - (1 if reserve_slot else 0), 0)
+
+        # Step 2: Evict if cache exceeds target capacity
+        while self.expiration_heap and len(self.cache_dict) > capacity_limit:
             expiration_time, key = heapq.heappop(self.expiration_heap)
             # Skip if key was removed or updated
             if self.ttl_dict.get(key) == expiration_time:
@@ -157,7 +160,7 @@ class InMemoryCache(BaseCache):
 
         if not self.expiration_heap:
             untracked_keys: Final = self._cache_keys()
-            overflow: Final = len(untracked_keys) - self.max_size_in_memory + 1
+            overflow: Final = len(untracked_keys) - capacity_limit
             for untracked_key in untracked_keys[: max(overflow, 0)]:
                 self._remove_key(untracked_key)
 
@@ -184,10 +187,10 @@ class InMemoryCache(BaseCache):
         with self._write_lock:
             if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
                 return
-            # Always prune expired/outdated heap roots before inserting.
-            # This keeps expiration_heap bounded even when the live cache stays
-            # below max_size_in_memory and keys are reinserted after TTL expiry.
-            self.evict_cache()
+            # Always prune expired/outdated heap roots before inserting, and only
+            # reserve a new slot when the key is not already live in the cache.
+            self._evict_expired()
+            self.evict_cache(reserve_slot=key not in self.cache_dict)
             if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
                 return
 
