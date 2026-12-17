@@ -353,6 +353,29 @@ def test_every_mantle_claude_row_routes_structured_output_the_way_the_row_says(
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_both_mantle_routes_send_a_claude_json_schema_the_same_way() -> None:
+    models: Final = tuple(
+        key.removeprefix("bedrock/mantle/")
+        for key in litellm.model_cost
+        if key.startswith("bedrock/mantle/anthropic.claude")
+        and f"bedrock_{key.removeprefix('bedrock/')}" in litellm.model_cost
+    )
+    request: Final = {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}
+    }
+    sends_natively: Final = {
+        model: tuple(
+            "format" in _sent_mantle_body(f"{route}{model}", _text_answer, **request).get("output_config", {})
+            for route in ("bedrock_mantle/", "bedrock/mantle/")
+        )
+        for model in models
+    }
+
+    assert "anthropic.claude-opus-5-5" in sends_natively
+    assert {model: routes for model, routes in sends_natively.items() if routes[0] is not routes[1]} == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
     "model", ("bedrock_mantle/anthropic.claude-opus-4-8", "bedrock/mantle/anthropic.claude-haiku-4-5")
 )
