@@ -1219,7 +1219,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     type=int,
     help="Set timeout in seconds for completion calls",
 )
-@click.option("--drop_params", is_flag=True, help="Drop any unmapped params")
+@click.option("--drop_params", "--best_effort", is_flag=True, help="Drop any unmapped params")
 @click.option(
     "--add_function_to_prompt",
     is_flag=True,
