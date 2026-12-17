@@ -58393,15 +58393,6 @@ export interface components {
              */
             type?: "approximate";
         };
-        /** updateDeployment */
-        updateDeployment: {
-            /** Blocked */
-            blocked?: boolean | null;
-            litellm_params?: components["schemas"]["updateLiteLLMParams"] | null;
-            model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
-            /** Model Name */
-            model_name?: string | null;
-        };
         /** updateLiteLLMParams */
         updateLiteLLMParams: {
             /** Adaptive Router Config */
@@ -77392,7 +77383,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["updateDeployment"];
+                "application/json": components["schemas"]["PatchModelRequest"];
             };
         };
         responses: {
