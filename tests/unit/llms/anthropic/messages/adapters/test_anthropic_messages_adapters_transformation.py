@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Any, Final, cast
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -45,6 +46,7 @@ from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.vertex_ai.gemini.transformation import async_transform_request_body
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
     AnthropicMessagesRequest,
@@ -5986,9 +5988,9 @@ def test_user_pdf_document_reaches_openai_compatible_providers_as_file_part(
 URL_PDF_BYTES: Final = b"%PDF-1.4 url-source regression fixture"
 
 
-def _served_pdf_url(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> str:
+def _served_pdf_url(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, suffix: str = ".pdf") -> str:
     monkeypatch.setattr(litellm, "user_url_validation", False)
-    pdf_url: Final = f"https://docs.example/{uuid.uuid4().hex}.pdf"
+    pdf_url: Final = f"https://docs.example/{uuid.uuid4().hex}{suffix}"
     respx_mock.get(pdf_url).mock(
         return_value=httpx.Response(200, content=URL_PDF_BYTES, headers={"Content-Type": "application/pdf"})
     )
@@ -6027,7 +6029,7 @@ def _inlined_url_pdf_question(filename: str) -> list[dict[str, object]]:
 
 @pytest.mark.parametrize(
     ("title", "expected_filename"),
-    [(None, "document.pdf"), ("Quarterly report", "Quarterly report")],
+    [(None, "document.pdf"), ("Quarterly report", "Quarterly report.pdf"), ("brief.PDF", "brief.PDF")],
 )
 def test_user_url_pdf_document_reaches_openai_compatible_providers_as_inlined_file_part(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, title: str | None, expected_filename: str
@@ -6037,6 +6039,47 @@ def test_user_url_pdf_document_reaches_openai_compatible_providers_as_inlined_fi
     request_messages: Final = _run_chat_completions_pipeline(_url_pdf_question(pdf_url, title))
 
     assert request_messages == _inlined_url_pdf_question(expected_filename)
+
+
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+async def test_url_pdf_document_reaches_vertex_gemini_inlined_unless_its_link_names_a_pdf(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extensionless_url: Final = _served_pdf_url(respx_mock, monkeypatch, suffix="")
+    named_url: Final = f"https://docs.example/{uuid.uuid4().hex}.pdf"
+    messages: Final = [
+        AnthropicMessagesUserMessageParam(
+            role="user",
+            content=[
+                {"type": "document", "title": "Quarterly report", "source": {"type": "url", "url": extensionless_url}},
+                {"type": "document", "source": {"type": "url", "url": named_url}},
+                {"type": "text", "text": "What is the codeword?"},
+            ],
+        )
+    ]
+
+    body: Final = await async_transform_request_body(
+        gemini_api_key=None,
+        messages=LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(messages=messages),
+        api_base=None,
+        model="gemini-3.5-flash",
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params={},
+        logging_obj=MagicMock(),
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        vertex_project="qa-project",
+        vertex_location="us-central1",
+        vertex_auth_header=None,
+    )
+
+    assert body["contents"][0]["parts"] == [
+        {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(URL_PDF_BYTES).decode()}},
+        {"file_data": {"mime_type": "application/pdf", "file_uri": named_url}},
+        {"text": "What is the codeword?"},
+    ]
 
 
 def test_cloud_storage_url_pdf_document_keeps_its_image_url_part_for_providers_that_read_it() -> None:
@@ -6212,7 +6255,7 @@ async def test_chat_bridge_tool_result_text_block_without_text_reaches_the_model
 async def test_chat_bridge_url_pdf_document_reaches_azure_as_inlined_file_part(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pdf_url: Final = _served_pdf_url(respx_mock, monkeypatch)
+    pdf_url: Final = _served_pdf_url(respx_mock, monkeypatch, suffix="")
     route: Final = _chat_bridge_route(respx_mock)
 
     await litellm.anthropic.messages.acreate(
@@ -6223,7 +6266,7 @@ async def test_chat_bridge_url_pdf_document_reaches_azure_as_inlined_file_part(
         messages=_url_pdf_question(pdf_url, "Quarterly report"),
     )
 
-    assert json.loads(route.calls.last.request.read())["messages"] == _inlined_url_pdf_question("Quarterly report")
+    assert json.loads(route.calls.last.request.read())["messages"] == _inlined_url_pdf_question("Quarterly report.pdf")
 
 
 def _user_text_beside(text_block: Mapping[str, object]) -> list[dict[str, object]]:

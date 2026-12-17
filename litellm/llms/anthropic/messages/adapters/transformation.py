@@ -1836,9 +1836,7 @@ class LiteLLMAnthropicMessagesAdapter:
         if remote_document is not None:
             return ChatCompletionFileObject(
                 type="file",
-                file=ChatCompletionFileObjectFile(
-                    filename=remote_document.filename, file_id=remote_document.url, format="application/pdf"
-                ),
+                file=ChatCompletionFileObjectFile(filename=remote_document.filename, file_id=remote_document.url),
             )
         return self._source_image_url_part(document.get("source"))
 

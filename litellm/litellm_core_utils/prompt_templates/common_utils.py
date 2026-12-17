@@ -628,10 +628,15 @@ def anthropic_inline_document(document: Mapping[str, object]) -> InlineDocument 
             return None
 
 
+def _pdf_filename(document: Mapping[str, object]) -> str:
+    filename: Final = _document_filename(document)
+    return filename if filename.lower().endswith(".pdf") else f"{filename}.pdf"
+
+
 def anthropic_remote_document(document: Mapping[str, object]) -> RemoteDocument | None:
     match document.get("source"):
         case {"type": "url", "url": str() as url} if url.startswith(REMOTE_URL_PREFIXES):
-            return RemoteDocument(filename=_document_filename(document), url=url)
+            return RemoteDocument(filename=_pdf_filename(document), url=url)
         case _:
             return None
 
