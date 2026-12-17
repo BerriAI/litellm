@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
@@ -725,6 +726,10 @@ def _selected_deployments_or_400(
     return tuple(deployment for deployment in deployments if deployment.model_name in selected_model_names)
 
 
+def _model_names_of(deployments: Sequence[_DeploymentRow]) -> tuple[str, ...]:
+    return tuple(sorted(frozenset(deployment.model_name for deployment in deployments)))
+
+
 async def _find_deployment_or_400(model_id: str, prisma_client: PrismaClient) -> object:
     deployment: Final = await _model_table(prisma_client).find_unique(where={"model_id": model_id})
     if deployment is None:
@@ -909,6 +914,12 @@ async def create_model_group(
                 },
             )
 
+        applied_model_names: Final = (
+            list(_model_names_of(await find_many_in(_model_table(prisma_client), "model_id", data.model_ids)))
+            if data.model_ids
+            else data.model_names
+        )
+
         # Update deployments using the appropriate method
         if use_model_ids:
             assert data.model_ids is not None
@@ -943,7 +954,7 @@ async def create_model_group(
 
         return NewModelGroupResponse(
             access_group=data.access_group,
-            model_names=data.model_names,
+            model_names=applied_model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
@@ -1171,7 +1182,7 @@ async def update_access_group(
 
         return NewModelGroupResponse(
             access_group=access_group,
-            model_names=data.model_names,
+            model_names=list(_model_names_of(selected_deployments)) if has_model_ids else data.model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
