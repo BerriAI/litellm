@@ -40,6 +40,12 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
             "input_cost_per_token": OTHER_INPUT,
             "output_cost_per_token": OTHER_OUTPUT,
         },
+        "acme-video": {
+            "litellm_provider": "openai",
+            "mode": "video_generation",
+            "output_cost_per_second": 0.1,
+            "input_cost_per_image": 0.04,
+        },
         "acme-other": {
             "litellm_provider": "openai",
             "mode": "chat",
@@ -172,6 +178,29 @@ def test_a_video_deployment_that_sets_only_a_resolution_rate_lists_the_rate_its_
     assert source == "litellm_params"
     assert billed == pytest.approx(rate * seconds)
     assert "input_cost_per_token" not in _sources(row)
+
+
+def test_a_video_deployment_lists_the_input_image_rate_its_videos_bill_from_the_cost_map(catalog: None) -> None:
+    from litellm.cost.shared.model_resolution import deployment_model_info
+    from litellm.cost.video.calculator import ProviderVideoGenerationCostCalculator, VideoGenerationCostRequest
+
+    row: Final = _listed({"output_cost_per_second_1080p": 0.25}, {"id": "rp-video-images"}, model="openai/acme-video")
+    seconds: Final = 4.0
+    images: Final = 3
+    billed: Final = ProviderVideoGenerationCostCalculator().calculate(
+        VideoGenerationCostRequest(
+            model="acme-video",
+            custom_llm_provider="openai",
+            usage={"duration_seconds": seconds, "video_resolution": "1080p", "billable_input_image_count": images},
+            model_info=deployment_model_info(None, True, "rp-video-images"),
+        )
+    )
+
+    sources: Final = _sources(row)
+    video_rate, video_source = sources["output_cost_per_second_1080p"]
+    image_rate, image_source = sources["input_cost_per_image"]
+    assert (video_source, image_source) == ("litellm_params", "cost_map")
+    assert billed == pytest.approx(video_rate * seconds + image_rate * images)
 
 
 def test_a_price_the_row_listed_as_zero_stays_zero_when_no_rate_bills_it(catalog: None) -> None:

@@ -131,6 +131,32 @@ def _serving_provider(model: str | None, provider: object) -> str | None:
     return prefix if prefix in litellm.provider_list else None
 
 
+def _own_model_cost_map_row(model: str | None, provider: str | None) -> tuple[str, Mapping[str, object]] | None:
+    return pricing_entry_for_cost_calc(
+        model=model,
+        completion_response=None,
+        custom_llm_provider=provider,
+        custom_pricing=False,
+        base_model=None,
+        router_model_id=None,
+        region_name=None,
+        litellm_logging_obj=None,
+    )
+
+
+def _set_fields(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: value for field, value in row.items() if value is not None}
+
+
+_VIDEO_INPUT_IMAGE_RATE_FIELD: Final = "input_cost_per_image"
+
+
+def _video_input_image_rate(model: str | None, provider: str | None) -> Mapping[str, object]:
+    row: Final = _own_model_cost_map_row(model, provider)
+    rate: Final = row[1].get(_VIDEO_INPUT_IMAGE_RATE_FIELD) if row is not None else None
+    return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
+
+
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -177,23 +203,21 @@ def runtime_pricing(
     )
     falls_to_cost_map: Final = is_deployment_row and not from_deployment
     billed: Final = (
-        pricing_entry_for_cost_calc(
-            model=model_name,
-            completion_response=None,
-            custom_llm_provider=pricing_provider or provider,
-            custom_pricing=False,
-            base_model=None,
-            router_model_id=None,
-            region_name=None,
-            litellm_logging_obj=None,
-        )
+        _own_model_cost_map_row(model_name, pricing_provider or provider)
         if falls_to_cost_map
         else resolved
         if resolved is not None and (from_deployment or not custom_pricing)
         else None
     )
     key: Final = billed[0] if billed is not None else None
-    entry: Final[Mapping[str, object]] = billed[1] if billed is not None else {}
+    is_video_deployment: Final = from_deployment and serving_call_type == CallTypes.create_video.value
+    entry: Final[Mapping[str, object]] = (
+        {}
+        if billed is None
+        else {**_video_input_image_rate(model_name, pricing_provider or provider), **_set_fields(billed[1])}
+        if is_video_deployment
+        else billed[1]
+    )
     deployment: Final = (
         find_deployment(model_id) if from_deployment and model_id is not None and find_deployment is not None else None
     )
