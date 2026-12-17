@@ -561,6 +561,23 @@ async def test_vertex_image_in_a_later_chunk_is_counted_as_image_tokens_when_ver
     assert response.item_usage[250].prompt_tokens_details.image_tokens == 1
 
 
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_chunked_input_has_no_item_usage_when_one_chunk_cannot_be_split_between_its_inputs(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    texts: Final = [f"chunk text {position}" for position in range(250)]
+    response, calls = await _embed_on_vertex(
+        respx_mock, monkeypatch, sync_mode, [*texts, IMAGE_DATA_URL, "a text beside the image"]
+    )
+
+    assert [len(call) for call in calls] == [250, 2]
+    assert len(response.data) == 252
+    assert response.usage.prompt_tokens == 252
+    assert response.item_usage == ()
+
+
 class _FailureSpend(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

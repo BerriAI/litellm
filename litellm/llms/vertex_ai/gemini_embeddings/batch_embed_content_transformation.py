@@ -1158,10 +1158,19 @@ def _summed_usage(usages: Sequence[Usage]) -> Usage:
     )
 
 
-def _chunk_item_usage(chunk: EmbeddingResponse) -> tuple[Usage, ...]:
-    if chunk.item_usage or chunk.usage is None:
-        return chunk.item_usage
-    return (chunk.usage,)
+def _chunk_item_usage(chunk_input: GeminiEmbeddingInput, chunk: EmbeddingResponse) -> tuple[Usage, ...]:
+    if isinstance(chunk_input, list) and len(chunk_input) > 1:
+        return chunk.item_usage if len(chunk.item_usage) == len(chunk_input) else ()
+    return () if chunk.usage is None else (chunk.usage,)
+
+
+def _chunks_item_usage(
+    chunk_inputs: Sequence[GeminiEmbeddingInput], chunks: Sequence[EmbeddingResponse]
+) -> tuple[Usage, ...]:
+    per_chunk: Final = tuple(
+        _chunk_item_usage(chunk_input, chunk) for chunk_input, chunk in zip(chunk_inputs, chunks, strict=False)
+    )
+    return tuple(itertools.chain.from_iterable(per_chunk)) if all(per_chunk) else ()
 
 
 def _chunk_inputs(input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
@@ -1186,6 +1195,7 @@ def process_batch_embed_contents_responses(
 
     Each chunk's usage is read against the inputs of that chunk, and the chunks' embeddings and usage add up.
     """
+    chunk_inputs: Final = _chunk_inputs(input)
     chunks: Final = tuple(
         process_response(
             input=chunk_input,
@@ -1195,7 +1205,7 @@ def process_batch_embed_contents_responses(
             resolved_files=resolved_files,
             audio_track_extraction=audio_track_extraction,
         )
-        for chunk_input, response_json in zip(_chunk_inputs(input), response_jsons, strict=False)
+        for chunk_input, response_json in zip(chunk_inputs, response_jsons, strict=False)
     )
     if len(chunks) == 1:
         return chunks[0]
@@ -1211,7 +1221,7 @@ def process_batch_embed_contents_responses(
         ],
         usage=_summed_usage(tuple(chunk.usage for chunk in chunks if chunk.usage is not None)),
         hidden_params={**(get_hidden_params(model_response) or {})},
-        item_usage=tuple(itertools.chain.from_iterable(_chunk_item_usage(chunk) for chunk in chunks)),
+        item_usage=_chunks_item_usage(chunk_inputs, chunks),
     )
 
 
