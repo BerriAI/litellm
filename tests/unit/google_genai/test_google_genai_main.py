@@ -8,7 +8,7 @@ import base64
 import contextlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Literal
@@ -2482,3 +2482,41 @@ def test_generate_content_with_a_call_id_that_is_not_a_string_still_returns_the_
         )
 
     assert response.candidates[0]["content"]["parts"][0]["text"] == "hi"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_bridged_content_reports_the_cost_its_one_completion_log_billed(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    recorder: Final = ContentSuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    outer_logging: Final = Logging(
+        model="hosted_vllm/grok", messages=[], stream=False,
+        call_type="agenerate_content" if is_async else "generate_content",
+        start_time=datetime(2026, 1, 1), litellm_call_id="bridged-accounting", function_id="bridged-accounting",
+    )
+    request: Final = dict(
+        model="hosted_vllm/grok", contents=[{"role": "user", "parts": [{"text": "hello"}]}],
+        api_base=_CHAT_UPSTREAM, api_key="k", input_cost_per_token=1e-06, output_cost_per_token=2e-06,
+        litellm_logging_obj=outer_logging,
+    )
+    with respx.mock() as upstream:
+        upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    assert outer_logging.prepare_response_cost(result, datetime.now(timezone.utc)) is None
+    if is_async:
+        await asyncio.wait_for(recorder.async_logged.wait(), timeout=5)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await outer_logging.async_success_handler(result=result)
+        assert recorder.async_calls == ("acompletion",)
+    else:
+        assert await asyncio.to_thread(recorder.sync_logged.wait, 5)
+        outer_logging.success_handler(result=result)
+        assert recorder.sync_calls == ("completion",)
+    usage: Final = _CHAT_BODY["usage"]
+    assert outer_logging.model_call_details["response_cost"] == pytest.approx(
+        usage["prompt_tokens"] * 1e-06 + usage["completion_tokens"] * 2e-06
+    )
