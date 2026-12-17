@@ -189,8 +189,11 @@ _GUARDRAIL_OPT_OUT_METADATA_KEYS: Final = ("user_api_key_metadata", "user_api_ke
 
 
 def _model_group(model: str, kwargs: Mapping[str, object]) -> str:
-    model_group: Final = _OBJECT_MAPPING.validate_python(kwargs.get("metadata") or {}).get("model_group")
-    return model_group if isinstance(model_group, str) else model
+    model_groups: Final = (
+        _OBJECT_MAPPING.validate_python(kwargs.get(field) or {}).get("model_group")
+        for field in ("litellm_metadata", "metadata")
+    )
+    return next((model_group for model_group in model_groups if isinstance(model_group, str)), model)
 
 
 def _query_params_with_provider_model(

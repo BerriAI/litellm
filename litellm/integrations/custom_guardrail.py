@@ -648,6 +648,16 @@ class GuardrailSetupError(Exception):
     pass
 
 
+def _without_hook_added_messages(
+    scanned: tuple[AllMessageValues, ...], sent: Sequence[AllMessageValues]
+) -> tuple[AllMessageValues, ...]:
+    sent_ones: Final = tuple(message for message in scanned if any(message is original for original in sent))
+    if len(sent_ones) == len(sent):
+        return sent_ones
+    sent_roles: Final = frozenset(message["role"] for message in sent)
+    return tuple(message for message in scanned if message["role"] in sent_roles)
+
+
 class CustomGuardrail(CustomLogger):
     mcp_block_behavior: Literal["tool_result", "raise"] | None = None
     # If True, during_call runs async_moderation_hook instead of the unified apply_guardrail path.
@@ -1442,8 +1452,7 @@ class CustomGuardrail(CustomLogger):
             scanned_messages: Final[tuple[AllMessageValues, ...]] = (
                 tuple(scanned) if isinstance(scanned, list) else tuple(messages)
             )
-            sent_roles: Final = frozenset(message["role"] for message in messages)
-            return tuple(message for message in scanned_messages if message["role"] in sent_roles)
+            return _without_hook_added_messages(scanned_messages, messages)
         if isinstance(result, str):
             rejection: Final = pre_call_rejection(result, self.guardrail_name)
             enrich_http_exception_with_guardrail_context(rejection, self)

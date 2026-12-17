@@ -116,6 +116,17 @@ class InPlaceAnsweringHookGuardrail(AnsweringHookGuardrail):
         data["messages"] = self.answer(data["messages"][0]["content"])
 
 
+class NoteAddingHookGuardrail(CustomGuardrail):
+    def __init__(self, add: Callable[[list[AllMessageValues], AllMessageValues], None]) -> None:
+        super().__init__(guardrail_name="note-adding-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.add = add
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        self.add(data["messages"], {"role": "system", "content": "follow the safety policy"})
+
+
 class StreamingScopedKeywordHookGuardrail(KeywordHookGuardrail):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
@@ -333,6 +344,25 @@ async def test_a_pre_call_hook_rewrite_comes_back_as_the_text_it_returned(
     )
 
     assert verdict == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "system"])
+@pytest.mark.parametrize(
+    "add",
+    [
+        pytest.param(lambda messages, note: messages.insert(0, note), id="in front"),
+        pytest.param(lambda messages, note: messages.append(note), id="at the end"),
+    ],
+)
+async def test_a_system_note_a_pre_call_hook_adds_in_place_never_joins_the_screened_realtime_text(
+    role: str, add: Callable[[list[AllMessageValues], AllMessageValues], None]
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("answer in french",), role, (GuardrailEventHooks.pre_call,), {}, None, (NoteAddingHookGuardrail(add),)
+    )
+
+    assert verdict is None
 
 
 @pytest.mark.asyncio

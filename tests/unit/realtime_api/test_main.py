@@ -2678,15 +2678,14 @@ async def test_a_realtime_session_warns_when_a_default_on_guardrail_never_screen
         "callbacks",
         [CustomGuardrail(guardrail_name="moderation-during-call", event_hook=event_hook, default_on=True)],
     )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "voice-agent", "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"}}
+        ]
+    )
 
     with patch("websockets.connect", _ConnectThatStopsAfterCapturingTheUrl()):
-        await realtime_main._arealtime.__wrapped__(
-            model="openai/gpt-realtime",
-            websocket=_ClosableGaClientWebSocket(),
-            api_key="fake-key",
-            litellm_logging_obj=FakeLogging(),
-            metadata={"model_group": "voice-agent"},
-        )
+        await router._arealtime(model="voice-agent", websocket=_ClosableGaClientWebSocket())
 
     warnings: Final = [
         record.getMessage()
