@@ -64,7 +64,7 @@ def test_provider_model_info_resolves_in_its_published_mode(
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
         ("cysuo/deepseek-v4.1-flash", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
         ("cysuo/deepseek-v4.1-flash-1017", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
-        ("cysuo/ernie-5.1", "chat", ("/v1/chat/completions", "/v1/messages")),
+        ("cysuo/ernie-5.5-flash-preview", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
         ("cysuo/glm-5.1", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
     ),
 )
@@ -90,7 +90,7 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     )
 
 
-@pytest.mark.parametrize("model", ("cysuo/deepseek-v4.1-flash-1017", "cysuo/ernie-5.1"))
+@pytest.mark.parametrize("model", ("cysuo/deepseek-v4.1-flash-1017", "cysuo/ernie-5.5-flash-preview"))
 def test_cysuo_estimates_cost_from_its_catalog_rates(local_model_cost_map: None, prices: CostMap, model: str) -> None:
     input_tokens: Final = 19
     output_tokens: Final = 11

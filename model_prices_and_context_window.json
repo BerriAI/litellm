@@ -19198,19 +19198,20 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
-    "cysuo/ernie-5.1": {
-        "input_cost_per_token": 5.96552e-07,
+    "cysuo/ernie-5.5-flash-preview": {
+        "input_cost_per_token": 2.98276e-07,
         "litellm_provider": "cysuo",
-        "max_input_tokens": 119000,
-        "max_output_tokens": 65536,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
         "metadata": {
-            "comment": "Baidu Qianfan online list price (https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya, checked 2026-12-03): 4 CNY input and 18 CNY output per million tokens for inputs up to 32K, converted once at the 2026-12-03 central parity rate of 6.7052 CNY per USD. The long-input tier is omitted."
+            "comment": "Baidu Qianfan peak list price (https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya, checked 2026-12-17), 2 CNY input and 8 CNY output per million tokens at the 2026-12-03 rate of 6.7052 CNY per USD. Excludes off-peak and cached input discounts."
         },
         "mode": "chat",
-        "output_cost_per_token": 2.684484e-06,
-        "source": "https://cysuo.com/model-market/ernie-5.1",
+        "output_cost_per_token": 1.193104e-06,
+        "source": "https://cysuo.com/model-market/ernie-5.5-flash-preview",
         "supported_endpoints": [
             "/v1/chat/completions",
+            "/v1/responses",
             "/v1/messages"
         ],
         "supports_function_calling": true,
