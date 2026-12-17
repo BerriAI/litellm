@@ -1332,10 +1332,10 @@ def test_stream_chunk_builder_keeps_reasoning_details_from_every_chunk():
         ModelResponseStream(model="m", choices=[StreamingChoices(index=0, delta=Delta(content=" there"))]),
     ]
 
-    response = stream_chunk_builder(chunks=chunks)
+    response: Final = stream_chunk_builder(chunks=chunks)
 
     assert response is not None
-    message = response.choices[0].message
+    message: Final = response.choices[0].message
     assert message.content == "Hi there"
     assert message.provider_specific_fields == {"reasoning_details": [text_entry, signature_entry, encrypted_entry]}
 
