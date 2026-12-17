@@ -1,9 +1,13 @@
+import dataclasses
+import json
 import uuid
+from types import MappingProxyType
 
 import pytest
 
 import litellm
 from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints import agent_revision as rev
 from litellm.proxy.agent_endpoints.agent_revision import (
     MAX_PROPOSAL_CONFIG_BYTES,
     ManagedAgentSnapshot,
@@ -11,6 +15,37 @@ from litellm.proxy.agent_endpoints.agent_revision import (
     canonical_json_bytes,
 )
 from litellm.proxy.agent_endpoints.proposal_config import FORBIDDEN_PROPOSAL_FIELDS, prepare_create, prepare_edit
+from litellm.proxy.agent_endpoints.revision_review import (
+    build_review_diff,
+    present_snapshot,
+    suggested_change,
+)
+
+
+@pytest.mark.parametrize(("old", "new"), [(False, 0), (1, True), (1, 1.0)])
+def test_review_and_resubmission_keep_json_types_inside_arrays(old: bool | int, new: bool | float) -> None:
+    base = ManagedAgentSnapshot("example", litellm_params={"custom_inputs": {"items": [{"value": old}]}})
+    change = {"litellm_params": {"custom_inputs": {"items": [{"value": new}]}}}
+    candidate = prepare_edit(base, change)
+    assert isinstance(candidate, ManagedAgentSnapshot)
+    fields = build_review_diff(base, candidate)["changed_public_fields"]
+    assert tuple(fields) == ("litellm_params.custom_inputs.items",)
+    pair = fields["litellm_params.custom_inputs.items"]
+    assert pair["old_json"] == f'[{{"value":{str(old).lower()}}}]'
+    assert pair["proposed_json"] == f'[{{"value":{str(new).lower()}}}]'
+    assert type(pair["old"][0]["value"]) is type(old)
+    assert type(pair["proposed"][0]["value"]) is type(new)
+    reopened = suggested_change(base, candidate)
+    assert reopened == {"litellm_params": {"custom_inputs": {"items": ({"value": new},)}}}
+    assert type(reopened["litellm_params"]["custom_inputs"]["items"][0]["value"]) is type(new)
+
+
+def test_review_distinguishes_a_missing_field_from_json_null() -> None:
+    base = ManagedAgentSnapshot("example", litellm_params={"custom_inputs": {"other": True}})
+    proposed = ManagedAgentSnapshot("example", litellm_params={"custom_inputs": {"other": True, "value": None}})
+    assert build_review_diff(base, proposed)["changed_public_fields"] == {
+        "litellm_params.custom_inputs.value": {"old": None, "proposed": None, "old_json": None, "proposed_json": "null"}
+    }
 
 
 def _runtime_sentinel(label: str) -> str:
@@ -576,3 +611,335 @@ def test_prepare_handles_provider_prefixed_model_urls_and_overlong_ints() -> Non
     )
     removed_override = prepare_edit(override_live, {"litellm_params": {"api_base": None}})
     assert isinstance(removed_override, Refused) and removed_override.code == "destination_incompatible"
+
+
+def _secret_rich_snapshot() -> tuple[ManagedAgentSnapshot, list[str]]:
+    secrets = [
+        _runtime_sentinel("api-key"),
+        _runtime_sentinel("oauth-secret"),
+        _runtime_sentinel("nested-token"),
+        _runtime_sentinel("static-hdr"),
+        _runtime_sentinel("lp-hdr"),
+        _runtime_sentinel("card-hdr"),
+        _runtime_sentinel("ks-bearer"),
+        _runtime_sentinel("ks-hdr"),
+        _runtime_sentinel("url-pass"),
+        _runtime_sentinel("query-token"),
+    ]
+    snap = ManagedAgentSnapshot(
+        agent_name="sec-agent",
+        agent_card_params={
+            **_valid_card(url=f"https://user:{secrets[8]}@api.example.com/v1/a2a?token={secrets[9]}&mode=fast"),
+            "headers": {"Authorization": secrets[5]},
+            "extra_headers": {"X-Card-Key": secrets[5]},
+            "supportedInterfaces": [{"url": "https://api.example.com/v1/stream", "protocolBinding": "HTTP+JSON"}],
+        },
+        litellm_params={
+            "model": "gpt-4o",
+            "api_base": "https://api.example.com/v1/chat",
+            "api_key": secrets[0],
+            "auth_mode": "oauth",
+            "identity": {"principal": "sp-123"},
+            "make_public": False,
+            "databricks_oauth": {"workspace_url": "https://api.example.com/ws", "client_secret": secrets[1]},
+            "extra_headers": {"X-LP-Secret": secrets[4]},
+            "extra_body": {"nested": [{"token": secrets[2], "label": "visible"}]},
+        },
+        static_headers={"X-Static-Auth": secrets[3]},
+        extra_headers=("X-Forwarded-User",),
+        kill_switch={
+            "enabled": True,
+            "url": "https://kill.example.com/check",
+            "auth": {"type": "bearer", "token": secrets[6]},
+            "headers": {"X-KS-Key": secrets[7]},
+        },
+        enabled=True,
+        execution_mode="managed",
+        tpm_limit=1000,
+        rpm_limit=10,
+        session_tpm_limit=500,
+        session_rpm_limit=5,
+    )
+    return snap, secrets
+
+
+def _assert_zero_secret_leakage(payload: object, secrets: list[str]) -> None:
+    def _unfreeze(v: object) -> object:
+        if isinstance(v, (dict, rev.MappingProxyType)):
+            return {str(k): _unfreeze(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [_unfreeze(x) for x in v]
+        return v
+
+    raw = json.dumps(_unfreeze(payload), sort_keys=True)
+    for s in secrets:
+        assert s not in raw, f"secret sentinel leaked in output: {s}"
+
+
+def test_present_snapshot_redacts_all_protected_leaves_for_owner_and_reviewer() -> None:
+    snap, secrets = _secret_rich_snapshot()
+    owner_view = present_snapshot(snap, "owner")
+    reviewer_view = present_snapshot(snap, "reviewer")
+
+    _assert_zero_secret_leakage(owner_view, secrets)
+    _assert_zero_secret_leakage(reviewer_view, secrets)
+
+    assert owner_view["agent_name"] == "sec-agent"
+    assert owner_view["static_headers"] == {"X-Static-Auth": REDACTED_BY_LITELM_STRING}
+    assert reviewer_view["static_headers"] == {"X-Static-Auth": REDACTED_BY_LITELM_STRING}
+    assert owner_view["extra_headers"] == ("X-Forwarded-User",)
+    assert owner_view["kill_switch"] is None
+
+    ks_rev = reviewer_view["kill_switch"]
+    assert isinstance(ks_rev, rev.MappingProxyType)
+    assert ks_rev["url"] == "https://kill.example.com/check"
+    assert ks_rev["headers"] == {"X-KS-Key": REDACTED_BY_LITELM_STRING}
+    assert ks_rev["auth"] == {"type": REDACTED_BY_LITELM_STRING, "token": REDACTED_BY_LITELM_STRING}
+
+    lp_owner = owner_view["litellm_params"]
+    lp_rev = reviewer_view["litellm_params"]
+    assert isinstance(lp_owner, rev.MappingProxyType) and isinstance(lp_rev, rev.MappingProxyType)
+    assert "identity" not in lp_owner
+    assert lp_rev["identity"] == {"principal": "sp-123"}
+    assert lp_owner["auth_mode"] == "oauth"
+    assert lp_owner["api_key"] == REDACTED_BY_LITELM_STRING
+    assert lp_owner["extra_headers"] == {"X-LP-Secret": REDACTED_BY_LITELM_STRING}
+    assert lp_owner["databricks_oauth"] == {
+        "workspace_url": "https://api.example.com/ws",
+        "client_secret": REDACTED_BY_LITELM_STRING,
+    }
+    assert lp_owner["extra_body"] == {"nested": ({"token": REDACTED_BY_LITELM_STRING, "label": "visible"},)}
+
+    card_view = reviewer_view["agent_card_params"]
+    assert isinstance(card_view, rev.MappingProxyType)
+    assert card_view["url"] == f"https://api.example.com/v1/a2a?token={REDACTED_BY_LITELM_STRING}&mode=fast"
+    assert card_view["headers"] == {"Authorization": REDACTED_BY_LITELM_STRING}
+    assert card_view["extra_headers"] == {"X-Card-Key": REDACTED_BY_LITELM_STRING}
+
+
+def test_build_review_diff_create_and_edit_show_paths_headers_and_zero_secrets() -> None:
+    base, base_secrets = _secret_rich_snapshot()
+    new_api_key = _runtime_sentinel("new-api-key")
+    new_static = _runtime_sentinel("new-static")
+    added_static = _runtime_sentinel("added-static")
+    new_lp_hdr = _runtime_sentinel("new-lp-hdr")
+    proposed = ManagedAgentSnapshot(
+        agent_name="sec-agent",
+        agent_card_params={
+            **_valid_card(url="https://api.example.com/v2/a2a?mode=strict"),
+            "description": "Updated description",
+            "headers": {"Authorization": base_secrets[5]},
+            "extra_headers": {"X-Card-Key": base_secrets[5]},
+            "supportedInterfaces": [{"url": "https://api.example.com/v2/stream", "protocolBinding": "HTTP+JSON"}],
+        },
+        litellm_params={
+            "model": "gpt-4.1",
+            "api_base": "https://api.example.com/v2/chat",
+            "api_key": new_api_key,
+            "auth_mode": "oauth",
+            "identity": {"principal": "sp-123"},
+            "make_public": True,
+            "databricks_oauth": {"workspace_url": "https://api.example.com/ws", "client_secret": base_secrets[1]},
+            "extra_headers": {"X-LP-Secret": new_lp_hdr, "X-LP-New": new_lp_hdr},
+            "extra_body": {"nested": [{"token": base_secrets[2], "label": "visible"}]},
+        },
+        static_headers={"X-Static-Auth": new_static, "X-Static-New": added_static},
+        extra_headers=("X-Forwarded-User", "X-Tenant-Id"),
+        kill_switch=base.kill_switch,
+        enabled=True,
+        execution_mode="managed",
+        tpm_limit=2000,
+        rpm_limit=10,
+        session_tpm_limit=500,
+        session_rpm_limit=5,
+    )
+    all_secrets = [*base_secrets, new_api_key, new_static, added_static, new_lp_hdr]
+
+    create_diff = build_review_diff(None, base)
+    _assert_zero_secret_leakage(create_diff, all_secrets)
+    create_pub = create_diff["public_fields"]
+    create_dests = create_diff["destinations"]
+    create_prot = create_diff["protected_changes"]
+    assert isinstance(create_pub, rev.MappingProxyType)
+    assert isinstance(create_dests, rev.MappingProxyType)
+    assert isinstance(create_prot, tuple)
+    assert create_pub["old"] is None
+    assert create_pub["proposed"] == present_snapshot(base, "reviewer")
+    assert create_dests["agent_card_params.url"] == {
+        "old": None,
+        "proposed": "https://api.example.com/v1/a2a",
+        "changed": True,
+    }
+    assert all(isinstance(item, rev.MappingProxyType) and item["change"] == "added" for item in create_prot)
+
+    edit_diff = build_review_diff(base, proposed)
+    _assert_zero_secret_leakage(edit_diff, all_secrets)
+    changed_pub = edit_diff["changed_public_fields"]
+    assert isinstance(changed_pub, rev.MappingProxyType)
+    assert changed_pub["litellm_params.model"] == {
+        "old": "gpt-4o",
+        "proposed": "gpt-4.1",
+        "old_json": '"gpt-4o"',
+        "proposed_json": '"gpt-4.1"',
+    }
+    assert changed_pub["agent_card_params.description"] == {
+        "old": "Helpful agent",
+        "proposed": "Updated description",
+        "old_json": '"Helpful agent"',
+        "proposed_json": '"Updated description"',
+    }
+    assert changed_pub["tpm_limit"] == {"old": 1000, "proposed": 2000, "old_json": "1000", "proposed_json": "2000"}
+    assert "litellm_params.api_key" not in changed_pub
+
+    dests = edit_diff["destinations"]
+    assert isinstance(dests, rev.MappingProxyType)
+    assert dests["agent_card_params.url"] == {
+        "old": "https://api.example.com/v1/a2a",
+        "proposed": "https://api.example.com/v2/a2a",
+        "changed": True,
+    }
+    assert dests["litellm_params.api_base"] == {
+        "old": "https://api.example.com/v1/chat",
+        "proposed": "https://api.example.com/v2/chat",
+        "changed": True,
+    }
+    assert dests["agent_card_params.supportedInterfaces[0].url"] == {
+        "old": "https://api.example.com/v1/stream",
+        "proposed": "https://api.example.com/v2/stream",
+        "changed": True,
+    }
+
+    hdrs = edit_diff["header_names"]
+    assert isinstance(hdrs, rev.MappingProxyType)
+    assert hdrs["static_headers"] == {
+        "old": ("X-Static-Auth",),
+        "proposed": ("X-Static-Auth", "X-Static-New"),
+        "added": ("X-Static-New",),
+        "removed": (),
+        "changed": ("X-Static-Auth",),
+    }
+    assert hdrs["extra_headers"] == {
+        "old": ("X-Forwarded-User",),
+        "proposed": ("X-Forwarded-User", "X-Tenant-Id"),
+        "added": ("X-Tenant-Id",),
+        "removed": (),
+    }
+    assert hdrs["litellm_extra_headers"] == {
+        "old": ("X-LP-Secret",),
+        "proposed": ("X-LP-New", "X-LP-Secret"),
+        "added": ("X-LP-New",),
+        "removed": (),
+        "changed": ("X-LP-Secret",),
+    }
+
+    prot_changes = edit_diff["protected_changes"]
+    assert prot_changes == (
+        {"path": "agent_card_params.url", "change": "removed"},
+        {"path": "litellm_params.api_key", "change": "modified"},
+        {"path": "litellm_params.extra_headers.X-LP-New", "change": "added"},
+        {"path": "litellm_params.extra_headers.X-LP-Secret", "change": "modified"},
+        {"path": "static_headers.X-Static-Auth", "change": "modified"},
+        {"path": "static_headers.X-Static-New", "change": "added"},
+    )
+
+
+def test_present_and_diff_redact_provider_prefixed_urls_fragments_non_http_and_lp_headers() -> None:
+    tok = _runtime_sentinel("prov-tok")
+    frag = _runtime_sentinel("frag-tok")
+    ws_key = _runtime_sentinel("ws-key")
+    lp_hdr = _runtime_sentinel("lp-hdr")
+    sig_tok = _runtime_sentinel("signed-sig")
+    amz_sig = _runtime_sentinel("amz-sig")
+    camel_key = _runtime_sentinel("camel-api-key")
+    camel_sec = _runtime_sentinel("camel-client-sec")
+    camel_tok = _runtime_sentinel("camel-access-tok")
+    ks_sig = _runtime_sentinel("ks-amz-sig")
+    raw_apikey = _runtime_sentinel("raw-apikey")
+    snap = dataclasses.replace(
+        _live_snapshot(
+            card=_valid_card(
+                url=f"https://api.example.com/a2a?sig={sig_tok}&X-Amz-Signature={amz_sig}&apikey={raw_apikey}&mode=fast#{frag}"
+            ),
+            litellm_params={
+                "model": f"openai/https://user:{tok}@api.example.com/v1/agent?api_key={tok}#{frag}",
+                "api_base": f"wss://stream.example.com/ws?api_key={ws_key}",
+                "headers": {"X-Secret-Header": lp_hdr},
+                "apiKey": camel_key,
+                "clientSecret": camel_sec,
+                "accessToken": camel_tok,
+            },
+        ),
+        kill_switch=MappingProxyType(
+            {"enabled": True, "query_params": MappingProxyType({"X-Amz-Signature": ks_sig, "sig": ks_sig})}
+        ),
+    )
+    secrets = [tok, frag, ws_key, lp_hdr, sig_tok, amz_sig, camel_key, camel_sec, camel_tok, ks_sig, raw_apikey]
+    owner_view = present_snapshot(snap, "owner")
+    reviewer_view = present_snapshot(snap, "reviewer")
+    diff = build_review_diff(None, snap)
+    _assert_zero_secret_leakage(owner_view, secrets)
+    _assert_zero_secret_leakage(reviewer_view, secrets)
+    _assert_zero_secret_leakage(diff, secrets)
+    lp_view = reviewer_view["litellm_params"]
+    assert isinstance(lp_view, rev.MappingProxyType)
+    assert lp_view["headers"] == {"X-Secret-Header": REDACTED_BY_LITELM_STRING}
+    assert lp_view["api_base"] == REDACTED_BY_LITELM_STRING
+    dests = diff["destinations"]
+    assert isinstance(dests, rev.MappingProxyType)
+    assert dests["litellm_params.model"] == {
+        "old": None,
+        "proposed": "https://api.example.com/v1/agent",
+        "changed": True,
+    }
+
+    s_semi = _runtime_sentinel("semi-key")
+    s_redir = _runtime_sentinel("redir-pass")
+    s_multi = _runtime_sentinel("multi-pass")
+    s_hdr = _runtime_sentinel("case-hdr")
+    s_plural = _runtime_sentinel("plural-tok")
+    s_rot1 = _runtime_sentinel("rot-one")
+    s_rot2 = _runtime_sentinel("rot-two")
+    s_rel = _runtime_sentinel("rel-tok")
+    s_later = _runtime_sentinel("later-pass")
+    edge_base = _live_snapshot(
+        card={
+            **_valid_card(url=f"https://api.example.com/a2a?mode=fast;api_key={s_semi}"),
+            "description": f"See https://docs.example.com and https://u:{s_later}@secret.example.com/v1",
+        },
+        litellm_params={
+            "model": f"azure/openai/https://user:{s_multi}@api.example.com/v1/agent",
+            "Headers": {"X-Custom": s_hdr},
+            "extraHeaders": {"X-Extra": s_hdr},
+            "refresh_tokens": [s_plural],
+            "api_keys": {"primary": s_plural},
+            "extra_body": {
+                "cb": f"https://agent.example.com/cb?redirect=https://u:{s_redir}@internal.example.com",
+                "rel": f"https://agent.example.com/cb?next=/login?token={s_rel}",
+                "hook": f"https://u:{s_rot1}@hook.example.com/v1",
+            },
+        },
+    )
+    edge_next = _live_snapshot(
+        card={
+            **_valid_card(url=f"https://api.example.com/a2a?mode=fast;api_key={s_semi}"),
+            "description": f"See https://docs.example.com and https://u:{s_later}@secret.example.com/v1",
+        },
+        litellm_params={
+            "model": f"azure/openai/https://user:{s_multi}@api.example.com/v1/agent",
+            "Headers": {"X-Custom": s_hdr},
+            "extraHeaders": {"X-Extra": s_hdr},
+            "refresh_tokens": [s_plural],
+            "api_keys": {"primary": s_plural},
+            "extra_body": {
+                "cb": f"https://agent.example.com/cb?redirect=https://u:{s_redir}@internal.example.com",
+                "rel": f"https://agent.example.com/cb?next=/login?token={s_rel}",
+                "hook": f"https://u:{s_rot2}@hook.example.com/v1",
+            },
+        },
+    )
+    edge_secrets = [s_semi, s_redir, s_multi, s_hdr, s_plural, s_rot1, s_rot2, s_rel, s_later]
+    _assert_zero_secret_leakage(present_snapshot(edge_base, "owner"), edge_secrets)
+    _assert_zero_secret_leakage(present_snapshot(edge_base, "reviewer"), edge_secrets)
+    rot_diff = build_review_diff(edge_base, edge_next)
+    _assert_zero_secret_leakage(rot_diff, edge_secrets)
+    assert {"path": "litellm_params.extra_body.hook", "change": "modified"} in rot_diff["protected_changes"]
