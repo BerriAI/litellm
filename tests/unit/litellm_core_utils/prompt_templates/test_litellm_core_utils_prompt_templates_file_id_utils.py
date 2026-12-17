@@ -1,4 +1,6 @@
 import os
+from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
@@ -402,16 +404,20 @@ def test_update_responses_input_with_model_file_ids_decodes_xlitellm_encoded_id(
     ],
     ids=["video-reference", "image"],
 )
-def test_update_responses_input_with_model_file_ids_decodes_an_encoded_id_in_any_content_part(file_part):
+def test_update_responses_input_with_model_file_ids_decodes_an_encoded_id_in_any_content_part(
+    file_part: Mapping[str, str],
+) -> None:
     from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
         update_responses_input_with_model_file_ids,
     )
 
-    raw_id = "file-ExTuCawUqxEMjVFK6xwR9B"
-    encoded_part = {**file_part, "file_id": _xlitellm_encoded(raw_id, "gpt-6.3-astra")}
-    text_part = {"type": "input_text", "text": "Describe it."}
+    raw_id: Final = "file-ExTuCawUqxEMjVFK6xwR9B"
+    encoded_part: Final = {**file_part, "file_id": _xlitellm_encoded(raw_id, "gpt-6.3-astra")}
+    text_part: Final = {"type": "input_text", "text": "Describe it."}
 
-    updated = update_responses_input_with_model_file_ids([{"role": "user", "content": [text_part, encoded_part]}])
+    updated: Final = update_responses_input_with_model_file_ids(
+        [{"role": "user", "content": [text_part, encoded_part]}]
+    )
 
     assert updated == [{"role": "user", "content": [text_part, {**file_part, "file_id": raw_id}]}]
 
