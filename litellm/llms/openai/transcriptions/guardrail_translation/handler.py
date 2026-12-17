@@ -11,7 +11,7 @@ import string
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from itertools import accumulate, chain, groupby, islice, pairwise, product, takewhile
@@ -276,19 +276,79 @@ def _brackets_kept_whole(
     )
 
 
+def _marked_characters(text: str) -> tuple[str, ...]:
+    return tuple(text.translate(_ASCII_MARKS))
+
+
+def _folded_characters(text: str) -> tuple[str, ...]:
+    return tuple(map(str.casefold, _marked_characters(text)))
+
+
+def _glued_opcodes(
+    glued: str, original: str, ends: tuple[int, ...], characters: Callable[[str], tuple[str, ...]]
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    anchored: Final = tuple(_anchored_opcodes(characters(glued), characters(original), 0, 0, 0))
+    return _brackets_kept_whole(_without_stray_letters(anchored, ends, original), glued)
+
+
+def _lines_up(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], glued: str, original: str
+) -> bool:
+    return (
+        any(_spans_words(opcode, ends) for opcode in opcodes)
+        or _keeps_a_piece_of_each(opcodes, ends, original)
+        or _keeps_a_whole_word(opcodes, ends, glued, original)
+    )
+
+
+def _marks_a_word_edge(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...], original: str) -> bool:
+    _, _, _, start, end = opcode
+    return not any(map(str.isalnum, original[start:end])) and (end in ends or start in (0, *ends))
+
+
+def _breaks_at_word_edges(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], original: str
+) -> bool:
+    kept: Final = tuple(opcode for opcode in opcodes if opcode[0] == "equal")
+    return bool(kept) and all(_marks_a_word_edge(opcode, ends, original) for opcode in kept)
+
+
+def _joins_previous(
+    previous: tuple[str, int, int, int, int], opcode: tuple[str, int, int, int, int], ends: tuple[int, ...]
+) -> bool:
+    return (opcode[0] == "equal" and opcode[4] in ends) or (previous[0] == "equal" and previous[4] not in ends)
+
+
+def _edge_marks_joined(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...]
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    groups: Final = accumulate(
+        (not _joins_previous(previous, opcode, ends) for previous, opcode in pairwise(opcodes)), initial=0
+    )
+    return tuple(
+        _one_replace(tuple(opcode for _, opcode in group))
+        for _, group in groupby(zip(groups, opcodes), key=lambda pair: pair[0])
+    )
+
+
+def _glued_alignment(
+    glued: str, original: str, ends: tuple[int, ...]
+) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    marked: Final = _glued_opcodes(glued, original, ends, _marked_characters)
+    if _lines_up(marked, ends, glued, original):
+        return marked
+    folded: Final = _glued_opcodes(glued, original, ends, _folded_characters)
+    if _lines_up(folded, ends, glued, original):
+        return folded
+    return _edge_marks_joined(marked, ends) if _breaks_at_word_edges(marked, ends, original) else None
+
+
 def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     glued: Final = _joined(guardrailed)
     original: Final = "".join(originals)
     ends: Final = tuple(accumulate(map(len, originals)))
-    anchored: Final = tuple(
-        _anchored_opcodes(tuple(glued.translate(_ASCII_MARKS)), tuple(original.translate(_ASCII_MARKS)), 0, 0, 0)
-    )
-    opcodes: Final = _brackets_kept_whole(_without_stray_letters(anchored, ends, original), glued)
-    if (
-        not any(_spans_words(opcode, ends) for opcode in opcodes)
-        and not _keeps_a_piece_of_each(opcodes, ends, original)
-        and not _keeps_a_whole_word(opcodes, ends, glued, original)
-    ):
+    opcodes: Final = _glued_alignment(glued, original, ends)
+    if opcodes is None:
         return _merged_into_first(originals, guardrailed)
     pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends, original) for opcode in opcodes)
     owned: Final = MappingProxyType(
@@ -557,8 +617,18 @@ def _with_edges(copy: str, lead: tuple[str, str], trail: tuple[str, str]) -> str
     )
 
 
+def _core(token: str) -> str:
+    lead, trail = _punctuation_around(token)
+    return token[len(lead) : len(token) - len(trail)]
+
+
+def _recased(copy: str, original: str, change: str) -> str:
+    core: Final = _core(copy)
+    return copy.replace(core, _core(change), 1) if core and core == _core(original) else copy
+
+
 def _repunctuated(copy: str, original: str, change: str) -> str:
-    return _with_edges(copy, *_edges(original, change))
+    return _with_edges(_recased(copy, original, change), *_edges(original, change))
 
 
 def _carried_marks(copy: str, original: str, change: str) -> str:
@@ -1061,10 +1131,13 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     run_overlaps: Final = _overlaps(tuple(map(_runs_and_marks, sent_texts)), _runs_and_marks(returned_texts[0]))
     sent_tokens: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
     token_overlaps: Final = _overlaps(sent_tokens, Counter(returned))
-    piece_overlaps: Final = _overlaps(
-        tuple(Counter(text.split(" ")) for text in sent_texts), Counter(returned_texts[0].split(" "))
+    replies: Final = (returned_texts[0].replace("\n", " "), *(returned_texts[0],) * (len(sent_texts) - 1))
+    piece_overlaps: Final = tuple(
+        _shared(Counter(text.split(" ")), Counter(reply.split(" "))) for text, reply in zip(sent_texts, replies)
     )
-    spacing: Final = _overlaps(tuple(map(_spaced_units, sent_texts)), _spaced_units(returned_texts[0]))
+    spacing: Final = tuple(
+        _shared(_spaced_units(text), _spaced_units(reply)) for text, reply in zip(sent_texts, replies)
+    )
     best: Final = max(
         range(len(sent_texts)),
         key=lambda index: (run_overlaps[index], spacing[index], token_overlaps[index], piece_overlaps[index]),

@@ -3458,6 +3458,93 @@ class TestPIIMaskingScenario:
         assert result.text == "我用 iPhone 给[PERSON].打电话，他说 OK"
 
     @pytest.mark.asyncio
+    async def test_a_reply_that_capitalizes_every_word_keeps_the_mask_in_the_caption_that_says_the_name(self):
+        captions: Final = (" Thank you all.", " Dana Whitfield is our first speaker.")
+        spoken: Final = ("Thank", "you", "all", "Dana", "Whitfield", "is", "our", "first", "speaker")
+        response: Final = TranscriptionResponse(
+            text="Thank you all. Dana Whitfield is our first speaker.",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("Thank You All [PERSON] Is Our First Speaker")
+        )
+
+        assert [segment["text"] for segment in result.segments] == [" Thank You All", " [PERSON] Is Our First Speaker"]
+        assert [word["word"] for word in result.words] == [
+            "Thank",
+            "You",
+            "All",
+            "[PERSON]",
+            "",
+            "Is",
+            "Our",
+            "First",
+            "Speaker",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_note_before_a_fullwidth_reply_keeps_each_mask_in_the_word_that_said_the_name(self):
+        spoken: Final = ("Hello，John", "Smith，how", "are", "you？Fine，Dana")
+        response: Final = TranscriptionResponse(
+            text="Hello，John Smith，how are you？Fine，Dana。",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("Note: content was reviewed. Hello，[PERSON]，how are you？Fine，[PERSON]。")
+        )
+
+        assert [word["word"] for word in result.words] == [
+            "Note: content was reviewed. Hello，[PERSON]",
+            "，how",
+            "are",
+            "you？Fine，[PERSON]",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_that_masks_a_name_on_each_side_of_a_caption_break_keeps_each_mask_in_its_caption(self):
+        captions: Final = (" We met Dana Whitfield.", " Marcus Bell agreed.")
+        response: Final = TranscriptionResponse(
+            text="We met Dana Whitfield. Marcus Bell agreed.",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(" We met [PERSON].\n [PERSON] agreed.")
+        )
+
+        assert [segment["text"] for segment in result.segments] == [" We met [PERSON].", " [PERSON] agreed."]
+
+    @pytest.mark.asyncio
+    async def test_a_text_reply_that_puts_each_sentence_on_its_own_line_keeps_those_lines_in_the_text(self):
+        captions: Final = ("The code is AB12CD34 and my pin is 4417.", "Tell Dana.")
+        response: Final = TranscriptionResponse(
+            text="The code is AB12CD34 and my pin is 4417. Tell Dana.",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("The code is AB12CD34 and my pin is 4417.\nTell [PERSON].")
+        )
+
+        assert result.text == "The code is AB12CD34 and my pin is 4417.\nTell [PERSON]."
+        assert [segment["text"] for segment in result.segments] == [
+            "The code is AB12CD34 and my pin is 4417.",
+            "Tell [PERSON].",
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("captions", "spoken", "reply"),
         [
