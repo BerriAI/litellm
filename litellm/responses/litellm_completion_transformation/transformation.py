@@ -2650,7 +2650,6 @@ class LiteLLMCompletionResponsesConfig:
         tool_use_definition: Mapping[object, object], tool_call_id: str, index: int = 0
     ) -> ChatCompletionAssistantToolCall:
         """Create a ChatCompletionAssistantToolCall from tool_use_definition."""
-        del index
         function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "function")
         function_name_raw: Final = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "name")
         function_arguments_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "arguments")
@@ -3150,7 +3149,7 @@ class LiteLLMCompletionResponsesConfig:
                     arguments=serialize_tool_call_arguments(function.get("arguments")),
                 ),
             )
-            chat_completion_response_message: Final = ChatCompletionResponseMessage(
+            chat_completion_response_message: Final = ChatCompletionAssistantMessage(
                 tool_calls=[tool_call_chunk],
                 role="assistant",
             )
@@ -3220,8 +3219,10 @@ class LiteLLMCompletionResponsesConfig:
             )
         )
 
-        # Create an assistant message with the tool call
-        return [ChatCompletionResponseMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)]
+        assistant_message: Final[
+            AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage
+        ] = ChatCompletionAssistantMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)
+        return [assistant_message]
 
     @staticmethod
     def _transform_input_file_item_to_file_item(item: Mapping[str, object]) -> _ResponsesFilePart:
