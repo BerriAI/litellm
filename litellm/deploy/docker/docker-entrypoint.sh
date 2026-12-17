@@ -9,7 +9,7 @@
 #   proxy       litellm ARGS                     everything in one process (default)
 #   gateway     python -m gateway.launch ARGS    inference routes, 0.0.0.0:4000
 #   backend     uvicorn litellm.runtime.backend.main:app ARGS    management routes, 0.0.0.0:4001
-#               (python -m litellm.runtime.backend.launch ARGS with a bucket config)
+#               (python -m backend.launch ARGS with a bucket config)
 #   ui          nginx serving the admin UI       port 3000
 #   migrations  python litellm/runtime/migrations/run.py         prisma migrate deploy, then exit
 #   metrics     python -m litellm.proxy.prometheus_metrics_server ARGS
@@ -99,7 +99,7 @@ os.execvp("litellm", ["litellm", *sys.argv[1:]])' "$@"
         ;;
     backend)
         if [ -n "${LITELLM_CONFIG_BUCKET_NAME:-}" ]; then
-            set -- python -m litellm.runtime.backend.launch --host 0.0.0.0 --port 4001 "$@"
+            set -- python -m backend.launch --host 0.0.0.0 --port 4001 "$@"
         else
             set -- uvicorn litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 "$@"
         fi

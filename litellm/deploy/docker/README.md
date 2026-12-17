@@ -60,7 +60,7 @@ Every LiteLLM container runs the same image. The first word of the container com
 | `metrics`    | `python -m litellm.proxy.prometheus_metrics_server ...` | `--port` |
 | `collector`  | `python -m litellm.proxy.collector ...`             | |
 
-With `LITELLM_CONFIG_BUCKET_NAME` set, `backend` runs `python -m litellm.runtime.backend.launch ...` instead, so a worker restarted while the bucket is unreadable starts with the config the container last started a worker with.
+With `LITELLM_CONFIG_BUCKET_NAME` set, `backend` runs `python -m backend.launch ...` instead, so a worker restarted while the bucket is unreadable starts with the config the container last started a worker with.
 
 ```bash
 docker run -p 4000:4000 litellm --config /app/config.yaml         # proxy, exactly as before

@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,7 +14,7 @@ from litellm.proxy.common_utils.load_config_utils import (
     LastGoodBucketConfigStore,
     last_good_bucket_config_store,
 )
-from litellm.runtime.backend.launch import BACKEND_APP, main
+from backend.launch import BACKEND_APP, main
 
 
 def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
@@ -33,3 +35,22 @@ def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
     [(argv, store)] = served
     assert argv == (BACKEND_APP, "--workers", "2")
     assert store is not None and os.path.isdir(store.directory)
+
+
+def test_a_uvicorn_worker_reimports_the_launcher_without_loading_litellm() -> None:
+    reimported: Final = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
+            'runpy.run_module("backend.launch", run_name="__mp_main__", alter_sys=True); '
+            'print("litellm" in sys.modules)',
+            str(Path(__file__).resolve().parents[2] / "litellm" / "runtime"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert reimported.returncode == 0, reimported.stderr
+    assert reimported.stdout.strip() == "False"

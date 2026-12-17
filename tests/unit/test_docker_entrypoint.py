@@ -235,7 +235,7 @@ def test_the_backend_runs_through_its_launcher_when_the_config_comes_from_a_buck
 
     assert recorded[:2] == (
         "exec=python",
-        "args=-m litellm.runtime.backend.launch --host 0.0.0.0 --port 4001 --workers 2",
+        "args=-m backend.launch --host 0.0.0.0 --port 4001 --workers 2",
     )
 
 
