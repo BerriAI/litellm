@@ -326,7 +326,10 @@ def _stored_response_request_headers(
         headers=dict(extra_headers or {}), model=model, litellm_params=litellm_params
     )
     validated_by_provider: Final = responses_api_provider_config.custom_llm_provider == litellm.LlmProviders.CHATGPT
-    return _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers)
+    return responses_api_provider_config.pin_provider_owned_headers(
+        _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers),
+        litellm_params,
+    )
 
 
 def _stored_response_signed_headers(
@@ -3736,8 +3739,11 @@ class BaseLLMHTTPHandler:
                 litellm_params=litellm_params,
             )
         )
-        headers = _merge_headers_case_insensitive(  # rebind-ok: validation replaces the method's incoming headers
-            provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+        headers = responses_api_provider_config.pin_provider_owned_headers(  # rebind-ok: validation replaces the method's incoming headers
+            _merge_headers_case_insensitive(
+                provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+            ),
+            litellm_params,
         )
 
         # Check if streaming is requested
@@ -3986,8 +3992,11 @@ class BaseLLMHTTPHandler:
                 litellm_params=litellm_params,
             )
         )
-        validated_headers: Final = _merge_headers_case_insensitive(
-            provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+        validated_headers: Final = responses_api_provider_config.pin_provider_owned_headers(
+            _merge_headers_case_insensitive(
+                provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+            ),
+            litellm_params,
         )
 
         # Check if streaming is requested

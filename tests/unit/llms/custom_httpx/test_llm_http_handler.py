@@ -790,6 +790,7 @@ async def test_async_response_api_handler_validates_environment_off_the_event_lo
 
     config: Final = Mock()
     config.validate_environment.side_effect = validate_environment
+    config.pin_provider_owned_headers.side_effect = lambda headers, _litellm_params: headers
     config.get_complete_url.return_value = "https://responses.example.com/v1/responses"
     config.async_transform_responses_api_request = AsyncMock(return_value={"model": "model", "input": "hi"})
     config.sign_request.return_value = ({}, None)
