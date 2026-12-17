@@ -1591,6 +1591,11 @@ class TestPIIMaskingScenario:
             (("call", "me", "back"), "call me (beep) back", ["call", "me (beep)", "back"]),
             (("Dana", "called", "back"), "[PERSON] called back (reviewed)", ["[PERSON]", "called", "back (reviewed)"]),
             (("no", "no", "no", "no"), "Note: no no (beep) no [REDACTED]", ["Note: no", "no (beep)", "no", "[REDACTED]"]),
+            (
+                ("j", "r", "smith", "called"),
+                "Note: content was reviewed. [PERSON] called",
+                ["Note: content was reviewed. [PERSON]", "", "", "called"],
+            ),
         ],
     )
     async def test_text_a_guardrail_adds_between_or_around_the_words_stays_on_the_nearest_word(
@@ -1743,6 +1748,39 @@ class TestPIIMaskingScenario:
         assert result.text == "Hi, this is [PERSON]. Talk soon."
         assert result.polished_text == ""
         assert [segment["text"] for segment in result.segments] == [" Hi, this is [PERSON].", " Talk soon."]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_drops_empty_texts_keeps_the_space_it_wrote_before_a_fullwidth_mark(self):
+        def guarded(original: str) -> str:
+            return original.replace("Dana", "").translate(str.maketrans(",.\n", "，。 "))
+
+        class EmptyDroppingNameDeleteAndMarks(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [guarded(text) for text in inputs["texts"] if text]}
+
+        captions: Final = (" The answer is, I think, Dana.", " Thanks.")
+        response: Final = TranscriptionResponse(
+            text="The answer is, I think, Dana. Thanks.",
+            polished_text="",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, EmptyDroppingNameDeleteAndMarks(guardrail_name="drop_empty_delete_and_marks")
+        )
+
+        assert result.text == guarded("The answer is, I think, Dana. Thanks.")
+        assert result.polished_text == ""
+        assert [segment["text"] for segment in result.segments] == [guarded(caption) for caption in captions]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reply", ["", "."])
@@ -2719,9 +2757,11 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("marks", "text", "captions", "spoken", "expected"),
+        ("pattern", "mask", "marks", "text", "captions", "spoken", "expected"),
         [
             (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
                 str.maketrans(",.()", "，。（）"),
                 "That is, I, Dana, pick B. Plan 4 or 5 works.",
                 (" That is, I, Dana, pick B.", " Plan 4 or 5 works."),
@@ -2729,6 +2769,8 @@ class TestPIIMaskingScenario:
                 ["That", "is", "I", "[PERSON]", "pick", "B", "Plan", "4", "or", "5", "works"],
             ),
             (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
                 str.maketrans(",.()", "，。（）"),
                 "That is, I, Dana, pick B. Plan 4 or 5 works.",
                 (" That is, I, Dana, pick B.", " Plan 4 or 5 works."),
@@ -2736,6 +2778,8 @@ class TestPIIMaskingScenario:
                 ["That", "is，", "I，", "[PERSON]，", "pick", "B。", "Plan", "4", "or", "5", "works。"],
             ),
             (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
                 str.maketrans(",.()", "，。（）"),
                 "Then text 1, 2, or 3 to Dana Whitfield. A is fine.",
                 (" Then text 1, 2, or 3 to Dana Whitfield.", " A is fine."),
@@ -2743,6 +2787,8 @@ class TestPIIMaskingScenario:
                 ["Then", "text", "1", "2", "or", "3", "to", "[PERSON]", "", "A", "is", "fine"],
             ),
             (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
                 str.maketrans(",.()", "，。（）"),
                 "That is, (a) for self use, or (b) for open use.",
                 (" That is,", " (a)", " for self use,", " or (b)", " for open use."),
@@ -2750,16 +2796,182 @@ class TestPIIMaskingScenario:
                 ["That", "is，", "（a）", "for", "self", "use，", "or", "（b）", "for", "open", "use。"],
             ),
             (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
                 str.maketrans("、，。", ",,."),
                 "A、B、C三个方案，我选A。",
                 ("A、B、C三个方案，我选A。",),
                 ("A、", "B、", "C", "三", "个", "方", "案，", "我", "选", "A。"),
                 ["A,", "B,", "C", "三", "个", "方", "案,", "我", "选", "A."],
             ),
+            (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
+                str.maketrans("", ""),
+                "He said ( quietly) that Dana agreed.",
+                (" He said ( quietly) that Dana agreed.",),
+                ("He", "said", "quietly", "that", "Dana", "agreed"),
+                ["He", "said", "quietly", "that", "[PERSON]", "agreed"],
+            ),
+            (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
+                str.maketrans("", ""),
+                "If x < y and z> w then Dana wins.",
+                (" If x < y and z> w then Dana wins.",),
+                ("If", "x", "y", "and", "z", "w", "then", "Dana", "wins"),
+                ["If", "x", "y", "and", "z", "w", "then", "[PERSON]", "wins"],
+            ),
+            (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
+                str.maketrans(",.()", "，。（）"),
+                "Meet [ the team] at noon, Dana Whitfield said.",
+                (" Meet [ the team] at noon, Dana Whitfield said.",),
+                ("Meet", "the", "team", "at", "noon", "Dana", "Whitfield", "said"),
+                ["Meet", "the", "team", "at", "noon", "[PERSON]", "", "said"],
+            ),
+            (
+                "John ",
+                "",
+                str.maketrans("", ""),
+                "Meet [ the team] at noon, (John Smith) said.",
+                (" Meet [ the team] at noon, (John Smith) said.",),
+                ("Meet", "the", "team", "at", "noon", "John", "Smith", "said"),
+                ["Meet", "the", "team", "at", "noon", "", "Smith", "said"],
+            ),
+            (
+                "Dana Whitfield ",
+                "#1",
+                str.maketrans(",.()", "，。（）"),
+                "Dana said the plan is fine, and Dana Whitfield agreed.",
+                (" Dana said the plan is fine, and Dana Whitfield agreed.",),
+                ("Dana", "said", "the", "plan", "is", "fine", "and", "Dana", "Whitfield", "agreed"),
+                ["Dana", "said", "the", "plan", "is", "fine", "and", "#1agreed", "", ""],
+            ),
+            (
+                "Dana Whitfield| today",
+                "X",
+                str.maketrans(",.()", "，。（）"),
+                "Dana said the plan is fine, and Dana Whitfield agreed today.",
+                (" Dana said the plan is fine, and Dana Whitfield agreed today.",),
+                ("Dana", "said", "the", "plan", "is", "fine", "and", "Dana", "Whitfield", "agreed", "today"),
+                ["Dana", "said", "the", "plan", "is", "fine", "and", "X agreedX", "", "", ""],
+            ),
+            (
+                r"Dana|J\.R\. Smith",
+                "PERSON",
+                str.maketrans(",.()", "，。（）"),
+                "Call J.R. Smith today, and then call Dana.",
+                (" Call J.R. Smith today, and then call Dana.",),
+                ("Call", "J", "R", "Smith", "today", "and", "then", "call", "Dana"),
+                ["Call", "PERSON", "", "", "today", "and", "then", "call", "PERSON"],
+            ),
+            (
+                r"Dana( Whitfield)?",
+                "[ PERSON]",
+                str.maketrans("", ""),
+                "Options A, B, or C. Dana picked B.",
+                (" Options A, B, or C.", " Dana picked B."),
+                ("Options", "A", "B", "or", "C", "Dana", "picked", "B"),
+                ["Options", "A", "B", "or", "C", "[ PERSON]", "picked", "B"],
+            ),
+            (
+                r"Dana( Whitfield)?",
+                "< PERSON>",
+                str.maketrans("", ""),
+                "Is that you, Dana? Yes! Dana said so.",
+                (" Is that you, Dana?", " Yes!", " Dana said so."),
+                ("Is", "that", "you", "Dana", "Yes", "Dana", "said", "so"),
+                ["Is", "that", "you", "< PERSON>", "Yes", "< PERSON>", "said", "so"],
+            ),
+            (
+                r"Dana( Whitfield)?",
+                "[PERSON]",
+                str.maketrans(",.()", "，。（）"),
+                "Dana said the plan is fine, and Dana Whitfield agreed.",
+                (" Dana said the plan is fine, and Dana Whitfield agreed.",),
+                ("Dana", "said", "the", "plan", "is", "fine", "and", "Dana", "Whitfield", "agreed"),
+                ["[PERSON]", "said", "the", "plan", "is", "fine", "and", "[PERSON]", "", "agreed"],
+            ),
+            (
+                r"Dana|J\.R\. Smith",
+                "[PERSON]",
+                str.maketrans(",.()", "，。（）"),
+                "Call J.R. Smith today, and then call Dana.",
+                (" Call J.R. Smith today, and then call Dana.",),
+                ("Call", "J", "R", "Smith", "today", "and", "then", "call", "Dana"),
+                ["Call", "[PERSON]", "", "", "today", "and", "then", "call", "[PERSON]"],
+            ),
+            (
+                "Dana",
+                "[PERSON]",
+                str.maketrans(",.()", "，。（）"),
+                "Then text 1, 2, or 3 to Dana Whitfield.",
+                (" Then text 1, 2, or 3 to Dana Whitfield.",),
+                ("Then", "text", "1", "2", "or", "3", "to", "Dana", "Whitfield"),
+                ["Then", "text", "1", "2", "or", "3", "to", "[PERSON]", "Whitfield"],
+            ),
+            (
+                "Dana",
+                "[PERSON]",
+                str.maketrans(",.()", "，。（）"),
+                "Then text 1, 2, or 3 to Dana Whitfield.",
+                (" Then text 1, 2, or 3 to Dana Whitfield.",),
+                ("Then", "text", "1,", "2,", "or", "3", "to", "Dana", "Whitfield."),
+                ["Then", "text", "1，", "2，", "or", "3", "to", "[PERSON]", "Whitfield。"],
+            ),
+            (
+                "Dana",
+                "",
+                str.maketrans(",.()", "，。（）"),
+                "The answer is, I think, Dana.",
+                (" The answer is, I think, Dana.",),
+                ("The", "answer", "is,", "I", "think,", "Dana."),
+                ["The", "answer", "is，", "I", "think，", "。"],
+            ),
+            (
+                "Dana Whitfield|Marcus Bell",
+                "[PERSON]",
+                str.maketrans(",.", "，。"),
+                "Send the draft to the owner, Dana Whitfield, and to the reviewer, Marcus Bell, by Friday.",
+                (
+                    " Send the draft to the owner,", " Dana Whitfield,", " and to the reviewer,", " Marcus Bell,",
+                    " by Friday.",
+                ),
+                (
+                    "Send", "the", "draft", "to", "the", "owner,", "Dana", "Whitfield,",
+                    "and", "to", "the", "reviewer,", "Marcus", "Bell,", "by", "Friday.",
+                ),
+                [
+                    "Send", "the", "draft", "to", "the", "owner，", "[PERSON]", "，",
+                    "and", "to", "the", "reviewer，", "[PERSON]", "，", "by", "Friday。",
+                ],
+            ),
+            (
+                "Dana Whitfield|Marcus Bell",
+                "[PERSON]，",
+                str.maketrans(",.", "，。"),
+                "Send the draft to the owner, Dana Whitfield, and to the reviewer, Marcus Bell, by Friday.",
+                (
+                    " Send the draft to the owner,", " Dana Whitfield,", " and to the reviewer,", " Marcus Bell,",
+                    " by Friday.",
+                ),
+                (
+                    "Send", "the", "draft", "to", "the", "owner,", "Dana", "Whitfield,",
+                    "and", "to", "the", "reviewer,", "Marcus", "Bell,", "by", "Friday.",
+                ),
+                [
+                    "Send", "the", "draft", "to", "the", "owner，", "[PERSON]", "，，",
+                    "and", "to", "the", "reviewer，", "[PERSON]", "，，", "by", "Friday。",
+                ],
+            ),
         ],
     )
     async def test_a_reply_that_changes_the_marks_keeps_each_word_and_caption_apart(
         self,
+        pattern: str,
+        mask: str,
         marks: dict[int, str],
         text: str,
         captions: tuple[str, ...],
@@ -2767,7 +2979,7 @@ class TestPIIMaskingScenario:
         expected: list[str],
     ):
         def guarded(original: str) -> str:
-            return re.sub(r"Dana( Whitfield)?", "[PERSON]", original).translate(marks)
+            return re.sub(pattern, mask, original).translate(marks)
 
         class FirstTextOnlyMarksAndNames(CustomGuardrail):
             async def apply_guardrail(
@@ -2896,6 +3108,126 @@ class TestPIIMaskingScenario:
 
         assert result.text == "王小明(项目经理)说，预算没问题。"
         assert [segment["text"] for segment in result.segments] == [" 王 小 明 ( 项 目 经 理 ) 说，", " 预 算 没 问题。"]
+
+    @pytest.mark.asyncio
+    async def test_a_spaced_mask_in_unspaced_chinese_keeps_the_reply_as_the_text(self):
+        class FirstTextOnlySpacedMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace("王小明", "（ 项 目 ）")]}
+
+        spoken: Final = (
+            "王", "小", "明、", "李", "华", "和", "张", "伟", "今天", "开", "会", "；", "王", "小", "明",
+            "（", "项", "目", "经", "理", "）", "说，", "预", "算、", "时间", "和", "人", "员", "都", "没", "问题。", "谢谢。",
+        )
+        response: Final = TranscriptionResponse(
+            text="".join(spoken),
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySpacedMask(guardrail_name="first_text_spaced_mask")
+        )
+
+        assert result.text == "".join(spoken).replace("王小明", "（ 项 目 ）")
+        assert [word["word"] for word in result.words] == [
+            "（项目）", "", "、", *spoken[3:12], "（项目）", "", "", *spoken[15:]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_caption_reply_that_spaces_a_fullwidth_mark_keeps_that_space_in_every_copy(self):
+        def guarded(original: str) -> str:
+            return original.replace("Dana", "").translate(str.maketrans(",.", "，。"))
+
+        class LastTextOnlyNameDeleteAndMarks(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [guarded(inputs["texts"][-1])]}
+
+        spoken: Final = "The answer is, I think, the blue folder that sits on the second shelf by the front door, Dana."
+        response: Final = TranscriptionResponse(
+            text=spoken,
+            polished_text=spoken,
+            segments=[{"id": 0, "start": 0.0, "end": 4.0, "text": f" {spoken}"}],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, LastTextOnlyNameDeleteAndMarks(guardrail_name="last_text_delete_and_marks")
+        )
+
+        assert result.text == guarded(spoken)
+        assert result.polished_text == guarded(spoken)
+        assert [segment["text"] for segment in result.segments] == [guarded(f" {spoken}")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "captions"),
+        [
+            ("[PERSON].", (" [PERSON].",)),
+            ("Dana Dana Dana. John Smith said Dana again.", (" Dana Dana Dana.", " John Smith said Dana again.")),
+        ],
+    )
+    async def test_a_last_text_guard_that_changes_nothing_leaves_the_transcript_as_it_was(
+        self, text: str, captions: tuple[str, ...]
+    ):
+        class LastTextOnlyPassthrough(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][-1]]}
+
+        response: Final = TranscriptionResponse(
+            text=text,
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, LastTextOnlyPassthrough(guardrail_name="last_text_passthrough")
+        )
+
+        assert result.text == text
+        assert [segment["text"] for segment in result.segments] == list(captions)
+
+    @pytest.mark.asyncio
+    async def test_a_caption_mask_in_chinese_with_latin_words_keeps_the_text_unspaced(self):
+        class LastTextOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][-1].replace("约翰", "[PERSON]")]}
+
+        spoken: Final = "我用iPhone给约翰打电话，他说OK。"
+        response: Final = TranscriptionResponse(
+            text=spoken, segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": f" {spoken}"}]
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, LastTextOnlyNameMask(guardrail_name="last_text_name_mask")
+        )
+
+        assert result.text == spoken.replace("约翰", "[PERSON]")
+        assert [segment["text"] for segment in result.segments] == [f" {spoken}".replace("约翰", "[PERSON]")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

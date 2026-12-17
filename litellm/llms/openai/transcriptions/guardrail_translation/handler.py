@@ -13,7 +13,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from difflib import SequenceMatcher
-from itertools import accumulate, chain, groupby, islice, pairwise, takewhile
+from itertools import accumulate, chain, groupby, islice, pairwise, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -46,6 +46,7 @@ _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
 _SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
 _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
 _ALNUM_RUN_OR_MARK: Final = re.compile(r"[^\W_]+|[\W_]")
+_SPACED_UNIT: Final = re.compile(f"[^\\W_{_UNSPACED_SCRIPTS}]+|(?=[{_UNSPACED_SCRIPTS}])[^\\W_]")
 _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
 _MASK_TOKEN: Final = "\0"
@@ -63,6 +64,9 @@ _ONE_SIDED_OPENING_SPACE: Final = re.compile(
         for opening, closing in _BRACKET_PAIRS
     )
 )
+_SPACE_BEFORE_MARK: Final = re.compile(r" +(?=[,.](?:\s|$))")
+_SPACE_BEFORE_FULLWIDTH_END: Final = re.compile(f" +(?=[{_FULLWIDTH_ENDS}])")
+_SPACED_FULLWIDTH_END: Final = re.compile(f"\\s[{_FULLWIDTH_ENDS}]")
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -163,6 +167,39 @@ def _keeps_a_piece_of_each(
     return all(_keeps_a_piece(kept, original, word_start, word_end) for word_start, word_end in pairwise((0, *ends)))
 
 
+def _holds_a_whole_word(opcode: tuple[str, int, int, int, int], word: tuple[int, int], glued: str) -> bool:
+    _, glued_start, _, start, end = opcode
+    word_start, word_end = word
+    if not start <= word_start < word_end <= end:
+        return False
+    before: Final = glued[glued_start + word_start - start - 1 : glued_start + word_start - start]
+    after: Final = glued[glued_start + word_end - start : glued_start + word_end - start + 1]
+    return not before.isalnum() and not after.isalnum()
+
+
+def _keeps_a_whole_word(opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], glued: str) -> bool:
+    kept: Final = tuple(opcode for opcode in opcodes if opcode[0] == "equal")
+    return any(_holds_a_whole_word(opcode, word, glued) for opcode, word in product(kept, pairwise((0, *ends))))
+
+
+def _stray(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...], original: str) -> bool:
+    tag, _, _, start, end = opcode
+    word: Final = bisect_right(ends, start)
+    return (
+        tag == "equal"
+        and original[start:end].isalnum()
+        and not _keeps_a_piece(((start, end),), original, _word_start(ends, word), ends[word])
+    )
+
+
+def _without_stray_letters(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], original: str
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    demoted: Final = tuple(("replace", *opcode[1:]) if _stray(opcode, ends, original) else opcode for opcode in opcodes)
+    groups: Final = groupby(demoted, key=lambda opcode: opcode[0] == "equal")
+    return tuple(chain.from_iterable(group if kept else (_one_replace(tuple(group)),) for kept, group in groups))
+
+
 def _keeps_a_piece(kept: tuple[tuple[int, int], ...], original: str, word_start: int, word_end: int) -> bool:
     shortest: Final = 1 if sum(map(str.isalnum, original[word_start:word_end])) == 1 else 2
     return any(start < word_end and end > word_start and end - start >= shortest for start, end in kept)
@@ -197,17 +234,16 @@ def _brackets_kept_whole(
 
 def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     glued: Final = _joined(guardrailed)
+    original: Final = "".join(originals)
     ends: Final = tuple(accumulate(map(len, originals)))
-    opcodes: Final = _brackets_kept_whole(
-        tuple(
-            _anchored_opcodes(
-                tuple(glued.translate(_ASCII_MARKS)), tuple("".join(originals).translate(_ASCII_MARKS)), 0, 0, 0
-            )
-        ),
-        glued,
+    anchored: Final = tuple(
+        _anchored_opcodes(tuple(glued.translate(_ASCII_MARKS)), tuple(original.translate(_ASCII_MARKS)), 0, 0, 0)
     )
-    if not any(_spans_words(opcode, ends) for opcode in opcodes) and not _keeps_a_piece_of_each(
-        opcodes, ends, "".join(originals)
+    opcodes: Final = _brackets_kept_whole(_without_stray_letters(anchored, ends, original), glued)
+    if (
+        not any(_spans_words(opcode, ends) for opcode in opcodes)
+        and not _keeps_a_piece_of_each(opcodes, ends, original)
+        and not _keeps_a_whole_word(opcodes, ends, glued)
     ):
         return _merged_into_first(originals, guardrailed)
     pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
@@ -962,6 +998,15 @@ def _overlaps(sent: tuple[Mapping[str, int], ...], returned: Mapping[str, int]) 
     return tuple(_shared(counts, returned) for counts in sent)
 
 
+def _spaced_units(text: str) -> Mapping[str, int]:
+    units: Final = tuple(_SPACED_UNIT.finditer(text))
+    ends: Final = (0, *(unit.end() for unit in units))
+    return Counter(
+        f" {unit.group()}" if any(map(str.isspace, text[end : unit.start()])) else unit.group()
+        for end, unit in zip(ends, units)
+    )
+
+
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
     if len(returned_texts) != 1:
         return 0
@@ -972,7 +1017,10 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     piece_overlaps: Final = _overlaps(
         tuple(Counter(text.split()) for text in sent_texts), Counter(returned_texts[0].split())
     )
-    best: Final = max(range(len(sent_texts)), key=lambda index: (run_overlaps[index], piece_overlaps[index]))
+    spacing: Final = _overlaps(tuple(map(_spaced_units, sent_texts)), _spaced_units(returned_texts[0]))
+    best: Final = max(
+        range(len(sent_texts)), key=lambda index: (run_overlaps[index], spacing[index], piece_overlaps[index])
+    )
     if best == 0 or not token_overlaps[best] or token_overlaps[best] < _SOURCE_AGREEMENT * sent_tokens[best].total():
         return 0
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
@@ -1165,13 +1213,24 @@ def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
     return (polished,) if isinstance(polished, str) else ()
 
 
-def _tidied(original: str, text: str, punctuated: bool) -> str:
+def _rebuilt_space(original: str, match: re.Match[str]) -> str:
+    opening: Final = match.string[match.start() - 1]
+    kept: Final = any(original[own.start() - 1] == opening for own in _ONE_SIDED_OPENING_SPACE.finditer(original))
+    return match.group() if kept or opening not in original else ""
+
+
+def _snug_marks(text: str, reply_spaces_fullwidth: bool) -> str:
+    snug: Final = _SPACE_BEFORE_MARK.sub("", text)
+    return snug if reply_spaces_fullwidth else _SPACE_BEFORE_FULLWIDTH_END.sub("", snug)
+
+
+def _tidied(original: str, text: str, punctuated: bool, reply_spaces_fullwidth: bool) -> str:
     if text == original or not original.strip():
         return text
-    collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
+    collapsed: Final = _snug_marks(re.sub(" {2,}", " ", text), reply_spaces_fullwidth)
     unspaced: Final = _UNSPACED.search(original) and not _SPACE_BY_UNSPACED.search(original)
     spaced: Final = _SPACE_BY_UNSPACED.sub("", collapsed) if unspaced else collapsed
-    opened: Final = _ONE_SIDED_OPENING_SPACE.sub("", spaced)
+    opened: Final = _ONE_SIDED_OPENING_SPACE.sub(lambda match: _rebuilt_space(original, match), spaced)
     trimmed: Final = opened if original[-1].isspace() else opened.rstrip()
     if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
         return trimmed
@@ -1184,41 +1243,55 @@ def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Itera
     return {**entry, key: next(guardrailed, original)} if isinstance(original, str) else entry
 
 
-def _entry_replacements(texts: tuple[str, ...], joined: str, separator: str, derived: bool) -> Iterator[str]:
+def _entry_replacements(
+    texts: tuple[str, ...], joined: str, separator: str, derived: bool, reply_spaces_fullwidth: bool
+) -> Iterator[str]:
     replacements: Final = _regrouped_entry_texts(texts, joined, separator)
     if not derived and not _lines_lost(texts, joined, separator):
         return replacements
     punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
-    return (_tidied(text, replacement, punctuated) for text, replacement in zip(texts, replacements))
+    return (
+        _tidied(text, replacement, punctuated, reply_spaces_fullwidth) for text, replacement in zip(texts, replacements)
+    )
 
 
 def _guardrailed_entries(
-    response: "TranscriptionResponse", field: str, key: str, separator: str, guardrailed: Iterator[tuple[str, bool]]
+    response: "TranscriptionResponse",
+    field: str,
+    key: str,
+    separator: str,
+    guardrailed: Iterator[tuple[str, bool]],
+    reply_spaces_fullwidth: bool,
 ) -> tuple[tuple[str, object], ...]:
     texts: Final = _field_texts(response, field, key)
     applied: Final = next(guardrailed, None) if texts else None
     if applied is None:
         return ()
     joined, derived = applied
-    replacements: Final = _entry_replacements(texts, joined, separator, derived)
+    replacements: Final = _entry_replacements(texts, joined, separator, derived, reply_spaces_fullwidth)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
 
-def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]]) -> str:
+def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]], reply_spaces_fullwidth: bool) -> str:
     text, derived = next(guardrailed, (original, False))
-    return _tidied(original, text, punctuated=False) if derived else text
+    return _tidied(original, text, False, reply_spaces_fullwidth) if derived else text
 
 
 def _guardrailed_fields(
-    response: "TranscriptionResponse", original_text: str, guardrailed: Iterator[tuple[str, bool]]
+    response: "TranscriptionResponse",
+    original_text: str,
+    guardrailed: Iterator[tuple[str, bool]],
+    reply_spaces_fullwidth: bool,
 ) -> tuple[tuple[str, object], ...]:
     polished: Final = _polished_text(response)
-    text: Final = (("text", _guardrailed_text(original_text, guardrailed)),)
-    polished_field: Final = (("polished_text", _guardrailed_text(polished[0], guardrailed)),) if polished else ()
+    text: Final = (("text", _guardrailed_text(original_text, guardrailed, reply_spaces_fullwidth)),)
+    polished_field: Final = (
+        (("polished_text", _guardrailed_text(polished[0], guardrailed, reply_spaces_fullwidth)),) if polished else ()
+    )
     entry_fields: Final = tuple(
         chain.from_iterable(
-            _guardrailed_entries(response, field, key, separator, guardrailed)
+            _guardrailed_entries(response, field, key, separator, guardrailed, reply_spaces_fullwidth)
             for field, key, separator in _ENTRY_TEXT_KEYS
         )
     )
@@ -1228,16 +1301,23 @@ def _guardrailed_fields(
 def _guardrailed_response_fields(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, object], ...]:
+    reply_spaces_fullwidth: Final = any(map(_SPACED_FULLWIDTH_END.search, returned_texts))
     if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
         filled: Final = iter(returned_texts)
         return _guardrailed_fields(
-            response, sent_texts[0], ((next(filled) if text else text, False) for text in sent_texts)
+            response,
+            sent_texts[0],
+            ((next(filled) if text else text, False) for text in sent_texts),
+            reply_spaces_fullwidth,
         )
     source: Final = _source_index(sent_texts, returned_texts)
     applied: Final = _applied_texts(sent_texts, returned_texts, source)
     written: Final = _written_indexes(returned_texts, source)
     return _guardrailed_fields(
-        response, sent_texts[0], ((text, index not in written) for index, text in enumerate(applied))
+        response,
+        sent_texts[0],
+        ((text, index not in written) for index, text in enumerate(applied)),
+        reply_spaces_fullwidth,
     )
 
 
