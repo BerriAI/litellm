@@ -414,7 +414,7 @@
       "supports_function_calling": true,
       "supports_reasoning": true
     },
-    "supported_endpoints": ["/v1/chat/completions"],
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"],
     "constraints": {
       "context_management": false,
       "thinking_display_updates": false

@@ -357,11 +357,6 @@ _MISSING_KEY_CALLS: Final = {
     "chat": lambda: litellm.completion(model="0g/glm-5.3-flash", messages=[{"role": "user", "content": "hi"}]),
     "text_completion": lambda: litellm.text_completion(model="0g/glm-5.3-flash", prompt="hi"),
     "responses": lambda: litellm.responses(model="0g/glm-5.3-flash", input="hi"),
-    "messages": lambda: asyncio.run(
-        litellm.anthropic.messages.acreate(
-            model=_MESSAGES_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=8
-        )
-    ),
 }
 
 
@@ -389,6 +384,32 @@ def test_0g_missing_key_never_falls_back_to_openai_key(
     assert route.call_count == 0
     assert "ZG_API_KEY" in str(excinfo.value)
     assert "0G_API_KEY" not in str(excinfo.value)
+
+
+def test_0g_keyless_messages_call_never_sends_the_openai_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ZG_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key-not-for-0g")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_MESSAGES_URL).respond(
+            401, json={"type": "error", "error": {"type": "authentication_error", "message": "missing API key"}}
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            asyncio.run(
+                litellm.anthropic.messages.acreate(
+                    model=_MESSAGES_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=8
+                )
+            )
+
+    sent: Final = route.calls.last.request.headers
+    assert "openai-key-not-for-0g" not in " ".join(sent.values())
+    assert "authorization" not in sent
+    assert "x-api-key" not in sent
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -769,3 +790,75 @@ async def test_0g_unusable_charge_falls_back_to_the_cost_map_row(
     row_price: Final = await _spend(recorder, path, stream, trace=None)
 
     assert await _spend(recorder, path, stream, trace=_trace(total_cost_usd_micro)) == pytest.approx(row_price)
+
+
+_EMBEDDING_MODEL: Final = "0g/qwen3-embedding-8b"
+_EMBEDDING: Final = {
+    "object": "list",
+    "model": "qwen3-embedding-8b",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "usage": {"prompt_tokens": 3, "total_tokens": 3},
+}
+
+
+async def _embedding_cost(mode: str, trace: Mapping[str, object] | None) -> float:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/embeddings").respond(200, json={**_EMBEDDING, **_traced(trace)})
+        returned: Final = (
+            litellm.embedding(model=_EMBEDDING_MODEL, input="hi", api_key="k")
+            if mode == "sync"
+            else await litellm.aembedding(model=_EMBEDDING_MODEL, input="hi", api_key="k")
+        )
+    assert route.call_count == 1
+    return litellm.completion_cost(completion_response=returned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_0g_embedding_is_priced_at_the_charge_0g_reports(monkeypatch: pytest.MonkeyPatch, mode: str):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    assert await _embedding_cost(mode, trace=None) == pytest.approx(
+        3 * _COST_MAP_ROWS[_EMBEDDING_MODEL]["input_cost_per_token"]
+    )
+    assert await _embedding_cost(mode, trace=_trace("1")) == pytest.approx(1 / 1_000_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_0g_image_generation_is_priced_at_the_charge_0g_reports(monkeypatch: pytest.MonkeyPatch, mode: str):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    body: Final = {"created": 1_790_000_000, "data": [{"b64_json": "aGk="}], **_traced(_trace("8800"))}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/images/generations").respond(200, json=body)
+        returned: Final = (
+            litellm.image_generation(model="0g/z-image-turbo", prompt="a cat", api_key="k")
+            if mode == "sync"
+            else await litellm.aimage_generation(model="0g/z-image-turbo", prompt="a cat", api_key="k")
+        )
+
+    assert route.call_count == 1
+    assert returned._hidden_params["response_cost"] == pytest.approx(8800 / 1_000_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_0g_speech_and_transcription_spend_comes_from_their_rows(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    transcript: Final = {"text": "hi", "usage": {"type": "duration", "seconds": 3}}
+    with respx.mock() as upstream:
+        upstream.post(f"{_DEFAULT_API_BASE}/audio/speech").respond(200, content=b"ID3audio")
+        upstream.post(f"{_DEFAULT_API_BASE}/audio/transcriptions").respond(200, json=transcript)
+        _ = await litellm.aspeech(model="0g/eleven_flash_v2_5", input="hello", voice="v", api_key="k")
+        speech_cost: Final = await _logged_cost(recorder, 1)
+        _ = await litellm.atranscription(model="0g/whisper-large-v3", file=("a.mp3", b"ID3audio"), api_key="k")
+        transcription_cost: Final = await _logged_cost(recorder, 2)
+
+    assert speech_cost == pytest.approx(5 * _COST_MAP_ROWS["0g/eleven_flash_v2_5"]["input_cost_per_character"])
+    assert transcription_cost == pytest.approx(3 * _COST_MAP_ROWS["0g/whisper-large-v3"]["input_cost_per_second"])

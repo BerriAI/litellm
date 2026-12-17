@@ -10,7 +10,6 @@ from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthr
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
@@ -202,21 +201,13 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict[str, str], str | None]:
-        resolved_api_key: Final = self._resolve_api_key(api_key)
-        missing_key: Final = (
-            None
-            if any(name.lower() == "x-api-key" for name in headers)
-            else missing_json_provider_key_error(self._provider.slug, model, resolved_api_key, False, headers)
-        )
-        if missing_key is not None:
-            raise missing_key
         validated_headers, validated_api_base = super().validate_anthropic_messages_environment(
             headers=headers,
             model=model,
             messages=messages,
             optional_params=optional_params,
             litellm_params=litellm_params,
-            api_key=resolved_api_key,
+            api_key=self._resolve_api_key(api_key),
             api_base=api_base,
         )
         return dict(_without_betas(validated_headers, self._unsent_betas())), validated_api_base
