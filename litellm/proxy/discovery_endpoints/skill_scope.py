@@ -49,6 +49,7 @@ class SkillScopeError:
 
 _SCOPE_RECORD: Final = TypeAdapter(SkillScopeRecord)
 _STR_TUPLE: Final = TypeAdapter(tuple[str, ...])
+_MANIFEST_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 class _AsyncDeleteCache(Protocol):
@@ -121,7 +122,7 @@ class SkillScopeManager:
             return self._resolve_personal(caller, existing)
         if effective_scope == "team":
             return await self._resolve_team(caller, team_id, existing)
-        return self._resolve_org(caller)
+        return self._resolve_org(caller, existing=existing, explicit_scope=scope is not None)
 
     def _effective_scope(self, scope: SkillScope | None, existing: PluginSnapshot | None) -> SkillScope:
         if scope is not None:
@@ -197,10 +198,13 @@ class SkillScopeManager:
             )
         return SkillScopeError(403, "You must belong to the target team to publish a team skill.")
 
-    def _resolve_org(self, caller: UserAPIKeyAuth) -> SkillScopeTarget:
+    def _resolve_org(
+        self, caller: UserAPIKeyAuth, *, existing: PluginSnapshot | None = None, explicit_scope: bool = True
+    ) -> SkillScopeTarget:
+        enabled: Final[bool] = existing.enabled if (not explicit_scope and existing is not None) else True
         return SkillScopeTarget(
             scope="org",
-            enabled=True,
+            enabled=enabled,
             immediate_publish=is_proxy_admin(caller),
         )
 
@@ -229,8 +233,38 @@ class SkillScopeManager:
         elif target.scope == "team" and target.owner_team_id is not None:
             await self._grant_team_skill(target.owner_team_id, skill_name)
 
-    async def apply_grant_from_manifest(self, skill_name: str, manifest: Mapping[str, object] | None) -> None:
+    async def reconcile_grant(
+        self,
+        skill_name: str,
+        target: SkillScopeTarget,
+        *,
+        previous_manifest: Mapping[str, object] | None = None,
+    ) -> None:
+        await self._revoke_stale_grant(
+            skill_name,
+            previous_manifest,
+            new_scope=target.scope,
+            new_user_id=target.owner_user_id,
+            new_team_id=target.owner_team_id,
+        )
+        await self.apply_grant(skill_name, target)
+
+    async def apply_grant_from_manifest(
+        self,
+        skill_name: str,
+        manifest: Mapping[str, object] | None,
+        *,
+        previous_manifest: Mapping[str, object] | None = None,
+    ) -> None:
         record: Final = read_skill_scope_record(manifest)
+        new_scope: Final[SkillScope | None] = None if record is None else record.scope
+        await self._revoke_stale_grant(
+            skill_name,
+            previous_manifest,
+            new_scope=new_scope,
+            new_user_id=None if record is None else record.owner_user_id,
+            new_team_id=None if record is None else record.owner_team_id,
+        )
         if record is None or record.scope == "org":
             return
         await self.apply_grant(
@@ -243,6 +277,81 @@ class SkillScopeManager:
                 owner_team_id=record.owner_team_id,
             ),
         )
+
+    async def load_plugin_manifest(self, skill_name: str) -> Mapping[str, object] | None:
+        from litellm.proxy.proxy_server import prisma_client
+
+        if prisma_client is None:
+            return None
+        row: Final = await prisma_client.db.litellm_claudecodeplugintable.find_unique(where={"name": skill_name})
+        if row is None or not isinstance(row.manifest_json, str) or not row.manifest_json:
+            return None
+        try:
+            return _MANIFEST_ADAPTER.validate_json(row.manifest_json)
+        except ValidationError:
+            return None
+
+    async def _revoke_stale_grant(
+        self,
+        skill_name: str,
+        previous_manifest: Mapping[str, object] | None,
+        *,
+        new_scope: SkillScope | None,
+        new_user_id: str | None,
+        new_team_id: str | None,
+    ) -> None:
+        previous: Final = read_skill_scope_record(previous_manifest)
+        if previous is None:
+            return
+        if (
+            previous.scope == "personal"
+            and previous.owner_user_id is not None
+            and not (new_scope == "personal" and new_user_id == previous.owner_user_id)
+        ):
+            await self._revoke_user_skill(previous.owner_user_id, skill_name)
+        elif (
+            previous.scope == "team"
+            and previous.owner_team_id is not None
+            and not (new_scope == "team" and new_team_id == previous.owner_team_id)
+        ):
+            await self._revoke_team_skill(previous.owner_team_id, skill_name)
+
+    async def _revoke_user_skill(self, user_id: str, skill_name: str) -> None:
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        if prisma_client is None:
+            return
+        user_row: Final = await prisma_client.db.litellm_usertable.find_unique(where={"user_id": user_id})
+        if user_row is None or user_row.object_permission_id is None:
+            return
+        if await self._remove_skill_permission(prisma_client, user_row.object_permission_id, skill_name):
+            await self._invalidate_cache(user_api_key_cache, user_id, user_row.object_permission_id)
+
+    async def _revoke_team_skill(self, team_id: str, skill_name: str) -> None:
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        if prisma_client is None:
+            return
+        team_row: Final = await prisma_client.db.litellm_teamtable.find_unique(where={"team_id": team_id})
+        if team_row is None or team_row.object_permission_id is None:
+            return
+        if await self._remove_skill_permission(prisma_client, team_row.object_permission_id, skill_name):
+            await self._invalidate_cache(user_api_key_cache, f"team_id:{team_id}", team_row.object_permission_id)
+
+    async def _remove_skill_permission(self, prisma_client: PrismaClient, existing_id: str, skill_name: str) -> bool:
+        perm: Final = await prisma_client.db.litellm_objectpermissiontable.find_unique(
+            where={"object_permission_id": existing_id}
+        )
+        if perm is None:
+            return False
+        current: Final = _parse_skill_names(perm.skills)
+        if skill_name not in current:
+            return False
+        await prisma_client.db.litellm_objectpermissiontable.update(
+            where={"object_permission_id": existing_id},
+            data={"skills": [name for name in current if name != skill_name]},
+        )
+        return True
 
     async def _grant_user_skill(self, user_id: str, skill_name: str) -> None:
         from litellm.proxy.proxy_server import prisma_client, user_api_key_cache

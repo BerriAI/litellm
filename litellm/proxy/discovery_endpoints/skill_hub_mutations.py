@@ -1,4 +1,5 @@
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Annotated, Final, Literal
@@ -184,7 +185,11 @@ async def write_skill(
         if isinstance(published, PluginPublicationError):
             return publication_error(published)
         if scope_target is not None:
-            await scope_manager.apply_grant(published.name, scope_target)
+            await scope_manager.reconcile_grant(
+                published.name,
+                scope_target,
+                previous_manifest=None if existing is None else existing.manifest,
+            )
         return published
     if submissions is None or not caller.user_id:
         return SkillMutationError(503, "Skills Hub requires a connected database")
@@ -192,6 +197,20 @@ async def write_skill(
     return (
         SkillMutationError(429, submission.message) if isinstance(submission, SubmissionLimitExceeded) else submission
     )
+
+
+async def _previous_manifest_for_review(
+    submission_id: str,
+    submissions: SkillSubmissionStore,
+    scope_manager: SkillScopeManager,
+    approve: bool,
+) -> Mapping[str, object] | None:
+    if not approve:
+        return None
+    pending: Final = await submissions.get(submission_id, None)
+    if pending is None or pending.base_plugin_id is None:
+        return None
+    return await scope_manager.load_plugin_manifest(pending.proposal.name)
 
 
 async def review_skill(
@@ -209,6 +228,7 @@ async def review_skill(
         return SkillMutationError(403, "Only proxy admins may review skill submissions.")
     if submissions is None:
         return SkillMutationError(503, "Skills Hub requires a connected database")
+    previous_manifest: Final = await _previous_manifest_for_review(submission_id, submissions, scope_manager, approve)
     result: Final = await submissions.review(
         submission_id,
         caller.user_id or "proxy-admin",
@@ -228,7 +248,11 @@ async def review_skill(
             return SkillMutationError(409, message)
         case SubmissionReviewed():
             if approve and result.plugin is not None:
-                await scope_manager.apply_grant_from_manifest(result.plugin.name, result.submission.proposal.manifest)
+                await scope_manager.apply_grant_from_manifest(
+                    result.plugin.name,
+                    result.submission.proposal.manifest,
+                    previous_manifest=previous_manifest,
+                )
             return result
         case _:
             assert_never(result)

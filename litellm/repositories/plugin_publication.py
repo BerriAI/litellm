@@ -119,9 +119,17 @@ async def _snapshot(
     )
 
 
-def _enabled_from_manifest(manifest: Mapping[str, object]) -> bool | None:
-    from litellm.proxy.discovery_endpoints.skill_scope import scope_enabled_from_manifest
+def _enabled_from_manifest(
+    manifest: Mapping[str, object],
+    current_manifest: Mapping[str, object] | None = None,
+) -> bool | None:
+    from litellm.proxy.discovery_endpoints.skill_scope import read_skill_scope_record, scope_enabled_from_manifest
 
+    if current_manifest is not None:
+        current_record: Final = read_skill_scope_record(current_manifest)
+        next_record: Final = read_skill_scope_record(manifest)
+        if current_record is not None and next_record is not None and current_record.scope == next_record.scope:
+            return None
     return scope_enabled_from_manifest(manifest)
 
 
@@ -167,7 +175,9 @@ async def publish_plugin(
         return PluginPublicationError("conflict", "Uploaded archive does not match its published source digest")
     timestamp: Final = datetime.now(timezone.utc)
     resolved_enabled: Final[bool | None] = (
-        publication.enabled if publication.enabled is not None else _enabled_from_manifest(publication.manifest)
+        publication.enabled
+        if publication.enabled is not None
+        else _enabled_from_manifest(publication.manifest, current_manifest if current is not None else None)
     )
     data: Final[Mapping[str, object]] = {
         "version": version,

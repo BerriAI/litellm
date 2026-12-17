@@ -180,6 +180,32 @@ class _FakeSubmissionStore:
             revision=1,
         )
 
+    async def get(self, submission_id: str, submitted_by: str | None) -> SkillSubmission | None:
+        if not self.submitted:
+            return None
+        pub = self.submitted[-1]
+        return SkillSubmission(
+            id=submission_id,
+            plugin_name=pub.name,
+            operation="create",
+            status="pending_review",
+            proposal=SkillProposal(
+                name=pub.name,
+                version=pub.version,
+                description=pub.description,
+                manifest=pub.manifest,
+            ),
+            has_archive=True,
+            submitted_by="user-member",
+            created_at=FIXED_TIME,
+            base_plugin_id=None,
+            base_updated_at=None,
+            reviewed_by=None,
+            reviewed_at=None,
+            rejection_reason=None,
+            revision=1,
+        )
+
     async def review(
         self,
         submission_id: str,
@@ -440,3 +466,101 @@ def test_read_skill_scope_distinguishes_scopes_and_legacy_private() -> None:
     assert read_skill_scope(org_manifest, enabled=True) == "org"
     assert read_skill_scope({"name": "legacy-public"}, enabled=True) is None
     assert read_skill_scope({"name": "legacy-private"}, enabled=False) is None
+
+
+@pytest.mark.asyncio
+async def test_implicit_update_preserves_unpublished_org_skill_disabled() -> None:
+    uploads = _FakeUploadStore()
+    submissions = _FakeSubmissionStore()
+    unpublished_org = PluginSnapshot(
+        id="plug-org-unpub",
+        name="org-draft",
+        version="1.0.0",
+        description="Unpublished org skill",
+        manifest={"name": "org-draft", "_litellm_scope": {"scope": "org"}},
+        enabled=False,
+        created_at=FIXED_TIME,
+        updated_at=FIXED_TIME,
+        created_by="proxy-admin",
+    )
+    result = await write_skill(
+        _publication(name="org-draft", version="1.0.1"),
+        unpublished_org,
+        uploads,  # type: ignore[arg-type]
+        submissions,  # type: ignore[arg-type]
+        _caller(user_id="proxy-admin", role=LitellmUserRoles.PROXY_ADMIN),
+        scope=None,
+    )
+
+    assert isinstance(result, PublishedPlugin)
+    assert result.enabled is False
+    assert uploads.published[0].enabled is False
+
+
+@pytest.mark.asyncio
+async def test_team_scope_transfer_revokes_previous_team_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_prisma = _FakePrisma()
+    fake_prisma.permissions["perm-a"] = _FakeObjectPermission(
+        object_permission_id="perm-a", skills=["shared-skill", "keep-me"]
+    )
+    fake_prisma.teams["team-a"] = _FakeTeamRow(team_id="team-a", object_permission_id="perm-a")
+    fake_prisma.teams["team-b"] = _FakeTeamRow(team_id="team-b")
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", MagicMock(async_delete_cache=AsyncMock()))
+
+    existing_team_a = PluginSnapshot(
+        id="plug-team-a",
+        name="shared-skill",
+        version="1.0.0",
+        description="Team A skill",
+        manifest={"name": "shared-skill", "_litellm_scope": {"scope": "team", "owner_team_id": "team-a"}},
+        enabled=False,
+        created_at=FIXED_TIME,
+        updated_at=FIXED_TIME,
+        created_by="proxy-admin",
+    )
+    uploads = _FakeUploadStore()
+    result = await write_skill(
+        _publication(name="shared-skill", version="1.0.1"),
+        existing_team_a,
+        uploads,  # type: ignore[arg-type]
+        _FakeSubmissionStore(),  # type: ignore[arg-type]
+        _caller(user_id="proxy-admin", role=LitellmUserRoles.PROXY_ADMIN),
+        scope="team",
+        team_id="team-b",
+    )
+
+    assert isinstance(result, PublishedPlugin)
+    assert fake_prisma.permissions["perm-a"].skills == ["keep-me"]
+    perm_b = fake_prisma.teams["team-b"].object_permission_id
+    assert perm_b is not None
+    assert fake_prisma.permissions[perm_b].skills == ["shared-skill"]
+
+
+@pytest.mark.asyncio
+async def test_virtual_key_visibility_includes_user_personal_skill_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_UserTable
+    from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
+        AccessGroupSkills,
+        resolve_skill_visibility,
+    )
+
+    user_obj = LiteLLM_UserTable(user_id="user-1", object_permission_id="perm-u1")
+    perm_obj = LiteLLM_ObjectPermissionTable(object_permission_id="perm-u1", skills=["eng-blog-post"])
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_checks.get_user_object",
+        AsyncMock(return_value=user_obj),
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_checks.get_object_permission",
+        AsyncMock(return_value=perm_obj),
+    )
+
+    caller = _caller(user_id="user-1", role=LitellmUserRoles.INTERNAL_USER)
+    visibility = await resolve_skill_visibility(caller, AsyncMock(return_value=AccessGroupSkills()))
+    assert "eng-blog-post" in visibility.granted
