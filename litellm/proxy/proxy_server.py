@@ -17308,11 +17308,12 @@ def _enrich_model_info_with_litellm_data(
         else merged_model_info
     )
     model["model_info"] = capable_model_info if pricing is None else with_billed_prices(capable_model_info, pricing)
-    model[RUNTIME_PRICING_KEY] = pricing.model_dump() if pricing is not None else None
     # don't return the api key / vertex credentials
     # don't return the llm credentials
-    model = remove_sensitive_info_from_deployment(model, excluded_keys={"litellm_credential_name"})
-    return model
+    return remove_sensitive_info_from_deployment(
+        {**model, RUNTIME_PRICING_KEY: pricing.model_dump() if pricing is not None else None},
+        excluded_keys={"litellm_credential_name"},
+    )
 
 
 async def _get_caller_byok_team_scope(

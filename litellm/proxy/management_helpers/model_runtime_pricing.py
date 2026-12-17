@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from litellm.types.router import Deployment
 
 PriceSource: TypeAlias = Literal["litellm_params", "model_info", "cost_map"]
-BilledFrom: TypeAlias = Literal["deployment", "cost_map", "unpriced"]
+BilledFrom: TypeAlias = Literal["deployment", "cost_map", "unresolved"]
 
 RUNTIME_PRICING_KEY: Final = "runtime_pricing"
 
@@ -121,15 +121,25 @@ def runtime_pricing(
         region_name=None,
         litellm_logging_obj=None,
     )
-    key: Final = resolved[0] if resolved is not None else None
-    entry: Final[Mapping[str, object]] = resolved[1] if resolved is not None else {}
-    from_deployment: Final = custom_pricing and model_id is not None and key == model_id
-    deployment: Final = find_deployment(model_id) if from_deployment and find_deployment is not None else None
+    from_deployment: Final = (
+        custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
+    )
+    billed: Final = resolved if resolved is not None and (from_deployment or not custom_pricing) else None
+    key: Final = billed[0] if billed is not None else None
+    entry: Final[Mapping[str, object]] = billed[1] if billed is not None else {}
+    deployment: Final = (
+        find_deployment(model_id) if from_deployment and model_id is not None and find_deployment is not None else None
+    )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
+    prices: Final = tuple(
+        RuntimePrice(field=field, value=value, source=_price_source(field, own_params, own_model_info))
+        for field, value in sorted(entry.items())
+        if value is not None and is_price_field(field)
+    )
     return RuntimePricing(
-        billed_from="unpriced" if resolved is None else "deployment" if from_deployment else "cost_map",
-        cost_map_key=None if from_deployment else key,
+        billed_from="unresolved" if not prices else "deployment" if from_deployment else "cost_map",
+        cost_map_key=key if prices and not from_deployment else None,
         inherits_from=cost_map_backend_model(deployment) if deployment is not None else None,
         base_model=base_model,
         pricing_provider=pricing_provider,
@@ -143,11 +153,7 @@ def runtime_pricing(
             router_model_id=model_id,
             call_type=None,
         ),
-        prices=tuple(
-            RuntimePrice(field=field, value=value, source=_price_source(field, own_params, own_model_info))
-            for field, value in sorted(entry.items())
-            if value is not None and is_price_field(field)
-        ),
+        prices=prices,
         ptu=_runtime_ptu(model_info),
     )
 
@@ -165,7 +171,9 @@ def listed_row_runtime_pricing(
     so this row's own prices and base_model do not reach the call
     """
     if other_deployments_bill:
-        return runtime_pricing(model_id=None, litellm_params={"model": billed_model}, model_info={}, find_deployment=None)
+        return runtime_pricing(
+            model_id=None, litellm_params={"model": billed_model}, model_info={}, find_deployment=None
+        )
     params: Final = _STR_MAPPING.validate_python(row.get("litellm_params") or {})
     model_info: Final = _STR_MAPPING.validate_python(row.get("model_info") or {})
     model_id: Final = model_info.get("id")
@@ -178,6 +186,11 @@ def listed_row_runtime_pricing(
 
 
 def with_billed_prices(model_info: Mapping[str, object], pricing: RuntimePricing) -> Mapping[str, object]:
-    """`model_info` with every price field set to the value that bills, and to None where no rate bills"""
+    """
+    `model_info` with every price field set to the value that bills, and to None where no rate bills.
+    A row the resolver cannot price without a response keeps the prices it had
+    """
+    if pricing.billed_from == "unresolved":
+        return model_info
     billed: Final = {price.field: price.value for price in pricing.prices}
     return {**{k: billed.get(k) if is_price_field(k) else v for k, v in model_info.items()}, **billed}
