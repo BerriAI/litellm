@@ -88,8 +88,10 @@ class ScopedCredentialsRepository:
 
     async def grant(self, sandbox: str, user: str, credentials: Sequence[str], resources: Sequence[str]) -> None:
         async with self.writer.tx(timeout=timedelta(seconds=10)) as replacing:
+            await replacing.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended($1, 0))", sandbox)
             await replacing.query_raw(
-                "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended($1, 0))", f"{sandbox}:{user}"
+                'SELECT id FROM "LiteLLM_ScopedCredentials" WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE',
+                list(credentials),
             )
             await replacing.execute_raw(
                 'DELETE FROM "LiteLLM_CredentialGrant" WHERE sandbox_id = $1 AND user_id = $2', sandbox, user

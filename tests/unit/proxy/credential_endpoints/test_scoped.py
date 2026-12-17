@@ -47,8 +47,8 @@ class Postgres:
         yield self
 
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        if "pg_advisory_xact_lock" in query:
-            return [{"locked": 1}]
+        if "pg_advisory_xact_lock" in query or "FOR KEY SHARE" in query:
+            return []
         if '"LiteLLM_CredentialGrant" g' in query:
             held: Final = self.grants.get((args[0], args[1]))
             row: Final = self.rows.get(args[1])
