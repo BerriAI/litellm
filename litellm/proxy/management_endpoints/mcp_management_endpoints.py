@@ -210,7 +210,8 @@ if MCP_AVAILABLE:
         MCPConnectorImportSkipped,
         convert_connector_entries,
     )
-    from litellm.proxy.management_helpers.access_group_member_sync import sync_access_groups_for_deleted_mcp_server
+    from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
+    from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server import hosted_connectors
     from litellm.proxy.mcp_server.contracts import TargetCatalog
@@ -2690,6 +2691,23 @@ if MCP_AVAILABLE:
                 client_application_type=client_application_type,
             )
 
+    def _identifiers_no_surviving_server_answers_to(
+        server_id: str, deleted: LiteLLM_MCPServerTable | None
+    ) -> tuple[str, ...]:
+        """Access groups may list a server by id, alias or name, and a name shared with a live server stays."""
+        survivors: Final = tuple(
+            server
+            for key, server in global_mcp_server_manager.get_registry().items()
+            if deleted is None or key != server_id
+        )
+        claimed: Final = frozenset(
+            chain.from_iterable(
+                (server.server_id, server.alias, server.server_name, server.name) for server in survivors
+            )
+        )
+        candidates: Final = (server_id, *((deleted.alias, deleted.server_name) if deleted is not None else ()))
+        return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
+
     @router.delete(
         "/server/{server_id}",
         description="Allows deleting mcp serves in the db",
@@ -2744,17 +2762,22 @@ if MCP_AVAILABLE:
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
 
+        if mcp_server_record_deleted is not None:
+            global_mcp_server_manager.remove_server(mcp_server_record_deleted)
+        # Also runs when the row is already gone, so a delete whose cleanup failed finishes it on retry.
+        await invalidate_access_group_caches(
+            await drop_mcp_server_from_access_groups(
+                prisma_client, _identifiers_no_surviving_server_answers_to(server_id, mcp_server_record_deleted)
+            )
+        )
         if mcp_server_record_deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP Server not found, passed server_id={server_id}"},
             )
-        global_mcp_server_manager.remove_server(mcp_server_record_deleted)
 
         # Ensure registry is up to date by reloading from database
         await global_mcp_server_manager.reload_servers_from_database()
-
-        await sync_access_groups_for_deleted_mcp_server(prisma_client, server_id=server_id)
 
         # TODO: Enterprise: Finish audit log trail
         if is_audit_logging_enabled():

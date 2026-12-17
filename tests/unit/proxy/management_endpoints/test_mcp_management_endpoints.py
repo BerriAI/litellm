@@ -10643,7 +10643,11 @@ class TestMCPServerResolutionCharacterization:
 
         server_id: Final = "bound_oauth_status"
         binding: Final = MCPOAuthIdentityBinding(
-            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+            mode=mode,
+            issuer="https://idp.example.com",
+            audiences=["litellm"],
+            principal_claim="sub",
+            caller_field="user_id",
         )
         server: Final = MCPServer(
             server_id=server_id,
@@ -12153,3 +12157,21 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
             assert posted["application_type"] == application_type
     finally:
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
+
+
+def test_deleted_server_names_shared_with_a_surviving_server_stay_in_access_groups(monkeypatch):
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+    def server(server_id: str, alias: str | None, server_name: str | None) -> SimpleNamespace:
+        return SimpleNamespace(server_id=server_id, alias=alias, server_name=server_name, name=server_name)
+
+    deleted = server("deleted-id", "deleted-alias", "shared-name")
+    registry = {"deleted-id": deleted, "survivor-id": server("survivor-id", "survivor-alias", "shared-name")}
+    monkeypatch.setattr(mcp_management_endpoints.global_mcp_server_manager, "get_registry", lambda: registry)
+    stale = mcp_management_endpoints._identifiers_no_surviving_server_answers_to
+
+    assert stale("deleted-id", deleted) == ("deleted-id", "deleted-alias")
+    assert stale("gone-id", None) == ("gone-id",)
+    assert stale("survivor-alias", None) == ()

@@ -784,7 +784,6 @@ class TestAgentRBACProxyAdmin:
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
             self.mock_registry.delete_agent_from_db = AsyncMock()
             self.mock_registry.deregister_agent = MagicMock()
-            mock_prisma.db.query_raw = AsyncMock(return_value=[])
             resp = self.admin_client.delete("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
             assert resp.status_code == 200
 

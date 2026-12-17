@@ -5,12 +5,13 @@ The groups store these ids in plain arrays with no foreign key, so a delete that
 them alone keeps granting the id to whatever is created with it next.
 """
 
+from collections.abc import Sequence
+from itertools import chain
 from typing import Final
 
 from pydantic import ConfigDict
 
 from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor, raw_executor
-from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.types.llms.base import LiteLLMBaseModel
 
 
@@ -45,16 +46,20 @@ _REMOVE_MCP_SERVER_ID_SQL: Final = (
 )
 
 
-async def _remove_member(executor: RawExecutor, sql: str, member_id: str) -> None:
+async def _touched_group_ids(executor: RawExecutor, sql: str, member_id: str) -> tuple[str, ...]:
     touched_rows: Final = await executor.query_raw(sql, member_id)
-    await invalidate_access_group_caches(
-        tuple(_TouchedGroupRow.model_validate(row).access_group_id for row in touched_rows)
-    )
+    return tuple(_TouchedGroupRow.model_validate(row).access_group_id for row in touched_rows)
 
 
-async def sync_access_groups_for_deleted_agent(prisma_client: object, *, agent_id: str) -> None:
-    await _remove_member(raw_executor(prisma_client), _REMOVE_AGENT_ID_SQL, agent_id)
+async def drop_agent_from_access_groups(executor: RawExecutor, agent_id: str) -> tuple[str, ...]:
+    """Runs on the caller's transaction and returns the groups whose caches the caller evicts after commit."""
+    return await _touched_group_ids(executor, _REMOVE_AGENT_ID_SQL, agent_id)
 
 
-async def sync_access_groups_for_deleted_mcp_server(prisma_client: object, *, server_id: str) -> None:
-    await _remove_member(raw_executor(prisma_client), _REMOVE_MCP_SERVER_ID_SQL, server_id)
+async def drop_mcp_server_from_access_groups(prisma_client: object, identifiers: Sequence[str]) -> tuple[str, ...]:
+    """Returns the groups whose caches the caller evicts."""
+    executor: Final = raw_executor(prisma_client)
+    touched: Final = [
+        await _touched_group_ids(executor, _REMOVE_MCP_SERVER_ID_SQL, identifier) for identifier in identifiers
+    ]
+    return tuple(dict.fromkeys(chain.from_iterable(touched)))

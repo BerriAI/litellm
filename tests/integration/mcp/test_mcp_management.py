@@ -135,17 +135,18 @@ def test_delete_removes_listing_calls_and_database_row(gateway: Gateway) -> None
         assert caller.list_tools().tools == (), caller.list_tools().raw
 
 
-def test_delete_drops_the_server_and_its_tool_permissions_from_unified_access_groups(gateway: Gateway) -> None:
+def test_delete_drops_the_server_id_alias_and_tool_permissions_from_unified_access_groups(gateway: Gateway) -> None:
     with mcp_peer() as peer, gateway.scenario() as scenario:
-        deleted: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        deleted_alias: Final = "mgmt" + uuid.uuid4().hex[:8]
+        deleted: Final = register_mcp(scenario, peer, deleted_alias)
         kept: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
         created: Final = gateway.request(
             "POST",
             "/v1/access_group",
             {
                 "access_group_name": "grp" + uuid.uuid4().hex[:8],
-                "access_mcp_server_ids": [deleted, kept],
-                "mcp_tool_permissions": {deleted: ["add"], kept: ["add"]},
+                "access_mcp_server_ids": [deleted, deleted_alias, kept],
+                "mcp_tool_permissions": {deleted: ["add"], deleted_alias: ["add"], kept: ["add"]},
             },
         )
         assert created.status_code == 201, created.text
