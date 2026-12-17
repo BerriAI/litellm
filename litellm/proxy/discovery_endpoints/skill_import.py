@@ -32,6 +32,8 @@ MAX_IMPORT_BYTES: Final = 10 * 1024 * 1024
 MAX_BROWSER_REF_SEGMENTS: Final = 8
 _SEGMENT: Final = re.compile(r"[A-Za-z0-9_.-]+")
 _HOST: Final = re.compile(r"[A-Za-z0-9.-]+")
+_COMMIT_SHA: Final = re.compile(r"[0-9a-fA-F]{7,40}")
+_FULL_COMMIT_SHA: Final = re.compile(r"[0-9a-fA-F]{40}")
 _ACCESS_TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/=-]{8,4096}")
 _PUBLIC_HOSTS: Final = frozenset({"github.com", "gitlab.com", "skills.sh"})
 _PUBLIC_FETCH_HOSTS: Final = frozenset({"codeload.github.com", "api.github.com", "gitlab.com"})
@@ -58,6 +60,18 @@ _SELECT_ONE_SKILL: Final = "Select exactly one skill using its name or repositor
 class SkillImportError:
     status: int
     message: str
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredSkill:
+    archive: SkillArchive
+    relative_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedSkillRepository:
+    commit_sha: str | None
+    skills: tuple[DiscoveredSkill, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,3 +618,71 @@ def _matches_selection(info: zipfile.ZipInfo, archive: zipfile.ZipFile, source: 
     if source.skill is None:
         return True
     return agent_skill_frontmatter(read_skill_archive_entry(archive, info)).get("name") == source.skill
+
+
+def _extract_commit_sha(archive: zipfile.ZipFile) -> str | None:
+    if archive.comment:
+        comment: Final = archive.comment.decode("ascii", errors="ignore").strip()
+        if _COMMIT_SHA.fullmatch(comment) is not None:
+            return comment.lower()
+    infos: Final = archive.infolist()
+    if infos:
+        top: Final = infos[0].filename.split("/", 1)[0]
+        if "-" in top:
+            candidate: Final = top.rsplit("-", 1)[-1]
+            if _FULL_COMMIT_SHA.fullmatch(candidate) is not None:
+                return candidate.lower()
+    return None
+
+
+def _matches_path_prefix(relative: str, prefix: str | None) -> bool:
+    if prefix is None:
+        return True
+    cleaned: Final = prefix.strip("/")
+    if not cleaned:
+        return True
+    return relative == cleaned or relative.startswith(f"{cleaned}/")
+
+
+def _discover_skill_entry(
+    content: bytes,
+    info: zipfile.ZipInfo,
+    prefix: str | None,
+) -> DiscoveredSkill | None:
+    if info.file_size > MAX_SKILL_MANIFEST_BYTES:
+        return None
+    relative: Final = info.filename.split("/", 1)[1].rpartition("/")[0]
+    if not _matches_path_prefix(relative, prefix):
+        return None
+    root: Final = info.filename.rsplit("/", 1)[0]
+    skill: Final = build_agent_skill_archive(content, skill_path=root)
+    if skill is None or skill.declared_name is None:
+        return None
+    return DiscoveredSkill(archive=skill, relative_path=relative)
+
+
+def extract_imported_skills(content: bytes, source: GitHubSkillSource) -> ExtractedSkillRepository | SkillImportError:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            infos: Final = archive.infolist()
+            if len(infos) > MAX_ARCHIVE_ENTRIES or sum(info.file_size for info in infos) > MAX_ARCHIVE_UNPACKED_BYTES:
+                return SkillImportError(413, "Repository exceeds the skill archive limits")
+            entries: Final = skill_archive_entries(archive, for_upload=True)
+            if entries is None:
+                return SkillImportError(422, "Repository contains unsafe archive entries")
+            candidates: Final = tuple(info for info, path in entries if path.endswith("/SKILL.md"))
+            if any(not safe_skill_archive_entry(info) for info in candidates):
+                return SkillImportError(422, "Repository contains unsafe skill manifests")
+            discovered: Final = tuple(
+                sorted(
+                    (
+                        item
+                        for info in candidates
+                        if (item := _discover_skill_entry(content, info, source.path)) is not None
+                    ),
+                    key=lambda item: (item.archive.declared_name or "", item.relative_path),
+                )
+            )
+            return ExtractedSkillRepository(commit_sha=_extract_commit_sha(archive), skills=discovered)
+    except SKILL_ARCHIVE_ERRORS:
+        return SkillImportError(422, "The repository did not return a readable skill ZIP")

@@ -270,6 +270,7 @@ beforeEach(() => {
         ],
         next_offset: null,
       });
+    if (path === "/skill-hub/sync") return Response.json({ enabled: false });
     if (path === "/skill-hub/submissions") return respondToSubmissionsPage(url);
     if (path.endsWith("/archive")) return new Response("zip-bytes", { headers: { "Content-Type": "application/zip" } });
     if (path === `/skill-hub/submissions/${pending.id}`)

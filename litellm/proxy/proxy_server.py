@@ -2166,9 +2166,12 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
 
     from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
+    from litellm.proxy.discovery_endpoints.skill_hub_sync import skill_hub_sync_settings
 
     if prisma_client is None and ldap_sync_settings(general_settings_view()) is not None:
         raise ValueError("ldap_sync requires a database")
+    if prisma_client is None and skill_hub_sync_settings(general_settings_view()) is not None:
+        raise ValueError("skill_hub_sync requires a database")
 
     ### START BATCH WRITING DB + CHECKING NEW MODELS###
     worker_heartbeat: Final = (
@@ -11902,6 +11905,10 @@ class ProxyStartupEvent:
             )
 
         from litellm.proxy.common_utils.ldap_sync import initialize_ldap_sync, ldap_sync_settings
+        from litellm.proxy.discovery_endpoints.skill_hub_sync import (
+            initialize_skill_hub_sync,
+            skill_hub_sync_settings,
+        )
 
         ldap_settings: Final = ldap_sync_settings(general_settings_view())
         if ldap_settings is not None:
@@ -11912,6 +11919,15 @@ class ProxyStartupEvent:
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
+            )
+
+        sync_settings: Final = skill_hub_sync_settings(general_settings_view())
+        if sync_settings is not None:
+            initialize_skill_hub_sync(
+                scheduler=scheduler,  # pyright: ignore[reportUnknownArgumentType]  # APScheduler is untyped
+                settings=sync_settings,
+                prisma_client=prisma_client,
+                pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
             )
 
         cls._initialize_spend_capture_rate_check_job(

@@ -21,6 +21,8 @@ import {
 import { listSkillHubSkills, getSkillHubSkill, deleteSkillHubSkill } from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
+import { SkillHubSyncBar } from "./SkillHubSyncBar";
+import { useSkillHubSync } from "./useSkillHubSync";
 import SkillDetail, { skillHubDetail } from "@/components/claude_code_plugins/skill_detail";
 import { isProxyAdminRole, isProxyAdminTierRole, isViewOnlySessionRole } from "@/utils/roles";
 import { toast } from "@/lib/toast";
@@ -167,6 +169,12 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       queryClient.invalidateQueries({ queryKey: ["skill-versions"], refetchType: "all" }),
     ]);
   };
+  const { syncStatus, isSyncing, lastManualSync, highlightedSkillNames, handleSyncNow } = useSkillHubSync(
+    accessToken,
+    isAdmin,
+    queryScope,
+    refreshSkills,
+  );
   const handleSaved = async (response: SkillMutationResponse) => {
     if (isPendingSkill(response)) {
       await queryClient.invalidateQueries({ queryKey: [...queryScope, "submissions"], refetchType: "all" });
@@ -238,6 +246,13 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </TabsTrigger>
             </TabsList>
             <TabsContent value="skills">
+              <SkillHubSyncBar
+                status={syncStatus}
+                canSync={isAdmin}
+                isSyncing={isSyncing}
+                lastManualResult={lastManualSync}
+                onSyncNow={() => void handleSyncNow()}
+              />
               <div className="my-4">
                 <SkillFilters {...filters} tags={plugins.data?.tags ?? []} />
               </div>
@@ -254,6 +269,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
                 pluginsList={pluginsList}
                 isLoading={plugins.isLoading}
                 filtered={filters.active}
+                highlightedSkillNames={highlightedSkillNames}
                 sorting={sorting}
                 onSortingChange={onSortingChange}
                 onDeleteClick={handleDeleteClick}

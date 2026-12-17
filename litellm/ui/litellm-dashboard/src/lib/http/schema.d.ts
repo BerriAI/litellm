@@ -17837,6 +17837,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Skill Hub Sync Status
+         * @description Return the configured GitHub repository sync status for Skills Hub.
+         */
+        get: operations["get_skill_hub_sync_status_skill_hub_sync_get"];
+        put?: never;
+        /**
+         * Trigger Skill Hub Sync
+         * @description Immediately pull skills from the configured Git repository and publish new or changed versions.
+         */
+        post: operations["trigger_skill_hub_sync_skill_hub_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/spend/calculate": {
         parameters: {
             query?: never;
@@ -34520,6 +34544,8 @@ export interface components {
              * @description Lets a non-admin change max_budget or budget_limits on a key they created and still own via /key/update. 'disabled' (default) requires an admin for any budget change. 'lower_only' lets the owner add or lower limits. 'ceiling' also lets the owner raise or remove limits when they could create that key with the new budget via /key/generate.
              */
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
+            /** @description Periodically synchronize Skills Hub skills from a GitHub, GitLab, or self-hosted Git repository. */
+            skill_hub_sync?: components["schemas"]["SkillHubSyncSettings"] | null;
             /** @description Opt-in external scanner for manual admin review of skill submissions */
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
             /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
@@ -52271,6 +52297,125 @@ export interface components {
              * @description Revision read from the submission detail
              */
             expected_revision: number;
+        };
+        /** SkillHubSyncFailure */
+        SkillHubSyncFailure: {
+            /** Error */
+            error: string;
+            /** Skill */
+            skill: string;
+        };
+        /** SkillHubSyncRequest */
+        SkillHubSyncRequest: {
+            /**
+             * Ref
+             * @description Optional Git branch, tag, or commit override for this manual sync.
+             */
+            ref?: string | null;
+        };
+        /** SkillHubSyncResult */
+        SkillHubSyncResult: {
+            /**
+             * Added
+             * @default []
+             */
+            added: string[];
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Failed
+             * @default []
+             */
+            failed: components["schemas"]["SkillHubSyncFailure"][];
+            /** Ref */
+            ref: string;
+            /** Repo */
+            repo: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "success" | "error";
+            /**
+             * Synced At
+             * Format: date-time
+             */
+            synced_at: string;
+            /**
+             * Unchanged
+             * @default []
+             */
+            unchanged: string[];
+            /**
+             * Updated
+             * @default []
+             */
+            updated: string[];
+        };
+        /** SkillHubSyncSettings */
+        SkillHubSyncSettings: {
+            /** Access Token */
+            access_token?: string | null;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /** Git Host */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Interval Minutes
+             * @default 15
+             */
+            interval_minutes: number;
+            /** Path */
+            path?: string | null;
+            /**
+             * Ref
+             * @default main
+             */
+            ref: string;
+            /**
+             * Url
+             * @default
+             */
+            url: string;
+        };
+        /** SkillHubSyncStatus */
+        SkillHubSyncStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Interval Minutes */
+            interval_minutes?: number | null;
+            /**
+             * Last Added
+             * @default []
+             */
+            last_added: string[];
+            /** Last Commit Sha */
+            last_commit_sha?: string | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Last Synced At */
+            last_synced_at?: string | null;
+            /**
+             * Last Unchanged
+             * @default 0
+             */
+            last_unchanged: number;
+            /**
+             * Last Updated
+             * @default []
+             */
+            last_updated: string[];
+            /** Ref */
+            ref?: string | null;
+            /** Repo */
+            repo?: string | null;
+            /** Url */
+            url?: string | null;
         };
         /** SkillHubUpdate */
         SkillHubUpdate: {
@@ -85036,6 +85181,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSubmission"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_skill_hub_sync_status_skill_hub_sync_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubSyncStatus"];
+                };
+            };
+        };
+    };
+    trigger_skill_hub_sync_skill_hub_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SkillHubSyncRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubSyncResult"];
                 };
             };
             /** @description Validation Error */

@@ -18,6 +18,7 @@ interface PluginTableProps {
   onSortingChange: OnChangeFn<SortingState>;
   isLoading: boolean;
   filtered?: boolean;
+  highlightedSkillNames?: ReadonlySet<string>;
   onDeleteClick: (pluginName: string, displayName: string) => void;
   isAdmin: boolean;
   onPluginClick: (pluginId: string) => void;
@@ -47,6 +48,7 @@ const PluginTable: React.FC<PluginTableProps> = ({
   onSortingChange,
   isLoading,
   filtered = false,
+  highlightedSkillNames,
   onDeleteClick,
   isAdmin,
   onPluginClick,
@@ -64,6 +66,11 @@ const PluginTable: React.FC<PluginTableProps> = ({
       paginationMode="none"
       columns={columns}
       getRowId={(plugin, index) => plugin.id || String(index)}
+      rowClassName={
+        highlightedSkillNames && highlightedSkillNames.size > 0
+          ? (row) => (highlightedSkillNames.has(row.original.name) ? "bg-emerald-500/10" : "")
+          : undefined
+      }
       sortingMode="server"
       sorting={sorting}
       onSortingChange={onSortingChange}

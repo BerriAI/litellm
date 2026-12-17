@@ -2242,6 +2242,23 @@
       "loadFailed": "无法刷新已发布的技能，上次加载的列表可能已过时",
       "detailFailed": "无法加载最新的技能详情，请在编辑前重试"
     },
+    "sync": {
+      "label": "同步自",
+      "syncNow": "立即同步",
+      "syncing": "正在同步…",
+      "pulling": "正在拉取 {{ref}}…",
+      "neverSynced": "尚未同步",
+      "justNow": "刚刚",
+      "minutesAgo": "{{count}} 分钟前",
+      "hoursAgo": "{{count}} 小时前",
+      "daysAgo": "{{count}} 天前",
+      "everyMinutes": "每 {{count}} 分钟",
+      "everyHours": "每 {{count}} 小时",
+      "addedCount": "新增 {{count}} 个",
+      "updatedCount": "更新 {{count}} 个",
+      "upToDate": "已是最新",
+      "failed": "无法从仓库同步技能"
+    },
     "table": {
       "empty": {
         "title": "尚未注册任何技能",
