@@ -631,6 +631,29 @@ def test_semantic_cache_end_user_scope_keeps_a_caller_chosen_cache_key_per_end_u
     assert cache.get_cache(cache_key="release-notes", **bob) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+async def test_semantic_cache_never_answers_one_model_with_another_models_reply_for_an_empty_cache_key(
+    monkeypatch: pytest.MonkeyPatch, cache_type: LiteLLMCacheType
+) -> None:
+    monkeypatch.setattr(litellm, "cache", _semantic_cache_over_a_keyed_backend(cache_type))
+
+    async def ask(model: str, mock_response: str) -> tuple[str, object]:
+        response: Final = await acompletion(
+            model=model,
+            messages=_SKY_QUESTION,
+            cache_key="",
+            metadata=dict(_identity("hash-a", "team-a")),
+            mock_response=mock_response,
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert isinstance(response, litellm.ModelResponse), response
+        return _completion_text(response), response._hidden_params.get("cache_hit")
+
+    assert await ask("gpt-5.6", "FIRST MODEL") == ("FIRST MODEL", None)
+    assert await ask("gpt-5.4-mini", "SECOND MODEL") == ("SECOND MODEL", None)
+
+
 def test_an_entry_written_before_partitioning_is_not_read_by_a_partitioned_caller() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     cache.add_cache({"answer": "written before the upgrade"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)

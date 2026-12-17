@@ -823,16 +823,20 @@ class Cache:
         exact-cache partition stamped on ``kwargs``.
 
         Every key in a partition ends with ``:<partition>``, so a key the caller chose, or one already scoped,
-        stays in the caller's own partition. Requests with no tenant scope or stamp keep ``cache_key`` as is.
+        stays in the caller's own partition. Requests with no tenant scope or stamp keep ``cache_key`` as is, and so
+        does an empty key on a semantic cache, which then falls back to the request's own derived key.
         """
-        partition: Final = (
-            self._semantic_cache_tenant_partition(kwargs)
-            if self._is_semantic_cache()
-            else stamped_exact_cache_partition(kwargs)
-        )
+        partition: Final = self._cache_key_partition(cache_key, kwargs)
         if partition is None or cache_key.endswith(f":{partition}"):
             return cache_key
         return f"{cache_key}:{partition}"
+
+    def _cache_key_partition(self, cache_key: str, kwargs: Mapping[str, object]) -> str | None:
+        if not self._is_semantic_cache():
+            return stamped_exact_cache_partition(kwargs)
+        if not cache_key:
+            return None
+        return self._semantic_cache_tenant_partition(kwargs)
 
     def _exact_cache_withheld(self, kwargs: Mapping[str, object]) -> bool:
         return stamped_exact_cache_partition(kwargs) == EXACT_CACHE_NO_PARTITION and not self._is_semantic_cache()
