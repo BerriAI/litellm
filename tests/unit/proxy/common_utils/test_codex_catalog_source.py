@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.proxy.common_utils.codex_catalog_source import (
     CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS,
     CODEX_OPENAI_CATALOG_URL,
@@ -20,6 +21,8 @@ from litellm.proxy.common_utils.codex_catalog_source import (
     codex_catalog_openai_keys,
 )
 from litellm.proxy.common_utils.codex_model_catalog import CodexStockModel, bundled_codex_models
+from litellm.types.proxy.model_listing import ModelInfoResponse
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CredentialItem
 
 _TTL: Final = 3600.0
@@ -267,6 +270,19 @@ async def test_a_worker_starts_at_most_its_fetch_budget_each_minute() -> None:
     await source.stock("9.9.3")
 
     assert (within_minute, len(github.requested)) == (4, 6), github.requested
+
+
+async def test_openais_fetches_never_use_up_a_workers_release_fetches() -> None:
+    github: Final = _GitHub({version: _release_files(f"gpt-from-{version}", "p") for version in ("0.170.0", "0.171.0")})
+    openai: Final = _OpenAI({"key-a": _catalog(_entry("gpt-a")), "key-b": _catalog(_entry("gpt-b"))})
+    source: Final = _source(github, openai=openai, fetches_per_minute=2)
+    keys: Final = {"model-a": "key-a", "model-b": "key-b"}
+
+    await source.stock("0.170.0", keys)
+    later: Final = await source.stock("0.171.0", keys)
+
+    assert list(later.models) == ["gpt-from-0.171.0"]
+    assert openai.asked == [("0.170.0", "key-a"), ("0.170.0", "key-b")]
 
 
 async def test_requests_for_a_version_being_fetched_share_that_fetch() -> None:
@@ -532,6 +548,25 @@ def test_a_release_that_lands_after_the_deadline_still_fetches_openais_entries_f
         assert first == bundled_codex_stock()
         assert sorted(_on_openai(second)) == ["gpt-openai-only", "gpt-release-only"]
         assert openai.asked == [("0.170.0", "key-a")]
+
+    _in_virtual_time(scenario)
+
+
+def test_a_listing_answers_by_the_deadline_counted_from_when_it_began() -> None:
+    async def scenario(loop: asyncio.AbstractEventLoop) -> None:
+        source: Final = _timed_source(
+            _release_with(_entry("gpt-release-only")),
+            _OpenAI({"key-a": _catalog(_entry("gpt-openai-only"))}),
+            github_delay=0.0,
+            openai_delay=_HALF_PAST_THE_DEADLINE,
+        )
+        began: Final = loop.time()
+        await asyncio.sleep(CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS / 2)
+
+        stock: Final = await source.stock("0.170.0", _route("key-a"), started=began)
+
+        assert loop.time() <= began + CODEX_CATALOG_RESPONSE_DEADLINE_SECONDS
+        assert list(_on_openai(stock)) == ["gpt-release-only"]
 
     _in_virtual_time(scenario)
 
@@ -874,3 +909,71 @@ def test_a_deployment_sent_through_a_litellm_proxy_keeps_its_key_from_openai(mon
     assert _keys(router, _listed(2)) == {"catalog-model-1": "key-plain-openai"}
     monkeypatch.setenv("USE_LITELLM_PROXY", "True")
     assert _keys(router, _listed(2)) == {}
+
+
+class _RecordingSecretManager(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__(secret_manager_name="recording")
+        self.read: list[str] = []
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
+    ) -> str | None:
+        self.read.append(secret_name)
+        return None
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
+    ) -> str | None:
+        self.read.append(secret_name)
+        return None
+
+
+def _record_secret_reads(monkeypatch: pytest.MonkeyPatch) -> _RecordingSecretManager:
+    manager: Final = _RecordingSecretManager()
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    return manager
+
+
+_GLOBAL_OPENAI_SETTINGS: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY")
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+def test_a_listing_asks_the_secret_manager_for_each_global_openai_setting_at_most_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = _router_with(*({"model": "openai/gpt-5.5"} for _ in range(5)))
+    secret_manager: Final = _record_secret_reads(monkeypatch)
+
+    _keys(router, _listed(5))
+
+    assert {name: secret_manager.read.count(name) for name in _GLOBAL_OPENAI_SETTINGS} == dict.fromkeys(
+        _GLOBAL_OPENAI_SETTINGS, 1
+    )
+
+
+def _rows(count: int) -> list[ModelInfoResponse]:
+    return [
+        {"id": public_id, "object": "model", "created": 0, "owned_by": "openai"} for public_id, _ in _listed(count)
+    ]
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
+@pytest.mark.parametrize(("offline", "openai_disabled"), [(False, True), (True, False)], ids=["openai-off", "offline"])
+async def test_a_listing_that_never_asks_openai_never_reads_its_deployments_settings(
+    monkeypatch: pytest.MonkeyPatch, offline: bool, openai_disabled: bool
+) -> None:
+    client: Final = httpx.AsyncClient(transport=_both(_release_with(), _OpenAI({})))
+    source: Final = CodexCatalogSource(
+        lambda: client, offline=lambda: offline, openai_disabled=lambda: openai_disabled, clock=_Clock()
+    )
+    router: Final = _router_with(*({"model": "openai/gpt-5.5"} for _ in range(3)))
+    secret_manager: Final = _record_secret_reads(monkeypatch)
+
+    await source.listing_stock(
+        "0.170.0", router, _rows(3), _listed(3), None, started=asyncio.get_running_loop().time()
+    )
+
+    assert secret_manager.read == []

@@ -42,6 +42,7 @@ from litellm.proxy.common_utils.codex_model_catalog import (
     CodexStockModel,
     bundled_codex_models,
     codex_base_instructions,
+    codex_drivable_entries,
 )
 from litellm.router_api import RoutingContext
 from litellm.secret_managers.main import get_secret_str
@@ -50,6 +51,7 @@ from litellm.types.llms.custom_http import httpxSpecialProvider
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.types.proxy.model_listing import ModelInfoResponse
     from litellm.types.router import DeploymentTypedDict
 
 CODEX_RELEASE_FILE_URL: Final = (
@@ -287,9 +289,9 @@ class CodexCatalogSource:
     version per hour. Keys whose catalogs match share one copy, so `max_openai_catalogs` bounds memory while up to
     `max_openai_keys` release and key pairs stay cached. OpenAI is not asked for a version GitHub has no tag for,
     since OpenAI answers any version, so a caller cycling made-up versions never pushes a real release's OpenAI
-    catalog out. A worker starts at most `fetches_per_minute` fetches, serving what it already has past that, and a
-    listing waits at most `deadline` seconds for them, serving what has arrived by then while the rest finish into
-    the cache, since Codex gives up on its catalog after five."""
+    catalog out. A worker starts at most `fetches_per_minute` fetches from GitHub and as many from OpenAI, serving
+    what it already has past that, and a listing answers at most `deadline` seconds after it began, serving what has
+    arrived by then while the rest finish into the cache, since Codex gives up on its catalog after five."""
 
     def __init__(
         self,
@@ -315,10 +317,9 @@ class CodexCatalogSource:
         self._timeout: Final = timeout
         self._failure_ttl: Final = failure_ttl
         self._max_openai_catalogs: Final = max_openai_catalogs
-        budget: Final = _FetchBudget(clock, fetches_per_minute)
         self._releases: Final = _FetchCache[str, CodexStock](
             clock=clock,
-            budget=budget,
+            budget=_FetchBudget(clock, fetches_per_minute),
             refresh_after=float("inf"),
             failure_ttl=failure_ttl,
             max_kept=max_versions,
@@ -326,7 +327,7 @@ class CodexCatalogSource:
         )
         self._openai_digests: Final = _FetchCache[tuple[str, str], str](
             clock=clock,
-            budget=budget,
+            budget=_FetchBudget(clock, fetches_per_minute),
             refresh_after=openai_refresh,
             failure_ttl=failure_ttl,
             max_kept=max_openai_keys,
@@ -335,16 +336,45 @@ class CodexCatalogSource:
         self._openai_catalogs: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({})
         self._finishing: frozenset[asyncio.Future[CodexStock | None]] = frozenset()
 
-    async def stock(self, client_version: str, openai_keys: Mapping[str, str] = _NO_KEYS) -> CodexStock:
-        """`openai_keys` maps each listed id OpenAI serves to the key its deployments send."""
-        if self._offline() or _RELEASE_VERSION.fullmatch(client_version) is None:
+    async def listing_stock(
+        self,
+        client_version: str,
+        llm_router: Router | None,
+        rows: Sequence[ModelInfoResponse],
+        entries: Sequence[tuple[str, str]],
+        team_id: str | None,
+        *,
+        started: float,
+    ) -> CodexStock:
+        """`stock` for a listing of `rows` that began at event loop time `started`, asking OpenAI with the keys of
+        the models Codex lists, which are read only when OpenAI is asked."""
+        openai_keys: Final = (
+            await asyncio.to_thread(
+                codex_catalog_openai_keys, llm_router, codex_drivable_entries(rows, entries), team_id
+            )
+            if self._fetches(client_version) and not self._openai_disabled()
+            else _NO_KEYS
+        )
+        return await self.stock(client_version, openai_keys, started=started)
+
+    async def stock(
+        self, client_version: str, openai_keys: Mapping[str, str] = _NO_KEYS, *, started: float | None = None
+    ) -> CodexStock:
+        """`openai_keys` maps each listed id OpenAI serves to the key its deployments send, and the deadline counts
+        from event loop time `started`, now when None."""
+        if not self._fetches(client_version):
             return bundled_codex_stock()
         now: Final = asyncio.get_running_loop().time()
-        served: Final = await self._stock_by(client_version, openai_keys, now + self._deadline)
+        served: Final = await self._stock_by(
+            client_version, openai_keys, (now if started is None else started) + self._deadline
+        )
         if served is not None:
             return served
         self._finish_later(client_version, openai_keys, now + 2 * self._timeout)
         return bundled_codex_stock()
+
+    def _fetches(self, client_version: str) -> bool:
+        return not self._offline() and _RELEASE_VERSION.fullmatch(client_version) is not None
 
     async def _stock_by(self, version: str, openai_keys: Mapping[str, str], deadline: float) -> CodexStock | None:
         release: Final = await self._releases.get(version, lambda: self._fetch_release(version), deadline)
@@ -445,11 +475,28 @@ def _is_openai_host(url: object) -> bool:
         return False
 
 
-def _sends_to_openai(bases: Sequence[object]) -> bool:
+def _global_openai_base() -> str | None:
+    return litellm.api_base or get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
+
+
+def _global_openai_key() -> str | None:
+    return litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY") or None
+
+
+@dataclass(frozen=True, slots=True)
+class _GlobalOpenAISettings:
+    """The base and key the OpenAI handler falls back to, each read at most once per listing, since a secret
+    manager answers every read."""
+
+    base: Callable[[], str | None] = field(default_factory=lambda: cache(_global_openai_base))
+    key: Callable[[], str | None] = field(default_factory=lambda: cache(_global_openai_key))
+
+
+def _sends_to_openai(bases: Sequence[object], global_base: Callable[[], str | None]) -> bool:
     named: Final = tuple(filter(None, bases))
     if named:
         return all(map(_is_openai_host, named))
-    fallback: Final = litellm.api_base or get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
+    fallback: Final = global_base()
     return not fallback or _is_openai_host(fallback)
 
 
@@ -464,13 +511,15 @@ def _call_provider(params: Mapping[str, object]) -> str | None:
         return None
 
 
-def _resolved_key(api_key: object) -> str | None:
+def _resolved_key(api_key: object, global_key: Callable[[], str | None]) -> str | None:
     if not isinstance(api_key, str) or not api_key:
-        return litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY") or None
+        return global_key()
     return None if api_key.startswith("oidc/") else api_key
 
 
-def _deployment_openai_key(deployment: DeploymentTypedDict, defaults: Mapping[str, object]) -> str | None:
+def _deployment_openai_key(
+    deployment: DeploymentTypedDict, defaults: Mapping[str, object], global_settings: _GlobalOpenAISettings
+) -> str | None:
     own: Final = MappingProxyType[str, object](deployment["litellm_params"])
     params: Final = MappingProxyType({**own, **defaults, "model": own.get("model")})
     credential_name: Final = params.get("litellm_credential_name")
@@ -483,15 +532,17 @@ def _deployment_openai_key(deployment: DeploymentTypedDict, defaults: Mapping[st
     if (
         effective.get("use_litellm_proxy") is True
         or _call_provider(effective) != "openai"
-        or not _sends_to_openai(tuple(effective.get(name) for name in _BASE_PARAMS))
+        or not _sends_to_openai(tuple(effective.get(name) for name in _BASE_PARAMS), global_settings.base)
     ):
         return None
-    key: Final = _resolved_key(effective.get("api_key"))
+    key: Final = _resolved_key(effective.get("api_key"), global_settings.key)
     return None if key is None or key.startswith(_FEDRAMP_KEY_PREFIXES) else key
 
 
-def _openai_keys(deployments: Iterable[DeploymentTypedDict], defaults: Mapping[str, object]) -> tuple[str, ...]:
-    keys: Final = tuple(_deployment_openai_key(deployment, defaults) for deployment in deployments)
+def _openai_keys(
+    deployments: Iterable[DeploymentTypedDict], defaults: Mapping[str, object], global_settings: _GlobalOpenAISettings
+) -> tuple[str, ...]:
+    keys: Final = tuple(_deployment_openai_key(deployment, defaults, global_settings) for deployment in deployments)
     sent: Final = tuple(filter(None, keys))
     return sent if len(sent) == len(keys) else ()
 
@@ -511,8 +562,14 @@ def codex_catalog_openai_keys(
         return _NO_KEYS
     registry: Final = llm_router.registry()
     defaults: Final = RoutingContext(llm_router).default_litellm_params()
+    global_settings: Final = _GlobalOpenAISettings()
     keys_by_id: Final = (
-        (public_id, _openai_keys(registry.deployments(lookup_id, source="group", team_id=team_id) or (), defaults))
+        (
+            public_id,
+            _openai_keys(
+                registry.deployments(lookup_id, source="group", team_id=team_id) or (), defaults, global_settings
+            ),
+        )
         for public_id, lookup_id in entries
     )
     return MappingProxyType({public_id: keys[0] for public_id, keys in keys_by_id if keys})

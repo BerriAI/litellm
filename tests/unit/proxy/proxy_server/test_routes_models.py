@@ -669,6 +669,11 @@ def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_li
                     "api_base": "https://inference.internal.example/v1",
                 },
             },
+            {
+                "model_name": "embed-large",
+                "litellm_params": {"model": "openai/text-embedding-3-large", "api_key": "key-embedding"},
+                "model_info": {"mode": "embedding"},
+            },
         ],
         model_group_alias={"codex-sol": "gpt-6.2-sol"},
     )

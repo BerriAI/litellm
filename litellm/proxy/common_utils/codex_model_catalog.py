@@ -307,6 +307,14 @@ def _codex_can_drive(model_id: str, mode: str | None) -> bool:
     return "*" not in model_id and (mode is None or mode in CODEX_CHAT_MODES)
 
 
+def codex_drivable_entries(
+    rows: Sequence[ModelInfoResponse], entries: Sequence[tuple[str, str]]
+) -> tuple[tuple[str, str], ...]:
+    """The `entries` whose listed row Codex can drive, the ones its catalog lists."""
+    drivable: Final = frozenset(row["id"] for row in rows if _codex_can_drive(row["id"], row.get("mode")))
+    return tuple(entry for entry in entries if entry[0] in drivable)
+
+
 @cache
 def _provider_model_names() -> Mapping[str, Callable[[str], str]]:
     """Imported on first use for the same reason as `tier_price_keys`."""
