@@ -657,6 +657,17 @@ async def test_generate_content_bridged_to_chat_completions_carries_the_provider
     assert _bridged_provider_headers(result, logging_obj) == {"llm_provider-x-served-model": "served-model-1"}
     assert "_hidden_params" not in result
 
+    completion._hidden_params = {}
+    with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
+        fallback_result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="test-model",
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert _bridged_provider_headers(fallback_result, logging_obj) == {}
+
 
 @pytest.mark.asyncio
 async def test_stream_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():

@@ -44,7 +44,7 @@ def _generate_content_response(
 ) -> dict[str, object]:  # mutable-ok: the generateContent body the handlers already return
     outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
     bridged_headers: Final = provider_headers(completion_response)
-    if isinstance(outer_logging_obj, LiteLLMLoggingObj) and bridged_headers:
+    if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.record_bridged_provider_headers(bridged_headers)
     return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(cast(ModelResponse, completion_response))
 
