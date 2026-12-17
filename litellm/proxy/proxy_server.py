@@ -634,6 +634,8 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import (
+    LAST_GOOD_CONFIG_DIR_ENV,
+    LAST_GOOD_CONFIG_KEY_ENV,
     FallbackBucketConfig,
     FreshBucketConfig,
     LastGoodBucketConfigStore,
@@ -6719,7 +6721,8 @@ class ProxyConfig:
         return search_tools_parsed if search_tools_parsed else None
 
     # Environment variable keys that must not be overridden via config because
-    # they can alter process execution, library loading, or network routing.
+    # they can alter process execution, library loading, network routing, or
+    # where the proxy keeps its last good bucket config.
     _BLOCKED_ENV_KEYS: set[str] = {
         "PATH",
         "LD_PRELOAD",
@@ -6735,6 +6738,8 @@ class ProxyConfig:
         "LOGNAME",
         "NO_PROXY",
         "no_proxy",
+        LAST_GOOD_CONFIG_DIR_ENV,
+        LAST_GOOD_CONFIG_KEY_ENV,
     }
 
     def _load_environment_variables(self, config: dict):

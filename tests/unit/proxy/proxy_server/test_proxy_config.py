@@ -1980,6 +1980,34 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_in
 
 
 @pytest.mark.asyncio
+async def test_a_bucket_config_cannot_move_the_copy_a_restarted_worker_starts_from(monkeypatch, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def bucket_config(model_name):
+        return {
+            "model_list": [_bucket_model(model_name)],
+            "environment_variables": {
+                "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR": str(elsewhere),
+                "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY": Fernet.generate_key().decode(),
+            },
+        }
+
+    objects = {"configs/config.yaml": bucket_config("first-model")}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    store_names = ("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY")
+    inherited_store = {name: os.environ[name] for name in store_names}
+    running_worker = await _started_worker()
+    objects["configs/config.yaml"] = bucket_config("synced-model")
+    await running_worker.get_config()
+    objects.clear()
+    for name, value in inherited_store.items():
+        monkeypatch.setenv(name, value)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
 async def test_a_running_worker_reading_the_config_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
     objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
     _serve_bucket_config(monkeypatch, tmp_path, objects)

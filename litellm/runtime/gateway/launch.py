@@ -121,6 +121,8 @@ def configure_database() -> None:
 
 
 def _export_last_good_bucket_config_store() -> None:
+    if os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+        return
     from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
 
     export_last_good_bucket_config_store(os.environ)
