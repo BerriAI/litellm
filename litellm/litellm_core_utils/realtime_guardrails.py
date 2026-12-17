@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _DEFAULT_VIOLATION_MESSAGE: Final = "I'm sorry, that request was blocked by the content filter."
+_GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "I'm sorry, the content filter could not check that request, so it was blocked."
 BLOCKED_TOOL_OUTPUT: Final = json.dumps({"error": "Tool output blocked by content policy"})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
@@ -142,7 +143,7 @@ def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -
 
 def _violation_text(error: Exception) -> str:
     if isinstance(error, httpx.HTTPError):
-        return _DEFAULT_VIOLATION_MESSAGE
+        return _GUARDRAIL_UNAVAILABLE_MESSAGE
     detail: Final[object] = getattr(error, "detail", None)
     detail_object: Final = _json_object(detail)
     if detail_object is not None:
@@ -200,6 +201,7 @@ async def _pre_call_hook_texts(
     role: str,
     tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
+    from litellm.integrations.custom_guardrail import is_advisory_message
     from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 
     messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
@@ -211,6 +213,8 @@ async def _pre_call_hook_texts(
         messages=messages,
         user_api_key_dict=_session_auth(request_data),
     )
+    if any(is_advisory_message(message) for message in screened):
+        return _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
     kept: Final = tuple(convert_content_list_to_str(message) for message in screened)
     if len(kept) == len(texts):
         return kept
@@ -370,20 +374,45 @@ def _guardrail_realtime_never_runs(callback: object, check_data: Mapping[str, ob
     return unrun
 
 
+def _guardrail_post_call_never_runs(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    screening_event_hooks: Final = (GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.pre_call)
+    if realtime_runner_guardrail(callback, check_data, screening_event_hooks) is None:
+        return None
+    return realtime_runner_guardrail(callback, check_data, (GuardrailEventHooks.post_call,))
+
+
+def _guardrail_names(guardrails: Iterable["CustomGuardrail | None"]) -> str:
+    return ", ".join(
+        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in guardrails if guardrail is not None
+    )
+
+
 def warn_of_guardrails_realtime_skips(
     model: str, request_data: Mapping[str, object], callbacks: Iterable[object]
 ) -> None:
     check_data: Final = {**request_data, "stream": True}
-    never_run: Final = (_guardrail_realtime_never_runs(callback, check_data) for callback in callbacks)
-    skipped: Final = tuple(
-        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in never_run if guardrail is not None
+    candidates: Final = tuple(callbacks)
+    never_screening: Final = _guardrail_names(
+        _guardrail_realtime_never_runs(callback, check_data) for callback in candidates
     )
-    if skipped:
+    replies_unchecked: Final = _guardrail_names(
+        _guardrail_post_call_never_runs(callback, check_data) for callback in candidates
+    )
+    if never_screening:
         verbose_logger.warning(
             "[realtime guardrail] %s: realtime sessions never run during_call or post_call guardrails, "
             "so %s will not screen this session",
             model,
-            ", ".join(skipped),
+            never_screening,
+        )
+    if replies_unchecked:
+        verbose_logger.warning(
+            "[realtime guardrail] %s: realtime sessions never run post_call guardrails, "
+            "so %s will not check or change the model's replies in this session",
+            model,
+            replies_unchecked,
         )
 
 

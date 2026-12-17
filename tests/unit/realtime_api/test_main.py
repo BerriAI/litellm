@@ -2648,30 +2648,34 @@ def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureF
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("event_hook", "warns"),
+    ("event_hook", "warnings_expected"),
     (
-        pytest.param(GuardrailEventHooks.during_call, True, id="during_call only"),
+        pytest.param(GuardrailEventHooks.during_call, ("will not screen this session",), id="during_call only"),
+        pytest.param([GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call], (), id="pre_call and during_call"),
+        pytest.param(GuardrailEventHooks.pre_call, (), id="pre_call"),
+        pytest.param(GuardrailEventHooks.post_call, ("will not screen this session",), id="post_call only"),
         pytest.param(
-            [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call], False, id="pre_call and during_call"
+            [GuardrailEventHooks.during_call, GuardrailEventHooks.post_call],
+            ("will not screen this session",),
+            id="during_call and post_call",
         ),
-        pytest.param(GuardrailEventHooks.pre_call, False, id="pre_call"),
-        pytest.param(GuardrailEventHooks.post_call, True, id="post_call only"),
         pytest.param(
-            [GuardrailEventHooks.during_call, GuardrailEventHooks.post_call], True, id="during_call and post_call"
+            [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            ("will not check or change the model's replies",),
+            id="pre_call and post_call",
         ),
-        pytest.param([GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call], False, id="pre_call and post_call"),
         pytest.param(
             [GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.during_call],
-            False,
+            (),
             id="realtime_input_transcription and during_call",
         ),
     ),
 )
-async def test_a_realtime_session_warns_when_a_default_on_guardrail_never_screens_realtime_text(
+async def test_a_realtime_session_warns_about_each_default_on_guardrail_step_it_never_runs(
     monkeypatch: pytest.MonkeyPatch,
     litellm_log: pytest.LogCaptureFixture,
     event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
-    warns: bool,
+    warnings_expected: tuple[str, ...],
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -2692,7 +2696,8 @@ async def test_a_realtime_session_warns_when_a_default_on_guardrail_never_screen
         for record in dict.fromkeys(litellm_log.records)
         if "moderation-during-call" in record.getMessage()
     ]
-    assert bool(warnings) is warns, warnings
+    assert len(warnings) == len(warnings_expected), warnings
+    assert all(any(expected in warning for warning in warnings) for expected in warnings_expected), warnings
     assert all(warning.startswith("[realtime guardrail] voice-agent:") for warning in warnings), warnings
 
 

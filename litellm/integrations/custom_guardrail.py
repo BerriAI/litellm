@@ -652,15 +652,22 @@ class _AdvisoryMessage(dict[str, str]):
     pass
 
 
+def is_advisory_message(message: Mapping[str, object]) -> bool:
+    return isinstance(message, _AdvisoryMessage)
+
+
 def _without_hook_added_messages(
     scanned: tuple[AllMessageValues, ...], sent: Sequence[AllMessageValues]
 ) -> tuple[AllMessageValues, ...]:
-    screened: Final = tuple(message for message in scanned if not isinstance(message, _AdvisoryMessage))
-    sent_ones: Final = tuple(message for message in screened if any(message is original for original in sent))
+    sent_ones: Final = tuple(message for message in scanned if any(message is original for original in sent))
     if len(sent_ones) == len(sent):
-        return sent_ones
+        return tuple(
+            message
+            for message in scanned
+            if is_advisory_message(message) or any(message is original for original in sent)
+        )
     sent_roles: Final = frozenset(message["role"] for message in sent)
-    return tuple(message for message in screened if message["role"] in sent_roles)
+    return tuple(message for message in scanned if is_advisory_message(message) or message["role"] in sent_roles)
 
 
 class CustomGuardrail(CustomLogger):
