@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, NamedTuple, TypeAlias, TypeVar
@@ -12,6 +13,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm.proxy.agent_endpoints.agent_revision as rev
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints.agent_registry import AgentWriteEffects
+from litellm.proxy.agent_endpoints.revision_shape import BASELINE_CAPTURE_ACTOR, RevisionRow, load_revision_row
 from litellm.proxy.common_utils import encrypt_decrypt_utils as enc_utils
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.utils import PrismaClient
@@ -35,6 +37,16 @@ _LOCK_ERROR_HINTS: Final = ("40p01", "55p03", "deadlock", "lock timeout")
 _SQL_CAS_VERSION: Final = (
     'UPDATE "LiteLLM_AgentsTable" SET version = version + 1 WHERE agent_id = $1 AND version = $2 RETURNING version'
 )
+_SQL_SELECT_V0: Final = (
+    "SELECT * FROM \"LiteLLM_AgentRevision\" WHERE resource_type = 'agent' AND resource_id = $1 AND version = 0"
+)
+_SQL_INSERT_REVISION: Final = (
+    'INSERT INTO "LiteLLM_AgentRevision" '
+    "(id, resource_type, resource_id, kind, made_from, version, restored_from, status, "
+    "created_by, created_at, decided_by, decided_at, config) "
+    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, NOW(), $8, GREATEST(NOW(), clock_timestamp()), $9) "
+    "RETURNING *"
+)
 
 
 class StoreAbort(Exception):
@@ -47,6 +59,17 @@ class PostCommitEffects(NamedTuple):
     write_effects: AgentWriteEffects
     team_cache_keys: tuple[str, ...] = ()
     on_commit: tuple[PostCommitCallback, ...] = ()
+
+
+class DeployedRevisionWrite(NamedTuple):
+    agent_id: str
+    kind: str
+    made_from: int | None
+    version: int
+    restored_from: int | None
+    created_by: str
+    decided_by: str
+    config: str | None
 
 
 def _decrypt_string(value: str, field_name: str) -> str:
@@ -207,3 +230,39 @@ async def bump_agent_version(
             )
         )
     return require_version(next(iter(rows), None), agent_id, observed_version)
+
+
+async def insert_deployed_revision(tx: PrismaTransaction, write: DeployedRevisionWrite) -> RevisionRow:
+    rows: Final = await tx.query_raw(_SQL_INSERT_REVISION, str(uuid.uuid4()), *write)
+    raw_row: Final = next(iter(rows), None)
+    if raw_row is None:
+        raise StoreAbort(rev.Refused(503, "store_unavailable", "Revision write failed."))
+    loaded: Final = load_revision_row(raw_row)
+    if isinstance(loaded, rev.Refused):
+        verbose_proxy_logger.warning(
+            "versioned_agent_store invalid inserted revision: kind=%s code=%s", write.kind, loaded.code
+        )
+        raise StoreAbort(rev.Refused(503, "store_unavailable", "Persisted revision row failed validation."))
+    return loaded
+
+
+async def ensure_legacy_baseline(
+    tx: PrismaTransaction, agent_id: str, preimage: BaseModel, *, signing_key: str | None = None
+) -> None:
+    snapshot: Final = project_agent_snapshot(preimage)
+    existing_raw: Final = next(iter(await tx.query_raw(_SQL_SELECT_V0, agent_id)), None)
+    if existing_raw is None:
+        raw_creator: Final = getattr(preimage, "created_by", None)
+        creator: Final = raw_creator if isinstance(raw_creator, str) and raw_creator.strip() else BASELINE_CAPTURE_ACTOR
+        config: Final = rev.encrypt_snapshot(snapshot, signing_key=signing_key)
+        await insert_deployed_revision(
+            tx, DeployedRevisionWrite(agent_id, "baseline", None, 0, None, creator, BASELINE_CAPTURE_ACTOR, config)
+        )
+        return
+    loaded: Final = load_revision_row(existing_raw)
+    if isinstance(loaded, rev.Refused) or loaded.kind != "baseline" or loaded.config is None:
+        verbose_proxy_logger.warning("versioned_agent_store invalid v0 baseline row for agent_id=%s", agent_id)
+        raise StoreAbort(rev.Refused(409, "unreadable_version", "Existing v0 baseline row is unreadable."))
+    stored_snapshot: Final = normalize_snapshot(rev.decrypt_snapshot(loaded.config, signing_key=signing_key))
+    if rev.canonical_json_bytes(stored_snapshot) != rev.canonical_json_bytes(snapshot):
+        raise StoreAbort(rev.Refused(409, "review_required", "Existing v0 baseline differs from live agent."))
