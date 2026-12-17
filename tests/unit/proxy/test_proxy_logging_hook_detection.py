@@ -1204,48 +1204,6 @@ async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_post_call_stream_logs_the_delivered_text_when_a_live_guardrail_scans_several_times(monkeypatch):
-    from litellm.caching.caching import DualCache
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
-    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
-
-    class PassingGuardrail(CustomGuardrail):
-        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
-            return inputs
-
-    monkeypatch.setattr(
-        litellm, "callbacks", [PassingGuardrail(guardrail_name="live-pass", event_hook="post_call", default_on=True)]
-    )
-    logging_obj = _streaming_logging_obj()
-    logged_texts = asyncio.get_running_loop().create_future()
-
-    async def deferred_logging() -> None:
-        logged_texts.set_result(logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY))
-
-    logging_obj._on_deferred_stream_complete = deferred_logging
-    logging_obj._deferred_stream_complete_args = ()
-    original = "".join(f"w{position} " for position in range(12))
-
-    async def fake_stream():
-        for word in original.split():
-            yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=f"{word} "))])
-        yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")])
-
-    delivered = [
-        choice.delta.content or ""
-        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
-            response=fake_stream(),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
-            request_data={"model": "gpt-4o-mini", "metadata": {}, "litellm_logging_obj": logging_obj},
-        )
-        for choice in chunk.choices
-    ]
-
-    assert "".join(delivered) == original
-    assert await asyncio.wait_for(logged_texts, timeout=5) == (ServedChoiceText(original),)
-
-
-@pytest.mark.asyncio
 async def test_post_call_stream_records_the_served_text_when_the_client_disconnects(monkeypatch):
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText

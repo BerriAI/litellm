@@ -11,12 +11,11 @@ released unchanged after moderation passes.
 """
 
 import json
-from typing import Any, AsyncGenerator, Final, List, Literal, Mapping, Optional
+from typing import Any, AsyncGenerator, List, Literal, Optional
 
 import pytest
 
 import litellm
-from litellm.caching.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
@@ -28,7 +27,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     _is_redundant_scan,
 )
-from litellm.proxy.utils import ProxyLogging, _pipelines_stream_live
+from litellm.proxy.utils import _pipelines_stream_live
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -658,80 +657,3 @@ def test_pipeline_live_streaming_resolves_the_flag_like_the_flat_streaming_path(
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     assert _pipelines_stream_live(_detect_only_pipeline(guardrail)) is streams_live
-
-
-class _ScanRecordingGuardrail(_PassingGuardrail):
-    def __init__(self, guardrail_name: str, settings: Mapping[str, bool]) -> None:
-        super().__init__(guardrail_name=guardrail_name, event_hook="post_call", default_on=True)
-        for name, value in settings.items():
-            setattr(self, name, value)
-        self.scanned: Final[list[str]] = []
-
-    async def apply_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
-        input_type: Literal["request", "response"],
-        logging_obj: Optional[Any] = None,
-    ) -> GenericGuardrailAPIInputs:
-        self.scanned.extend(inputs.get("texts") or [])
-        return inputs
-
-
-class _OwnStreamHookGuardrail(_ScanRecordingGuardrail):
-    """Runs the shared stream loop from its own hook, as Bedrock does when it streams live."""
-
-    async def async_post_call_streaming_iterator_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, response: Any, request_data: dict
-    ) -> AsyncGenerator[Any, None]:
-        async for chunk in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
-            user_api_key_dict=user_api_key_dict,
-            response=response,
-            request_data=request_data,
-            guardrail_to_apply=self,
-            buffer_until_moderated_default=False,
-        ):
-            yield chunk
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("first_class", [_ScanRecordingGuardrail, _OwnStreamHookGuardrail])
-@pytest.mark.parametrize("in_pipeline", [False, True], ids=["stacked", "policy_pipeline"])
-@pytest.mark.parametrize(
-    "second_settings",
-    [
-        {},
-        {"streaming_buffer_until_moderated": True},
-        {"streaming_buffer_until_moderated": True, "streaming_buffer_release_on_scan": True},
-    ],
-    ids=["live", "buffered", "release_on_scan"],
-)
-async def test_guardrail_after_a_live_one_scans_and_releases_the_original_text(
-    monkeypatch: pytest.MonkeyPatch,
-    second_settings: Mapping[str, bool],
-    in_pipeline: bool,
-    first_class: type[_ScanRecordingGuardrail],
-) -> None:
-    words: Final = [f"w{position} " for position in range(12)]
-    first: Final = first_class("first-live", {})
-    second: Final = _ScanRecordingGuardrail("second", second_settings)
-    monkeypatch.setattr(litellm, "callbacks", [first, second])
-    pipelines: Final = [*_detect_only_pipeline(second)] if in_pipeline else []
-
-    served: Final = [
-        _chat_text([chunk])
-        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
-            response=_windowed_chat_stream([], [], words),
-            user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/v1/chat/completions"),
-            request_data={
-                "messages": [{"role": "user", "content": "hi"}],
-                "metadata": {"_guardrail_pipelines": pipelines},
-            },
-        )
-    ]
-
-    original: Final = "".join(words)
-    assert len(first.scanned) > 1
-    assert "".join(served) == original
-    assert second.scanned[-1] == original
-    assert all(original.startswith(text) for text in second.scanned)

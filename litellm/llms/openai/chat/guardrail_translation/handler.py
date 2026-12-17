@@ -712,8 +712,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         combined_texts: Final = self._combine_streaming_texts(chunks)
 
         # Step 2: Create lists for guardrail processing
-        texts_to_check: Final = list(combined_texts.values())
+        texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
+        task_mappings: Final[list[tuple[int, int | None]]] = []
+        # Track (choice_index, content_index) for each combined text
+
+        for (map_choice_idx, map_content_idx), combined_text in combined_texts.items():
+            texts_to_check.append(combined_text)
+            task_mappings.append((map_choice_idx, map_content_idx))
 
         # Step 3: Apply guardrail to all combined texts in batch
         if texts_to_check:
@@ -740,18 +746,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
 
-            positions: Final = tuple(combined_texts)
-            rewrites: Final = MappingProxyType(
-                {
-                    positions[text_idx]: guardrailed
-                    for text_idx, guardrailed in enumerate(guardrailed_inputs.get("texts", []))
-                    if guardrailed != combined_texts[positions[text_idx]]
-                }
-            )
+            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+
+            # Step 4: Apply guardrailed text back to all streaming chunks
+            # For each choice, replace the combined text across all chunks
             await self._apply_guardrail_responses_to_output_streaming(
                 responses=chunks,
-                guardrailed_texts=list(rewrites.values()),
-                task_mappings=list(rewrites),
+                guardrailed_texts=guardrailed_texts,
+                task_mappings=task_mappings,
             )
 
         verbose_proxy_logger.debug(
