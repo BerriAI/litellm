@@ -561,6 +561,16 @@ def test_get_max_tokens_of_a_routed_name_reads_the_provider_row_its_plain_name_r
     )
 
 
+def test_get_max_tokens_of_a_routed_name_skips_a_registered_row_without_an_output_limit(
+    local_model_cost_map: None,
+) -> None:
+    plain_limit: Final = litellm.get_max_tokens("openai/gpt-4o")
+    assert plain_limit is not None
+    litellm.model_cost["responses/gpt-4o"] = {"litellm_provider": "openai", "mode": "responses"}
+
+    assert litellm.get_max_tokens("openai/responses/gpt-4o") == plain_limit
+
+
 def test_get_max_tokens_prefers_an_output_limit_registered_under_the_routed_name(local_model_cost_map: None) -> None:
     plain_limit: Final = litellm.get_max_tokens("openai/gpt-4o")
     assert plain_limit is not None
