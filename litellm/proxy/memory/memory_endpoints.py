@@ -362,14 +362,8 @@ async def list_memory(
     # so merging them by key would let one clobber the other and leak rows.
     key_filter: Final = _key_filter(search=search, key_prefix=key_prefix, key=key)
 
-    vis: Final = _visibility_filter(user_api_key_dict)
-    where: Mapping[str, object] | None
-    if vis is None:
-        where = key_filter
-    elif key_filter is None:
-        where = vis
-    else:
-        where = {"AND": [key_filter, vis]}
+    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
+    where: Final[Mapping[str, object]] = vis if key_filter is None else {"AND": [key_filter, vis]}
 
     try:
         total: Final = await _memory_table(prisma_client).count(where=where)
@@ -390,8 +384,8 @@ async def _find_memory_for_caller(
 ) -> "prisma_models.LiteLLM_MemoryTable":
     """Look up a memory row by key, scoped to the caller's visibility."""
     key_filter: Final[Mapping[str, object]] = {"key": key}
-    vis: Final = _visibility_filter(user_api_key_dict)
-    where: Final[Mapping[str, object]] = key_filter if vis is None else {"AND": [key_filter, vis]}
+    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
+    where: Final[Mapping[str, object]] = {"AND": [key_filter, vis]}
     rows = await _memory_table(prisma_client).find_many(where=where, take=1, order={"updated_at": "desc"})
     if not rows:
         raise HTTPException(status_code=404, detail=f"Memory with key '{key}' not found")

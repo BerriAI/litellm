@@ -27,6 +27,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.memory_tools import BuiltinMemoryServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
@@ -121,7 +122,7 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             tuple(
                 _configuration_identity(value)
                 for value in servers.values()
-                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer))
+                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer, BuiltinMemoryServer))
             ),
         ),
         sort_keys=True,
@@ -213,7 +214,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer))
+            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer, BuiltinMemoryServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (

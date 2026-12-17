@@ -224,9 +224,12 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
         from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
+        from litellm.proxy.mcp_server.memory_tools import BuiltinMemoryServer
 
         allowed: Final = tuple(
-            server for server in resolutions.usable if not isinstance(server, BuiltinArtifactsServer)
+            server
+            for server in resolutions.usable
+            if not isinstance(server, (BuiltinArtifactsServer, BuiltinMemoryServer))
         )
 
         async def prepare(server: MCPServer) -> SubscriptionTarget | MCPUpstreamAuthError:

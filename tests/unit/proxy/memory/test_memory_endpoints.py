@@ -31,6 +31,7 @@ def _make_row(
     """Build a Prisma-like row object."""
     now = datetime.now(timezone.utc)
     row = MagicMock()
+    row.scope = None
     row.memory_id = memory_id
     row.key = key
     row.value = value
@@ -1086,6 +1087,16 @@ class TestMemoryEndpoints:
 
         assert resp.status_code == 404, resp.text
         assert resp.json()["detail"] == "Memory with key 'notes' not found"
+
+    def test_legacy_api_does_not_expose_scoped_facts_even_to_dashboard_admins(self) -> None:
+        fact = _make_row(key="fact/example", user_id=None, team_id=None)
+        fact.scope = "personal"
+        self.prisma.db.litellm_memorytable.rows.append(fact)
+        client = _make_client(_admin_auth())
+        with _patch_prisma(self.prisma):
+            assert client.get("/v1/memory").json()["total"] == 0
+            assert client.get("/v1/memory/fact/example").status_code == 404
+            assert client.delete("/v1/memory/fact/example").status_code == 404
 
     def test_visibility_filter_unscoped_for_admin_viewer(self):
         """

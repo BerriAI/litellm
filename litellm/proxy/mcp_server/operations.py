@@ -3960,6 +3960,7 @@ async def _execute_handle_list_tools(
         from mcp.types import Tool
 
         from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+        from litellm.proxy.mcp_server.memory_tools import memory_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3979,6 +3980,7 @@ async def _execute_handle_list_tools(
             return ListToolsResult(
                 tools=[
                     *(await artifact_tool_definitions(user_api_key_auth, mcp_servers)),
+                    *(await memory_definitions(user_api_key_auth, mcp_servers)),
                     *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
                 ]
             )
@@ -4054,7 +4056,18 @@ async def _execute_mcp_server_tool_call(
         # CallToolResult instead of raising out of the protocol handler.
         if not context.mcp_proxy_mode:
             from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
+            from litellm.proxy.mcp_server.memory_tools import dispatch_memory_tool
 
+            memory_result: Final = await dispatch_memory_tool(
+                params.name,
+                params.arguments,
+                user_api_key_auth,
+                scoped_to=mcp_servers,
+                raw_headers=raw_headers,
+                client_ip=_client_ip,
+            )
+            if memory_result is not None:
+                return memory_result
             artifact_tool_result: Final = await dispatch_artifact_tool(
                 params.name,
                 params.arguments,
