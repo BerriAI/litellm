@@ -7736,25 +7736,18 @@ def _first_registered_match(
 
 
 _RESPONSES_ROUTING_PREFIX: Final = "responses/"
-_OPENAI_CHAT_COMPLETIONS_ROUTING_PREFIX: Final = "chat_completions/"
-_PROVIDERS_WITH_OWN_ROUTING_PREFIX_STRIP: Final = frozenset(("bedrock", "bedrock_converse"))
+_PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX: Final = frozenset(("openai", "azure"))
 
 
 def _strip_api_routing_prefix(model: str, custom_llm_provider: str | None) -> str:
-    if _RESPONSES_ROUTING_PREFIX not in model and _OPENAI_CHAT_COMPLETIONS_ROUTING_PREFIX not in model:
+    if _RESPONSES_ROUTING_PREFIX not in model:
         return model
     provider: Final = custom_llm_provider or model.split("/", 1)[0]
-    if provider in _PROVIDERS_WITH_OWN_ROUTING_PREFIX_STRIP:
+    if provider not in _PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX:
         return model
     provider_prefix: Final = f"{provider}/" if model.startswith(f"{provider}/") else ""
     provider_local_model: Final = model[len(provider_prefix) :]
-    routing_prefixes: Final = (
-        (_RESPONSES_ROUTING_PREFIX, _OPENAI_CHAT_COMPLETIONS_ROUTING_PREFIX)
-        if provider == "openai"
-        else (_RESPONSES_ROUTING_PREFIX,)
-    )
-    routing_prefix: Final = next((prefix for prefix in routing_prefixes if provider_local_model.startswith(prefix)), "")
-    return provider_prefix + provider_local_model[len(routing_prefix) :]
+    return provider_prefix + provider_local_model.removeprefix(_RESPONSES_ROUTING_PREFIX)
 
 
 def _exact_model_cost_lookup_order(

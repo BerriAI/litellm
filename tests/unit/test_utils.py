@@ -387,7 +387,6 @@ def test_get_model_info_falls_back_from_dated_snapshot_to_undated_entry(
     ("routed_model", "plain_model", "custom_llm_provider"),
     [
         ("openai/responses/gpt-4o", "openai/gpt-4o", None),
-        ("openai/chat_completions/gpt-4o", "openai/gpt-4o", None),
         ("azure/responses/gpt-4o", "azure/gpt-4o", None),
         ("responses/gpt-4o", "gpt-4o", "openai"),
         ("responses/gpt-4o", "gpt-4o", "azure"),
@@ -419,7 +418,6 @@ def test_cost_per_token_prices_responses_routed_model_like_the_plain_model(local
         ("openai/responses/my-private-model", "openai/responses/my-private-model", None),
         ("azure/responses/gpt-4o", "azure/responses/gpt-4o", None),
         ("azure/responses/gpt-4o", "responses/gpt-4o", "azure"),
-        ("openai/chat_completions/gpt-4o", "openai/chat_completions/gpt-4o", None),
     ],
 )
 def test_get_model_info_prefers_a_row_registered_under_the_routed_name_over_the_plain_model_row(
@@ -447,7 +445,6 @@ def test_get_model_info_prefers_a_row_registered_under_the_routed_name_over_the_
     ("routed_model", "plain_model"),
     [
         ("openai/responses/gpt-4o", "gpt-4o"),
-        ("openai/chat_completions/gpt-4o", "gpt-4o"),
         ("azure/responses/gpt-4o", "azure/gpt-4o"),
     ],
 )
@@ -475,7 +472,6 @@ def test_register_model_under_a_routed_name_prices_only_that_name(
     ("routed_model", "plain_model"),
     [
         ("openai/responses/gpt-4o", "openai/gpt-4o"),
-        ("openai/chat_completions/gpt-4o", "openai/gpt-4o"),
         ("azure/responses/gpt-4o", "azure/gpt-4o"),
     ],
 )
@@ -537,7 +533,6 @@ def test_router_deployment_under_a_routed_name_is_not_reported_as_unpriced(
     ("routed_model", "plain_model"),
     [
         ("openai/responses/gpt-4o", "openai/gpt-4o"),
-        ("openai/chat_completions/gpt-4o", "openai/gpt-4o"),
         ("azure/responses/gpt-4o", "azure/gpt-4o"),
     ],
 )
@@ -621,11 +616,22 @@ def test_routed_name_never_resolves_to_a_row_its_plain_model_does_not(
     assert _priced_row_or_error(routed_model) == _priced_row_or_error(plain_model)
 
 
-def test_chat_completions_prefix_outside_openai_is_part_of_the_model_name(local_model_cost_map: None) -> None:
-    assert litellm.get_model_info(model="azure/gpt-4o")["max_input_tokens"] is not None
+@pytest.mark.parametrize(
+    ("model", "plain_model"),
+    [
+        ("openai/chat_completions/gpt-4o", "openai/gpt-4o"),
+        ("azure/chat_completions/gpt-4o", "azure/gpt-4o"),
+        ("anthropic/responses/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
+        ("mistral/responses/mistral-large-latest", "mistral/mistral-large-latest"),
+    ],
+)
+def test_only_the_responses_prefix_of_openai_and_azure_falls_back_to_the_plain_model(
+    local_model_cost_map: None, model: str, plain_model: str
+) -> None:
+    plain_row: Final = _priced_row_or_error(plain_model)
+    assert plain_row[-1] is not None
 
-    with pytest.raises(litellm.exceptions.ModelNotMappedError):
-        litellm.get_model_info(model="azure/chat_completions/gpt-4o")
+    assert _priced_row_or_error(model)[1:] != plain_row[1:]
 
 
 def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
