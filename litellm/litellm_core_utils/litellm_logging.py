@@ -7441,8 +7441,15 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         import httpx
 
+        from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
+            FakeAnthropicMessagesStreamIterator,
+        )
+
         if self.stream and isinstance(result, ModelResponse) or isinstance(result, ModelResponse):
             return result
+
+        if isinstance(result, FakeAnthropicMessagesStreamIterator):
+            result = result.response
 
         if isinstance(
             result,
