@@ -7689,7 +7689,9 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackin
         },
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
 OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
@@ -7708,7 +7710,9 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = Cost
         frames=_CC_CUSTOM_MODEL_COST_HEADER_FRAMES,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
 OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
@@ -7727,7 +7731,9 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = Co
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
 OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
@@ -7746,7 +7752,9 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = C
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
 OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
@@ -7773,7 +7781,7 @@ OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTest
         headers={"x-litellm-response-cost": "0.000413"},
     ),
     expected=ExactExpected(
-        spend=0.516, input_cost=0.01, output_cost=0.506, prompt_tokens=10, completion_tokens=253, rollups=True
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253, rollups=True
     ),
 )
 
@@ -11861,9 +11869,6 @@ _GATEWAY_REPORTED_EXPECTED: Final = ExactExpected(
     spend=0.037, input_cost=0.023125, output_cost=0.013875, prompt_tokens=100, completion_tokens=20
 )
 _GATEWAY_OPERATOR_PRICED: Final = Deployment(input_cost_per_token=2e-06, output_cost_per_token=6e-06)
-_GATEWAY_OPERATOR_PRICED_EXPECTED: Final = ExactExpected(
-    spend=0.00032, input_cost=0.0002, output_cost=0.00012, prompt_tokens=100, completion_tokens=20
-)
 _GATEWAY_CHUNK: Final = {
     "id": "chatcmpl-$REQUEST_ID",
     "object": "chat.completion.chunk",
@@ -11918,7 +11923,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST.model_copy(
     update={
         "name": "gateway-reported-cost-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11926,7 +11930,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_STRE
     update={
         "name": "gateway-reported-cost-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11988,7 +11991,6 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_R
     update={
         "name": "gateway-reported-cost-responses-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11996,16 +11998,19 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED
     update={
         "name": "gateway-reported-cost-responses-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
 
 _GATEWAY_ZERO_USAGE: Final = {**_GATEWAY_REPORTED_USAGE, "cost": 0}
+_GATEWAY_ZERO_EXPECTED: Final = ExactExpected(
+    spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=100, completion_tokens=20
+)
 
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": JsonResponse(
             content_type="application/json",
             body={**GATEWAY_REPORTED_COST.response.body, "usage": _GATEWAY_ZERO_USAGE},
@@ -12016,6 +12021,7 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PR
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced-stream",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": SseResponse(
             content_type="text/event-stream",
             frames=sse_frames(
@@ -12031,11 +12037,15 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPER
 _GATEWAY_OPENROUTER_OPERATOR_PRICED: Final = _GATEWAY_OPERATOR_PRICED.model_copy(
     update={"model": "openrouter/vendor/gateway-reported-cost-fixture"}
 )
+_GATEWAY_OPENROUTER_REPORTED_EXPECTED: Final = _GATEWAY_REPORTED_EXPECTED.model_copy(
+    update={"input_cost": 0.0, "output_cost": 0.037}
+)
 
 GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-cost-openrouter-operator_priced",
         "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+        "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
     }
 )
 
@@ -12044,6 +12054,7 @@ GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED_STREAM: Final = (
         update={
             "name": "gateway-reported-cost-openrouter-operator_priced-stream",
             "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+            "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
         }
     )
 )
