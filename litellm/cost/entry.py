@@ -196,6 +196,8 @@ def _cost_request(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
+        router_model_id=router_model_id,
+        call_type=call_type,
     )
     cost_per_token_usage_object: Final[Usage | None] = (
         without_provider_stated_cost(provider_usage_object)
@@ -383,6 +385,8 @@ def completion_cost(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
+        router_model_id=router_model_id,
+        call_type=infer_call_type(call_type, completion_response),
     ):
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,

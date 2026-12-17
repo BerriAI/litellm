@@ -3427,6 +3427,8 @@ class Logging(LiteLLMLoggingBaseClass):
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
                     requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+                    call_type=str(self.call_type),
                 )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)

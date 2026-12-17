@@ -1324,6 +1324,7 @@ def test_deployment_custom_pricing_beats_the_upstream_response_cost_header_only_
         call_type="completion",
         optional_params={},
         custom_pricing=True,
+        router_model_id="deployment-id",
     )
 
     assert cost == pytest.approx(expected_cost)
@@ -1456,6 +1457,38 @@ def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
     )
 
     assert cost == 0.25
+
+
+@pytest.mark.parametrize("custom_pricing_overrides_provider_cost", [True, False])
+def test_an_image_deployment_custom_price_beats_the_upstream_cost_header_with_or_without_the_setting(
+    monkeypatch: pytest.MonkeyPatch, custom_pricing_overrides_provider_cost: bool
+) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            "cc-image-deployment-id": {
+                "litellm_provider": "openai",
+                "mode": "image_generation",
+                "input_cost_per_image": 0.07,
+            }
+        }
+    )
+    response: Final = ImageResponse(created=1, data=[ImageObject(url="https://example.com/image.png")])
+    response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": "0.25"}}
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response,
+        model="cc-image-deployment-id",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+        custom_pricing=True,
+        router_model_id="cc-image-deployment-id",
+        optional_params={"n": 1},
+    )
+
+    assert cost == pytest.approx(0.07)
 
 
 @pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
@@ -3644,15 +3677,22 @@ def test_caller_priced_rerank_without_a_resolvable_price_bills_only_the_configur
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "cost_margin_config", margin)
-    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", True)
 
     assert _rerank_cost(_provider_usage_rerank(usage), _UNMAPPED_RERANKER, **pricing) == pytest.approx(expected)
 
 
 def test_custom_priced_rerank_bills_the_reported_cost_by_default(_priced_test_reranker: None) -> None:
-    cost: Final = _rerank_cost(_provider_usage_rerank({"cost": 0.5}), _UNMAPPED_RERANKER, custom_pricing=True)
+    cost: Final = _rerank_cost(
+        _provider_usage_rerank({"cost": 0.5}), _UNMAPPED_RERANKER, custom_pricing=True, router_model_id="deployment-id"
+    )
 
     assert cost == pytest.approx(0.5)
+
+
+def test_a_custom_price_on_a_rerank_no_deployment_served_beats_the_reported_cost(_priced_test_reranker: None) -> None:
+    cost: Final = _rerank_cost(_provider_usage_rerank({"cost": 0.5}), _UNMAPPED_RERANKER, custom_pricing=True)
+
+    assert cost == 0.0
 
 
 @pytest.mark.parametrize("usage", [None, {"cost": 0.5}])
