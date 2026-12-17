@@ -29,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
@@ -1931,14 +1932,7 @@ async def test_ProxyConfig_get_config_from_a_bucket_merges_includes(monkeypatch)
     assert "include" not in cfg
 
 
-@pytest.mark.asyncio
-async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_instance_already_loaded(
-    monkeypatch, tmp_path
-):
-    objects = {
-        "configs/config.yaml": {"include": ["models.yaml"], "general_settings": {"master_key": MASTER_KEY}},
-        "configs/models.yaml": {"model_list": [{"model_name": "included-model"}]},
-    }
+def _serve_bucket_config(monkeypatch, tmp_path, objects):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
     monkeypatch.setattr(
@@ -1949,29 +1943,91 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_in
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "configs/config.yaml")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", str(tmp_path))
-    first_worker = await ProxyConfig().get_config()
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY", Fernet.generate_key().decode())
+
+
+def _bucket_model(model_name):
+    return {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-fake"}}
+
+
+async def _start_worker():
+    router, _model_list, _settings = await ProxyConfig().load_config(router=None, config_file_path="config.yaml")
+    return list(router.registry().names())
+
+
+@pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_instance_already_loaded(
+    monkeypatch, tmp_path
+):
+    objects = {
+        "configs/config.yaml": {"include": ["models.yaml"], "general_settings": {"master_key": MASTER_KEY}},
+        "configs/models.yaml": {"model_list": [_bucket_model("included-model")]},
+    }
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    first_worker = await _start_worker()
     objects.clear()
 
-    restarted_worker = await ProxyConfig().get_config()
+    restarted_worker = await _start_worker()
 
-    assert restarted_worker["model_list"] == first_worker["model_list"] == [{"model_name": "included-model"}]
+    assert restarted_worker == first_worker == ["included-model"]
+
+
+@pytest.mark.asyncio
+async def test_a_running_worker_reading_the_config_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+
+    with pytest.raises(Exception, match="Unable to load config from given source"):
+        await ProxyConfig().get_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("broken_upload", "startup_error"),
+    [
+        pytest.param(
+            {"litellm_settings": {"callbacks": ["no_such_module.handler"]}},
+            ImportError,
+            id="callback-cannot-be-imported",
+        ),
+        pytest.param(
+            {"general_settings": {"claude_code_gateway": {"auto_enroll": True}}},
+            ValidationError,
+            id="settings-fail-validation",
+        ),
+    ],
+)
+async def test_a_bucket_config_that_stops_a_worker_starting_does_not_replace_the_saved_config(
+    monkeypatch, tmp_path, broken_upload, startup_error
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("broken-upload")], **broken_upload}
+    with pytest.raises(startup_error):
+        await _start_worker()
+    objects.clear()
+
+    assert await _start_worker() == ["working-model"]
 
 
 @pytest.mark.asyncio
 async def test_a_cold_boot_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
-    monkeypatch.setattr(
-        "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
-        lambda bucket_name: (lambda object_key: None),
-    )
-    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
-    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "configs/config.yaml")
-    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
-    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", str(tmp_path))
+    _serve_bucket_config(monkeypatch, tmp_path, {})
 
     with pytest.raises(Exception, match="Unable to load config from given source"):
-        await ProxyConfig().get_config()
+        await _start_worker()
+
+
+@pytest.mark.asyncio
+async def test_a_bucket_config_without_an_object_key_names_the_missing_variable(monkeypatch, tmp_path):
+    _serve_bucket_config(monkeypatch, tmp_path, {})
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+
+    with pytest.raises(Exception, match="LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set"):
+        await _start_worker()
 
 
 @pytest.mark.asyncio

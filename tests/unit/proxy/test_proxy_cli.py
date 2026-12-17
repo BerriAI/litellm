@@ -1134,6 +1134,42 @@ class TestProxyInitializationHelpers:
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
+    def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
+        self, mock_should_update, mock_setup_db, mock_atexit_register, mock_uvicorn_run, tmp_path: Path
+    ):
+        from litellm.proxy.common_utils.load_config_utils import last_good_bucket_config_store
+        from litellm.proxy.proxy_cli import run_server
+
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        bucket_env: Final = {
+            **{k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")},
+            "LITELLM_CONFIG_BUCKET_NAME": "litellm-configs",
+            "LITELLM_CONFIG_BUCKET_OBJECT_KEY": "configs/config.yaml",
+        }
+        stores: Final = []
+        mock_uvicorn_run.side_effect = lambda *args, **kwargs: stores.append(last_good_bucket_config_store(os.environ))
+        with (
+            patch.dict(os.environ, bucket_env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {"proxy_server": mock_proxy_module, "litellm.proxy.proxy_server": mock_proxy_module},
+            ),
+            patch("tempfile.tempdir", str(tmp_path)),
+        ):
+            result = CliRunner().invoke(run_server, ["--local"])
+
+        assert result.exit_code == 0, result.output
+        assert [os.path.dirname(store.directory) for store in stores if store is not None] == [str(tmp_path)]
+
+    @patch("uvicorn.run")
+    @patch("atexit.register")
+    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
+    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
     def test_limit_concurrency_passed_to_uvicorn(
         self, mock_should_update, mock_setup_db, mock_atexit_register, mock_uvicorn_run
     ):

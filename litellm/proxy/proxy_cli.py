@@ -2131,9 +2131,9 @@ def run_server(
             print_startup_message("LiteLLM: Setup complete. Skipping server startup as requested.")
             return
 
-        from litellm.proxy.common_utils.load_config_utils import export_last_good_config_directory
+        from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
 
-        export_last_good_config_directory(os.environ)
+        export_last_good_bucket_config_store(os.environ)
 
         # Auto-create PROMETHEUS_MULTIPROC_DIR for multi-worker setups
         prometheus_multiproc_dir: Final = prepared_prometheus_multiproc_dir(

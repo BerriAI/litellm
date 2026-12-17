@@ -17,6 +17,12 @@ from uvicorn.importer import import_from_string
 from uvicorn.main import main as uvicorn_main
 
 from gateway.launch import GATEWAY_APP, main, pool_database_url, python_server, uvicorn_argv
+from litellm.proxy.common_utils.load_config_utils import (
+    LAST_GOOD_CONFIG_DIR_ENV,
+    LAST_GOOD_CONFIG_KEY_ENV,
+    LastGoodBucketConfigStore,
+    last_good_bucket_config_store,
+)
 from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR, PgBouncerError, PgBouncerSettings
 from litellm.proxy.proxy_server import app as proxy_app
@@ -376,6 +382,21 @@ class TestMain:
         main(("--uds", "/tmp/gateway.sock"), serve=lambda argv: served.append(tuple(argv)))
         assert _uvicorn_params(served[0])["uds"] == "/tmp/gateway.sock"
         assert capsys.readouterr().err == warning
+
+    def test_workers_inherit_a_last_good_store_when_the_config_comes_from_a_bucket(
+        self, password_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LITELLM_RUST_FIRST", "false")
+        monkeypatch.delenv("_LITELLM_GATEWAY_SUPERVISED", raising=False)
+        monkeypatch.delenv("LITELLM_PGBOUNCER_ENABLED", raising=False)
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+        for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV):
+            monkeypatch.setenv(var, "")
+            monkeypatch.delenv(var)
+        stores: Final[list[LastGoodBucketConfigStore | None]] = []
+        main(("--workers", "4"), serve=lambda argv: stores.append(last_good_bucket_config_store(os.environ)))
+        assert len(stores) == 1 and stores[0] is not None
+        assert os.path.isdir(stores[0].directory)
 
     def test_an_invalid_rust_switch_stops_the_gateway_naming_the_variable(
         self, password_env: dict[str, str], monkeypatch: pytest.MonkeyPatch

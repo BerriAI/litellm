@@ -120,8 +120,15 @@ def configure_database() -> None:
         export_pooled_database_url(pooled_url)
 
 
+def _export_last_good_bucket_config_store() -> None:
+    from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
+
+    export_last_good_bucket_config_store(os.environ)
+
+
 def _serve_python_alone(argv: Sequence[str], serve: Callable[[Sequence[str]], None]) -> None:
     configure_database()
+    _export_last_good_bucket_config_store()
     serve(uvicorn_argv(argv, os.environ))
 
 
@@ -167,6 +174,7 @@ def main(argv: Sequence[str], serve: Callable[[Sequence[str]], None] = _serve) -
                 sys.exit(supervised)
         case Supervised():
             stop_with_supervisor(mode)
+            _export_last_good_bucket_config_store()
             serve((*uvicorn_argv(argv, os.environ), *uvicorn_flags(mode)))
         case _:
             assert_never(mode)

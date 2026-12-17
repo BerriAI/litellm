@@ -1,14 +1,17 @@
 import asyncio
 import atexit
+import contextlib
 import os
 import posixpath
 import shutil
 import tempfile
 from collections.abc import Awaitable, Mapping, MutableMapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
 import yaml
+from cryptography.fernet import Fernet, InvalidToken
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
 _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
 LAST_GOOD_CONFIG_DIR_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"
+LAST_GOOD_CONFIG_KEY_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY"
 _LAST_GOOD_CONFIG_FILE: Final = "config.yaml"
 
 
@@ -215,12 +219,19 @@ def _remove_directory_created_by(creator_pid: int, directory: str) -> None:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def export_last_good_config_directory(
-    environ: MutableMapping[str, str],  # mutable-ok: the directory is exported to every worker started after this
-) -> str | None:
+@dataclass(frozen=True, slots=True)
+class LastGoodBucketConfigStore:
+    directory: str
+    fernet: Fernet
+
+
+def export_last_good_bucket_config_store(
+    environ: MutableMapping[str, str],  # mutable-ok: the store is exported to every worker started after this
+) -> LastGoodBucketConfigStore | None:
     """
-    Each boot gets a new directory, removed when the process that created it exits, so a cold boot never starts
-    from a config an earlier instance left behind.
+    Each boot gets a new directory, removed when the process that created it exits, and a new encryption key that
+    only lives in the environment of this process and its workers, so a cold boot never starts from a config an
+    earlier instance left behind and a copy left on disk by a killed instance cannot be read.
     """
     if environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
         return None
@@ -234,43 +245,69 @@ def export_last_good_config_directory(
         )
         return None
     atexit.register(_remove_directory_created_by, os.getpid(), directory)
+    key: Final = Fernet.generate_key()
     environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
-    return directory
+    environ[LAST_GOOD_CONFIG_KEY_ENV] = key.decode()  # rebind-ok: exported to every worker started after this
+    return LastGoodBucketConfigStore(directory=directory, fernet=Fernet(key))
 
 
-def _save_last_good_config(directory: str, config: Mapping[str, object]) -> None:
+def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketConfigStore | None:
+    directory: Final = environ.get(LAST_GOOD_CONFIG_DIR_ENV)
+    key: Final = environ.get(LAST_GOOD_CONFIG_KEY_ENV)
+    if directory is None or key is None:
+        return None
     try:
-        descriptor, temporary_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
-        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
-            yaml.safe_dump(dict(config), temporary_file)
-        os.replace(temporary_path, os.path.join(directory, _LAST_GOOD_CONFIG_FILE))
+        return LastGoodBucketConfigStore(directory=directory, fernet=Fernet(key))
+    except ValueError as e:
+        verbose_proxy_logger.warning("Ignoring the last good bucket config, its key is not usable: %s", e)
+        return None
+
+
+def save_last_good_bucket_config(store: LastGoodBucketConfigStore, config: Mapping[str, object]) -> None:
+    try:
+        encrypted: Final = store.fernet.encrypt(yaml.safe_dump(dict(config), sort_keys=False).encode())
+        descriptor, temporary_path = tempfile.mkstemp(dir=store.directory, suffix=".tmp")
     except (OSError, yaml.YAMLError) as e:
-        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", directory, e)
-
-
-def _saved_last_good_config(directory: str) -> Mapping[str, object] | None:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        return
     try:
-        with open(os.path.join(directory, _LAST_GOOD_CONFIG_FILE), encoding="utf-8") as saved_file:
-            return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(saved_file))
+        with os.fdopen(descriptor, "wb") as temporary_file:
+            temporary_file.write(encrypted)
+        os.replace(temporary_path, os.path.join(store.directory, _LAST_GOOD_CONFIG_FILE))
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_path)
+
+
+def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+    try:
+        with open(os.path.join(store.directory, _LAST_GOOD_CONFIG_FILE), "rb") as saved_file:
+            encrypted: Final = saved_file.read()
     except FileNotFoundError:
         return None
-    except (OSError, yaml.YAMLError, ValidationError) as e:
-        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %s", directory, e)
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %s", store.directory, e)
+        return None
+    try:
+        return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(store.fernet.decrypt(encrypted)))
+    except (InvalidToken, yaml.YAMLError, ValidationError) as e:
+        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %r", store.directory, e)
         return None
 
 
 def _last_good_config_after_failed_read(
     *,
-    directory: str | None,
+    store: LastGoodBucketConfigStore | None,
     bucket_name: str,
     object_key: str,
     reason: str,
 ) -> Mapping[str, object] | None:
-    last_good: Final = None if directory is None else _saved_last_good_config(directory)
+    last_good: Final = None if store is None else _saved_last_good_config(store)
     if last_good is not None:
         verbose_proxy_logger.warning(
             "Could not load config object %s from bucket %s (%s), so this worker starts from the config this proxy "
-            "instance last loaded from the bucket.",
+            "instance last started a worker with.",
             object_key,
             bucket_name,
             reason,
@@ -283,7 +320,7 @@ async def get_config_from_bucket_or_last_good(
     bucket_type: str | None,
     bucket_name: str,
     object_key: str,
-    last_good_directory: str | None,
+    last_good: LastGoodBucketConfigStore | None,
 ) -> Mapping[str, object] | None:
     try:
         config: Final = await get_config_from_bucket(
@@ -293,20 +330,18 @@ async def get_config_from_bucket_or_last_good(
         )
     except (FileNotFoundError, ValueError) as e:
         last_good_after_error: Final = _last_good_config_after_failed_read(
-            directory=last_good_directory, bucket_name=bucket_name, object_key=object_key, reason=str(e)
+            store=last_good, bucket_name=bucket_name, object_key=object_key, reason=str(e)
         )
         if last_good_after_error is None:
             raise
         return last_good_after_error
     if config is None:
         return _last_good_config_after_failed_read(
-            directory=last_good_directory,
+            store=last_good,
             bucket_name=bucket_name,
             object_key=object_key,
             reason="the object is missing, empty or unreadable, see the error above",
         )
-    if last_good_directory is not None:
-        _save_last_good_config(last_good_directory, config)
     return config
 
 
