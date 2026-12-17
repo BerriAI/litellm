@@ -49,7 +49,14 @@ const dumpSpec = (appImports) =>
   ].join("\n");
 
 const specs = [
-  ["schema.d.ts", ["from litellm.proxy.proxy_server import app"]],
+  [
+    "schema.d.ts",
+    [
+      "from litellm.proxy import proxy_server",
+      "proxy_server.general_settings = {'enable_change_requests': True}",
+      "app = proxy_server.app",
+    ],
+  ],
   [
     "controlPlaneSchema.d.ts",
     [
