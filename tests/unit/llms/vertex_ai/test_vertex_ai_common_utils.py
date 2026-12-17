@@ -1589,6 +1589,63 @@ def test_fix_enum_types():
     assert input_schema["properties"]["enabled"]["type"] == "boolean"
 
 
+@pytest.mark.parametrize(
+    ("owner", "expected_owner"),
+    [
+        ({"enum": ["alice", "bob"]}, {"enum": ["alice", "bob"], "type": "string"}),
+        (
+            {"description": "Who owns it", "enum": ["alice", "bob"]},
+            {"description": "Who owns it", "enum": ["alice", "bob"], "type": "string"},
+        ),
+        (
+            {"type": "array", "items": {"enum": ["alice", "bob"]}},
+            {"type": "array", "items": {"enum": ["alice", "bob"], "type": "string"}},
+        ),
+        (
+            {"anyOf": [{"enum": ["alice", "bob"]}, {"type": "number"}]},
+            {"anyOf": [{"enum": ["alice", "bob"], "type": "string"}, {"type": "number"}]},
+        ),
+        ({"enum": ["alice", ""]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": ["alice"], "properties": {}}, {"type": "object"}),
+        (
+            {"enum": ["alice"], "properties": {"name": {"type": "string"}}},
+            {"type": "object", "properties": {"name": {"type": "string"}}},
+        ),
+        ({"enum": [1, 2]}, {"type": "object"}),
+        ({"enum": ["alice", 1]}, {"type": "object"}),
+        ({"enum": ["alice", None]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": [None]}, {"type": "object"}),
+        ({"enum": []}, {"type": "object"}),
+    ],
+    ids=[
+        "string-enum",
+        "string-enum-with-description",
+        "string-enum-in-array-items",
+        "string-enum-on-an-any-of-branch",
+        "string-enum-with-an-empty-string",
+        "string-enum-beside-empty-properties-stays-an-object",
+        "string-enum-beside-properties-stays-an-object",
+        "integer-enum-stays-untyped",
+        "mixed-enum-stays-untyped",
+        "string-enum-with-null",
+        "null-only-enum-stays-untyped",
+        "empty-enum-stays-untyped",
+    ],
+)
+def test_build_vertex_schema_keeps_a_string_enum_that_declares_no_type(
+    owner: dict[str, JsonValue], expected_owner: dict[str, JsonValue]
+) -> None:
+    sent: Final = build_vertex_schema({"type": "object", "properties": {"owner": owner}})
+
+    assert sent == {"type": "object", "properties": {"owner": expected_owner}}, sent
+
+
+def test_build_vertex_schema_keeps_tool_parameters_an_object_when_the_root_is_an_untyped_string_enum() -> None:
+    sent: Final = build_vertex_schema({"enum": ["alice", "bob"]})
+
+    assert sent == {"type": "object"}, sent
+
+
 def test_build_vertex_schema_sends_integer_enum_as_string_values():
     """An integer enum tool parameter reaches Gemini as INTEGER with string values and no enum format."""
     from litellm.llms.vertex_ai.common_utils import _build_vertex_schema

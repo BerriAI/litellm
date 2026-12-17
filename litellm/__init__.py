@@ -372,6 +372,7 @@ banned_keywords_list: Optional[Union[str, List]] = None
 llm_guard_mode: Literal["all", "key-specific", "request-specific"] = "all"
 guardrail_name_config_map: Dict[str, GuardrailItem] = {}
 include_cost_in_streaming_usage: bool = False
+custom_pricing_overrides_provider_returned_cost: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
@@ -2577,7 +2578,6 @@ if TYPE_CHECKING:
     cost_per_token: Callable[..., Tuple[float, float]]
     completion_cost: Callable[..., float]
     response_cost_calculator: Callable[..., float]
-    modify_integration: Callable[..., None]
 
     # Utils functions - type stubs for truly lazy loaded functions only
     # (functions NOT imported via "from .main import *")

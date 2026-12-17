@@ -4902,6 +4902,8 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
         ("GET", "/v1/skills"),
         ("GET", "/v1/skills/skill-1"),
         ("DELETE", "/v1/skills/skill-1"),
+        ("POST", "/queue/chat/completions"),
+        ("POST", "/cache/delete"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(

@@ -3730,6 +3730,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):

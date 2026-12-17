@@ -994,6 +994,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
     return MagicMock(
         spec=proxy_server_module.ProxyConfig,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
+        refresh_cached_skills_when_due=create_autospec(config.refresh_cached_skills_when_due),
         get_credentials=create_autospec(config.get_credentials),
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
@@ -1238,9 +1239,64 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
             )
 
         assert scheduler.get_job("periodic_reload_job") is not None
+        assert scheduler.get_job("skill_hub_refresh_job") is not None
         assert scheduler.get_job("add_deployment_job") is None
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_in_db(monkeypatch):
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from types import SimpleNamespace
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent, ui_settings_cache
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, get_ui_settings_cached
+    from litellm.proxy.utils import ProxyLogging
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    ui_settings_cache.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, {"enable_new_chat_ui": False})
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    live_general_settings: Final[dict[str, object]] = {}
+    scheduler: Final = AsyncIOScheduler()
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+            patch("litellm.proxy.proxy_server.general_settings", live_general_settings),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=mock_prisma_client,
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+            mock_prisma_client.db.litellm_uisettings.find_unique.return_value = SimpleNamespace(
+                ui_settings={"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+            )
+            for job in scheduler.get_jobs():
+                if job.id == "sync_ui_settings_job":
+                    await job.func(*job.args, **job.kwargs)
+            cached_ui_settings: Final = await get_ui_settings_cached()
+
+        assert live_general_settings.get("disable_model_add_for_internal_users") is True
+        assert cached_ui_settings == {"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+    finally:
+        scheduler.shutdown(wait=False)
+        ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
 
 
 @pytest.mark.asyncio
@@ -12876,14 +12932,14 @@ def test_db_config_sync_keeps_callbacks_it_did_not_register(monkeypatch: pytest.
     pc = ps.ProxyConfig()
 
     pc._add_callbacks_from_db_config(
-        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "supabase"]}}
+        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "promptlayer"]}}
     )
-    assert {"humanloop", "supabase"} <= _runtime_callback_names()
+    assert {"humanloop", "promptlayer"} <= _runtime_callback_names()
 
     pc._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
     remaining: Final = _runtime_callback_names()
     assert {"langfuse_otel", "helicone"} <= remaining
-    assert not {"humanloop", "supabase"} & remaining
+    assert not {"humanloop", "promptlayer"} & remaining
 
 
 def test_db_config_sync_restores_a_code_callback_it_replaced(monkeypatch: pytest.MonkeyPatch):

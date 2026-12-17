@@ -941,6 +941,32 @@ def with_enums_that_fit(
     )
 
 
+_KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(
+    {
+        "type",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$ref",
+        "properties",
+        "patternProperties",
+        "additionalProperties",
+        "items",
+        "prefixItems",
+    }
+)
+
+
+def _is_untyped_string_enum(schema: Mapping[str, JsonValue]) -> bool:
+    values: Final = schema.get("enum")
+    return (
+        isinstance(values, list)
+        and any(isinstance(value, str) for value in values)
+        and all(value is None or isinstance(value, str) for value in values)
+        and _KEYWORDS_OF_A_NON_STRING_NODE.isdisjoint(schema)
+    )
+
+
 def _fix_enum_types(schema: object, depth: int = 0, send_integer_enums: bool = False):
     """Make `enum` fields acceptable to Gemini / Vertex.
 
@@ -958,6 +984,10 @@ def _fix_enum_types(schema: object, depth: int = 0, send_integer_enums: bool = F
 
     # If enum exists but type is not string (and anyOf doesn't include string), drop enum
     if "enum" in schema and isinstance(schema["enum"], list):
+        if depth > 0 and _is_untyped_string_enum(
+            cast("Mapping[str, JsonValue]", schema)  # cast-ok: schemas are JSON request data
+        ):
+            schema["type"] = "string"  # rebind-ok: this function edits the schema in place by design
         schema_type: Final = schema.get("type")
         keep_enum = False
         if isinstance(schema_type, str) and schema_type.lower() == "string":

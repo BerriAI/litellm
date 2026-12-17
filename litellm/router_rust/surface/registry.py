@@ -103,6 +103,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
+    warn_on_ignored_nested_model_info,
     warn_on_provider_credential_mismatch,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
@@ -1516,6 +1517,7 @@ class HostRegistry(HostModelInfo):
         declared_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(litellm_params)
         warn_on_provider_credential_mismatch(model_name=model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(model_name=model_name, model_info=model_info)
         deployment: Final = without_model_capability_flags(
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
@@ -1554,6 +1556,7 @@ class HostRegistry(HostModelInfo):
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
