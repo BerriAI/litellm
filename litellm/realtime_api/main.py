@@ -1140,7 +1140,9 @@ async def _arealtime(
     )
 
     session_litellm_metadata: Final = (
-        _build_litellm_metadata(kwargs) if live_session_start is not None else dict(_session_litellm_metadata(kwargs))
+        _build_litellm_metadata(kwargs)
+        if live_session_start is not None
+        else {"model_group": model, **_session_litellm_metadata(kwargs)}
     )
     translation_rejection: Final = (
         _translation_rejection(_custom_llm_provider, _WEBSOCKET_TRANSLATION_PROVIDERS, session_litellm_metadata)

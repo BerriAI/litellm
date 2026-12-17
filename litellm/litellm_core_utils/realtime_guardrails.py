@@ -205,8 +205,11 @@ async def _pre_call_hook_texts(
     from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 
     messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
+    session_metadata: Final = _json_object(request_data.get("litellm_metadata")) or {}
     screened: Final = await guardrail.async_pre_call_hook_on_messages(
         request_data={
+            "model": session_metadata.get("model_group"),
+            "metadata": dict(session_metadata),
             **{key: value for key, value in request_data.items() if key != _SESSION_AUTH_KEY},
             "stream": True,
         },

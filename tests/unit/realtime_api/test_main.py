@@ -2701,6 +2701,89 @@ async def test_a_realtime_session_warns_about_each_default_on_guardrail_step_it_
     assert all(warning.startswith("[realtime guardrail] voice-agent:") for warning in warnings), warnings
 
 
+class _ModelRecordingHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="model-recording-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.models_seen: tuple[object, ...] = ()
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        self.models_seen = (*self.models_seen, data["model"])
+        return data
+
+
+class _ClientThatTypesOneMessage:
+    def __init__(self, text: str) -> None:
+        self.scope: Final = {"headers": ()}
+        self._events: Final = iter(
+            (
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+                    }
+                ),
+            )
+        )
+
+    async def receive_text(self) -> str:
+        event: Final = next(self._events, None)
+        return event if event is not None else await asyncio.get_running_loop().create_future()
+
+    async def send_text(self, data: str) -> None:
+        return None
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+
+class _BackendThatClosesOnceTheClientMessageArrives:
+    def __init__(self) -> None:
+        self._client_message_arrived: Final = asyncio.Event()
+
+    async def send(self, message: str) -> None:
+        if json.loads(message).get("type") == "conversation.item.create":
+            self._client_message_arrived.set()
+
+    async def recv(self) -> str:
+        await self._client_message_arrived.wait()
+        raise ConnectionClosed(None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("routed", "model_seen"),
+    [pytest.param(True, "voice-agent", id="routed model group"), pytest.param(False, "gpt-realtime", id="unrouted")],
+)
+async def test_a_pre_call_hook_on_a_realtime_turn_reads_the_sessions_model_as_a_chat_hook_does(
+    monkeypatch: pytest.MonkeyPatch, routed: bool, model_seen: str
+) -> None:
+    guardrail: Final = _ModelRecordingHookGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    websocket: Final = _ClientThatTypesOneMessage("hello")
+
+    with patch("websockets.connect", _CapturingConnect(_BackendThatClosesOnceTheClientMessageArrives())):
+        if routed:
+            await litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "voice-agent",
+                        "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"},
+                    }
+                ]
+            )._arealtime(model="voice-agent", websocket=websocket)
+        else:
+            await realtime_main._arealtime.__wrapped__(
+                model="openai/gpt-realtime",
+                websocket=websocket,
+                api_key="fake-key",
+                litellm_logging_obj=_realtime_websocket_logging(),
+            )
+
+    assert guardrail.models_seen == (model_seen,)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key_metadata", _DEFAULT_ON_GUARDRAIL_OPT_OUTS)
 @pytest.mark.parametrize("event_hook", (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call))

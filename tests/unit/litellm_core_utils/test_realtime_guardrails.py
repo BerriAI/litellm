@@ -869,3 +869,39 @@ async def test_a_team_scoped_guardrail_sees_the_session_team(team_id: str, block
     )
 
     assert isinstance(verdict, RealtimeGuardrailBlock) is blocked
+
+
+class ModelAndKeyScopedHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="model-key-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        if data["model"] == "strict-voice" and data["metadata"]["user_api_key_alias"] == "intern-key":
+            raise HTTPException(status_code=400, detail="blocked for this model and key")
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_group", "key_alias", "blocked"),
+    [
+        pytest.param("strict-voice", "intern-key", True, id="policy model and key"),
+        pytest.param("open-voice", "intern-key", False, id="other model"),
+        pytest.param("strict-voice", "admin-key", False, id="other key"),
+    ],
+)
+async def test_a_pre_call_hook_reads_the_sessions_model_group_and_key_metadata_as_it_does_on_chat(
+    model_group: str, key_alias: str, blocked: bool
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("hello",),
+        "user",
+        (GuardrailEventHooks.pre_call,),
+        {"litellm_metadata": {"model_group": model_group, "user_api_key_alias": key_alias}},
+        None,
+        (ModelAndKeyScopedHookGuardrail(),),
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock) is blocked
