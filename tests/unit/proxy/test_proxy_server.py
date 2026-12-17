@@ -4867,6 +4867,32 @@ def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
     assert f"general_settings.{key} can only be set in the YAML config file" in response.text
 
 
+def test_skill_hub_refresh_tokens_are_yaml_owned_and_redacted_from_config_reads_and_audit_logs() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import (
+        ProxyConfig,
+        _dump_redacted_config,
+        _redact_general_setting_value,
+    )
+
+    key: Final = "skill_hub_refresh_tokens"
+    token: Final = "unit-test-" + "git-host-token"
+    tokens: Final = {"gitlab.example.com": token}
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: tokens}})
+    assert config.skill_hub_refresh_tokens == tokens
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: {}})
+    config.settings.apply_db_row("general_settings", {key: {"gitlab.example.com": token + "-from-db"}})
+    assert config.skill_hub_refresh_tokens == tokens
+    config._load_yaml_settings_stores({})
+    assert config.skill_hub_refresh_tokens is None
+
+    assert _redact_general_setting_value(key, {**tokens}, is_full_admin=False) == "REDACTED"
+    assert token not in str(_dump_redacted_config({key: {**tokens}}))
+
+
 def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
     from fastapi import HTTPException
 
@@ -4902,6 +4928,8 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
         ("GET", "/v1/skills"),
         ("GET", "/v1/skills/skill-1"),
         ("DELETE", "/v1/skills/skill-1"),
+        ("POST", "/queue/chat/completions"),
+        ("POST", "/cache/delete"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(

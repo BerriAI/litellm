@@ -7381,6 +7381,7 @@
       "empty": {
         "models": "此访问组尚未分配模型",
         "mcpServers": "此访问组尚未分配 MCP 服务器",
+        "mcpServersBlocked": "此访问组授予的 MCP 服务器均已删除，在添加新的服务器之前不会授予任何 MCP 服务器",
         "agents": "此访问组尚未分配智能体",
         "skills": "此访问组尚未分配技能",
         "vectorStores": "此访问组尚未分配向量存储"
@@ -15419,6 +15420,7 @@
         "copied": "已复制！",
         "errorCode": "错误码：",
         "errorMessage": "消息：",
+        "providerSpecificFields": "提供商详情：",
         "tags": "标签",
         "maskedCount": "已脱敏 {{count}} 项"
       },
@@ -16561,6 +16563,7 @@
         "claudeCode": "Anthropic 编程智能体",
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
+        "moyai": "智能体工作区与编排",
         "opencode": "开源终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",

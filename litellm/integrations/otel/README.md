@@ -363,6 +363,9 @@ nothing here imports outside it:
   `{attribute key: value}` dict. They compose: listing several mapper names in
   the config layers multiple attribute vocabularies onto the same span.
   - `genai` — the canonical OpenTelemetry GenAI vocabulary, always present.
+    `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental` switches its
+    `gen_ai.input.messages` and `gen_ai.output.messages` from the OpenAI chat
+    shape to the convention's `{"role", "parts"}` shape.
   - `legacy` — an additional vocabulary using the older semconv-ai / Traceloop
     attribute key names, for backends that read those.
   - `openinference`, `langfuse`, `weave`, `langtrace`, `mixpanel` — vendor vocabularies.
