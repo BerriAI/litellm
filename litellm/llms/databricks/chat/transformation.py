@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -143,6 +143,32 @@ def _without_cache_control(message: AllMessageValues) -> AllMessageValues:
             return cast(AllMessageValues, {**uncached, "content": blocks})  # cast-ok: spread keeps the shape
         case _:
             return cast(AllMessageValues, uncached)  # cast-ok: only cache_control was left out
+
+
+def _has_annotations(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and "annotations" in fields
+
+
+def _block_without_annotations(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or "annotations" not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != "annotations"}
+
+
+def _content_list(message: Mapping[str, object]) -> Sequence[object] | None:
+    return as_object_list(message.get("content"))
+
+
+def _strip_openai_annotations(message: AllMessageValues) -> AllMessageValues:
+    content: Final = _content_list(message)
+    if content is None or not any(_has_annotations(block) for block in content):
+        return message
+    return cast(  # cast-ok: spread keeps the message shape with annotations omitted from content blocks
+        AllMessageValues,
+        {**message, "content": [_block_without_annotations(block) for block in content]},
+    )
 
 
 def _has_string_content(message: Mapping[str, object]) -> bool:
@@ -755,6 +781,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         - 'name' in user message.
         - litellm's internal `thinking_blocks` / `reasoning_content` on assistant messages.
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
+        - OpenAI-only `annotations` fields on content blocks.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
         """
         new_messages = []
@@ -764,7 +791,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             else:
                 _message = message
             _message = strip_name_from_message(_message, allowed_name_roles=["user"])
-            _message = strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
+            _message = _strip_openai_annotations(
+                strip_prefill_prefix_field(strip_litellm_internal_message_fields(_message))
+            )
             # Move message-level cache_control into a content block when content is a string.
             if "cache_control" in _message and isinstance(_message.get("content"), str):
                 _message = self._move_cache_control_into_string_content_block(_message)
