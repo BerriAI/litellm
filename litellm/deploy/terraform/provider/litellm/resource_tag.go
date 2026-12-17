@@ -105,11 +105,21 @@ func resourceLiteLLMTag() *schema.Resource {
 			"model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				DiffSuppressFunc: budgetSuppressEquivalentJSON,
+				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
 				Description:      "JSON object string with per-model budget configuration.",
 			},
 		},
 	}
+}
+
+func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if oldValue == "" {
+		oldValue = "{}"
+	}
+	if newValue == "" {
+		newValue = "{}"
+	}
+	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
 }
 
 func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, error) {
@@ -251,6 +261,9 @@ func resourceLiteLLMTagUpdate(d *schema.ResourceData, m interface{}) error {
 	tagData, err := buildTagData(d, d.Id())
 	if err != nil {
 		return err
+	}
+	if _, ok := tagData["model_max_budget"]; !ok && d.HasChange("model_max_budget") {
+		tagData["model_max_budget"] = map[string]interface{}{}
 	}
 	log.Printf("[DEBUG] Update tag request payload: %+v", tagData)
 
