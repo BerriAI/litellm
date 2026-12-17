@@ -234,6 +234,37 @@ def test_custom_price_is_reported_and_charged(gateway: Gateway) -> None:
         assert params["output_cost_per_token"] == 0.002
 
 
+@pytest.mark.parametrize(
+    ("model_info", "input_rate", "output_rate"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            0.001,
+            0.002,
+            id="typed rates are charged",
+        ),
+        pytest.param(
+            {"key": "gpt-4o-mini", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            get_model_info("gpt-4o-mini")["input_cost_per_token"],
+            get_model_info("gpt-4o-mini")["output_cost_per_token"],
+            id="a /model/info echo keeps the cost map rates",
+        ),
+    ],
+)
+def test_price_sent_in_model_info_on_create_is_charged(
+    gateway: Gateway, model_info: Mapping[str, JsonValue], input_rate: float, output_rate: float
+) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(model_info=model_info)
+        response: Final = gateway.request(
+            "POST", "/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "price control"}]}
+        )
+        assert response.status_code == 200, response.text
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(
+            20 * input_rate + 20 * output_rate
+        ), response.text
+
+
 @pytest.mark.covers("quota_management.cost_estimate.configured_price.reported_for_model_absent_from_cost_map")
 def test_cost_estimate_reports_configured_prices_for_model_absent_from_cost_map(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:

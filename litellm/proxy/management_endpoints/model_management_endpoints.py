@@ -214,6 +214,8 @@ from litellm.types.router import (
 from litellm.types.utils import (
     COST_MAP_LOOKUP_KEY,
     OIDC_SECRET_REFERENCE_PREFIX,
+    SERVER_DERIVED_PRICING_FIELDS,
+    CustomPricingLiteLLMParams,
     echoed_cost_map_fields,
     echoed_cost_map_pricing_fields,
     is_server_derived_pricing_key,
@@ -3702,9 +3704,31 @@ async def add_new_model(
             written_params=_written_routing_params(model_params.litellm_params, None),
         )
 
-        clean_model_info: Final = ModelInfo.model_validate(
-            dict(without_server_derived_pricing(model_params.model_info.model_dump(exclude_none=True)))
-        )
+        submitted_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
+        if not echoed_cost_map_pricing_fields(submitted_model_info):
+            try:
+                typed_pricing: Final = CustomPricingLiteLLMParams.model_validate(
+                    {
+                        field: submitted_model_info[field]
+                        for field in SERVER_DERIVED_PRICING_FIELDS & submitted_model_info.keys()
+                        if getattr(model_params.litellm_params, field, None) is None
+                    }
+                )
+            except ValidationError as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": f"Invalid pricing in model_info: {e.errors(include_url=False, include_input=False)}"
+                    },
+                ) from None
+            model_params.litellm_params = (  # rebind-ok: the checks and the write below read this same object
+                model_params.litellm_params.model_copy(
+                    update=MappingProxyType(
+                        {field: getattr(typed_pricing, field) for field in typed_pricing.model_fields_set}
+                    )
+                )
+            )
+        clean_model_info: Final = ModelInfo.model_validate(dict(without_server_derived_pricing(submitted_model_info)))
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
             if member_write is not None
