@@ -1,0 +1,281 @@
+model_list:
+  - model_name: gpt-mini
+    litellm_params:
+      model: openai/gpt-5.4-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-mini-policy
+    litellm_params:
+      model: openai/gpt-5.4-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-mini-modelguard
+    litellm_params:
+      model: openai/gpt-5.4-mini
+      api_key: os.environ/OPENAI_API_KEY
+      guardrails: ["zscaler-buffered"]
+  - model_name: gemini-latest-flash
+    litellm_params:
+      model: gemini/gemini-3.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: claude-haiku
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+  - model_name: gemini-flash
+    litellm_params:
+      model: gemini/gemini-3-flash-preview
+      api_key: os.environ/GEMINI_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_prompts_in_spend_logs: true
+  coordination_redis:
+    host: 127.0.0.1
+    port: <redis port>
+
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: os.environ/QA_REDIS_PORT
+
+guardrails:
+  - guardrail_name: zscaler-buffered-first
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: true
+  - guardrail_name: openai-moderation-live
+    litellm_params:
+      guardrail: openai_moderation
+      mode: post_call
+      default_on: false
+      api_key: os.environ/OPENAI_API_KEY
+  - guardrail_name: zscaler-default
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+  - guardrail_name: code-allow-live
+    litellm_params:
+      guardrail: custom_code
+      mode: post_call
+      default_on: false
+      custom_code: |
+        def apply_guardrail(inputs, request_data, input_type):
+            return allow()
+  - guardrail_name: code-mask-live
+    litellm_params:
+      guardrail: custom_code
+      mode: post_call
+      default_on: false
+      custom_code: |
+        def apply_guardrail(inputs, request_data, input_type):
+            return modify(texts=[t.replace("Friday", "[HIDDEN]") for t in inputs["texts"]])
+  - guardrail_name: zscaler-buffered
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: true
+  - guardrail_name: zscaler-buffered-nested
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      optional_params:
+        streaming_buffer_until_moderated: true
+  - guardrail_name: zscaler-every-chunk
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_sampling_rate: 1
+  - guardrail_name: zscaler-rate-20-nested
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      optional_params:
+        streaming_sampling_rate: 20
+  - guardrail_name: zscaler-end-only
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_end_of_stream_only: true
+  - guardrail_name: zscaler-release-on-scan
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: true
+      streaming_buffer_release_on_scan: true
+  - guardrail_name: zscaler-ticket-yaml
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: true
+      streaming_buffer_release_on_scan: true
+      streaming_sampling_rate: 10
+  - guardrail_name: zscaler-background
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_scan_in_background: true
+  - guardrail_name: zscaler-flat-off-nested-on
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: false
+      optional_params:
+        streaming_buffer_until_moderated: true
+  - guardrail_name: zscaler-flat-bad-nested-on
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: maybe
+      optional_params:
+        streaming_buffer_until_moderated: true
+  - guardrail_name: zscaler-bad-values
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: maybe
+      streaming_sampling_rate: 0
+  - guardrail_name: zscaler-quoted-true
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: "true"
+  - guardrail_name: zscaler-env-true
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      streaming_buffer_until_moderated: os.environ/QA_BUFFER
+  - guardrail_name: zscaler-down-live
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      api_base: http://127.0.0.1:14299/v1/detection/execute-policy
+  - guardrail_name: zscaler-down-buffered
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      api_base: http://127.0.0.1:14299/v1/detection/execute-policy
+      streaming_buffer_until_moderated: true
+  - guardrail_name: zscaler-hang-buffered
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+      api_base: http://10.255.255.1/v1/detection/execute-policy
+      timeout: 3
+      streaming_buffer_until_moderated: true
+  - guardrail_name: own-api-buffered
+    litellm_params:
+      guardrail: generic_guardrail_api
+      mode: post_call
+      default_on: false
+      api_base: os.environ/QA_GUARD_API
+      streaming_buffer_until_moderated: true
+  - guardrail_name: openai-moderation-end
+    litellm_params:
+      guardrail: openai_moderation
+      mode: post_call
+      default_on: false
+      api_key: os.environ/OPENAI_API_KEY
+      streaming_end_of_stream_only: true
+  - guardrail_name: content-filter-mask
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: post_call
+      default_on: false
+      blocked_words:
+        - keyword: "quarterly"
+          action: "MASK"
+  - guardrail_name: presidio-mask
+    litellm_params:
+      guardrail: presidio
+      mode: post_call
+      default_on: false
+      presidio_filter_scope: output
+      presidio_analyzer_api_base: os.environ/QA_PRESIDIO_ANALYZER
+      presidio_anonymizer_api_base: os.environ/QA_PRESIDIO_ANONYMIZER
+      pii_entities_config:
+        EMAIL_ADDRESS: "MASK"
+  - guardrail_name: zscaler-policy
+    litellm_params:
+      guardrail: zscaler_ai_guard
+      mode: post_call
+      default_on: false
+      api_key: os.environ/ZSCALER_AI_GUARD_API_KEY
+      policy_id: 1647
+  - guardrail_name: bedrock-guard
+    litellm_params:
+      guardrail: bedrock
+      mode: post_call
+      default_on: false
+      guardrailIdentifier: qa-probe
+      guardrailVersion: DRAFT
+      aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID
+      aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY
+      aws_region_name: os.environ/AWS_REGION_NAME
+
+policies:
+  qa-zscaler-policy:
+    guardrails:
+      add: ["zscaler-policy"]
+    pipeline:
+      mode: post_call
+      steps:
+        - guardrail: zscaler-policy
+          on_pass: allow
+          on_fail: block
+
+policy_attachments:
+  - policy: qa-zscaler-policy
+    models: ["gpt-mini-policy"]
