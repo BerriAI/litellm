@@ -2,7 +2,6 @@ from collections import Counter
 from inspect import isawaitable
 
 import pytest
-from pydantic import ValidationError
 
 from litellm import Router
 from litellm.router_api import ChangeSet
@@ -146,7 +145,7 @@ def test_scoped_weights_approximate_the_configured_split() -> None:
     ],
 )
 def test_router_rejects_a_negative_or_non_finite_shuffle_metric(metric: LiteLLMParamsTypedDict) -> None:
-    with pytest.raises(ValidationError, match=next(iter(metric))):
+    with pytest.raises(ValueError, match=next(iter(metric))):
         Router(
             model_list=[_deployment("invalid", metric), _deployment("valid", {next(iter(metric)): 1})],  # pyright: ignore[reportArgumentType]  # metric name is dynamic
             routing_strategy="simple-shuffle",
@@ -156,7 +155,7 @@ def test_router_rejects_a_negative_or_non_finite_shuffle_metric(metric: LiteLLMP
 
 @pytest.mark.parametrize("metric", ["rpm", "tpm"])
 def test_router_rejects_a_negative_deployment_level_rpm_or_tpm(metric: str) -> None:
-    with pytest.raises(ValidationError, match=metric):
+    with pytest.raises(ValueError, match=metric):
         Router(
             model_list=[{**_deployment("invalid", {}), metric: -5}, {**_deployment("valid", {}), metric: 1}],  # pyright: ignore[reportArgumentType]  # metric name is dynamic
             routing_strategy="simple-shuffle",
@@ -214,7 +213,7 @@ def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
     if ignore_invalid_deployments:
         assert router.apply(change).upserted == [None]
     else:
-        with pytest.raises(ValidationError, match="must be a finite number >= 0"):
+        with pytest.raises(ValueError, match="finite values of 0 or more"):
             router.apply(change)
 
     picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}

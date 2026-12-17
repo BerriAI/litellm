@@ -20,6 +20,7 @@ SMALLEST_NUMBER: Final = -(2**63)
 LARGEST_NUMBER: Final = 2**64 - 1
 # A pricing field: `input_cost_per_token`, `cache_read_input_token_cost`, ...
 _COST_FIELD: Final = re.compile(r"cost_per|_cost$")
+_ROUTING_METRICS: Final = ("weight", "rpm", "tpm")
 _Container: TypeAlias = Mapping[object, object] | list[object] | tuple[object, ...]
 
 
@@ -33,6 +34,29 @@ def _reads_as_non_finite(value: object) -> bool:
         return not math.isfinite(float(value))
     except ValueError:
         return False
+
+
+def _reads_as_negative_or_non_finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return False
+    try:
+        number: Final = float(value)
+    except (ValueError, OverflowError):
+        return False
+    return not math.isfinite(number) or number < 0
+
+
+def routing_metric_error(params: Mapping[str, object]) -> str | None:
+    """Why the router cannot balance load with these params' ``weight``, ``rpm`` or ``tpm``, if it cannot."""
+    return next(
+        (
+            f"{metric} is {params[metric]!r}, and the router only balances load with finite values of 0 or more. "
+            "Use 0 to send the deployment no weighted traffic, or remove it."
+            for metric in _ROUTING_METRICS
+            if _reads_as_negative_or_non_finite(params.get(metric))
+        ),
+        None,
+    )
 
 
 def _is_cost(key: object) -> bool:
@@ -84,11 +108,17 @@ def refuse_wide_numbers(entry: object) -> None:
 
 
 def refuse_unservable_numbers(entry: object) -> None:
-    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost."""
+    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost, or with a negative,
+    infinite or NaN ``weight``, ``rpm`` or ``tpm``."""
     refuse_wide_numbers(entry)
     deployment: Final = as_str_mapping(entry)
     if deployment is None:
         return
+    metric_error: Final = routing_metric_error(deployment) or routing_metric_error(
+        as_str_mapping(deployment.get("litellm_params")) or {}
+    )
+    if metric_error is not None:
+        raise _refusal(deployment, metric_error)
     for path, value, cost in _number_leaves(deployment):
         if cost and _reads_as_non_finite(value):
             raise _refusal(

@@ -137,7 +137,6 @@ from litellm.types.router import (
     RoutingGroup,
     RoutingPlugin,
     TaggedPreRoutingStrategy,
-    assign_litellm_param_strictly,
     holds_secret_pointer,
     validate_litellm_params_strictly,
 )
@@ -1554,8 +1553,6 @@ class HostRegistry(HostModelInfo):
             and self._core_has_model_id(deployment.model_info.id)
         ):
             return {"skip": True}
-        for metric in ("weight", "rpm", "tpm"):
-            assign_litellm_param_strictly(deployment.litellm_params, metric, getattr(deployment.litellm_params, metric))
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
@@ -1665,9 +1662,9 @@ class HostRegistry(HostModelInfo):
         """``_add_deployment`` after the provider: its data-source values, pass-through
         credentials and pre-routing strategies (router-core registers its names and patterns)."""
         if deployment.litellm_params.rpm is None and getattr(deployment, "rpm", None) is not None:
-            assign_litellm_param_strictly(deployment.litellm_params, "rpm", getattr(deployment, "rpm"))  # noqa: B009  # an extra field of the entry
+            deployment.litellm_params.rpm = getattr(deployment, "rpm")  # noqa: B009  # an extra field of the entry  # rebind-ok: the core sets it on the deployment it adds
         if deployment.litellm_params.tpm is None and getattr(deployment, "tpm", None) is not None:
-            assign_litellm_param_strictly(deployment.litellm_params, "tpm", getattr(deployment, "tpm"))  # noqa: B009  # an extra field of the entry
+            deployment.litellm_params.tpm = getattr(deployment, "tpm")  # noqa: B009  # an extra field of the entry  # rebind-ok: see above
         live: Final = {
             key: value
             for key, value in {

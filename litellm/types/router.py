@@ -7,7 +7,6 @@ import enum
 import functools
 import hashlib
 import hmac
-import math
 import re
 import secrets
 from collections.abc import Container, Mapping, Sequence
@@ -598,21 +597,6 @@ def _none_when_malformed_outside_strict_validation(
         return None
 
 
-def _refuse_negative_or_non_finite_number(
-    value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
-) -> object:
-    validated: Final = _OPAQUE_VALUE.validate_python(handler(value))
-    if info.context is not _STRICT_LITELLM_PARAMS or not isinstance(validated, (int, float)):
-        return validated
-    if not math.isfinite(validated) or validated < 0:
-        raise ValueError("must be a finite number >= 0")
-    return validated
-
-
-def assign_litellm_param_strictly(params: BaseModel, name: str, value: object) -> None:
-    _ = type(params).__pydantic_validator__.validate_assignment(params, name, value, context=_STRICT_LITELLM_PARAMS)
-
-
 _DAILY_RESET_TIME_PATTERN: Final = re.compile(r"\d{2}:\d{2}")
 
 
@@ -642,9 +626,8 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     oauth_client_secret: str | None = Field(default=None, repr=False)
     oauth_scope: str | None = None
     responses_api_version: str | None = None
-    tpm: Annotated[int | None, WrapValidator(_refuse_negative_or_non_finite_number)] = None
-    rpm: Annotated[int | None, WrapValidator(_refuse_negative_or_non_finite_number)] = None
-    weight: Annotated[object, WrapValidator(_refuse_negative_or_non_finite_number)] = None
+    tpm: int | None = None
+    rpm: int | None = None
     itpm: int | None = None
     otpm: int | None = None
     tpd: int | None = None

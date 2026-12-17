@@ -188,6 +188,7 @@ from litellm.router_strategy.complexity_router import (
     normalize_classification_prompt,
 )
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
+from litellm.router_utils.deployment_numbers import routing_metric_error
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
 from litellm.types.proxy.control_plane.fleet_models import (
@@ -1407,6 +1408,12 @@ def _raise_if_access_groups_malformed(model_info_writes: Mapping[str, object]) -
         raise HTTPException(status_code=400, detail="model_info.access_groups must be a list of strings") from None
 
 
+def _raise_if_routing_metric_invalid(litellm_params: Mapping[str, object]) -> None:
+    error: Final = routing_metric_error(litellm_params)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=f"litellm_params.{error}")
+
+
 def _validate_ptu_model_info(model_info: Mapping[str, object]) -> None:
     """Enforce the PTU cross-field invariant on the effective model_info.
 
@@ -1820,6 +1827,8 @@ def update_db_model(
 ) -> PrismaCompatibleUpdateDBModel:
     if updated_patch.model_info is not None:
         _raise_if_ptu_cost_attribution_disabled(updated_patch.model_info.model_dump(exclude_none=True))
+    if updated_patch.litellm_params is not None:
+        _raise_if_routing_metric_invalid(updated_patch.litellm_params.model_dump(exclude_none=True))
     merged_model_name: Final = updated_patch.model_name or db_model.model_name
     stored_litellm_params: Final = db_model.litellm_params.model_dump(exclude_none=True, exclude_unset=True)
     merged_litellm_params: Final = dict(stored_litellm_params)
@@ -3714,6 +3723,7 @@ async def add_new_model(
         model_response: prisma_models.LiteLLM_ProxyModelTable | LiteLLM_ProxyModelTable | None = None
         # update DB
         incoming_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
+        _raise_if_routing_metric_invalid(model_params.litellm_params.model_dump(exclude_none=True))
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(incoming_model_info)
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
@@ -3938,6 +3948,7 @@ async def update_model(
 
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
+            _raise_if_routing_metric_invalid(model_params.litellm_params.model_dump(exclude_none=True))
 
             _new_litellm_params_dict: Final = {
                 **_defaults_for_declared_nulls(model_params.litellm_params),
