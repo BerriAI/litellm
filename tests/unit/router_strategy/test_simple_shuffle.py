@@ -1,9 +1,12 @@
+import math
 from collections import Counter
 from inspect import isawaitable
 
 import pytest
+from pydantic import ValidationError
 
 from litellm import Router
+from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 
 DRAWS = 200
@@ -102,3 +105,37 @@ def test_scoped_weights_approximate_the_configured_split() -> None:
         for _ in range(1000)
     )
     assert 700 < counts["primary"] < 900
+
+
+@pytest.mark.parametrize("bad_weight", [-1, -5, math.nan, math.inf])
+def test_negative_or_non_finite_deployment_weight_is_rejected_at_router_construction(bad_weight: float):
+    with pytest.raises(ValidationError, match="weight"):
+        Router(
+            model_list=[_deployment("bad", {"weight": bad_weight}), _deployment("good", {"weight": 1})],
+            routing_strategy="simple-shuffle",
+            num_retries=0,
+        )
+
+
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+@pytest.mark.parametrize("bad_value", [-1, math.nan, math.inf])
+def test_simple_shuffle_refuses_a_negative_or_non_finite_metric_instead_of_picking_uniformly(
+    metric: str, bad_value: float
+):
+    deployments = [
+        {"model_name": "test-model", "litellm_params": {"model": "gpt-4o", metric: bad_value}},
+        {"model_name": "test-model", "litellm_params": {"model": "gpt-4o", metric: 1}},
+    ]
+
+    with pytest.raises(ValueError, match=metric):
+        simple_shuffle(lambda model: model, deployments, "test-model", None)
+
+
+@pytest.mark.parametrize("metric", ["rpm", "tpm"])
+def test_negative_deployment_rpm_or_tpm_is_rejected_at_router_construction(metric: str):
+    with pytest.raises(ValidationError, match=metric):
+        Router(
+            model_list=[_deployment("bad", {metric: -5}), _deployment("good", {metric: 1})],
+            routing_strategy="simple-shuffle",
+            num_retries=0,
+        )

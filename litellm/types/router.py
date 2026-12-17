@@ -626,8 +626,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     oauth_client_secret: str | None = Field(default=None, repr=False)
     oauth_scope: str | None = None
     responses_api_version: str | None = None
-    tpm: int | None = None
-    rpm: int | None = None
+    tpm: Annotated[int, Field(ge=0)] | None = None
+    rpm: Annotated[int, Field(ge=0)] | None = None
+    weight: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
     itpm: int | None = None
     otpm: int | None = None
     tpd: int | None = None
@@ -866,7 +867,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     daily_reset_time: ReadOnly[str | None]
     tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: float | None
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None
