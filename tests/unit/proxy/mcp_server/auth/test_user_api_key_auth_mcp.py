@@ -103,6 +103,45 @@ async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
 
 
 @pytest.mark.asyncio
+async def test_direct_jwt_toolset_lookup_failure_denies_tools_after_server_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    user: Final = LiteLLM_UserTable(user_id="human", user_role="internal_user", object_permission_id="policy")
+    policy: Final = LiteLLM_ObjectPermissionTable(object_permission_id="policy", mcp_toolsets=["read-only"])
+    rust_auth_stores.user.rows[user.user_id] = user.model_dump()
+    rust_auth_stores.object_permission.writer[policy.object_permission_id] = policy
+    row: Final = SimpleNamespace(
+        model_dump=lambda: {
+            "toolset_id": "read-only",
+            "toolset_name": "Read only",
+            "tools": [{"server_id": "granted", "tool_name": "read"}],
+        }
+    )
+    toolsets: Final = SimpleNamespace(find_many=AsyncMock(return_value=[row]))
+    client: Final = SimpleNamespace(writer_db=SimpleNamespace(litellm_mcptoolsettable=toolsets))
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    manager: Final = MCPServerManager()
+    manager.registry["granted"] = MCPServer(
+        server_id="granted", name="granted", server_name="granted", transport="http"
+    )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    caller: Final = UserAPIKeyAuth(user_id=user.user_id, user_role=user.user_role, jwt_claims={"sub": user.user_id})
+    caller.requires_fresh_policy = True
+
+    listed: Final = await manager.get_all_allowed_mcp_servers(caller)
+    assert {server.server_id for server in listed if not server.allow_all_keys} == {"granted"}
+    assert await MCPRequestHandler.get_allowed_tools_for_server("granted", caller) == ["read"]
+
+    toolsets.find_many.side_effect = RuntimeError("toolset database read unavailable")
+    assert await MCPRequestHandler.get_allowed_tools_for_server("granted", caller) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("org_claim", "org_unavailable", "visible", "tools"),
     [

@@ -2457,11 +2457,10 @@ class MCPRequestHandler:
             )
 
     @staticmethod
-    async def _direct_jwt_user_grants(auth: UserAPIKeyAuth | None) -> Sequence[str] | None:
-        if not (
-            auth is not None
-            and auth.jwt_claims is not None
-            and auth.user_id
+    def _is_direct_jwt_grant_subject(auth: UserAPIKeyAuth) -> bool:
+        return (
+            auth.jwt_claims is not None
+            and bool(auth.user_id)
             and auth.api_key is None
             and auth.token is None
             and not auth.via_virtual_key
@@ -2473,7 +2472,11 @@ class MCPRequestHandler:
             and auth.object_permission is None
             and auth.object_permission_id is None
             and not auth.access_group_ids
-        ):
+        )
+
+    @staticmethod
+    async def _direct_jwt_user_grants(auth: UserAPIKeyAuth | None) -> Sequence[str] | None:
+        if auth is None or not MCPRequestHandler._is_direct_jwt_grant_subject(auth):
             return None
         grants: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(auth)
         if grants is None:
@@ -3569,13 +3572,14 @@ class MCPRequestHandler:
                 verbose_logger.warning("Denying MCP tools, entitlement unreadable: %s", e)
             else:
                 verbose_logger.warning("Failed to get allowed tools for server: %s", e)
-            # Fail CLOSED for a keyless admitted subject: ANY error must deny the server's tools ([]),
-            # not collapse to allow-all (None); key/JWT auth keeps its prior allow-all-on-error. Both
+            # Fail CLOSED for a keyless grant subject: ANY error must deny the server's tools ([]),
+            # not collapse to allow-all (None). Both
             # keyless_source AND the marker are needed: each source resolves through an UNMARKED auth, so
             # without keyless_source a fault under a source returns None and wins the union as allow-all.
             deny_all: Final = (
                 unreadable_entitlement
                 or keyless_source
+                or MCPRequestHandler._is_direct_jwt_grant_subject(user_api_key_auth)
                 or is_mcp_admitted_user_subject(user_api_key_auth)
                 or personal_key_inherits_team_grants(user_api_key_auth)
             )
