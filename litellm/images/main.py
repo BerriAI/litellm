@@ -48,6 +48,7 @@ from openai.types.audio.transcription_create_params import FileTypes
 # BFL handlers
 from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
+from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.main import (
@@ -425,6 +426,7 @@ def image_generation(
                 "model_info": model_info,
                 "preset_cache_key": None,
                 "stream_response": {},
+                "data_residency": infer_openai_data_residency(custom_llm_provider, api_base),
                 **{
                     field: kwargs[field]
                     for field in CustomPricingLiteLLMParams.model_fields
@@ -1191,6 +1193,7 @@ def image_edit(
                 "litellm_call_id": litellm_call_id,
                 "model_info": model_info,
                 "vertex_location": litellm_params.vertex_location,
+                "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
             },
             custom_llm_provider=custom_llm_provider,
         )

@@ -25,9 +25,12 @@ def cost_calculator(
     model_info: ModelInfo | None = None,
     *,
     report_token_cost: ImageTokenCostReporter | None = None,
+    data_residency: str | None = None,
 ) -> float:
     """Calculate cost for OpenAI gpt-image models (token-based pricing)."""
-    rendering_cost: Final = _rendering_cost(model, image_response, custom_llm_provider, model_info, report_token_cost)
+    rendering_cost: Final = _rendering_cost(
+        model, image_response, custom_llm_provider, model_info, report_token_cost, data_residency
+    )
     svg_usage: Final = image_response.svg_usage
     if svg_usage is None:
         return rendering_cost
@@ -40,6 +43,7 @@ def cost_calculator(
                 total_tokens=svg_usage.total_tokens,
             ),
             custom_llm_provider=custom_llm_provider or "openai",
+            data_residency=data_residency,
         )
     except Exception as exc:  # noqa: BLE001  # get_model_info can raise a bare Exception for missing pricing
         verbose_logger.debug("Unable to price SVG authoring usage for model=%s: %s", svg_usage.model, exc)
@@ -55,6 +59,7 @@ def _rendering_cost(
     custom_llm_provider: str | None,
     model_info: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
+    data_residency: str | None,
 ) -> float:
     provider: Final = custom_llm_provider or "openai"
     price_table: Final = (
@@ -76,6 +81,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            data_residency=data_residency,
         )
 
     # ImageUsage / ResponseAPIUsage: reuse the shared helper (same path as
@@ -89,6 +95,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            data_residency=data_residency,
         )
         if token_based_cost is not None:
             return token_based_cost
@@ -102,6 +109,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            data_residency=data_residency,
         )
 
     return flat_image_cost(price_table, image_response)
