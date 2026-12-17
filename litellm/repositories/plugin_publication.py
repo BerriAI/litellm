@@ -169,7 +169,12 @@ async def publish_plugin(
     }
     if current is None:
         created: Final = await tx.litellm_claudecodeplugintable.create(
-            data={**data, "name": publication.name, "created_by": publication.created_by}
+            data={
+                **data,
+                "name": publication.name,
+                "created_by": publication.created_by,
+                "enabled": publication.enabled,
+            }
         )
         if publication.content is not None:
             await tx.litellm_claudecodepluginupload.create(

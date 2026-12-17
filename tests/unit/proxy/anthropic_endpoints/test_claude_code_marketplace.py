@@ -1301,7 +1301,7 @@ async def test_skill_upload_creates_metadata_and_bytes_atomically_and_rejects_du
     assert stored == {
         "name": _UPLOAD_NAME, "description": "My notes", "version": "2.0.0",
         "manifest_json": stored["manifest_json"], "created_by": litellm.proxy.proxy_server.litellm_proxy_admin_name,
-        "files_json": "{}", "updated_at": stored["updated_at"],
+        "files_json": "{}", "updated_at": stored["updated_at"], "enabled": True,
     }
     assert response.json() == {"status": "success", "action": "created", "plugin": {
         "id": "uploaded-id", "name": _UPLOAD_NAME, "version": "2.0.0", "description": "My notes",
