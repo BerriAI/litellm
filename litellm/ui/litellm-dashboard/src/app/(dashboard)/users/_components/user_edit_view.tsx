@@ -211,6 +211,84 @@ function UserBudgetWindowsField({
   );
 }
 
+function normalizeEditedUserAlias(
+  rawAlias: string | undefined,
+  storedAlias: string | null | undefined,
+): string | null | undefined {
+  if (typeof rawAlias !== "string") {
+    return rawAlias;
+  }
+  const existing = storedAlias ?? "";
+  if (rawAlias === existing) {
+    return existing || null;
+  }
+  return rawAlias.trim() || null;
+}
+
+function buildUserEditPayload(params: {
+  values: UserEditFormValues;
+  metadataValue: Record<string, unknown> | undefined;
+  budgetLimits: BudgetWindowEntry[];
+  modelMaxBudget: ModelMaxBudget;
+  userData: UserEditViewProps["userData"];
+  isBulkEdit: boolean;
+  unlimitedBudget: boolean;
+  rolloverIsDirty: boolean;
+}) {
+  const {
+    values,
+    metadataValue,
+    budgetLimits,
+    modelMaxBudget,
+    userData,
+    isBulkEdit,
+    unlimitedBudget,
+    rolloverIsDirty,
+  } = params;
+  const {
+    tpm_limit: tpmLimitInput,
+    rpm_limit: rpmLimitInput,
+    max_parallel_requests: maxParallelRequestsInput,
+    rollover_max_budget,
+    ...formValues
+  } = values;
+  const userInfo = userData.user_info;
+  const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
+  const budgetLimitsPayload = budgetLimitsUpdate(budgetLimits, userInfo?.budget_limits);
+  const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userInfo?.model_max_budget);
+  const tpmLimit = changedLimit(tpmLimitInput, userInfo?.tpm_limit);
+  const rpmLimit = changedLimit(rpmLimitInput, userInfo?.rpm_limit);
+  const maxParallelRequests = changedLimit(maxParallelRequestsInput, userInfo?.max_parallel_requests);
+  const normalizedUserAlias = normalizeEditedUserAlias(formValues.user_alias, userInfo?.user_alias);
+  const maxBudget =
+    unlimitedBudget || values.max_budget === "" || values.max_budget === undefined ? null : values.max_budget;
+
+  return {
+    ...formValues,
+    ...(!isBulkEdit && "user_alias" in values ? { user_alias: normalizedUserAlias } : {}),
+    ...("metadata" in values ? { metadata: metadataValue } : {}),
+    ...(budgetLimitsPayload !== undefined && { budget_limits: budgetLimitsPayload }),
+    ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
+    ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
+    ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
+    ...(maxParallelRequests !== undefined && { max_parallel_requests: maxParallelRequests }),
+    ...(rolloverIsDirty && { rollover_max_budget: rolloverCap }),
+    max_budget: maxBudget,
+  };
+}
+
+function buildRoleOptions(possibleUIRoles: UserEditViewProps["possibleUIRoles"]) {
+  return Object.entries(possibleUIRoles ?? {}).map(([role, { ui_label, description }]) => ({
+    value: role,
+    label: availableRoleDisplayLabel(role, ui_label),
+    description,
+  }));
+}
+
+function canEditUserPermissions(isBulkEdit: boolean, userRole: string | undefined): boolean {
+  return !isBulkEdit && isProxyAdminRole(userRole || "");
+}
+
 export function UserEditView({
   userData,
   onCancel,
@@ -226,7 +304,7 @@ export function UserEditView({
   premiumUser = false,
 }: UserEditViewProps) {
   const { t } = useTranslation();
-  const canEditPermissions = !isBulkEdit && isProxyAdminRole(userRole || "");
+  const canEditPermissions = canEditUserPermissions(isBulkEdit, userRole);
   const [unlimitedBudget, setUnlimitedBudget] = useState(false);
   const [budgetLimits, setBudgetLimits] = useSeededState<BudgetWindowEntry[]>(userData.user_id, () =>
     budgetLimitsToEntries(userData.user_info?.budget_limits),
@@ -270,39 +348,17 @@ export function UserEditView({
     }
     setBudgetLimitsError(null);
 
-    const {
-      tpm_limit: tpmLimitInput,
-      rpm_limit: rpmLimitInput,
-      max_parallel_requests: maxParallelRequestsInput,
-      rollover_max_budget,
-      ...formValues
-    } = values;
-    const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
-    const budgetLimitsPayload = budgetLimitsUpdate(budgetLimits, userData.user_info?.budget_limits);
-    const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
-    const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
-    const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
-    const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
-    const storedUserAlias = userData.user_info?.user_alias ?? "";
-    const normalizedUserAlias =
-      typeof formValues.user_alias === "string"
-        ? formValues.user_alias === storedUserAlias
-          ? storedUserAlias || null
-          : formValues.user_alias.trim() || null
-        : formValues.user_alias;
-    const payload = {
-      ...formValues,
-      ...(!isBulkEdit && "user_alias" in values ? { user_alias: normalizedUserAlias } : {}),
-      ...("metadata" in values ? { metadata: metadata.value } : {}),
-      ...(budgetLimitsPayload !== undefined && { budget_limits: budgetLimitsPayload }),
-      ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
-      ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
-      ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
-      ...(maxParallelRequests !== undefined && { max_parallel_requests: maxParallelRequests }),
-      ...(form.getFieldState("rollover_max_budget").isDirty && { rollover_max_budget: rolloverCap }),
-      max_budget:
-        unlimitedBudget || values.max_budget === "" || values.max_budget === undefined ? null : values.max_budget,
+    const payloadParams = {
+      values,
+      metadataValue: metadata.value,
+      budgetLimits,
+      modelMaxBudget,
+      userData,
+      isBulkEdit,
+      unlimitedBudget,
+      rolloverIsDirty: form.getFieldState("rollover_max_budget").isDirty,
     };
+    const payload = buildUserEditPayload(payloadParams);
     onSubmit(payload);
   };
 
@@ -312,11 +368,7 @@ export function UserEditView({
     ...userModels.map((model) => ({ label: getModelDisplayName(model), value: model })),
   ];
 
-  const roleOptions = Object.entries(possibleUIRoles ?? {}).map(([role, { ui_label, description }]) => ({
-    value: role,
-    label: availableRoleDisplayLabel(role, ui_label),
-    description,
-  }));
+  const roleOptions = buildRoleOptions(possibleUIRoles);
 
   return (
     <TooltipProvider>

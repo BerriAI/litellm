@@ -103,7 +103,12 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     set_object_permission,
 )
 from litellm.proxy.management_helpers.team_roster_sync import user_tx_db
-from litellm.proxy.management_helpers.user_alias import check_duplicate_user_alias, validate_user_alias
+from litellm.proxy.management_helpers.user_alias import (
+    check_duplicate_user_alias,
+    lock_user_aliases_in_tx,
+    supports_prisma_tx,
+    validate_user_alias,
+)
 from litellm.proxy.management_helpers.utils import (
     BUDGET_WINDOWS_ADAPTER,
     budget_windows_json,
@@ -1773,12 +1778,29 @@ async def _write_user_update(
     original: LiteLLM_UserTable | None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
+    alias_to_lock: Final = (
+        data["user_alias"]
+        if "user_alias" in data and isinstance(data["user_alias"], str) and data["user_alias"].strip()
+        else None
+    )
     if "budget_limits" not in data and not changes_rollover:
+        if alias_to_lock is not None and supports_prisma_tx(prisma_client):
+            async with prisma_client.tx() as transaction:
+                await lock_user_aliases_in_tx(transaction, (alias_to_lock,))
+                await check_duplicate_user_alias(alias_to_lock, prisma_client, exclude_user_id=user_id, tx=transaction)
+                locked_row: Final = await user_tx_db(transaction).upsert(
+                    where={"user_id": user_id},
+                    data={
+                        "create": prisma_client.jsonify_object(data),
+                        "update": prisma_client.jsonify_object(data),
+                    },
+                )
+            return {"user_id": user_id, "data": locked_row}
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and alias_to_lock is None:
         uncapped: Final = await _user_table(prisma_client).update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
@@ -1786,6 +1808,9 @@ async def _write_user_update(
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
+        if alias_to_lock is not None:
+            await lock_user_aliases_in_tx(transaction, (alias_to_lock,))
+            await check_duplicate_user_alias(alias_to_lock, prisma_client, exclude_user_id=user_id, tx=transaction)
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
             validate_rollover_budget_patch(data, rows[0] if rows else {})

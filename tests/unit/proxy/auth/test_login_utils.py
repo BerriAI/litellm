@@ -210,6 +210,7 @@ async def test_authenticate_user_invalid_credentials():
 
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with patch.dict(os.environ, {"UI_USERNAME": ui_username, "UI_PASSWORD": "correct-password"}):
         with pytest.raises(ProxyException) as exc_info:
@@ -2020,6 +2021,7 @@ class TestDisableEnvCredentialLogin:
 
         mock_prisma_client = MagicMock()
         mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+        mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
         with patch.dict(os.environ, {"UI_USERNAME": ui_username, "UI_PASSWORD": ui_password}):
             with pytest.raises(ProxyException) as exc_info:
@@ -2045,6 +2047,7 @@ class TestDisableEnvCredentialLogin:
 
         mock_prisma_client = MagicMock()
         mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+        mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
         with patch.dict(os.environ, {"UI_USERNAME": "admin"}, clear=True):
             with pytest.raises(ProxyException) as exc_info:

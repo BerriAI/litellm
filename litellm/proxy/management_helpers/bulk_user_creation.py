@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.integrations.prometheus import PrometheusLogger
@@ -65,7 +66,10 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     set_object_permission,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared with /user/new; result validated below
 )
 from litellm.proxy.management_helpers.user_alias import (
+    find_existing_aliases_in_batch,
+    lock_user_aliases_in_tx,
     normalize_user_alias,
+    supports_prisma_tx,
     user_alias_validation_error,
 )
 from litellm.proxy.management_helpers.utils import (
@@ -232,7 +236,7 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
             "Only proxy admins can create administrative users (proxy_admin, proxy_admin_viewer). "
             f"Attempted to create user with role: {item.user_role}. Your role: {user_api_key_dict.user_role}"
         )
-    if (alias_error := user_alias_validation_error(item.user_alias)) is not None:
+    if (alias_error := user_alias_validation_error(_effective_user_alias(item))) is not None:
         return alias_error
     if item.auto_create_key and (config_denial := key_config_model_list_denial(item.config, None, user_api_key_dict)):
         return config_denial
@@ -262,6 +266,17 @@ def _normalized_email(email: str | None) -> str | None:
     return email.strip().lower() if email else None
 
 
+def _effective_user_alias(item: BulkNewUserItem) -> str | None:
+    if item.user_alias is not None:
+        return item.user_alias
+    defaults: Final[object] = getattr(litellm, "default_internal_user_params", None)
+    if isinstance(defaults, Mapping) and "user_alias" in defaults:
+        default_alias: Final[object] = defaults["user_alias"]
+        if isinstance(default_alias, str):
+            return default_alias
+    return None
+
+
 def _normalized_alias_key(alias: str | None) -> str | None:
     normalized: Final = normalize_user_alias(alias)
     return normalized.casefold() if normalized is not None else None
@@ -285,7 +300,9 @@ def _partition_rows(
     first_index_by_alias: Final = MappingProxyType(
         {
             alias: index
-            for index, alias in reversed(tuple(enumerate(_normalized_alias_key(item.user_alias) for item in users)))
+            for index, alias in reversed(
+                tuple(enumerate(_normalized_alias_key(_effective_user_alias(item)) for item in users))
+            )
             if alias is not None
         }
     )
@@ -293,13 +310,14 @@ def _partition_rows(
     def classify(index: int, item: BulkNewUserItem) -> _PendingUser | _RowFailure:
         user_id: Final = user_ids[index]
         email: Final = _normalized_email(item.user_email)
-        alias: Final = _normalized_alias_key(item.user_alias)
+        effective_alias: Final = _effective_user_alias(item)
+        alias: Final = _normalized_alias_key(effective_alias)
         if first_index_by_id[user_id] != index:
             return _RowFailure(index, user_id, item.user_email, f"Duplicate user_id in request: {user_id}")
         if email is not None and first_index_by_email[email] != index:
             return _RowFailure(index, user_id, item.user_email, f"Duplicate user_email in request: {item.user_email}")
         if alias is not None and first_index_by_alias[alias] != index:
-            return _RowFailure(index, user_id, item.user_email, f"Duplicate user_alias in request: {item.user_alias}")
+            return _RowFailure(index, user_id, item.user_email, f"Duplicate user_alias in request: {effective_alias}")
         error: Final = _row_error(item, user_api_key_dict)
         if error is not None:
             return _RowFailure(index, user_id, item.user_email, error)
@@ -326,7 +344,9 @@ async def _existing_user_conflicts(
     emails: Final = sorted(frozenset(user.request.user_email for user in pending if user.request.user_email))
     aliases: Final = sorted(
         frozenset(
-            normalized for user in pending if (normalized := normalize_user_alias(user.request.user_alias)) is not None
+            normalized
+            for user in pending
+            if (normalized := normalize_user_alias(_effective_user_alias(user.request))) is not None
         )
     )
     if not user_ids:
@@ -334,18 +354,15 @@ async def _existing_user_conflicts(
     table: Final = _user_table(prisma_client)
     id_filter: Final = {"user_id": {"in": user_ids}}
     email_filter: Final = {"user_email": {"in": emails, "mode": "insensitive"}}
-    alias_filter: Final = {
-        "user_alias": {"in": aliases, "mode": "insensitive"}
-    }  # bounded-ok: bulk user creation batches are bounded by MAX_BULK_USERS
     id_rows: Final = await table.find_many(where=id_filter)
     email_rows: Final = await table.find_many(where=email_filter) if emails else ()
-    alias_rows: Final = await table.find_many(where=alias_filter) if aliases else ()
+    existing_aliases: Final[frozenset[str]] = (
+        await find_existing_aliases_in_batch(prisma_client, aliases) if aliases else frozenset()
+    )
     return (
         frozenset(row.user_id for row in id_rows),
         frozenset(lowered for row in email_rows if (lowered := _normalized_email(row.user_email)) is not None),
-        frozenset(
-            lowered_alias for row in alias_rows if (lowered_alias := _normalized_alias_key(row.user_alias)) is not None
-        ),
+        existing_aliases,
     )
 
 
@@ -392,7 +409,8 @@ def _db_failure(
     team_errors: Mapping[str, str],
 ) -> _RowFailure | None:
     email: Final = _normalized_email(user.request.user_email)
-    alias: Final = _normalized_alias_key(user.request.user_alias)
+    effective_alias: Final = _effective_user_alias(user.request)
+    alias: Final = _normalized_alias_key(effective_alias)
     if user.user_id in existing_ids:
         return _RowFailure(user.index, user.user_id, user.request.user_email, f"User id={user.user_id} already exists")
     if email is not None and email in existing_emails:
@@ -401,7 +419,7 @@ def _db_failure(
         )
     if alias is not None and alias in existing_aliases:
         return _RowFailure(
-            user.index, user.user_id, user.request.user_email, f"User alias={user.request.user_alias} already exists"
+            user.index, user.user_id, user.request.user_email, f"User alias={effective_alias} already exists"
         )
     errors: Final = tuple(team_errors[team.team_id] for team in user.teams if team.team_id in team_errors)
     if errors:
@@ -420,6 +438,9 @@ async def _prepare_user(
             "user_alias": normalize_user_alias(user.request.user_alias),
         }
         data_json: Final = _JSON_OBJECT.validate_python(_update_internal_new_user_params(data, user.request))
+        raw_post_default_alias: Final = data_json.get("user_alias")
+        if isinstance(raw_post_default_alias, str):
+            data_json["user_alias"] = normalize_user_alias(raw_post_default_alias)
         allowed_ips: Final = (
             resolve_key_allowed_ips(GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips")), caller)
             if user.request.auto_create_key
@@ -516,6 +537,39 @@ async def _insert_users(
     """Insert every row in one statement. If that fails, retry rows one at a time so the error lands on its row."""
     if not prepared:
         return (), ()
+    batch_aliases: Final = sorted(
+        frozenset(
+            normalized for user in prepared if (normalized := normalize_user_alias(user.row.user_alias)) is not None
+        )
+    )
+    if batch_aliases and supports_prisma_tx(prisma_client):
+        try:
+            async with prisma_client.tx() as tx:
+                await lock_user_aliases_in_tx(tx, batch_aliases)
+                taken_aliases: Final = await find_existing_aliases_in_batch(prisma_client, batch_aliases, tx=tx)
+                alias_failures: Final = tuple(
+                    _RowFailure(
+                        user.pending.index,
+                        user.pending.user_id,
+                        user.row.user_email,
+                        f"User alias={user.row.user_alias} already exists",
+                    )
+                    for user in prepared
+                    if (key := _normalized_alias_key(user.row.user_alias)) is not None and key in taken_aliases
+                )
+                remaining: Final = tuple(
+                    user
+                    for user in prepared
+                    if (rem_key := _normalized_alias_key(user.row.user_alias)) is None or rem_key not in taken_aliases
+                )
+                if not remaining:
+                    return (), alias_failures
+                await tx.litellm_usertable.create_many(
+                    data=list(_user_create_payload(user) for user in remaining)  # pyright: ignore[reportArgumentType]  # Prisma create_many accepts list of user dicts
+                )
+                return remaining, alias_failures
+        except Exception:  # noqa: BLE001  # fall through to per-row fallback below
+            verbose_proxy_logger.warning("/user/bulk_new: locked create_many failed, falling back", exc_info=True)
     table: Final = _user_table(prisma_client)
     payloads: Final = tuple(_user_create_payload(user) for user in prepared)
     try:

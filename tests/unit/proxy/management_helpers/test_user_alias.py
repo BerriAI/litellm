@@ -239,3 +239,145 @@ def test_sso_generic_alias_attribute_and_fallback(monkeypatch: pytest.MonkeyPatc
         jwt_handler=jwt_handler,
     )
     assert _get_sso_user_alias(fallback) == "jane.doe"
+
+
+@pytest.mark.asyncio
+async def test_indexed_raw_sql_queries_use_lower_user_alias() -> None:
+    from litellm.proxy.management_helpers.user_alias import (
+        find_existing_aliases_in_batch,
+        find_user_ids_by_alias,
+        lock_user_aliases_in_tx,
+        user_alias_lock_key,
+    )
+
+    prisma = MagicMock()
+    prisma.db = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[{"user_id": "u-1", "user_alias": "mubashir.osmani"}])
+
+    ids = await find_user_ids_by_alias(prisma, "MUBASHIR.OSMANI", limit=2)
+    assert ids == ("u-1",)
+    sql, arg_alias, arg_limit = prisma.db.query_raw.await_args.args
+    assert 'LOWER("user_alias") = LOWER($1)' in sql
+    assert arg_alias == "MUBASHIR.OSMANI"
+    assert arg_limit == 2
+
+    prisma.db.query_raw.reset_mock()
+    prisma.db.query_raw.return_value = [{"user_alias": "Mubashir.Osmani"}]
+    existing = await find_existing_aliases_in_batch(prisma, ["mubashir.osmani", "alice"])
+    assert existing == frozenset({"mubashir.osmani"})
+    batch_sql, batch_arg = prisma.db.query_raw.await_args.args
+    assert 'LOWER("user_alias") = ANY($1::text[])' in batch_sql
+    assert batch_arg == ["mubashir.osmani", "alice"]
+
+    prisma.db.query_raw.reset_mock()
+    prisma.db.query_raw.return_value = [{"user_id": "u-1", "user_alias": "mubashir.osmani"}]
+    allocated = await allocate_unique_user_alias("Mubashir Osmani", prisma)
+    assert allocated == "mubashir.osmani1"
+    prefix_sql, prefix_arg = prisma.db.query_raw.await_args.args
+    assert 'LOWER("user_alias") LIKE $1' in prefix_sql
+    assert prefix_arg == "mubashir.osmani%"
+
+    assert user_alias_lock_key("mubashir.osmani") == "mubashir.osmani"
+    assert user_alias_lock_key("Mubashir.Osmani12") == "mubashir.osmani"
+
+    tx = MagicMock()
+    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
+    await lock_user_aliases_in_tx(tx, ["zoe2", "alice1", "alice"])
+    lock_calls = [call.args for call in tx.query_raw.await_args_list]
+    assert [args[1] for args in lock_calls] == ["alice", "zoe"]
+
+
+def test_bulk_partition_rows_validates_default_internal_user_params_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    admin = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"user_alias": "shared.alias"})
+    items = [
+        BulkNewUserItem(user_email="a@example.com"),
+        BulkNewUserItem(user_email="b@example.com"),
+    ]
+    pending, failures = _partition_rows(items, admin)
+    assert len(pending) == 1
+    assert len(failures) == 1
+    assert "Duplicate user_alias" in failures[0].error
+
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"user_alias": "bad alias!"})
+    pending_bad, failures_bad = _partition_rows([BulkNewUserItem(user_email="c@example.com")], admin)
+    assert len(pending_bad) == 0
+    assert len(failures_bad) == 1
+    assert "[A-Za-z0-9.]" in failures_bad[0].error
+
+
+@pytest.mark.asyncio
+async def test_email_and_alias_share_account_login_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.login_throttle import LoginThrottle
+    from litellm.proxy.auth.login_utils import authenticate_user
+    from litellm.proxy.utils import hash_password
+
+    user = SimpleNamespace(
+        user_id="user-shared-throttle",
+        user_email="shared@example.com",
+        user_alias="shared.alias",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        password=hash_password("CorrectPass123!"),
+        last_breach_check_at=None,
+        password_reset_required=False,
+    )
+    prisma = MagicMock()
+    prisma.db = MagicMock()
+
+    async def find_first(where: dict[str, object]) -> object:
+        email_filter = where.get("user_email")
+        if isinstance(email_filter, dict) and str(email_filter.get("equals", "")).casefold() == "shared@example.com":
+            return user
+        return None
+
+    async def find_many(where: dict[str, object], take: int = 2) -> list[object]:
+        alias_filter = where.get("user_alias")
+        if isinstance(alias_filter, dict) and str(alias_filter.get("equals", "")).casefold() == "shared.alias":
+            return [user]
+        return []
+
+    prisma.db.litellm_usertable.find_first = AsyncMock(side_effect=find_first)
+    prisma.db.litellm_usertable.find_many = AsyncMock(side_effect=find_many)
+
+    throttle = LoginThrottle(
+        client_ip="198.51.100.42",
+        source_limit=100,
+        user_limit=4,
+        window_seconds=60,
+        block_seconds=60,
+        counters=InMemoryCache(),
+        blocks=InMemoryCache(),
+        redis_cache=None,
+    )
+
+    # Alternate failed password guesses between email and alias; they must share one account counter (user_limit=4 -> 5th triggers block, 6th gets 429).
+    for index in range(5):
+        identifier = "shared@example.com" if index % 2 == 0 else "shared.alias"
+        with pytest.raises(ProxyException) as exc_info:
+            await authenticate_user(
+                username=identifier,
+                password="WrongPassword!",
+                master_key="sk-master",
+                prisma_client=prisma,
+                throttle=throttle,
+                general_settings={},
+            )
+        assert str(exc_info.value.code) == "401"
+
+    # Next attempt via either identifier must be blocked with 429 (without needing 5 failures per identifier).
+    with pytest.raises(ProxyException) as blocked_exc:
+        await authenticate_user(
+            username="shared.alias",
+            password="WrongPassword!",
+            master_key="sk-master",
+            prisma_client=prisma,
+            throttle=throttle,
+            general_settings={},
+        )
+    assert str(blocked_exc.value.code) == "429"

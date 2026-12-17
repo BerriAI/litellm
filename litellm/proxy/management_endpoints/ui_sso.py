@@ -147,7 +147,9 @@ from litellm.proxy.management_endpoints.types import (
     is_valid_litellm_user_role,
 )
 from litellm.proxy.management_helpers.user_alias import (
+    allocate_and_update_user_alias,
     allocate_unique_user_alias,
+    is_duplicate_user_alias_error,
     sanitize_idp_user_alias,
 )
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
@@ -3425,6 +3427,58 @@ async def cli_poll_key(
         raise HTTPException(status_code=500, detail=f"Error checking session status: {e}")
 
 
+async def _create_sso_user_with_alias_retry(
+    *,
+    raw_sso_alias: str | None,
+    auth_provider: object,
+    user_defined_values: SSOUserDefinedValues,
+    sso_prisma_client: PrismaClient | None,
+    premium_user: bool | None,
+) -> NewUserResponse:
+    resolved_user_role: Final = user_defined_values["user_role"]
+    for attempt_index in range(3):
+        allocated_user_alias = await allocate_unique_user_alias(
+            raw_sso_alias,
+            sso_prisma_client,
+        )
+        new_user_request = SSONewUserRequest(
+            user_id=user_defined_values["user_id"],
+            user_email=normalize_email(user_defined_values["user_email"]),
+            user_alias=allocated_user_alias,
+            user_role=resolved_user_role,  # pyright: ignore[reportArgumentType]  # validated against LitellmUserRoles above
+            max_budget=user_defined_values["max_budget"],
+            budget_duration=user_defined_values["budget_duration"],
+            sso_user_id=user_defined_values["user_id"],
+            auto_create_key=False,
+            metadata={"auth_provider": auth_provider} if auth_provider is not None else {},
+        )
+
+        with free_sso_user_creation(new_user_request.user_id, enabled=premium_user is not True):
+            try:
+                return await new_user(
+                    data=new_user_request,
+                    user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                )
+            except ProxyException as error:
+                if is_duplicate_user_alias_error(error) and attempt_index < 2:
+                    continue
+                if premium_user is True:
+                    raise
+                raise _SSOUserAdmissionError(
+                    message=error.message, type=error.type, param=error.param, code=error.code
+                ) from error
+            except HTTPException as error:
+                if is_duplicate_user_alias_error(error) and attempt_index < 2:
+                    continue
+                raise
+    raise _SSOUserAdmissionError(
+        message="Unable to allocate unique user_alias for SSO user",
+        type="internal_server_error",
+        param="user_alias",
+        code="500",
+    )
+
+
 async def insert_sso_user(
     result_openid: OpenID | Mapping[str, object] | None,
     user_defined_values: SSOUserDefinedValues | None = None,
@@ -3479,34 +3533,13 @@ async def insert_sso_user(
     from litellm.proxy.proxy_server import premium_user, prisma_client
 
     sso_prisma_client: Final[PrismaClient | None] = prisma_client if isinstance(prisma_client, PrismaClient) else None
-    allocated_user_alias: Final = await allocate_unique_user_alias(
-        _get_sso_user_alias(result_openid),
-        sso_prisma_client,
+    return await _create_sso_user_with_alias_retry(
+        raw_sso_alias=_get_sso_user_alias(result_openid),
+        auth_provider=getattr(result_openid, "provider") if hasattr(result_openid, "provider") else None,
+        user_defined_values=user_defined_values,
+        sso_prisma_client=sso_prisma_client,
+        premium_user=premium_user,
     )
-    new_user_request: Final = SSONewUserRequest(
-        user_id=user_defined_values["user_id"],
-        user_email=normalize_email(user_defined_values["user_email"]),
-        user_alias=allocated_user_alias,
-        user_role=user_defined_values["user_role"],
-        max_budget=user_defined_values["max_budget"],
-        budget_duration=user_defined_values["budget_duration"],
-        sso_user_id=user_defined_values["user_id"],
-        auto_create_key=False,
-        metadata={"auth_provider": getattr(result_openid, "provider")} if hasattr(result_openid, "provider") else {},
-    )
-
-    with free_sso_user_creation(new_user_request.user_id, enabled=premium_user is not True):
-        try:
-            return await new_user(
-                data=new_user_request,
-                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
-            )
-        except ProxyException as error:
-            if premium_user is True:
-                raise
-            raise _SSOUserAdmissionError(
-                message=error.message, type=error.type, param=error.param, code=error.code
-            ) from error
 
 
 DefaultTeamJoin: TypeAlias = Callable[
@@ -4232,26 +4265,30 @@ class SSOAuthenticationHandler:
             if user_info is not None:
                 user_id: Final = user_info.user_id
                 existing_alias: Final = user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None
-                resolved_alias: Final = (
+                raw_alias: Final = (
                     None
                     if existing_alias
-                    else await allocate_unique_user_alias(
-                        _get_sso_user_alias(result if isinstance(result, CustomOpenID) else as_str_mapping(result)),
-                        prisma_client,
-                        exclude_user_id=user_id,
-                    )
+                    else _get_sso_user_alias(result if isinstance(result, CustomOpenID) else as_str_mapping(result))
                 )
-                update_data: Final = _build_sso_user_update_data(
+                base_update_data: Final = _build_sso_user_update_data(
                     result=result,
                     user_email=user_email,
                     user_id=user_id,
                     existing_user_alias=existing_alias,
-                    resolved_user_alias=resolved_alias,
+                    resolved_user_alias=None,
                 )
-
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                if raw_alias is not None and user_id is not None:
+                    await allocate_and_update_user_alias(
+                        prisma_client,
+                        raw_alias,
+                        user_id=user_id,
+                        update_data=base_update_data,
+                        use_update_many=True,
+                    )
+                else:
+                    await _user_meta_db(UserRepository(prisma_client)).update_many(
+                        where={"user_id": user_id}, data=base_update_data
+                    )
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB
