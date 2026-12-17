@@ -5,6 +5,8 @@ Test suite for XAI cost calculation functionality.
 import math
 import os
 
+import pytest
+
 import litellm
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
@@ -185,7 +187,13 @@ class TestXAICostCalculator:
 
         assert math.isclose(billed, 0.551, rel_tol=1e-10)
 
-    def test_deployment_custom_pricing_beats_the_reported_cost(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("custom_pricing_overrides_provider_cost", "expected"), ((False, 0.0009956), (True, 0.551))
+    )
+    def test_deployment_custom_pricing_beats_the_reported_cost_only_when_set_to(
+        self, monkeypatch, custom_pricing_overrides_provider_cost, expected
+    ):
+        monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
         deployment_id = "xai-deployment-priced-by-the-operator"
         monkeypatch.setitem(
             litellm.model_cost,
@@ -207,7 +215,7 @@ class TestXAICostCalculator:
             router_model_id=deployment_id,
         )
 
-        assert math.isclose(billed, 0.551, rel_tol=1e-10)
+        assert math.isclose(billed, expected, rel_tol=1e-10)
 
 
 class TestXAIWebSearchCostHelpers:

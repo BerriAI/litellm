@@ -1282,15 +1282,22 @@ def test_cost_calculator_with_response_cost_in_additional_headers():
 
 
 @pytest.mark.parametrize(
-    ("input_cost_per_token", "output_cost_per_token", "expected_cost"),
-    ((0.0, 0.0, 0.0), (0.001, 0.002, 10 * 0.001 + 253 * 0.002)),
+    ("custom_pricing_overrides_provider_cost", "input_cost_per_token", "output_cost_per_token", "expected_cost"),
+    (
+        (True, 0.0, 0.0, 0.0),
+        (True, 0.001, 0.002, 10 * 0.001 + 253 * 0.002),
+        (False, 0.0, 0.0, 0.000413),
+        (False, 0.001, 0.002, 0.000413),
+    ),
 )
-def test_response_cost_calculator_custom_pricing_ignores_upstream_response_cost_header(
+def test_deployment_custom_pricing_beats_the_upstream_response_cost_header_only_when_set_to(
     monkeypatch: pytest.MonkeyPatch,
+    custom_pricing_overrides_provider_cost: bool,
     input_cost_per_token: float,
     output_cost_per_token: float,
     expected_cost: float,
 ) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(
@@ -3637,8 +3644,15 @@ def test_caller_priced_rerank_without_a_resolvable_price_bills_only_the_configur
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "cost_margin_config", margin)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", True)
 
     assert _rerank_cost(_provider_usage_rerank(usage), _UNMAPPED_RERANKER, **pricing) == pytest.approx(expected)
+
+
+def test_custom_priced_rerank_bills_the_reported_cost_by_default(_priced_test_reranker: None) -> None:
+    cost: Final = _rerank_cost(_provider_usage_rerank({"cost": 0.5}), _UNMAPPED_RERANKER, custom_pricing=True)
+
+    assert cost == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("usage", [None, {"cost": 0.5}])

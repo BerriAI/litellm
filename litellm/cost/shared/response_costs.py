@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+import litellm
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
@@ -13,6 +14,23 @@ from litellm.utils import CostPerToken
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
+
+
+def provider_stated_cost_is_overridden(
+    *,
+    custom_pricing: bool | None,
+    custom_cost_per_token: CostPerToken | None,
+    custom_cost_per_second: float | None,
+    requested_model_info_override: ModelInfo | None,
+) -> bool:
+    """A price passed for this one request always beats the total the provider stated. A deployment's custom price
+    beats it only with ``litellm.custom_pricing_overrides_provider_cost`` on."""
+    return (
+        custom_cost_per_token is not None
+        or custom_cost_per_second is not None
+        or requested_model_info_override is not None
+        or (bool(custom_pricing) and litellm.custom_pricing_overrides_provider_cost is True)
+    )
 
 
 def without_provider_stated_cost(usage: Usage | None) -> Usage | None:
