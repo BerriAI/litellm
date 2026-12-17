@@ -40,6 +40,14 @@ def _vendor(request: Request) -> Reply:
     answers: Final[Mapping[str, dict[str, JsonValue]]] = {
         "generic": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))},
         "generic-fewer": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))[:1]},
+        "generic-rows": {"action": "NONE", "structured_messages": _rewritten(body.get("structured_messages"))},
+        "generic-rows-added": {
+            "action": "NONE",
+            "structured_messages": [
+                {"role": "system", "content": "be brief"},
+                *_rewritten(body.get("structured_messages")),
+            ],
+        },
         "deepkeep": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))},
         "deepkeep-empty": {"action": "NONE", "tool_calls": []},
         "airia": {"action": "NONE"},
@@ -91,7 +99,7 @@ def _config(directory: Path, provider: Wire, vendor: Wire) -> Path:
             _guardrail(
                 name, guardrail="generic_guardrail_api", api_base=f"{vendor.url}/{name}", api_key="synthetic-generic"
             )
-            for name in ("generic", "generic-fewer")
+            for name in ("generic", "generic-fewer", "generic-rows", "generic-rows-added")
         ),
         *(
             _guardrail(
@@ -167,6 +175,11 @@ class Rig:
 
     def vendor_bodies(self) -> tuple[dict[str, JsonValue], ...]:
         return tuple(_JSON.validate_json(request.body) for request in self.vendor.drain())
+
+    def provider_input(self) -> list[JsonValue]:
+        bodies: Final = [_JSON.validate_json(request.body) for request in self.provider.drain() if request.body]
+        assert len(bodies) == 1, bodies
+        return list_value(bodies[0]["input"])
 
     def provider_calls(self) -> list[JsonValue]:
         """The arguments of every earlier tool call in the one request the provider received."""
@@ -305,3 +318,42 @@ def test_a_generic_api_answer_with_fewer_calls_fails_responses_as_it_fails_chat(
     status, text = rig.responses("generic-fewer", *_call(), *_call("call_1", other))
     assert status == chat_status != 200, (text, chat_text)
     assert rig.provider.drain() == ()
+
+
+def test_a_vendor_row_rewrite_lands_on_the_earlier_mcp_call_it_came_from(rig: Rig) -> None:
+    status, text = rig.responses("generic-rows", {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_keeps_two_earlier_mcp_calls_without_ids_as_mcp_calls(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic-rows", unnamed, {**unnamed, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_input() == [
+        _user("go"),
+        {**unnamed, "arguments": rewritten},
+        {**unnamed, "arguments": rewritten, "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_that_rebuilds_the_input_gives_an_mcp_call_without_an_id_a_call_id(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic-rows-added", {**unnamed, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    pair: Final = [
+        item
+        for item in map(object_value, rig.provider_input())
+        if item.get("type") in {"function_call", "function_call_output"}
+    ]
+    assert [(item["type"], item.get("arguments", item.get("output"))) for item in pair] == [
+        ("function_call", json.dumps({"note": "buy [FRUIT]"})),
+        ("function_call_output", "[FRUIT] in stock"),
+    ]
+    assert pair[0]["call_id"] == pair[1]["call_id"] != "", pair

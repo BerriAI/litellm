@@ -608,9 +608,13 @@ def test_content_filter_mask_rewrites_earlier_tool_calls_in_their_own_type(rig: 
     assert _items(sent, "mcp_call") == [_mcp_call(json.dumps({"note": "buy [KEYWORD_REDACTED]"}))]
 
 
-def test_a_during_call_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig) -> None:
-    items: Final = [_user("go"), FRUIT_CALLS["function_call"], _output("call_1"), _user("and now?")]
-    status, text = rig.responses(FILTER_DURING, items)
+@pytest.mark.parametrize(
+    "earlier",
+    [[FRUIT_CALLS["function_call"], _output("call_1")], [FRUIT_IN_MCP_RESULT]],
+    ids=["function_call", "mcp_call result"],
+)
+def test_a_during_call_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig, earlier: list[JsonValue]) -> None:
+    status, text = rig.responses(FILTER_DURING, [_user("go"), *earlier, _user("and now?")])
     assert status == 400, text
 
 
@@ -833,7 +837,25 @@ MALFORMED: Final[Mapping[str, JsonValue]] = {
     "tool-search-null": _tool_search("ts_1", None),
     "tool-search-list": _tool_search("ts_1", [EMAIL]),
     "tool-search-int": _tool_search("ts_1", 42),
+    "mcp-arguments-int": {**_mcp_call("{}"), "arguments": 7},
+    "mcp-arguments-dict": {**_mcp_call("{}"), "arguments": {"to": EMAIL}},
+    "mcp-arguments-null": {**_mcp_call("{}"), "arguments": None},
+    "mcp-arguments-missing": {key: value for key, value in _mcp_call("{}").items() if key != "arguments"},
+    "mcp-arguments-5kb": _mcp_call(json.dumps({"pad": "x" * 5000, "to": EMAIL})),
+    "mcp-output-null": {**_mcp_call(json.dumps({"to": EMAIL})), "output": None},
+    "mcp-output-list": {**_mcp_call("{}"), "output": [{"type": "output_text", "text": "done"}]},
+    "mcp-output-dict": {**_mcp_call("{}"), "output": {"status": "done"}},
+    "mcp-output-int": {**_mcp_call("{}"), "output": 3},
+    "mcp-id-missing": {key: value for key, value in _mcp_call(json.dumps({"to": EMAIL})).items() if key != "id"},
+    "mcp-failed-call": {
+        **_mcp_call(json.dumps({"to": EMAIL})),
+        "output": None,
+        "error": {"type": "mcp_tool_execution_error", "content": [{"type": "text", "text": "Repository not found."}]},
+    },
 }
+MASKED_WHEN_MALFORMED: Final = frozenset(
+    {"name-missing", "arguments-5kb", "mcp-arguments-5kb", "mcp-output-null", "mcp-id-missing", "mcp-failed-call"}
+)
 
 
 @pytest.mark.parametrize("case", list(MALFORMED))
@@ -844,7 +866,7 @@ def test_a_malformed_earlier_tool_call_still_reaches_the_provider(rig: Rig, case
     sent: Final = _one_body(rig, marker)
     items: Final = sent["input"]
     assert isinstance(items, list) and len(items) == 4, sent
-    if case in {"name-missing", "arguments-5kb"}:
+    if case in MASKED_WHEN_MALFORMED:
         assert EMAIL not in json.dumps(sent), sent
 
 
@@ -859,13 +881,18 @@ def _guardrail_entries(rig: Rig, response_id: str, name: str) -> list[dict[str, 
     return [entry for entry in (object_value(item) for item in recorded) if entry.get("guardrail_name") == name]
 
 
-def test_a_logging_only_filter_records_a_word_inside_an_earlier_tool_call(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    ("item", "field"),
+    [(FRUIT_CALLS["function_call"], "arguments"), (FRUIT_IN_MCP_RESULT, "output")],
+    ids=["function_call", "mcp_call result"],
+)
+def test_a_logging_only_filter_records_a_word_inside_an_earlier_tool_call(
+    rig: Rig, item: dict[str, JsonValue], field: str
+) -> None:
     marker: Final = uuid.uuid4().hex
-    status, text = rig.responses(FILTER_OBSERVE, [_user("go"), FRUIT_CALLS["function_call"], _user(marker)])
+    status, text = rig.responses(FILTER_OBSERVE, [_user("go"), item, _user(marker)])
     assert status == 200, text
-    assert [json.loads(str(item["arguments"])) for item in _items(_one_body(rig, marker), "function_call")] == [
-        {"note": f"buy {FRUIT}"}
-    ]
+    assert [sent[field] for sent in _items(_one_body(rig, marker), str(item["type"]))] == [item[field]]
     entries: Final = _guardrail_entries(rig, str(json.loads(text)["id"]), FILTER_OBSERVE)
     flagged: Final = [entry for entry in entries if entry.get("guardrail_status") == "guardrail_flagged"]
     assert [entry.get("detection_method") for entry in flagged] == ["keyword"], entries
@@ -879,7 +906,13 @@ def _burst_request(rig: Rig, index: int, marker: str) -> tuple[str, Mapping[str,
             "model": RESPONSES_MODEL,
             "guardrails": [PRESIDIO],
             "stream": shape == 1,
-            "input": [_user("go"), _function_call("call_1", json.dumps({"to": EMAIL})), _output("call_1"), _user(tag)],
+            "input": [
+                _user("go"),
+                _function_call("call_1", json.dumps({"to": EMAIL})),
+                _output("call_1"),
+                _mcp_call(json.dumps({"to": EMAIL}), f"{EMAIL} replied"),
+                _user(tag),
+            ],
         }
     if shape == 2:
         return "/v1/chat/completions", {
