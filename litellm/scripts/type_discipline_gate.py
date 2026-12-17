@@ -67,7 +67,9 @@ class Violation(NamedTuple):
 
 def _run(cmd: Sequence[str], cwd: Path = REPO_ROOT) -> str:
     proc: Final = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-    if proc.returncode not in (0, 1):
+    if proc.returncode != 0 and (
+        proc.returncode != 1 or not any(_LINE.match(line) for line in proc.stdout.splitlines())
+    ):
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"{cmd[0]} exited {proc.returncode}")
     return proc.stdout

@@ -1016,6 +1016,9 @@ class AsyncHTTPHandler:
         self._client = client
         self._owns_client = False
 
+    def _create_retry_client(self, timeout: float | httpx.Timeout | None) -> httpx.AsyncClient:
+        return self.create_client(timeout=timeout, event_hooks=self.event_hooks, ssl_verify=self.ssl_verify)
+
     def create_client(
         self,
         timeout: float | httpx.Timeout | None,
@@ -1257,7 +1260,7 @@ class AsyncHTTPHandler:
             if self._keeps_callers_client:
                 raise
             # Retry the request with a new session if there is a connection error
-            new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
+            new_client: Final = self._create_retry_client(timeout)
             try:
                 retried: Final = await self.single_connection_request(
                     url=url,
@@ -1318,7 +1321,7 @@ class AsyncHTTPHandler:
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
             # Retry the request with a new session if there is a connection error
-            new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
+            new_client: Final = self._create_retry_client(timeout)
             try:
                 retry_data, retry_content = _prepare_request_data_and_content(data, content)
                 retry: Final = _build_request(
@@ -1383,7 +1386,7 @@ class AsyncHTTPHandler:
             return response
         except httpx.ConnectError:
             # Retry the request with a new session if there is a connection error
-            new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
+            new_client: Final = self._create_retry_client(timeout)
             try:
                 retried: Final = await self.single_connection_request(
                     url=url,
@@ -1443,7 +1446,7 @@ class AsyncHTTPHandler:
             return response
         except (httpx.RemoteProtocolError, httpx.ConnectError):
             # Retry the request with a new session if there is a connection error
-            new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
+            new_client: Final = self._create_retry_client(timeout)
             try:
                 retried: Final = await self.single_connection_request(
                     url=url,

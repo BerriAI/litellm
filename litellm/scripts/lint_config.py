@@ -372,7 +372,7 @@ def _credential_findings(
             )["missing_keys"]
         except Exception:  # noqa: BLE001  # an unrecognized provider has no known requirements
             return
-    missing: Final = [name for name in required if not environ.get(name)]
+    missing: Final = [name for name in required if name != "OLLAMA_API_BASE" and not environ.get(name)]
     prefixes: Final = {name.partition("_")[0].lower() for name in missing}
     provider: Final = prefixes | {prefix.removesuffix("ai") for prefix in prefixes}
     fields: Final = [name for name in GenericLiteLLMParams.model_fields if name.partition("_")[0] in provider | {"api"}]

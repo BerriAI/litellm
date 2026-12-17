@@ -16,6 +16,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Final, NamedTuple
 
+import pytest
 import test_quality_gate as gate
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,15 @@ _SCAN_BASE = (
     "gate.base_counts('HEAD', repo_root=pathlib.Path(sys.argv[1]), checker=pathlib.Path(sys.argv[2]))\n"
 )
 _SCAN_BASE_WITH_SIGHUP_IGNORED = "import signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n" + _SCAN_BASE
+
+
+def test_checker_exit_one_without_violations_fails_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    command: Final = ("checker",)
+    result: Final = subprocess.CompletedProcess(command, 1, stdout="", stderr="checker stopped")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
+
+    with pytest.raises(SystemExit, match="checker exited 1"):
+        gate._run(command)
 
 
 def test_editing_the_checker_rekeys_the_base_counts(tmp_path: Path) -> None:

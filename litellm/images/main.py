@@ -193,8 +193,10 @@ async def aimage_generation(*args, **kwargs: object) -> ImageResponse | AsyncIma
     Returns:
     - `response` (Any): The response returned by the `image_generation` function.
     """
+    model: Final = args[1] if len(args) > 1 else kwargs.get("model")
+    if model is None:
+        raise litellm.BadRequestError(message="model is required", model="", llm_provider="")
     loop: Final = asyncio.get_event_loop()
-    model: Final = args[0] if len(args) > 0 else kwargs["model"]
     ### PASS ARGS TO Image Generation ###
     kwargs["aimg_generation"] = True
     try:

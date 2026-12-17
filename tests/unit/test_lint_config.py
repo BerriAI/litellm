@@ -369,6 +369,10 @@ def test_wildcard_model_is_not_checked_against_the_cost_map(tmp_path: Path) -> N
     assert _lint(tmp_path, _model_entry('{model: "openai/*"}')) == []
 
 
+def test_ollama_accepts_its_default_api_base(tmp_path: Path) -> None:
+    assert _lint(tmp_path, _model_entry("{model: ollama/llama3}"), {}) == []
+
+
 @pytest.mark.parametrize(
     ("litellm_params", "environ", "expected"),
     [

@@ -215,6 +215,23 @@ async def test_vector_store_file_list_only_maps_round_trippable_ids() -> None:
     assert response == expected_response
 
 
+@pytest.mark.asyncio
+async def test_vector_store_file_list_keeps_provider_pagination_fields() -> None:
+    provider_response: Final[VectorStoreFileListResponse] = {
+        "object": "list",
+        "data": [_vector_store_file_row(RAW_FILE_ID)],
+        "has_more": False,
+    }
+
+    response: Final = await _with_managed_file_list_ids(
+        response=provider_response,
+        managed_files_obj=None,
+        user_api_key_dict=CALLER,
+    )
+
+    assert response == provider_response
+
+
 def test_vector_store_file_list_translates_managed_cursors_and_preserves_raw_after() -> (
     None
 ):

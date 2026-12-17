@@ -159,6 +159,13 @@ class TestSyncEndpointFactory:
         with pytest.raises(KeyError):
             create_sync_endpoint_function({"response_type": "ContainerFileObject"})
 
-    def test_missing_response_type_is_a_build_time_error(self):
-        with pytest.raises(KeyError):
-            create_sync_endpoint_function({"name": "x"})
+    def test_missing_response_type_uses_the_untyped_response(self) -> None:
+        endpoint: Final = create_sync_endpoint_function(
+            {
+                "name": "list_container_files",
+                "async_name": "alist_container_files",
+                "method": "GET",
+                "path": "/containers",
+            }
+        )
+        assert endpoint(mock_response={"data": []}) == {"data": []}

@@ -5,10 +5,21 @@ what is pinned here is the identity that keys those base counts and the diff sca
 that turns a breach into file:line.
 """
 
+import subprocess
 from pathlib import Path
 from typing import Final
 
+import pytest
 import type_discipline_gate as gate
+
+
+def test_checker_exit_one_without_violations_fails_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    command: Final = ("checker",)
+    result: Final = subprocess.CompletedProcess(command, 1, stdout="", stderr="checker stopped")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
+
+    with pytest.raises(SystemExit, match="checker exited 1"):
+        gate._run(command)
 
 
 def test_editing_the_checker_rekeys_the_base_counts(tmp_path: Path) -> None:
