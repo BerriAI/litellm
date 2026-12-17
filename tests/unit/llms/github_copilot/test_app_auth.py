@@ -574,8 +574,13 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     args: Final = {
         "model": "github_copilot/claude-sonnet-5.5",
         "messages": [{"role": "user", "content": "hi"}],
-        "headers": {"x-forwarded": "client", "Copilot-Integration-ID": "client-integration", "x-trace": "headers"},
-        "extra_headers": {"X-Trace": "extra-headers", "x-omitted": openai.Omit()},
+        "headers": {
+            "x-forwarded": "client",
+            "Copilot-Integration-ID": "client-integration",
+            "x-trace": "headers",
+            "authorization": " ".join(("Bearer", "caller")),
+        },
+        "extra_headers": {"X-Trace": "extra-headers", "x-omitted": openai.Omit(), "User-Agent": openai.Omit()},
         **(app_fields if app else {}),
     }
     _ = await litellm.acompletion(**args) if async_call else litellm.completion(**args)
@@ -583,11 +588,12 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     assert sent["x-forwarded"] == "client"
     assert sent.get_list("x-trace") == ["extra-headers"]
     assert "x-omitted" not in sent
+    assert base_llm_http_handler or "OpenAI/" not in sent["user-agent"]
     if app:
-        assert sent["authorization"] == "Bearer installation-token"
+        assert sent.get_list("authorization") == ["Bearer installation-token"]
         assert sent.get_list("copilot-integration-id") == ["copilot-developer-cli"]
     else:
-        assert sent["authorization"] == f"Bearer {device_token}"
+        assert sent.get_list("authorization") == [f"Bearer {device_token}"]
         assert sent.get_list("copilot-integration-id") == ["client-integration"]
     assert sent["editor-version"] == get_copilot_default_headers("")["editor-version"]
 
