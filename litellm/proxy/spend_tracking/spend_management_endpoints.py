@@ -28,6 +28,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     EMPTY_MAPPING,
@@ -86,7 +87,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team_and_customer,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
-from litellm.redis.stores.spend_counters import key_counter, team_counter
+from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
@@ -3784,6 +3785,7 @@ async def _reset_spend_counter_pages(prisma_client: PrismaClient, entity: _Reset
         after_id = await _reset_spend_counter_page(prisma_client, entity, after_id)
 
 
+@with_service_target(SPEND_COUNTERS_TARGET)
 async def _reset_all_key_and_team_spend_counters(prisma_client: PrismaClient) -> None:
     try:
         await _reset_spend_counter_pages(prisma_client, "key")
