@@ -1,4 +1,4 @@
-"""OpenSandbox Exchange, available only on explicitly configured gateway deployments."""
+"""OpenSandbox Exchange for the connected gateway and trusted sandbox issuer."""
 
 import asyncio
 import hashlib
@@ -78,7 +78,9 @@ def verifier(endpoint: str, jwks: str) -> Verifier:
 def check_destination(target: Target, resource: str | None, exchange: Exchange) -> None:
     dest, request = exchange.destination, exchange.request
     host: Final = target.host
-    if not host or target.use != "shell" or dest.scheme != "https" or dest.sni != host:
+    if target.use != "shell":
+        raise HTTPException(403, "Invalid shell target")
+    if dest.scheme != "https" or dest.sni != host:
         raise HTTPException(403, "Invalid destination")
     authorities: Final = {host, f"{host}:443"}
     if dest.authority not in authorities or request.host not in authorities:

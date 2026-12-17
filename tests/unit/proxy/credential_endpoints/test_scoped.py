@@ -68,6 +68,10 @@ def test_approved_destination_accepts_only_missing_or_placeholder_auth() -> None
     check_destination(_ORDERS, "42", _EXCHANGE)
     request: Final = _EXCHANGE.request.model_copy(update={"headers": {"Authorization": "Bearer moyai-placeholder"}})
     check_destination(_ORDERS, "42", _EXCHANGE.model_copy(update={"request": request}))
+    override: Final = request.model_copy(update={"headers": {"Authorization": "Bearer caller-supplied"}})
+    with pytest.raises(HTTPException) as failure:
+        check_destination(_ORDERS, "42", _EXCHANGE.model_copy(update={"request": override}))
+    assert failure.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -153,7 +157,7 @@ def test_pairing_binds_assertions_to_the_connected_installation() -> None:
     rotated: Final = derive_connection(url, peer, "another-gateway")
     assert rotated.public_key != connection.public_key
     assert rotated.signing_key != connection.signing_key
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="shared key"):
         derive_connection(url, PublicKey(publicKey="0" * 64), _KEY)
 
 

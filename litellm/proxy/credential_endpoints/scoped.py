@@ -180,6 +180,38 @@ def resolver_endpoint() -> str | None:
     return endpoint.rstrip("/") if endpoint.startswith("https://") else None
 
 
+async def _create_credential(db: ScopedCredentialsRepository, actor: Principal, op: Operation) -> Mapping[str, object]:
+    if not actor.session:
+        raise HTTPException(400, "Missing session")
+    if not op.target or not op.use or not op.name:
+        raise HTTPException(400, "Missing credential metadata")
+    target: Final = require_target(op.use, op.target)
+    if op.env and op.use != "shell":
+        raise HTTPException(400, "Invalid environment alias")
+    if op.scope != "user":
+        membership: Final = actor.team if op.scope == "team" else actor.organization
+        if not membership or op.temporary or not actor.admin:
+            raise HTTPException(403, "Scope unavailable")
+    created: Final = str(uuid.uuid4())
+    await db.create(
+        created,
+        op.name,
+        encrypt(op),
+        actor.user,
+        actor.installation,
+        actor.user if op.scope == "user" else None,
+        actor.team if op.scope == "team" else None,
+        actor.organization if op.scope == "organization" else None,
+        actor.session if op.temporary else None,
+        op.use,
+        op.target,
+        target.revision,
+        op.env,
+    )
+    audit(actor, op.action, created, op.scope)
+    return {"id": created, "policy": target.revision, "version": 1}
+
+
 async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op: Operation) -> Mapping[str, object]:
     if op.action == "targets":
         return {
@@ -189,35 +221,7 @@ async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op:
             ],
         }
     if op.action == "create":
-        if not actor.session:
-            raise HTTPException(400, "Missing session")
-        if not op.target or not op.use or not op.name:
-            raise HTTPException(400, "Missing credential metadata")
-        target: Final = require_target(op.use, op.target)
-        if op.env and op.use != "shell":
-            raise HTTPException(400, "Invalid environment alias")
-        if op.scope != "user":
-            membership: Final = actor.team if op.scope == "team" else actor.organization
-            if not membership or op.temporary or not actor.admin:
-                raise HTTPException(403, "Scope unavailable")
-        created: Final = str(uuid.uuid4())
-        await db.create(
-            created,
-            op.name,
-            encrypt(op),
-            actor.user,
-            actor.installation,
-            actor.user if op.scope == "user" else None,
-            actor.team if op.scope == "team" else None,
-            actor.organization if op.scope == "organization" else None,
-            actor.session if op.temporary else None,
-            op.use,
-            op.target,
-            target.revision,
-            op.env,
-        )
-        audit(actor, op.action, created, op.scope)
-        return {"id": created, "policy": target.revision, "version": 1}
+        return await _create_credential(db, actor, op)
     if op.action in ("remove", "end", "renew"):
         if not actor.session or (op.action == "remove" and not actor.credential):
             raise HTTPException(400, "Missing session or attachment")

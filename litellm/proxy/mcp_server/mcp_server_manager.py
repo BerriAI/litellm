@@ -5005,6 +5005,15 @@ class MCPServerManager:
             return ListToolsResult(tools=[])
         return None
 
+    @staticmethod
+    def _scoped_tools(server: MCPServer, params: PaginatedRequestParams | None) -> Sequence[MCPTool]:
+        if params is not None and params.cursor:
+            raise HTTPException(400, "Invalid scoped catalog cursor")
+        return [
+            MCPTool(name=name, description=pin.description, input_schema=pin.input_schema)
+            for name, pin in (server.pinned_tools or {}).items()
+        ]
+
     async def get_tools_page(
         self,
         server: MCPServer,
@@ -5027,12 +5036,7 @@ class MCPServerManager:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
         if connector(server):
-            if params is not None and params.cursor:
-                raise HTTPException(400, "Invalid scoped catalog cursor")
-            approved: Final = [
-                MCPTool(name=name, description=pin.description, input_schema=pin.input_schema)
-                for name, pin in (server.pinned_tools or {}).items()
-            ]
+            approved: Final = self._scoped_tools(server, params)
             checked: Final = await self._guard_tool_catalog(server, approved, proxy_logging_obj, user_api_key_auth, raw_headers)
             return ListToolsResult(tools=self._create_prefixed_tools(checked, server, add_prefix, listing_updates=listing_updates))
 

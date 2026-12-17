@@ -436,7 +436,9 @@ async def prepare_upstream_client(
     from litellm.proxy.mcp_server.scoped_assignment import connector
 
     scoped: Final = connector(server) is not None
-    if scoped != (assignment is not None) or (scoped and (mcp_auth_header or extra_headers)):
+    if scoped != (assignment is not None):
+        raise HTTPException(403, "Credential assignment does not match the registered source")
+    if scoped and (mcp_auth_header or extra_headers):
         raise HTTPException(403, "Scoped credential required without caller overrides")
     transport: Final[MCPTransportType] = server.transport or MCPTransport.sse
     server_spec: Final = None if transport == MCPTransport.stdio else to_server_spec_fail_closed(server)

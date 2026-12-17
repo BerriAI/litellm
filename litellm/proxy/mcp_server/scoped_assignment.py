@@ -47,16 +47,19 @@ def connector(server: MCPServer) -> Target | None:
         server.auth_type != MCPAuth.bearer_token
         or server.transport != MCPTransport.http
         or server.url != f"https://{target.authority}{target.path}"
-        or not server.pinned_tools
-        or server.is_byok
-        or server.authentication_token
-        or server.static_headers
-        or server.extra_headers
-        or server.additional_auth
-        or server.auth_profile_id
-        or server.upstream_token_header
-        or server.spec_path
     ):
+        raise HTTPException(403, "Scoped connectors require the registered HTTPS bearer endpoint")
+    overrides: Final = (
+        server.is_byok,
+        server.authentication_token,
+        server.static_headers,
+        server.extra_headers,
+        server.additional_auth,
+        server.auth_profile_id,
+        server.upstream_token_header,
+        server.spec_path,
+    )
+    if not server.pinned_tools or any(overrides):
         raise HTTPException(403, "Scoped connectors require one pinned HTTPS bearer source")
     names: Final = {add_server_prefix_to_name(name, get_server_prefix(server)) for name in server.pinned_tools}
     if names != set(target.tools):
@@ -70,7 +73,7 @@ async def admit_assertion(header: str, body: bytes) -> ToolGrant:
         name: Final = ToolMessage.model_validate_json(body).params.name
     except ValidationError:
         raise HTTPException(403, "Invalid credential operation") from None
-    if not actor.credential or not actor.version or not actor.run or not actor.session:
+    if not all((actor.credential, actor.version, actor.run, actor.session)):
         raise HTTPException(403, "Missing scoped credential context")
     if not any(name in target.tools for target in registered_targets().values()):
         raise HTTPException(403, "Invalid credential assertion")
@@ -82,10 +85,10 @@ async def take_assignment(server: MCPServer, name: str) -> SecretStr:
     request: Final = context.request if context is not None else None
     grant: Final[object] = request.scope.pop(TOOL_GRANT_KEY, None) if isinstance(request, Request) else None
     target: Final = connector(server)
+    if not isinstance(grant, ToolGrant) or not target:
+        raise HTTPException(403, "Missing authorization for this tool")
     if (
-        not isinstance(grant, ToolGrant)
-        or not target
-        or grant.name not in target.tools
+        grant.name not in target.tools
         or grant.name != add_server_prefix_to_name(name, get_server_prefix(server))
         or abs(time.time() - grant.actor.timestamp) > 30
     ):
@@ -98,11 +101,10 @@ async def take_assignment(server: MCPServer, name: str) -> SecretStr:
         actor.run,
         f"tool-{actor.credential}",
     )
+    if (current.installation, current.session, current.user) != (actor.installation, actor.session, actor.user):
+        raise HTTPException(403, "Credential principal changed")
     if (
-        current.installation != actor.installation
-        or current.session != actor.session
-        or current.user != actor.user
-        or current.version != actor.version
+        current.version != actor.version
         or current.credential != actor.credential
         or attachment.target != server.server_id
     ):

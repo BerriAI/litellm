@@ -17,10 +17,10 @@ class Target(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     id: str = Field(pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
     use: Literal["shell", "tool"] = "shell"
-    host: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9.-]+\.[a-z][a-z0-9-]+$")
+    host: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]+\.[a-z][a-z0-9-]+$")
     port: int | None = Field(default=None, ge=1, le=65535)
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
-    path: str | None = None
+    path: str
     operation: str = Field(default="default", pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
     header: Literal["Authorization", "X-API-Key"] = "Authorization"
     tools: tuple[str, ...] = ()
@@ -29,34 +29,31 @@ class Target(BaseModel):
     def check_destination(self) -> "Target":
         if self.use == "tool":
             if (
-                not self.host
-                or not self.tools
+                not self.tools
                 or self.header != "Authorization"
-                or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+/?", self.path or "")
-                or any(not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,256}", tool) for tool in self.tools)
+                or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+/?", self.path)
             ):
                 raise ValueError("Supply the connector host, exact path and exposed tools")
-        elif (
-            self.port is not None
-            or not self.host
-            or self.tools
-            or not self.path
-            or self.path.count("{id}") > 1
-            or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+|\{id\})(?:/(?:[a-zA-Z0-9_-]+|\{id\}))*", self.path)
+            if any(not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,256}", tool) for tool in self.tools):
+                raise ValueError("Supply valid connector tool names")
+        elif self.port is not None or self.tools:
+            raise ValueError("Shell operations require the default HTTPS port and an exact route")
+        elif self.path.count("{id}") > 1 or not re.fullmatch(
+            r"/(?:[a-zA-Z0-9_-]+|\{id\})(?:/(?:[a-zA-Z0-9_-]+|\{id\}))*", self.path
         ):
             raise ValueError("Supply one exact HTTPS route, optionally with a numeric {id}")
         return self
 
     @property
     def authority(self) -> str:
-        return f"{self.host}:{self.port}" if self.port else (self.host or "")
+        return f"{self.host}:{self.port}" if self.port else self.host
 
     @property
     def revision(self) -> str:
         return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
 
     def route(self, resource: str | None) -> str:
-        if not self.path or ("{id}" in self.path) != (resource is not None):
+        if ("{id}" in self.path) != (resource is not None):
             raise HTTPException(403, "Operation unavailable")
         if resource is not None and not re.fullmatch(r"[0-9]{1,32}", resource):
             raise HTTPException(403, "Invalid resource")
@@ -64,7 +61,7 @@ class Target(BaseModel):
 
 
 def _overlap(left: Target, right: Target) -> bool:
-    if left.host != right.host or left.method != right.method or not left.path or not right.path:
+    if left.host != right.host or left.method != right.method:
         return False
     first, second = left.path.split("/"), right.path.split("/")
     if len(first) != len(second):

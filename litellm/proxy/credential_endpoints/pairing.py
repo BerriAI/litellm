@@ -72,17 +72,10 @@ async def connection() -> Connection:
         raise HTTPException(403, "Connect Moyai in the gateway settings")
     url: Final = configured.rstrip("/")
     parsed: Final = urlsplit(url)
-    if (
-        not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or not (
-            parsed.scheme == "https"
-            or (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"})
-        )
-    ):
+    if not parsed.hostname or any((parsed.username, parsed.password, parsed.query, parsed.fragment)):
+        raise HTTPException(503, "Invalid Moyai connection")
+    local: Final = parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme != "https" and not local:
         raise HTTPException(503, "Secure Moyai connection required")
     try:
         return derive_connection(url, await _public_key(url), secret)
