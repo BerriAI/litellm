@@ -994,6 +994,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
     return MagicMock(
         spec=proxy_server_module.ProxyConfig,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
+        refresh_cached_skills_when_due=create_autospec(config.refresh_cached_skills_when_due),
         get_credentials=create_autospec(config.get_credentials),
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
@@ -1238,6 +1239,7 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
             )
 
         assert scheduler.get_job("periodic_reload_job") is not None
+        assert scheduler.get_job("skill_hub_refresh_job") is not None
         assert scheduler.get_job("add_deployment_job") is None
     finally:
         scheduler.shutdown(wait=False)
