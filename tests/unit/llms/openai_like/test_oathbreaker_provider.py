@@ -131,3 +131,76 @@ def test_oathbreaker_chat_forwards_tools_and_accounts_for_cache(
         + 5 * rates["output_cost_per_token"]
     )
     assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+
+
+def _plain_chat_completion(model: str) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1,
+        "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+    }
+
+
+# Oathbreaker answers 400 to these fields, verified live on 2026-12-17 through the proxy:
+# "The request contains unsupported fields: web_search_options, prompt_cache_key." (BerriAI/litellm#51231 review)
+@pytest.mark.parametrize(
+    ("param", "value"), [("prompt_cache_key", "session-1"), ("web_search_options", {"search_context_size": "low"})]
+)
+def test_a_field_oathbreaker_rejects_answers_400_or_drops_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, param: str, value: object
+) -> None:
+    monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
+    model: Final = "oathbreaker-qwen4-35b-a3b"
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
+            200, json=_plain_chat_completion(model)
+        )
+        with pytest.raises(litellm.UnsupportedParamsError, match=param):
+            litellm.completion(
+                model=f"oathbreaker/{model}", messages=[{"role": "user", "content": "ping"}], **{param: value}
+            )
+        assert route.call_count == 0
+
+        litellm.completion(
+            model=f"oathbreaker/{model}",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            drop_params=True,
+            **{param: value},
+        )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert param not in body
+    assert body["max_tokens"] == 16
+
+
+def test_a_codex_style_responses_request_reaches_oathbreaker_chat_without_the_fields_it_rejects(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
+    model: Final = "oathbreaker-qwen4-35b-a3b"
+    shell_tool: Final = {
+        "type": "function",
+        "name": "shell",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
+            200, json=_plain_chat_completion(model)
+        )
+        response: Final = litellm.responses(
+            model=f"oathbreaker/{model}",
+            input="ping",
+            tools=[shell_tool, {"type": "web_search"}],
+            reasoning={"effort": "high"},
+            prompt_cache_key="codex-session",
+            drop_params=True,
+        )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "prompt_cache_key" not in body
+    assert "web_search_options" not in body
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["shell"]
+    assert body["reasoning_effort"] == "high"
+    assert response.output[0].content[0].text == "pong"
