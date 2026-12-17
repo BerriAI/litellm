@@ -15889,7 +15889,7 @@
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",
-          "blocked": "BLOCKED",
+          "intervened": "INTERVENED",
           "failed": "FAILED",
           "notRun": "NOT RUN"
         },

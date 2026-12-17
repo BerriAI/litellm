@@ -125,7 +125,7 @@ describe("GuardrailViewer", () => {
     expect(screen.getAllByText("Risk 0/10")).toHaveLength(1);
   });
 
-  it("shows only a backend risk score on blocked and flagged rows, and none on a provider error", () => {
+  it("shows only a backend risk score on intervened and flagged rows, and none on a provider error", () => {
     const contentFilterBlock: Partial<GuardrailInformation> = {
       guardrail_name: "cf-block",
       guardrail_status: "guardrail_intervened",
@@ -156,7 +156,7 @@ describe("GuardrailViewer", () => {
     renderWithProviders(<GuardrailViewer data={data} />);
 
     expect(screen.getAllByText(/^Risk \d/).map((badge) => badge.textContent)).toEqual(["Risk 10/10", "Risk 7/10"]);
-    expect(screen.getAllByText("BLOCKED")).toHaveLength(2);
+    expect(screen.getAllByText("INTERVENED")).toHaveLength(2);
     expect(screen.getByText("FAILED")).toBeInTheDocument();
   });
 
