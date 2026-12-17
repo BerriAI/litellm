@@ -33,6 +33,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     KubernetesPodsResponse,
     ModelManagementAuthChecks,
@@ -67,6 +68,16 @@ from litellm.types.router import (
 
 async def _passthrough_row(update_data):
     return update_data
+
+
+def _join_transaction(prisma):
+    @contextlib.asynccontextmanager
+    async def transaction(**_):
+        yield prisma.db
+
+    prisma.db.tx = transaction
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    return prisma
 
 
 def _kubernetes_pod_router(
@@ -1659,48 +1670,62 @@ class TestDeletedAutoRouterAvailability:
         }
 
 
-class _ContendedModelDb:
-    def __init__(self, row: LiteLLM_ProxyModelTable, other_writers: tuple[Mapping[str, object], ...]) -> None:
+class _StoredModelDb:
+    def __init__(
+        self,
+        row: LiteLLM_ProxyModelTable,
+        committed_before_lock: Mapping[str, object] = MappingProxyType({}),
+        commits_before_every_lock: bool = False,
+    ) -> None:
         self.row = row
-        self.writes: tuple[Mapping[str, object], ...] = ()
-        self._other_writers = other_writers
-        self._row_locked = False
+        self.committed_before_lock = committed_before_lock
+        self.commits_before_every_lock = commits_before_every_lock
+        self.locks = 0
         self.db = self
         self.litellm_proxymodeltable = self
-        self.litellm_teamtable = SimpleNamespace(find_unique=self._find_team)
+        self.team_writes: tuple[Mapping[str, object], ...] = ()
+        self.litellm_teamtable = SimpleNamespace(find_unique=self._find_team, update=self._update_team)
 
     async def _find_team(self, *, where: Mapping[str, str]) -> LiteLLM_TeamTable:
         return LiteLLM_TeamTable(team_id=where["team_id"])
 
+    async def _update_team(
+        self, *, where: Mapping[str, str], data: Mapping[str, object], include: object = None
+    ) -> LiteLLM_TeamTable:
+        self.team_writes = (*self.team_writes, {**where, **data})
+        return LiteLLM_TeamTable(team_id=where["team_id"])
+
     async def find_unique(self, *, where: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
-        read: Final = self.row
-        if not self._row_locked and self._other_writers:
-            self._commit_next_other_writer()
-        return read
+        return self.row
 
     async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
-        self.writes = (*self.writes, data)
         self.row = self.row.model_copy(
             update={k: json.loads(v) if k in ("litellm_params", "model_info") else v for k, v in data.items()}
         )
         return self.row
 
     async def query_raw(self, query: str, *args: object) -> tuple[()]:
-        self._row_locked = self._row_locked or "FOR UPDATE" in query
+        if query.endswith("FOR UPDATE"):
+            self.locks += 1
+            self.row = self.row.model_copy(
+                update={
+                    "model_info": {
+                        **self.row.model_info,
+                        **{
+                            key: f"{value}-{self.locks}" if self.commits_before_every_lock else value
+                            for key, value in self.committed_before_lock.items()
+                        },
+                    }
+                }
+            )
         return ()
 
-    @contextlib.asynccontextmanager
-    async def tx(self, timeout: object = None) -> AsyncIterator["_ContendedModelDb"]:
-        yield self
-        self._row_locked = False
-        while self._other_writers:
-            self._commit_next_other_writer()
+    async def execute_raw(self, query: str, *args: object) -> int:
+        return 0
 
-    def _commit_next_other_writer(self) -> None:
-        self.row = self.row.model_copy(
-            update={"model_info": {**(self.row.model_info or {}), **self._other_writers[0]}}
-        )
-        self._other_writers = self._other_writers[1:]
+    @contextlib.asynccontextmanager
+    async def tx(self, timeout: object = None) -> AsyncIterator["_StoredModelDb"]:
+        yield self
 
 
 _AZURE_DEPLOYMENT_PARAMS: Final = MappingProxyType({"model": "azure/my-deployment", "api_key": "sk-existing"})
@@ -1727,20 +1752,26 @@ class TestUpdateModel:
     @staticmethod
     async def _update_model(
         stored_model_info: Mapping[str, object],
-        model_info: ModelInfo,
+        model_info: ModelInfo | None = None,
         litellm_params: Mapping[str, object] = _AZURE_DEPLOYMENT_PARAMS,
         upstream_model_card: Mapping[str, object] | None = None,
-        other_writers: tuple[Mapping[str, object], ...] = (),
         incoming_params: Mapping[str, object] = MappingProxyType({}),
-    ) -> "_ContendedModelDb":
-        db: Final = _ContendedModelDb(
+        params_to_remove: tuple[str, ...] = (),
+        blocked: bool | None = None,
+        request: PatchModelRequest | None = None,
+        route: str = "post",
+        committed_before_lock: Mapping[str, object] = MappingProxyType({}),
+        commits_before_every_lock: bool = False,
+    ) -> "_StoredModelDb":
+        db: Final = _StoredModelDb(
             LiteLLM_ProxyModelTable(
                 model_id="m1",
                 model_name="my-model",
                 litellm_params=dict(litellm_params),
                 model_info=dict(stored_model_info),
             ),
-            other_writers,
+            committed_before_lock,
+            commits_before_every_lock,
         )
         router: Final = Router(
             model_list=[
@@ -1760,14 +1791,90 @@ class TestUpdateModel:
                 new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
             ),
         ):
-            await update_model(
-                model_params=updateDeployment(
-                    litellm_params=updateLiteLLMParams(**incoming_params), model_info=model_info
+            body: Final = request or PatchModelRequest(
+                litellm_params=updateLiteLLMParams(**incoming_params),
+                model_info=model_info,
+                litellm_params_to_remove=params_to_remove,
+                blocked=blocked,
+            )
+            admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+            if route == "post":
+                await update_model(model_params=body, user_api_key_dict=admin)
+            else:
+                await patch_model(model_id="m1", patch_data=body, user_api_key_dict=admin)
+
+        return db
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["post", "patch"])
+    async def test_update_model_keeps_a_model_info_edit_committed_while_it_waited_for_the_row(self, route: str):
+        db: Final = await self._update_model(
+            {"id": "m1", "note_a": "old"},
+            ModelInfo(id="m1", note_b="mine"),
+            route=route,
+            committed_before_lock={"note_a": "theirs"},
+        )
+
+        assert (db.row.model_info["note_a"], db.row.model_info["note_b"]) == ("theirs", "mine")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["post", "patch"])
+    async def test_update_model_gives_up_with_a_conflict_when_the_row_changes_before_every_lock(self, route: str):
+        with pytest.raises(ProxyException) as conflict:
+            await self._update_model(
+                {"id": "m1", "note_a": "old"},
+                ModelInfo(id="m1", note_b="mine"),
+                route=route,
+                committed_before_lock={"note_a": "theirs"},
+                commits_before_every_lock=True,
+            )
+
+        assert conflict.value.code == "409"
+
+    @pytest.mark.asyncio
+    async def test_update_model_succeeds_when_the_read_replica_lags_behind_the_writer(self):
+        def stored(note: str) -> _StoredModelDb:
+            db: Final = _StoredModelDb(
+                LiteLLM_ProxyModelTable(
+                    model_id="m1",
+                    model_name="my-model",
+                    litellm_params=dict(_AZURE_DEPLOYMENT_PARAMS),
+                    model_info={"id": "m1", "note_a": note},
+                )
+            )
+            db.find_many = db.create = None  # RoutingPrismaWrapper only routes reads of tables that have both
+            return db
+
+        writer: Final = stored("current")
+        prisma: Final = SimpleNamespace(db=RoutingPrismaWrapper(writer=writer, reader=stored("lagging")))
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),
+            patch(
+                "litellm.proxy.proxy_server.llm_router",
+                Router(
+                    model_list=[
+                        {
+                            "model_name": "my-model",
+                            "litellm_params": dict(_AZURE_DEPLOYMENT_PARAMS),
+                            "model_info": {"id": "m1"},
+                        }
+                    ]
                 ),
+            ),
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),
+            patch("litellm.proxy.proxy_server.premium_user", True),
+            patch(  # test-quality-ok: [TQ008] the route reloads the proxy-global router with no seam to inject
+                "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+                new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
+            ),
+        ):
+            await patch_model(
+                model_id="m1",
+                patch_data=PatchModelRequest(model_info=ModelInfo(id="m1", note_b="mine")),
                 user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
             )
 
-        return db
+        assert (writer.row.model_info["note_a"], writer.row.model_info["note_b"]) == ("current", "mine")
 
     @pytest.mark.asyncio
     async def test_update_model_keeps_stored_litellm_params_the_request_does_not_send(self):
@@ -1788,11 +1895,12 @@ class TestUpdateModel:
         assert {key: db.row.litellm_params.get(key) for key in expected} == expected
 
     @pytest.mark.asyncio
-    async def test_update_model_removes_undeclared_litellm_params_the_request_sends_as_null(self):
+    async def test_update_model_keeps_litellm_params_sent_as_null_and_removes_only_the_named_ones(self):
         stored: Final = {
             **_AZURE_DEPLOYMENT_PARAMS,
             "guardrails": ["pii-mask"],
             "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "use_xai_oauth": True,
             "request_timeout": 600,
         }
 
@@ -1800,44 +1908,15 @@ class TestUpdateModel:
             {"id": "m1"},
             ModelInfo(id="m1"),
             litellm_params=stored,
-            incoming_params={"guardrails": None, "thinking": None, "api_key": None},
+            incoming_params={"guardrails": None, "use_xai_oauth": None, "api_key": None},
+            params_to_remove=("thinking",),
         )
 
         persisted: Final = db.row.litellm_params
-        assert {key: persisted.get(key) for key in ("guardrails", "thinking", "api_key", "request_timeout")} == {
-            "guardrails": None,
-            "thinking": None,
-            "api_key": stored["api_key"],
-            "request_timeout": 600,
-        }
-
-    @pytest.mark.asyncio
-    async def test_update_model_resets_a_declared_flag_sent_as_null_and_keeps_one_left_out(self):
-        stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "use_xai_oauth": True, "use_in_pass_through": True}
-
-        db: Final = await self._update_model(
-            {"id": "m1"},
-            ModelInfo(id="m1"),
-            litellm_params=stored,
-            incoming_params={"use_xai_oauth": None},
-        )
-
-        persisted: Final = db.row.litellm_params
-        assert (persisted.get("use_xai_oauth"), persisted.get("use_in_pass_through")) == (False, True)
-
-    @pytest.mark.asyncio
-    async def test_update_model_replaces_stored_litellm_params_the_request_sends(self):
-        stored: Final = {**_AZURE_DEPLOYMENT_PARAMS, "guardrails": ["pii-mask"], "request_timeout": 600}
-
-        db: Final = await self._update_model(
-            {"id": "m1"},
-            ModelInfo(id="m1"),
-            litellm_params=stored,
-            incoming_params={"guardrails": ["toxicity"], "request_timeout": 30},
-        )
-
-        expected: Final = {**stored, "guardrails": ["toxicity"], "request_timeout": 30}
-        assert {key: db.row.litellm_params.get(key) for key in expected} == expected
+        kept: Final = ("guardrails", "use_xai_oauth", "request_timeout")
+        assert {key: persisted.get(key) for key in kept} == {key: stored[key] for key in kept}
+        assert persisted.get("api_key") is not None
+        assert "thinking" not in persisted
 
     @pytest.mark.asyncio
     async def test_update_model_persists_sent_model_info_over_stored_fields(self):
@@ -1851,49 +1930,37 @@ class TestUpdateModel:
 
         db: Final = await self._update_model(
             stored,
-            ModelInfo(id="m1", base_model="test-provider/test-model", mode="chat", db_model=False, team_id="team-b"),
+            ModelInfo(id="m1", base_model="test-provider/test-model", mode="chat", db_model=False),
         )
 
         persisted: Final = db.row.model_info
         assert persisted is not None
         assert persisted["base_model"] == "test-provider/test-model"
         assert persisted["mode"] == "chat"
-        assert {k: persisted[k] for k in ("db_model", "tier", "team_id")} == {
-            "db_model": True,
+        assert {k: persisted[k] for k in ("tier", "team_id")} == {
             "tier": "paid",
             "team_id": "team-a",
         }
 
     @pytest.mark.asyncio
     async def test_update_model_with_only_an_id_leaves_model_info_untouched(self):
-        db: Final = await self._update_model({"id": "m1", "base_model": "my-deployment"}, ModelInfo(id="m1"))
+        stored: Final = {"id": "m1", "base_model": "my-deployment"}
 
-        assert tuple("model_info" in write for write in db.writes) == (False,)
-
-    @pytest.mark.asyncio
-    async def test_update_model_resending_the_stored_model_info_does_not_rewrite_it(self):
-        db: Final = await self._update_model(
-            {"id": "m1", "db_model": True, "tier": "paid", "mode": "chat"},
-            ModelInfo(id="m1", tier="paid", mode="chat"),
-        )
-
-        assert tuple("model_info" in write for write in db.writes) == (False,)
-
-    @pytest.mark.asyncio
-    async def test_update_model_keeps_model_info_fields_a_concurrent_writer_stored(self):
-        db: Final = await self._update_model(
-            {"id": "m1", "db_model": True, "mode": "embedding"},
-            ModelInfo(id="m1", mode="chat"),
-            other_writers=(MappingProxyType({"access_groups": ["group-a"]}), MappingProxyType({"tier": "paid"})),
-        )
+        db: Final = await self._update_model(stored, ModelInfo(id="m1"))
 
         persisted: Final = db.row.model_info
         assert persisted is not None
-        assert {k: persisted.get(k) for k in ("mode", "access_groups", "tier")} == {
-            "mode": "chat",
-            "access_groups": ["group-a"],
-            "tier": "paid",
-        }
+        assert {key: persisted.get(key) for key in stored} == stored
+
+    @pytest.mark.asyncio
+    async def test_update_model_resending_the_stored_model_info_keeps_it(self):
+        stored: Final = {"id": "m1", "tier": "paid", "mode": "chat"}
+
+        db: Final = await self._update_model(stored, ModelInfo(id="m1", tier="paid", mode="chat"))
+
+        persisted: Final = db.row.model_info
+        assert persisted is not None
+        assert {key: persisted.get(key) for key in stored} == stored
 
     @pytest.mark.asyncio
     async def test_update_model_does_not_pin_values_echoed_from_model_info(self):
@@ -1936,38 +2003,62 @@ class TestUpdateModel:
         assert {k: persisted.get(k) for k in typed} == typed
 
     @pytest.mark.asyncio
-    async def test_update_model_keeps_stored_value_when_a_field_is_sent_blank(self):
-        db: Final = await self._update_model(
-            {"id": "m1", "base_model": "my-deployment", "mode": "chat"},
-            ModelInfo(id="m1", base_model="test-provider/test-model", mode=""),
-        )
+    async def test_update_model_sets_the_paused_flag_sent_at_the_top_level(self):
+        db: Final = await self._update_model({"id": "m1"}, ModelInfo(id="m1"), blocked=True)
+
+        assert db.row.blocked is True
+
+    @pytest.mark.asyncio
+    async def test_update_model_moves_the_model_to_the_team_sent_in_model_info(self):
+        db: Final = await self._update_model({"id": "m1"}, ModelInfo(id="m1", team_id="team-b"))
 
         persisted: Final = db.row.model_info
         assert persisted is not None
-        assert persisted["base_model"] == "test-provider/test-model"
-        assert persisted["mode"] == "chat"
+        assert persisted["team_id"] == "team-b"
+        assert [write["team_id"] for write in db.team_writes] == ["team-b"]
 
     @pytest.mark.asyncio
-    async def test_update_model_ignores_ptu_blocked_and_pricing_fields(self):
-        db: Final = await self._update_model(
-            {"id": "m1"},
-            ModelInfo(
-                id="m1", base_model="test-provider/test-model", ptu_count=5, blocked=True, input_cost_per_token=0.5
-            ),
-        )
+    async def test_update_model_stores_the_same_row_as_patch_for_a_whole_model_info_body(self):
+        stored: Final = {"id": "m1", "base_model": "my-deployment", "mode": "chat", "tier": "paid"}
+        body: Final = {
+            "model_name": "my-model",
+            "litellm_params": {"rpm": 7, "guardrails": None},
+            "model_info": {
+                "id": "m1",
+                "db_model": True,
+                "base_model": "test-provider/test-model",
+                "mode": "",
+                "created_by": "someone",
+                "blocked": True,
+                "direct_access": True,
+                "access_via_team_ids": ["team-a"],
+                "input_cost_per_token": 0.5,
+            },
+            "litellm_params_to_remove": ["api_version"],
+        }
 
-        persisted: Final = db.row.model_info
-        assert persisted is not None
-        assert persisted["base_model"] == "test-provider/test-model"
-        assert not {"ptu_count", "blocked", "input_cost_per_token"} & persisted.keys()
+        posted: Final = await self._update_model(stored, request=PatchModelRequest.model_validate(body))
+        patched: Final = await self._update_model(stored, request=PatchModelRequest.model_validate(body), route="patch")
+
+        assert posted.row.model_info == patched.row.model_info
+        assert posted.row.model_info is not None
+        assert posted.row.model_info["base_model"] == "test-provider/test-model"
+        assert posted.row.model_info["tier"] == "paid"
+        without_ciphertext: Final = lambda row: {k: v for k, v in row.litellm_params.items() if k != "api_key"}
+        assert without_ciphertext(posted.row) == without_ciphertext(patched.row)
+        assert posted.row.litellm_params["rpm"] == 7
+        assert "api_version" not in posted.row.litellm_params
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("access_groups", [5, "group-a", ["group-a", 5], {"group": "group-a"}])
-    async def test_update_model_rejects_access_groups_that_are_not_a_list_of_strings(self, access_groups: object):
-        with pytest.raises(ProxyException) as error:
-            await self._update_model({"id": "m1"}, ModelInfo.model_validate({"id": "m1", "access_groups": access_groups}))
+    async def test_update_model_refuses_ptu_fields_while_ptu_cost_attribution_is_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", raising=False)
 
-        assert error.value.code == "400"
+        with pytest.raises(HTTPException, match="PTU cost attribution is disabled") as error:
+            await self._update_model({"id": "m1"}, ModelInfo(id="m1", ptu_count=5))
+
+        assert error.value.status_code == 400
 
     @pytest.mark.asyncio
     async def test_update_model_saves_access_groups_sent_as_a_list_of_strings(self):
@@ -1978,31 +2069,6 @@ class TestUpdateModel:
         persisted: Final = db.row.model_info
         assert persisted is not None
         assert persisted["access_groups"] == ["group-a", "group-b"]
-
-    def test_update_model_does_not_pin_the_previous_base_models_echoed_values(self):
-        from litellm.proxy.management_endpoints.model_management_endpoints import legacy_update_model_info_changes
-
-        catalog: Final = MappingProxyType(
-            {"test-provider/previous": MappingProxyType({"supported_openai_params": ["previous-only-param"]})}
-        )
-        stored: Final = Deployment(
-            model_name="my-model",
-            litellm_params=LiteLLM_Params(model="test-provider/my-deployment"),
-            model_info=ModelInfo(id="m1", base_model="test-provider/previous"),
-        )
-
-        changes: Final = legacy_update_model_info_changes(
-            stored,
-            ModelInfo(
-                id="m1",
-                base_model="test-provider/next",
-                key="test-provider/previous",
-                supported_openai_params=["previous-only-param"],
-            ),
-            loaded_catalog=lambda: catalog,
-        )
-
-        assert dict(changes) == {"base_model": "test-provider/next"}
 
     @pytest.mark.asyncio
     async def test_update_model_saves_a_value_the_previous_base_model_has_in_the_catalog(self):
@@ -2023,31 +2089,6 @@ class TestUpdateModel:
         }
 
     @pytest.mark.asyncio
-    async def test_update_model_does_not_pin_discovered_limits_or_team_access_echoed_from_model_info(self):
-        db: Final = await self._update_model(
-            {"id": "m1"},
-            ModelInfo(
-                id="m1",
-                base_model="test-provider/test-model",
-                key="test-provider/test-model",
-                max_input_tokens=128000,
-                max_output_tokens=64000,
-                direct_access=True,
-                access_via_team_ids=["team-a"],
-            ),
-            litellm_params=_LOCAL_DEPLOYMENT_PARAMS,
-            upstream_model_card=MappingProxyType(
-                {"id": "local-model", "max_model_len": 128000, "max_output_tokens": 32000}
-            ),
-        )
-
-        persisted: Final = db.row.model_info
-        assert persisted is not None
-        assert persisted["base_model"] == "test-provider/test-model"
-        assert persisted["max_output_tokens"] == 64000
-        assert not {"max_input_tokens", "direct_access", "access_via_team_ids"} & persisted.keys()
-
-    @pytest.mark.asyncio
     async def test_update_model_does_not_copy_litellm_params_pricing_into_model_info(self):
         db: Final = await self._update_model(
             {"id": "m1"},
@@ -2056,7 +2097,9 @@ class TestUpdateModel:
         )
 
         persisted: Final = db.row.model_info
-        assert persisted == {"id": "m1", "tier": "paid"}
+        assert persisted is not None
+        assert persisted["tier"] == "paid"
+        assert "input_cost_per_token" not in persisted
 
     @pytest.mark.asyncio
     async def test_update_model_resets_a_stored_override_echoed_back_at_its_catalog_value(self):
@@ -2110,7 +2153,7 @@ class TestUpdateModel:
         updated_row = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
 
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
 
@@ -2148,7 +2191,7 @@ class TestUpdateModel:
             mock_clear_cache.assert_awaited_once_with()
 
     @pytest.mark.asyncio
-    async def test_update_model_legacy_null_credential_name_is_not_a_detach_for_non_admin(self):
+    async def test_update_model_refuses_a_null_credential_name_from_a_non_admin(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_model
 
         model_id = "legacy-null-credential"
@@ -2187,19 +2230,16 @@ class TestUpdateModel:
                 new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
             ),
         ):
-            await update_model(
-                model_params=updateDeployment(
-                    litellm_params=updateLiteLLMParams(
-                        model="openai/gpt-4o-mini", litellm_credential_name=None
+            with pytest.raises(ProxyException, match="Only a proxy admin can detach a stored credential"):
+                await update_model(
+                    model_params=PatchModelRequest(
+                        litellm_params=updateLiteLLMParams(model="openai/gpt-4o-mini", litellm_credential_name=None),
+                        model_info=ModelInfo(id=model_id),
                     ),
-                    model_info=ModelInfo(id=model_id),
-                ),
-                user_api_key_dict=team_admin,
-            )
+                    user_api_key_dict=team_admin,
+                )
 
-        mock_prisma.db.litellm_proxymodeltable.update.assert_awaited_once()
-        persisted = json.loads(mock_prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
-        assert persisted["litellm_credential_name"] == "shared-credential"
+        mock_prisma.db.litellm_proxymodeltable.update.assert_not_awaited()
 
 
 class TestUpdatePublicModelGroups:
@@ -4128,20 +4168,8 @@ def _patched_max_input_tokens(db_model: Deployment, model_info: ModelInfo, route
     return json.loads(result["model_info"]).get("max_input_tokens")
 
 
-def _legacy_updated_max_input_tokens(db_model: Deployment, model_info: ModelInfo, router: Router) -> object:
-    from litellm.proxy.management_endpoints.model_management_endpoints import (
-        _ListedRow,
-        legacy_update_model_info_changes,
-    )
-
-    return legacy_update_model_info_changes(db_model, model_info, listed_row=_ListedRow(None, router)).get(
-        "max_input_tokens"
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved_max_input_tokens", [_patched_max_input_tokens, _legacy_updated_max_input_tokens])
-async def test_a_typed_limit_equal_to_the_discovered_one_is_saved(saved_max_input_tokens):
+async def test_a_typed_limit_equal_to_the_discovered_one_is_saved():
     deployment: Final = MappingProxyType(
         {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
     )
@@ -4149,7 +4177,7 @@ async def test_a_typed_limit_equal_to_the_discovered_one_is_saved(saved_max_inpu
     await _discover_from_upstream(router, {"id": "local-model", "max_model_len": 128000})
     assert router.registry().discovered_model_info("m1")["max_input_tokens"] == 128000
 
-    saved: Final = saved_max_input_tokens(
+    saved: Final = _patched_max_input_tokens(
         Deployment.model_validate(dict(deployment)), ModelInfo(id="m1", max_input_tokens=128000), router
     )
 
@@ -4159,11 +4187,7 @@ async def test_a_typed_limit_equal_to_the_discovered_one_is_saved(saved_max_inpu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("listed_name", ["openrouter/vendor/capped", None], ids=["listed-row", "key-only"])
 async def test_saving_an_expanded_openrouter_wildcard_row_does_not_pin_its_catalog_limits(listed_name):
-    from litellm.proxy.management_endpoints.model_management_endpoints import (
-        _ListedRow,
-        legacy_update_model_info_changes,
-        update_db_model,
-    )
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
     from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
 
     wildcard: Final = MappingProxyType(
@@ -4197,16 +4221,9 @@ async def test_saving_an_expanded_openrouter_wildcard_row_does_not_pin_its_catal
             listed_name=listed_name,
         )["model_info"]
     )
-    legacy: Final = legacy_update_model_info_changes(
-        db_model,
-        ModelInfo.model_validate({**shown, "access_groups": ["prod"]}),
-        loaded_catalog=lambda: {},
-        listed_row=_ListedRow(listed_name, router),
-    )
 
     shown_fields: Final = ("key", "max_tokens", "max_input_tokens", "max_output_tokens")
     assert patched["tpm"] == 5 and [patched.get(field) for field in shown_fields] == [None] * 4
-    assert legacy.get("access_groups") == ["prod"] and [legacy.get(field) for field in shown_fields] == [None] * 4
 
 
 def _build_db_model_for_blocked_test():
@@ -5142,10 +5159,7 @@ class TestModelInfoServerDerivedPricingFilter:
         self, monkeypatch: pytest.MonkeyPatch
     ):
         import litellm
-        from litellm.proxy.management_endpoints.model_management_endpoints import (
-            legacy_update_model_info_prices,
-            update_db_model,
-        )
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
         db_model: Final = Deployment(
@@ -5162,14 +5176,10 @@ class TestModelInfoServerDerivedPricingFilter:
         )
 
         assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
-        assert legacy_update_model_info_prices(db_model, price, switch) == {}
 
     def test_a_price_shown_for_any_model_of_a_wildcard_is_not_stored_when_the_save_names_no_row(self):
         import litellm
-        from litellm.proxy.management_endpoints.model_management_endpoints import (
-            legacy_update_model_info_prices,
-            update_db_model,
-        )
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
         db_model: Final = Deployment(
@@ -5183,35 +5193,8 @@ class TestModelInfoServerDerivedPricingFilter:
         patched: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed))
 
         assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
-        assert legacy_update_model_info_prices(db_model, echoed, updateLiteLLMParams()) == {}
-        assert legacy_update_model_info_prices(db_model, typed, updateLiteLLMParams()) == {
-            "input_cost_per_token": shown * 3.7
-        }
-
-    def test_legacy_update_stores_model_info_prices_unless_litellm_params_sets_a_price(self):
-        from litellm.proxy.management_endpoints.model_management_endpoints import legacy_update_model_info_prices
-
-        db_model = Deployment(
-            model_name="my-model",
-            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
-            model_info=ModelInfo(id="dep-legacy-price-0"),
-        )
-        sent: Final = ModelInfo.model_validate(
-            {"id": "dep-legacy-price-0", "input_cost_per_token": 0.5, "output_cost_per_token_above_200k_tokens": 0.75}
-        )
-
-        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams()) == {
-            "input_cost_per_token": 0.5,
-            "output_cost_per_token_above_200k_tokens": 0.75,
-        }
-        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=0.25)) == {}
-        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=None)) == {
-            "output_cost_per_token_above_200k_tokens": 0.75
-        }
-        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(rpm=5)) == {
-            "input_cost_per_token": 0.5,
-            "output_cost_per_token_above_200k_tokens": 0.75,
-        }
+        retyped: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=typed))
+        assert json.loads(retyped["litellm_params"])["input_cost_per_token"] == shown * 3.7
 
     def test_output_vector_size_and_client_owned_fields_survive(self):
         """`output_vector_size` sits on the pricing model but is an embedding dimension,
@@ -5437,39 +5420,6 @@ class TestModelInfoCostMapEchoFilter:
         info: Final = json.loads(result["model_info"])
         assert info["access_groups"] == ["prod"]
         assert set(info).isdisjoint(entry), "one listed model's metadata must not be saved onto the whole wildcard"
-
-    def test_legacy_update_echo_of_an_expanded_wildcard_row_is_not_persisted_on_the_wildcard(self):
-        import litellm
-        from litellm.proxy.management_endpoints.model_management_endpoints import (
-            _ListedRow,
-            legacy_update_model_info_changes,
-        )
-        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
-
-        router: Final = litellm.Router(
-            model_list=[
-                {
-                    "model_name": "my-openai/*",
-                    "litellm_params": {"model": "openai/*", "api_key": "x"},
-                    "model_info": {"id": "dep-echo-wildcard"},
-                }
-            ]
-        )
-        entry: Final = litellm.get_model_info("openai/gpt-5.6")
-        db_model: Final = Deployment(
-            model_name="my-openai/*",
-            litellm_params=LiteLLM_Params(model="openai/*"),
-            model_info=ModelInfo(id="dep-echo-wildcard"),
-        )
-
-        changes: Final = legacy_update_model_info_changes(
-            db_model,
-            ModelInfo(**{**entry, "id": "dep-echo-wildcard", "access_groups": ["prod"]}),
-            loaded_catalog=lambda: {},
-            listed_row=_ListedRow("my-openai/gpt-5.6", router),
-        )
-
-        assert dict(changes) == {"access_groups": ["prod"]}
 
     @pytest.mark.asyncio
     async def test_echo_of_a_team_wildcard_row_is_not_persisted_on_the_wildcard(self):
@@ -6354,7 +6304,7 @@ class TestPatchModelBlockedAuthGate:
         updated_row = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
 
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
             return_value=existing_row
         )
@@ -6409,7 +6359,7 @@ class TestPatchModelRowDeletedBeforeWrite:
         }
         existing_row.model_dump_json.return_value = "{}"
 
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
             return_value=existing_row
         )
@@ -7343,6 +7293,7 @@ class TestStrategyRouterWriteValidation:
                 create=AsyncMock(),
                 update=AsyncMock(),
                 find_many=AsyncMock(side_effect=self._find_many),
+                find_unique=AsyncMock(return_value=None),
             )
 
         async def _find_many(self, where: object = None) -> tuple[LiteLLM_ProxyModelTable, ...]:
@@ -8048,7 +7999,6 @@ class TestStrategyRouterWriteValidation:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("config", [_V2, _CAPABILITY, _FUSE])
     async def test_update_model_refuses_switching_another_router_to_gated_classifier(self, config: Mapping[str, object]) -> None:
-        from litellm.proxy._types import ProxyException
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             update_model,
         )
@@ -8080,7 +8030,7 @@ class TestStrategyRouterWriteValidation:
                 new=AsyncMock(return_value=None),
             ),
         ):
-            with pytest.raises(ProxyException) as exc_info:
+            with pytest.raises(HTTPException) as exc_info:
                 await update_model(
                     model_params=updateDeployment(
                         litellm_params=updateLiteLLMParams(complexity_router_config=config),
@@ -8088,7 +8038,7 @@ class TestStrategyRouterWriteValidation:
                     ),
                     user_api_key_dict=admin,
                 )
-            assert exc_info.value.code == "403"
+            assert exc_info.value.status_code == 403
             fake.tx_obj.litellm_proxymodeltable.update.assert_not_awaited()
             fake.litellm_proxymodeltable.update.assert_not_awaited()
 
@@ -9222,6 +9172,8 @@ class TestAccessGroupModelSync:
                 return [{"access_group_id": "ag-1"}]
             if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')):
                 return []
+            if sql.endswith("FOR UPDATE"):
+                return []
             assert sql.startswith("WITH ")
             return TestAccessGroupModelSync._ALLOWLIST_ROWS
 
@@ -9332,7 +9284,8 @@ class TestAccessGroupModelSync:
                 model_id="m-same", patch_data=updateDeployment(blocked=True), user_api_key_dict=self._admin()
             )
 
-        mock_prisma.db.query_raw.assert_not_awaited()
+        assert self._access_group_updates(mock_prisma) == []
+        assert self._allowlist_updates(mock_prisma) == []
         invalidate.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -10988,14 +10941,11 @@ class TestTeamMemberAutoRouterWrites:
         )
         with self._environment(database, row):
             if reset_field is not None:
-                expected_error: Final = HTTPException if endpoint == "patch" else ProxyException
-                with pytest.raises(expected_error, match="Team members cannot change classifier connections") as denied:
+                with pytest.raises(HTTPException, match="Team members cannot change classifier connections") as denied:
                     await (
                         patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
                     )
-                assert (
-                    denied.value.status_code if isinstance(denied.value, HTTPException) else int(denied.value.code)
-                ) == 403
+                assert denied.value.status_code == 403
                 database.transaction.litellm_proxymodeltable.update.assert_not_awaited()
                 assert row.litellm_params == secret_params
                 return
@@ -11278,7 +11228,7 @@ class TestModelManagementActorEdges:
         existing_row.model_dump_json.return_value = "{}"
         updated_row: Final = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
-        prisma: Final = MagicMock()
+        prisma: Final = _join_transaction(MagicMock())
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
         router: Final = MagicMock()
@@ -11327,7 +11277,7 @@ class TestModelManagementActorEdges:
         existing_row.model_dump_json.return_value = "{}"
         updated_row: Final = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
-        prisma: Final = MagicMock()
+        prisma: Final = _join_transaction(MagicMock())
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
         router: Final = MagicMock()
@@ -11449,7 +11399,7 @@ class TestModelManagementActorEdges:
             created_by="admin",
             updated_by="admin",
         )
-        prisma: Final = MagicMock()
+        prisma: Final = _join_transaction(MagicMock())
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
         router: Final = MagicMock()
@@ -11958,7 +11908,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         updated_row = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
 
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
 
@@ -12082,7 +12032,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         }
         existing_row.model_dump_json.return_value = "{}"
 
-        mock_prisma: Final = MagicMock()
+        mock_prisma: Final = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
@@ -12306,7 +12256,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         updated_row = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
 
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -12591,7 +12541,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
         plain_row.model_dump_json.return_value = "{}"
         updated_row = MagicMock()
         updated_row.model_dump_json.return_value = "{}"
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=plain_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
         monkeypatch.setattr(
@@ -12731,7 +12681,7 @@ class TestFederationGateScopesToWhatTheWriteTouches:
             team_alias="wif-scope-team",
             members_with_roles=[Member(user_id="team_admin", role="admin")],
         )
-        mock_prisma = MagicMock()
+        mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
@@ -13060,7 +13010,7 @@ async def test_delete_model_reports_an_unknown_model_id_as_a_request_error_not_a
 
 
 @pytest.mark.asyncio
-async def test_update_model_reports_an_unknown_model_id_as_a_request_error_not_an_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_update_model_reports_an_unknown_model_id_as_not_found_not_an_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.model_management_endpoints import update_model
 
@@ -13068,6 +13018,7 @@ async def test_update_model_reports_an_unknown_model_id_as_a_request_error_not_a
     prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
 
     with pytest.raises(ProxyException) as exc_info:
         await update_model(
@@ -13075,8 +13026,8 @@ async def test_update_model_reports_an_unknown_model_id_as_a_request_error_not_a
             user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 
-    assert (exc_info.value.code, exc_info.value.type) == ("400", "invalid_request_error")
-    assert exc_info.value.message == "model not found"
+    assert (exc_info.value.code, exc_info.value.type) == ("404", "not_found_error")
+    assert exc_info.value.message == "Model no-such-model not found on proxy."
 
 
 @pytest.mark.asyncio
@@ -13740,7 +13691,7 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
     async def delete(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
         return table.pop(where["model_id"])
 
-    prisma: Final = MagicMock()
+    prisma: Final = _join_transaction(MagicMock())
     prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
