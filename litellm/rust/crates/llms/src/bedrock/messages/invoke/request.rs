@@ -9,7 +9,7 @@ use crate::{
     Error, ErrorDetail,
     anthropic::{
         beta_gated_fields::strip_beta_gated_request,
-        messages::transformation::transform_messages_request,
+        messages::{thinking::effort_for_budget, transformation::transform_messages_request},
     },
     base_llm::{
         auth::Headers,
@@ -286,19 +286,6 @@ pub(super) fn supports_extended_thinking_on_bedrock(
             .any(|pattern| lowered.contains(pattern))
 }
 
-/// Port of Python's `_effort_from_thinking_budget`.
-fn effort_from_thinking_budget(budget: i128, budgets: &ThinkingBudgets) -> &'static str {
-    if budget >= i128::from(budgets.xhigh) {
-        "xhigh"
-    } else if budget >= i128::from(budgets.high) {
-        "high"
-    } else if budget >= i128::from(budgets.medium) {
-        "medium"
-    } else {
-        "low"
-    }
-}
-
 /// Port of Python's `_resolve_clear_thinking_budget_tokens`.
 fn resolve_clear_thinking_budget_tokens(
     value: Option<&Value>,
@@ -334,6 +321,7 @@ fn resolve_clear_thinking_budget_tokens(
 fn inject_adaptive_thinking_for_clear_thinking(
     body: &mut Body,
     budget: i128,
+    capabilities: &MessagesModelCapabilities,
     budgets: &ThinkingBudgets,
     drops_unknown: bool,
 ) {
@@ -341,9 +329,10 @@ fn inject_adaptive_thinking_for_clear_thinking(
         Some(Value::Object(output_config)) => output_config.clone(),
         _ => Map::new(),
     };
-    output_config
-        .entry("effort")
-        .or_insert_with(|| Value::String(effort_from_thinking_budget(budget, budgets).into()));
+    output_config.entry("effort").or_insert_with(|| {
+        let effort: &'static str = effort_for_budget(budgets, budget, capabilities).into();
+        Value::String(effort.into())
+    });
     let thinking = match body.get("thinking") {
         Some(Value::Object(thinking)) => thinking.clone(),
         _ => Map::new(),
@@ -378,13 +367,21 @@ fn ensure_thinking_for_clear_thinking_context_management(
     if let Some(Value::Object(thinking)) = body.get("thinking") {
         match thinking.get("type").and_then(Value::as_str) {
             Some("adaptive") => return Ok(false),
-            Some("enabled") if !adaptive => return Ok(false),
+            Some("enabled") if !adaptive || capabilities.bedrock.supports_legacy_thinking => {
+                return Ok(false);
+            }
             Some("enabled") => {
                 let budget = resolve_clear_thinking_budget_tokens(
                     thinking.get("budget_tokens"),
                     budgets.bedrock_min,
                 )?;
-                inject_adaptive_thinking_for_clear_thinking(body, budget, budgets, drops_unknown);
+                inject_adaptive_thinking_for_clear_thinking(
+                    body,
+                    budget,
+                    capabilities,
+                    budgets,
+                    drops_unknown,
+                );
                 return Ok(true);
             }
             _ => {}
@@ -411,6 +408,7 @@ fn ensure_thinking_for_clear_thinking_context_management(
         inject_adaptive_thinking_for_clear_thinking(
             body,
             i128::from(minimum),
+            capabilities,
             budgets,
             drops_unknown,
         );
@@ -717,6 +715,22 @@ mod tests {
         }
     }
 
+    fn adaptive_with(supports_legacy_thinking: bool, xhigh: bool) -> MessagesModelCapabilities {
+        let base = adaptive();
+        let capabilities = MessagesModelCapabilities {
+            supports_legacy_thinking,
+            effort_tiers: SupportedEffortTiers {
+                xhigh,
+                ..base.effort_tiers
+            },
+            ..base
+        };
+        MessagesModelCapabilities {
+            bedrock: with_invoke_flags(capabilities.bedrock, &capabilities),
+            ..capabilities
+        }
+    }
+
     fn with_bedrock(
         capabilities: MessagesModelCapabilities,
         bedrock: BedrockCapabilities,
@@ -976,6 +990,8 @@ mod tests {
     #[case::non_adaptive_injects_enabled(MessagesModelCapabilities::default(), json!({"max_tokens": 32000}), true, Some(json!({"type": "enabled", "budget_tokens": 1024})), None)]
     #[case::max_tokens_too_small(MessagesModelCapabilities::default(), json!({"max_tokens": 1024}), false, None, None)]
     #[case::display_updates_preserved(adaptive(), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 8192, "display": "updates"}}), true, Some(json!({"display": "updates", "type": "adaptive"})), Some("xhigh"))]
+    #[case::legacy_thinking_model_keeps_enabled(adaptive_with(true, false), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), false, Some(json!({"type": "enabled", "budget_tokens": 31999})), None)]
+    #[case::adaptive_without_xhigh_rounds_down_to_high(adaptive_with(false, false), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
     fn clear_thinking_injects_the_thinking_bedrock_requires(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] request: Value,
@@ -1006,19 +1022,6 @@ mod tests {
                     .and_then(Value::as_str)
             ),
             (injected, thinking, effort)
-        );
-    }
-
-    #[rstest]
-    #[case::xhigh(8192, "xhigh")]
-    #[case::high(4096, "high")]
-    #[case::medium(2048, "medium")]
-    #[case::low(2047, "low")]
-    #[case::zero(0, "low")]
-    fn effort_follows_thinking_budget_tiers(#[case] budget: i128, #[case] expected: &str) {
-        assert_eq!(
-            effort_from_thinking_budget(budget, &ThinkingBudgets::default()),
-            expected
         );
     }
 

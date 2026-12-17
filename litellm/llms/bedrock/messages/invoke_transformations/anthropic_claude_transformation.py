@@ -8,12 +8,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_native_request
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
-from litellm.constants import (
-    BEDROCK_MIN_THINKING_BUDGET_TOKENS,
-    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
-)
+from litellm.constants import BEDROCK_MIN_THINKING_BUDGET_TOKENS
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
     AnthropicConfig,
@@ -312,7 +307,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             t: Final = thinking.get("type")
             if t == "adaptive":
                 return False
-            if t == "enabled" and not is_adaptive_thinking_model:
+            if t == "enabled" and (
+                not is_adaptive_thinking_model or AnthropicModelInfo.supports_legacy_thinking(model, "bedrock")
+            ):
                 return False
             if t == "enabled":
                 budget_tokens: Final = self._resolve_clear_thinking_budget_tokens(thinking.get("budget_tokens"))
@@ -359,16 +356,6 @@ class AmazonAnthropicClaudeMessagesConfig(
             return BEDROCK_MIN_THINKING_BUDGET_TOKENS
         return int(budget_tokens)
 
-    @staticmethod
-    def _effort_from_thinking_budget(budget_tokens: int) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
-
     def _inject_adaptive_thinking_for_clear_thinking(
         self, anthropic_messages_request: dict[str, object], budget_tokens: int, model: str, drop_params: bool
     ) -> None:
@@ -379,7 +366,12 @@ class AmazonAnthropicClaudeMessagesConfig(
         output_config = anthropic_messages_request.get("output_config")
         if not isinstance(output_config, dict):
             output_config = {}
-        output_config.setdefault("effort", self._effort_from_thinking_budget(budget_tokens))
+        output_config.setdefault(
+            "effort",
+            AnthropicModelInfo.legacy_budget_to_effort(
+                model=model, budget_tokens=budget_tokens, custom_llm_provider="bedrock"
+            ),
+        )
         thinking: Final = validated_object_mapping(anthropic_messages_request.get("thinking"))
         carried: Final = carried_thinking_keys(
             thinking or {}, rebuilt_keys=frozenset(("type", "budget_tokens")), drop_params=drop_params
