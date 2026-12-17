@@ -7,6 +7,10 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 - A refactor here never changes a billed number. A change that does move one is a pricing change, and the PR says so
 - A model's price lives in its cost map row (`model_prices_and_context_window.json` and its backup copy). Do not write a rate, a model name check, or a per-model branch in this folder when a row field can carry it
 
+## Cost map flag names
+
+- A flag that only Gemini models carry starts with `gemini_`, as `gemini_native_audio` and `gemini_audio_only_live` do. A capability is `gemini_supports_<thing>` and a behavior is `gemini_uses_<thing>`. Do not name one `supports_gemini_<thing>`
+
 ## Routing
 
 - `cost_route` in `routes.py` is the only place a call type is mapped to a route, and the `match` at the end of `completion_cost` is the only place a route is dispatched. A new kind of call gets a route type, a line in `cost_route`, and a `case` in that `match`
