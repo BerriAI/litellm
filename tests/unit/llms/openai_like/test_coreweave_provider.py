@@ -91,3 +91,20 @@ def test_coreweave_wildcard_lists_prefixed_models() -> None:
     models: Final = get_known_models_from_wildcard("coreweave/*")
     assert _ROUTE in models
     assert all(model.startswith("coreweave/") for model in models)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_shared_models_have_the_same_prices_and_limits_under_either_prefix() -> None:
+    fields: Final = (
+        "input_cost_per_token",
+        "cache_read_input_token_cost",
+        "output_cost_per_token",
+        "max_input_tokens",
+        "max_output_tokens",
+    )
+    for route in litellm.coreweave_models:
+        wandb: Final = route.replace("coreweave/", "wandb/", 1)
+        if wandb in litellm.model_cost:
+            assert {key: litellm.model_cost[route].get(key) for key in fields} == {
+                key: litellm.model_cost[wandb].get(key) for key in fields
+            }, route
