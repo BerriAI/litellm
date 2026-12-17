@@ -101,3 +101,35 @@ def test_reports_whether_a_provider_returned_total_is_billed_over_the_models_own
 ):
     monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_price_wins)
     assert _runtime_pricing(litellm_params, {}).provider_cost_beats_custom_price is provider_cost_beats_custom_price
+
+
+_PTU_MODEL_INFO = {
+    "ptu_count": 15,
+    "cost_per_ptu_per_hour": 2,
+    "ptu_effective_from": "2026-07-01T00:00:00+00:00",
+    "team_id": "team-a",
+}
+
+
+def test_a_model_without_ptu_config_reports_no_ptu():
+    assert _runtime_pricing({}, {}).ptu is None
+
+
+def test_ptu_config_is_reported_and_bills_flat_cost_when_attribution_is_on(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "true")
+    ptu = _runtime_pricing({}, _PTU_MODEL_INFO).ptu
+    assert ptu is not None
+    assert ptu.model_dump(mode="json") == {
+        "ptu_count": 15,
+        "cost_per_ptu_per_hour": 2,
+        "ptu_effective_from": "2026-07-01T00:00:00Z",
+        "ptu_effective_to": None,
+        "bills_flat_cost": True,
+    }
+
+
+def test_ptu_config_does_not_bill_flat_cost_while_attribution_is_off(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", raising=False)
+    ptu = _runtime_pricing({}, _PTU_MODEL_INFO).ptu
+    assert ptu is not None
+    assert ptu.bills_flat_cost is False

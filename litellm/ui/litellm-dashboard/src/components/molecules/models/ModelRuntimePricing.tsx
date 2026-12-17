@@ -8,6 +8,7 @@ import {
   type RuntimePrice,
   type RuntimePricing,
 } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
+import { formatPtuUtcDisplay } from "@/utils/ptuDatetime";
 import { ModelPricingSummary } from "./ModelPricingSummary";
 
 const TIER_SUFFIX = /_above_\d+k_tokens/;
@@ -42,6 +43,7 @@ const perMillion = (pricing: RuntimePricing, field: string): string | null => {
 };
 
 export function runtimePricingSummary(pricing: RuntimePricing) {
+  if (billsFlatCost(pricing)) return { input_cost: null, output_cost: null, output_cost_per_second: null };
   const perSecond = pricing.prices.find((price) => price.field === "output_cost_per_second")?.value;
   return {
     input_cost: perMillion(pricing, "input_cost_per_token"),
@@ -66,8 +68,24 @@ function SourceCell({ price, pricing }: { price: RuntimePrice; pricing: RuntimeP
   );
 }
 
+type RuntimePtu = NonNullable<RuntimePricing["ptu"]>;
+
+export const ptuRows = (ptu: RuntimePtu, hourlyRate: (cost: string) => string): { field: string; value: string }[] =>
+  [
+    { field: "ptu_count", value: ptu.ptu_count == null ? null : String(ptu.ptu_count) },
+    {
+      field: "cost_per_ptu_per_hour",
+      value: ptu.cost_per_ptu_per_hour == null ? null : hourlyRate(String(ptu.cost_per_ptu_per_hour)),
+    },
+    { field: "ptu_effective_from", value: formatPtuUtcDisplay(ptu.ptu_effective_from) ?? null },
+    { field: "ptu_effective_to", value: formatPtuUtcDisplay(ptu.ptu_effective_to) ?? null },
+  ].flatMap(({ field, value }) => (value ? [{ field, value }] : []));
+
+const billsFlatCost = (pricing: RuntimePricing): boolean => pricing.ptu?.bills_flat_cost === true;
+
 function BilledFrom({ pricing }: { pricing: RuntimePricing }) {
   const { t } = useTranslation();
+  if (billsFlatCost(pricing)) return <p>{t("modelRuntimePricing.billedFromPtu")}</p>;
   if (pricing.billed_from === "unpriced") return <p>{t("modelRuntimePricing.unpriced")}</p>;
   if (pricing.billed_from === "deployment") {
     return <p>{t("modelRuntimePricing.billedFromDeployment", { row: pricing.inherits_from })}</p>;
@@ -82,19 +100,24 @@ function BilledFrom({ pricing }: { pricing: RuntimePricing }) {
 
 export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
   const { t } = useTranslation();
+  const ptu = pricing.ptu ? ptuRows(pricing.ptu, (cost) => t("modelRuntimePricing.ptuHourlyRate", { cost })) : [];
+  const prices = billsFlatCost(pricing) ? [] : headlineFirst(pricing.prices);
   return (
     <Card className="block p-6 mb-6">
       <p className="text-sm font-medium">{t("modelRuntimePricing.title")}</p>
       <div className="mt-1 text-xs text-muted-foreground">
         <p>{t("modelRuntimePricing.description")}</p>
         <BilledFrom pricing={pricing} />
-        {pricing.provider_cost_beats_custom_price && <p>{t("modelRuntimePricing.providerCostBeatsCustomPrice")}</p>}
+        {pricing.provider_cost_beats_custom_price && !billsFlatCost(pricing) && (
+          <p>{t("modelRuntimePricing.providerCostBeatsCustomPrice")}</p>
+        )}
+        {pricing.ptu && !pricing.ptu.bills_flat_cost && <p>{t("modelRuntimePricing.ptuNotBilled")}</p>}
         {pricing.base_model && <p>{t("modelRuntimePricing.baseModel", { value: pricing.base_model })}</p>}
         {pricing.pricing_provider && (
           <p>{t("modelRuntimePricing.pricingProvider", { value: pricing.pricing_provider })}</p>
         )}
       </div>
-      {pricing.prices.length > 0 && (
+      {ptu.length + prices.length > 0 && (
         <Table className="mt-3">
           <TableHeader>
             <TableRow>
@@ -104,7 +127,18 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {headlineFirst(pricing.prices).map((price) => (
+            {ptu.map((row) => (
+              <TableRow key={row.field}>
+                <TableCell>
+                  <code>{row.field}</code>
+                </TableCell>
+                <TableCell>{row.value}</TableCell>
+                <TableCell>
+                  <code>model_info</code>
+                </TableCell>
+              </TableRow>
+            ))}
+            {prices.map((price) => (
               <TableRow key={price.field}>
                 <TableCell>
                   <code>{price.field}</code>

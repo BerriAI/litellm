@@ -11988,6 +11988,9 @@ export interface paths {
          *     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
          *       provider returns on a response is billed over it (image and video calls keep the deployment's price)
          *     - prices: every price in the billing row with its value and where it came from
+         *     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
+         *       is true when the reservation is valid and PTU cost attribution is on, so the deployment
+         *       accrues an hourly flat cost in place of per-token rates
          *     - entry: the complete billing row
          *     - cost_map_source: where this pod loaded its cost map from
          */
@@ -50872,8 +50875,22 @@ export interface components {
             pricing_provider: string | null;
             /** Provider Cost Beats Custom Price */
             provider_cost_beats_custom_price: boolean;
+            ptu: components["schemas"]["RuntimePtu"] | null;
             /** Request Dependent */
             request_dependent: boolean;
+        };
+        /** RuntimePtu */
+        RuntimePtu: {
+            /** Bills Flat Cost */
+            bills_flat_cost: boolean;
+            /** Cost Per Ptu Per Hour */
+            cost_per_ptu_per_hour: number | string | null;
+            /** Ptu Count */
+            ptu_count: number | string | null;
+            /** Ptu Effective From */
+            ptu_effective_from: string | null;
+            /** Ptu Effective To */
+            ptu_effective_to: string | null;
         };
         /** SCIMEnterpriseUser */
         SCIMEnterpriseUser: {

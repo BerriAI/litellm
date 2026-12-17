@@ -19,7 +19,15 @@ const deploymentPriced: RuntimePricing = {
     { field: "output_cost_per_token", value: 0.002, source: "model_info" },
   ],
   entry: { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+  ptu: null,
   cost_map_source: { source: "remote" },
+};
+
+const ptuConfig = {
+  ptu_count: 15,
+  cost_per_ptu_per_hour: 2,
+  ptu_effective_from: "2026-07-01T00:00:00Z",
+  ptu_effective_to: null,
 };
 
 const costMapPriced: RuntimePricing = {
@@ -112,5 +120,31 @@ describe("headlineFirst", () => {
       "output_cost_per_token",
       "cache_read_input_token_cost",
     ]);
+  });
+
+  it("shows the PTU rate in place of per-token prices when the model bills a flat PTU cost", () => {
+    const ptu = { ...ptuConfig, bills_flat_cost: true };
+    render(<ModelRuntimePricing pricing={{ ...deploymentPriced, ptu }} />);
+    expect(screen.getByText(/bills a flat hourly cost for its provisioned throughput/)).toBeInTheDocument();
+    expect(within(rowFor("ptu_count")).getByText("15")).toBeInTheDocument();
+    expect(within(rowFor("cost_per_ptu_per_hour")).getByText("$2 per PTU per hour")).toBeInTheDocument();
+    expect(screen.queryByText("input_cost_per_token")).not.toBeInTheDocument();
+  });
+
+  it("keeps per-token prices beside PTU fields that do not bill", () => {
+    const ptu = { ...ptuConfig, bills_flat_cost: false };
+    render(<ModelRuntimePricing pricing={{ ...deploymentPriced, ptu }} />);
+    expect(screen.getByText(/sets PTU fields, but they do not bill/)).toBeInTheDocument();
+    expect(within(rowFor("ptu_count")).getByText("15")).toBeInTheDocument();
+    expect(within(rowFor("input_cost_per_token")).getByText("$1000 / 1M tokens")).toBeInTheDocument();
+  });
+
+  it("drops the per-token summary for a model that bills a flat PTU cost", () => {
+    const ptu = { ...ptuConfig, bills_flat_cost: true };
+    expect(runtimePricingSummary({ ...deploymentPriced, ptu })).toEqual({
+      input_cost: null,
+      output_cost: null,
+      output_cost_per_second: null,
+    });
   });
 });

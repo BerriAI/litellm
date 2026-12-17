@@ -3,6 +3,7 @@ GET /model/{model_id}/runtime_pricing - The prices the running proxy bills a dep
 """
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,6 +13,7 @@ from litellm.cost.shared.model_resolution import pricing_entry_for_cost_calc
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map_source_info
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
+from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.router_rust.surface.registry import cost_map_backend_model
@@ -36,6 +38,16 @@ class RuntimePrice(BaseModel):
     source: PriceSource
 
 
+class RuntimePtu(BaseModel):
+    model_config = ConfigDict(frozen=True, protected_namespaces=())
+
+    ptu_count: float | str | None
+    cost_per_ptu_per_hour: float | str | None
+    ptu_effective_from: datetime | str | None
+    ptu_effective_to: datetime | str | None
+    bills_flat_cost: bool
+
+
 class RuntimePricingResponse(BaseModel):
     model_config = ConfigDict(frozen=True, protected_namespaces=())
 
@@ -48,6 +60,7 @@ class RuntimePricingResponse(BaseModel):
     request_dependent: bool
     provider_cost_beats_custom_price: bool
     prices: tuple[RuntimePrice, ...]
+    ptu: RuntimePtu | None
     entry: Mapping[str, object]
     cost_map_source: Mapping[str, object]
 
@@ -62,6 +75,18 @@ def _price_source(field: str, params: Mapping[str, object], model_info: Mapping[
     if model_info.get(field) is not None:
         return "model_info"
     return "cost_map"
+
+
+_PTU_REPORTED_FIELDS: Final = ("ptu_count", "cost_per_ptu_per_hour", "ptu_effective_from", "ptu_effective_to")
+
+
+def _runtime_ptu(model_info: Mapping[str, object]) -> RuntimePtu | None:
+    if not declares_ptu(model_info):
+        return None
+    return RuntimePtu(
+        **{field: model_info.get(field) for field in _PTU_REPORTED_FIELDS},  # pyright: ignore[reportArgumentType]  # validated by the model
+        bills_flat_cost=ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled(),
+    )
 
 
 def runtime_pricing(model_id: str, deployment: "Deployment") -> RuntimePricingResponse:
@@ -109,6 +134,7 @@ def runtime_pricing(model_id: str, deployment: "Deployment") -> RuntimePricingRe
             for field, value in sorted(entry.items())
             if value is not None and _is_price_field(field)
         ),
+        ptu=_runtime_ptu(model_info),
         entry=entry,
         cost_map_source=get_model_cost_map_source_info(),
     )
@@ -140,6 +166,9 @@ async def model_runtime_pricing(
     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
       provider returns on a response is billed over it (image and video calls keep the deployment's price)
     - prices: every price in the billing row with its value and where it came from
+    - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
+      is true when the reservation is valid and PTU cost attribution is on, so the deployment
+      accrues an hourly flat cost in place of per-token rates
     - entry: the complete billing row
     - cost_map_source: where this pod loaded its cost map from
     """
