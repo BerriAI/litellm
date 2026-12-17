@@ -1,25 +1,24 @@
-"""OpenSandbox Exchange for the connected gateway and trusted sandbox issuer."""
+"""OpenSandbox Exchange: return the approved header for one outbound request from a granted sandbox."""
 
 import asyncio
-import hashlib
-import hmac
-import json
 import os
-import secrets
-import time
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Final, Protocol
+from typing import Annotated, Final, Protocol
 
-import httpx2
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.credential_endpoints.pairing import connection
-from litellm.proxy.credential_endpoints.scoped import Principal, resolve, resolver_endpoint, router
-from litellm.proxy.credential_endpoints.targets import Target, require_target
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+from litellm.proxy.credential_endpoints.scoped import MemberLoader, members, repository, router, usable
+from litellm.proxy.credential_endpoints.targets import PLACEHOLDER, Target, resolver_endpoint
+from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
+
+_FORBIDDEN_HEADERS: Final = frozenset(
+    ("x-http-method-override", "x-method-override", "x-http-method", "x-original-url", "x-rewrite-url", "cookie")
+)
 
 
 class Destination(BaseModel):
@@ -40,22 +39,10 @@ class Outbound(BaseModel):
 class Exchange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     subject: str = Field(min_length=1, max_length=256)
-    credential: str = Field(pattern=r"^run-[a-f0-9-]{36}$")
-    binding: str = Field(pattern=r"^binding-[a-f0-9-]{36}$")
+    credential: str = Field(pattern=r"^cred-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    binding: str = Field(min_length=1, max_length=256)
     destination: Destination
     request: Outbound
-
-
-class Grant(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
-    user: str
-    team: str | None
-    organization: str | None
-    session: str
-    credential: str
-    version: int
-    target: str
-    resource: str | None = None
 
 
 class Verifier(Protocol):
@@ -77,79 +64,38 @@ def verifier(endpoint: str, jwks: str) -> Verifier:
 
 def check_destination(target: Target, resource: str | None, exchange: Exchange) -> None:
     dest, request = exchange.destination, exchange.request
-    host: Final = target.host
-    if target.use != "shell":
-        raise HTTPException(403, "Invalid shell target")
-    if dest.scheme != "https" or dest.sni != host:
+    if dest.scheme != "https" or dest.sni != target.host:
         raise HTTPException(403, "Invalid destination")
-    authorities: Final = {host, f"{host}:443"}
+    authorities: Final = {target.host, f"{target.host}:443"}
     if dest.authority not in authorities or request.host not in authorities:
         raise HTTPException(403, "Invalid authority")
     if request.method != target.method or request.path != target.route(resource):
         raise HTTPException(403, "Invalid operation")
-    expected: Final = "Bearer moyai-placeholder" if target.header == "Authorization" else "moyai-placeholder"
-    normalized: Final = {name.lower(): value for name, value in request.headers.items()}
-    if len(normalized) != len(request.headers):
-        raise HTTPException(403, "Ambiguous headers")
-    for header, value in normalized.items():
-        if header in (
-            "x-http-method-override",
-            "x-method-override",
-            "x-http-method",
-            "x-original-url",
-            "x-rewrite-url",
-            "cookie",
-        ):
-            raise HTTPException(403, "Unsupported request header")
-        if header in ("authorization", "x-api-key") and (header != target.header.lower() or value != expected):
+    headers: Final = {name.lower(): value for name, value in request.headers.items()}
+    if len(headers) != len(request.headers) or _FORBIDDEN_HEADERS & headers.keys():
+        raise HTTPException(403, "Unsupported request header")
+    for name in ("authorization", "x-api-key"):
+        if name in headers and (name != target.header.lower() or headers[name] != target.header_value(PLACEHOLDER)):
             raise HTTPException(403, "Unexpected identity")
 
 
-async def active_grant(subject: str, run: str, binding: str) -> tuple[Principal, Grant]:
-    peer: Final = await connection()
-    installation: Final = peer.installation
-    now: Final = int(time.time())
-    nonce: Final = secrets.token_hex(16)
-    body: Final = json.dumps(
-        {
-            "subject": subject,
-            "run": run,
-            "binding": binding,
-            "installation": installation,
-            "timestamp": now,
-            "nonce": nonce,
-        },
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    digest: Final = hashlib.sha256(body.encode()).hexdigest()
-    signature: Final = hmac.digest(peer.signing_key.encode(), f"active.{digest}".encode(), "sha256").hex()
-    async with httpx2.AsyncClient(timeout=1.0, trust_env=False) as client:
-        response: Final = await client.post(
-            f"{peer.url}/api/internal/credentials/active",
-            content=body,
-            headers={"content-type": "application/json", "x-scoped-signature": signature},
-        )
-    if response.status_code != 200:
-        raise HTTPException(403 if response.status_code == 403 else 503, "Inactive credential")
-    grant: Final = Grant.model_validate_json(response.content)
-    actor: Final = Principal(
-        user=grant.user,
-        team=grant.team,
-        organization=grant.organization,
-        session=grant.session,
-        installation=installation,
-        run=run,
-        timestamp=now,
-        nonce=nonce,
-        credential=grant.credential,
-        version=grant.version,
-    )
-    return actor, grant
+def caller(endpoint: str, jwks: str, credential: str, subject: str) -> str:
+    try:
+        from opensandbox.resolver_auth import VerifyError
+    except ImportError:
+        raise HTTPException(503, "Resolver authentication unavailable") from None
+    try:
+        return verifier(endpoint, jwks).verify_caller(credential, document_subject=subject)
+    except (ValueError, OSError):
+        raise HTTPException(503, "Resolver configuration unavailable") from None
+    except VerifyError as exc:
+        verbose_proxy_logger.warning("Credential caller rejected: %s", exc.code)
+        if exc.code == "unknown_kid" and exc.__cause__ is not None:
+            raise HTTPException(503, "Egress caller verification unavailable") from None
+        raise HTTPException(403, "Invalid egress caller") from None
 
 
-@router.post("/resolve", include_in_schema=False)
-async def exchange_headers(request: Request) -> JSONResponse:
+async def verified(request: Request) -> Exchange:
     endpoint: Final = resolver_endpoint()
     jwks: Final = os.getenv("LITELLM_CREDENTIAL_JWKS", "")
     if not endpoint or not jwks:
@@ -158,34 +104,31 @@ async def exchange_headers(request: Request) -> JSONResponse:
         exchange: Final = Exchange.model_validate_json(await request.body())
     except ValidationError:
         raise HTTPException(400, "Invalid resolver request") from None
-    try:
-        from opensandbox.resolver_auth import VerifyError
-    except ImportError:
-        raise HTTPException(503, "Resolver authentication unavailable") from None
-    try:
-        caller: Final = verifier(endpoint, jwks)
-        subject: Final = await asyncio.to_thread(
-            caller.verify_caller,
-            request.headers.get("OpenSandbox-Egress-Credential", ""),
-            document_subject=exchange.subject,
-        )
-    except (ValueError, OSError):
-        raise HTTPException(503, "Resolver configuration unavailable") from None
-    except VerifyError as exc:
-        verbose_proxy_logger.warning("Credential caller rejected: %s", exc.code)
-        if exc.code == "unknown_kid" and exc.__cause__ is not None:
-            raise HTTPException(503, "Egress caller verification unavailable") from None
-        raise HTTPException(403, "Invalid egress caller") from None
-    if subject != exchange.subject:
+    token: Final = request.headers.get("OpenSandbox-Egress-Credential", "")
+    if await asyncio.to_thread(caller, endpoint, jwks, token, exchange.subject) != exchange.subject:
         raise HTTPException(403, "Wrong sandbox")
-    try:
-        actor, grant = await active_grant(exchange.subject, exchange.credential, exchange.binding)
-        target: Final = require_target("shell", grant.target)
-        check_destination(target, grant.resource, exchange)
-        value: Final = await resolve(actor, "shell", target.id)
-    except (KeyError, ValidationError, httpx2.HTTPError):
-        raise HTTPException(503, "Credential resolver unavailable") from None
-    return JSONResponse(
-        {"headers": {target.header: f"Bearer {value}" if target.header == "Authorization" else value}},
-        headers={"Cache-Control": "no-store"},
+    return exchange
+
+
+@router.post("/resolve", include_in_schema=False)
+async def exchange_headers(
+    exchange: Annotated[Exchange, Depends(verified)],
+    store: Annotated[ScopedCredentialsRepository, Depends(repository)],
+    load: Annotated[MemberLoader, Depends(members)],
+) -> JSONResponse:
+    row: Final = await store.granted(exchange.subject, exchange.credential.removeprefix("cred-"))
+    if row is None:
+        raise HTTPException(403, "Credential unavailable")
+    grantee: Final = await load(str(row["grantee"]), False)
+    target: Final = usable(row, grantee)
+    resource: Final = row["resource"]
+    if target is None or not isinstance(row["encrypted"], str) or not (resource is None or isinstance(resource, str)):
+        raise HTTPException(403, "Credential unavailable")
+    check_destination(target, resource, exchange)
+    value: Final = decrypt_value_helper(row["encrypted"], "scoped credential")
+    if not value:
+        raise HTTPException(403, "Credential unavailable")
+    verbose_proxy_logger.info(
+        "Scoped credential used id=%s sandbox=%s by=%s", row["id"], exchange.subject, grantee.user
     )
+    return JSONResponse({"headers": {target.header: target.header_value(value)}}, headers={"Cache-Control": "no-store"})

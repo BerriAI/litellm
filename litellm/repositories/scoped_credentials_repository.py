@@ -1,180 +1,122 @@
-"""Scoped credentials use the writer for immediate revocation across replicas."""
+"""Scoped credentials use the writer so a removal takes effect on the next read on every replica."""
 
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
-from pydantic import TypeAdapter
-
 
 class Writer(Protocol):
-    async def query_raw(self, query: str, *args: object) -> object: ...
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+    async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
-_ROWS: Final = TypeAdapter(list[dict[str, object]])
+_COLUMNS: Final = "c.id, c.name, c.target, c.policy, c.user_id, c.team_id, c.session_id, c.expires_at::text AS expires"
+_LIVE: Final = "(c.expires_at IS NULL OR c.expires_at > now())"
+_OWNED: Final = "id = $1 AND (user_id = $2 OR team_id = ANY($3::text[]))"
 
 
 class ScopedCredentialsRepository:
     def __init__(self, writer: Writer) -> None:
         self.writer = writer
 
-    async def consume(self, nonce: str) -> bool:
-        return bool(
-            await self.writer.query_raw(
-                """INSERT INTO "LiteLLM_CredentialNonce" VALUES ($1, now() + interval '2 minutes')
-               ON CONFLICT DO NOTHING RETURNING nonce""",
-                nonce,
-            )
-        )
-
-    async def expire(self) -> None:
-        await self.writer.query_raw("""
-            WITH expired AS (
-                SELECT credential_id FROM "LiteLLM_CredentialAssignment"
-                WHERE expires_at <= now() FOR UPDATE SKIP LOCKED
-            ), forgotten AS (
-                DELETE FROM "LiteLLM_CredentialNonce" WHERE expires_at <= now()
-            )
-            DELETE FROM "LiteLLM_ScopedCredentials" c USING expired e
-            WHERE c.id = e.credential_id RETURNING c.id
-        """)
-
     async def create(
         self,
         credential_id: str,
         name: str,
-        encrypted: str,
-        actor: str,
-        installation: str,
-        user: str | None,
-        team: str | None,
-        organization: str | None,
-        session: str | None,
-        use: str,
         target: str,
         policy: str,
-        env: str | None,
-    ) -> None:
-        await self.writer.query_raw(
-            """
-            WITH stored AS (
-                INSERT INTO "LiteLLM_ScopedCredentials"
-                    (id, display_name, credential_b64, created_by, updated_by)
-                VALUES ($1, $2, $3, $4, $4)
-                RETURNING id
-            )
-            INSERT INTO "LiteLLM_CredentialAssignment"
-                (credential_id, installation, user_id, team_id, organization_id, session_id, expires_at, allowed_use, target, policy, env)
-            SELECT id, $5, $6, $7, $8, $9::text,
-                   CASE WHEN $9::text IS NOT NULL THEN now() + interval '24 hours' END, $10, $11, $12, $13
-            FROM stored RETURNING credential_id
-        """,
-            credential_id,
-            name,
-            encrypted,
-            actor,
-            installation,
-            user,
-            team,
-            organization,
-            session,
-            use,
-            target,
-            policy,
-            env,
-        )
-
-    async def eligible(
-        self,
-        installation: str,
+        encrypted: str,
         user: str,
         team: str | None,
-        organization: str | None,
         session: str | None,
-        credential_id: str | None,
-        use: str | None,
-        target: str | None,
-        resolve: bool,
-    ) -> Sequence[Mapping[str, object]]:
-        result: Final = await self.writer.query_raw(
+    ) -> None:
+        await self.writer.execute_raw(
             """
-            SELECT c.id AS id, c.display_name AS name, a.user_id, a.team_id, a.organization_id,
-                   a.allowed_use AS use, a.target, a.policy, a.env, c.version, c.paused, a.expires_at::text AS expires,
-                   CASE WHEN $9 THEN c.credential_b64 END AS encrypted
-            FROM "LiteLLM_CredentialAssignment" a JOIN "LiteLLM_ScopedCredentials" c ON c.id = a.credential_id
-            WHERE a.installation = $1 AND (NOT $9 OR NOT c.paused)
-              AND (a.user_id = $2 OR a.team_id = $3 OR a.organization_id = $4)
-              AND ((a.session_id IS NULL AND a.expires_at IS NULL) OR
-                   (a.session_id = $5 AND c.created_by = $2 AND a.expires_at > now()))
-              AND ($6::text IS NULL OR c.id = $6)
-              AND ($7::text IS NULL OR a.allowed_use = $7)
-              AND ($8::text IS NULL OR a.target = $8)
-            ORDER BY c.created_at DESC
-        """,
-            installation,
+            INSERT INTO "LiteLLM_ScopedCredentials"
+                (id, name, target, policy, credential_b64, user_id, team_id, session_id, expires_at)
+            VALUES ($1, $2, $3, $4, $5, CASE WHEN $7::text IS NULL THEN $6 END, $7::text, $8::text,
+                    CASE WHEN $8::text IS NOT NULL THEN now() + interval '24 hours' END)
+            """,
+            credential_id,
+            name,
+            target,
+            policy,
+            encrypted,
             user,
             team,
-            organization,
             session,
-            credential_id,
-            use,
-            target,
-            resolve,
         )
-        return _ROWS.validate_python(result)
 
-    async def session(
-        self, installation: str, actor: str, session: str, credential_id: str | None, renew: bool
-    ) -> None:
-        if renew:
-            await self.writer.query_raw(
-                """
-                UPDATE "LiteLLM_CredentialAssignment" a SET expires_at = now() + interval '24 hours'
-                FROM "LiteLLM_ScopedCredentials" c WHERE a.credential_id = c.id
-                  AND a.installation = $1 AND c.created_by = $2 AND a.session_id = $3 AND a.expires_at > now()
-                RETURNING a.credential_id
+    async def eligible(self, user: str, teams: Sequence[str], session: str | None) -> Sequence[Mapping[str, object]]:
+        return await self.writer.query_raw(
+            f"""
+            SELECT {_COLUMNS} FROM "LiteLLM_ScopedCredentials" c
+            WHERE (c.user_id = $1 OR c.team_id = ANY($2::text[])) AND {_LIVE}
+              AND (c.session_id IS NULL OR c.session_id = $3::text)
+            ORDER BY c.created_at DESC
             """,
-                installation,
-                actor,
-                session,
-            )
-            return
-        await self.writer.query_raw(
-            """
-            DELETE FROM "LiteLLM_ScopedCredentials" c USING "LiteLLM_CredentialAssignment" a
-            WHERE c.id = a.credential_id AND a.installation = $1
-              AND c.created_by = $2 AND a.session_id = $3 AND ($4::text IS NULL OR c.id = $4)
-            RETURNING c.id
-        """,
-            installation,
-            actor,
+            user,
+            list(teams),
             session,
-            credential_id,
         )
 
-    async def set_paused(self, credential_id: str, actor: str, paused: bool) -> None:
-        await self.writer.query_raw(
-            """UPDATE "LiteLLM_ScopedCredentials"
-            SET paused = $2, version = version + 1, updated_by = $3, updated_at = now()
-            WHERE id = $1 AND paused <> $2 RETURNING id""",
-            credential_id,
-            paused,
-            actor,
-        )
-
-    async def manage(self, credential_id: str, actor: str, encrypted: str | None) -> None:
-        # Assignment scope and installation are immutable. The caller has checked the row by ID.
-        if encrypted is None:
-            await self.writer.query_raw(
-                """DELETE FROM "LiteLLM_ScopedCredentials"
-                WHERE id = $1 RETURNING id""",
+    async def rotate(self, credential_id: str, user: str, managed: Sequence[str], encrypted: str) -> bool:
+        return bool(
+            await self.writer.execute_raw(
+                f'UPDATE "LiteLLM_ScopedCredentials" SET credential_b64 = $4 WHERE {_OWNED}',
                 credential_id,
-            )
-        else:
-            await self.writer.query_raw(
-                """UPDATE "LiteLLM_ScopedCredentials"
-                SET credential_b64 = $2, version = version + 1, updated_by = $3, updated_at = now()
-                WHERE id = $1 RETURNING id""",
-                credential_id,
+                user,
+                list(managed),
                 encrypted,
-                actor,
             )
+        )
+
+    async def delete(self, credential_id: str, user: str, managed: Sequence[str]) -> bool:
+        return bool(
+            await self.writer.execute_raw(
+                f'DELETE FROM "LiteLLM_ScopedCredentials" WHERE {_OWNED}',
+                credential_id,
+                user,
+                list(managed),
+            )
+        )
+
+    async def grant(self, sandbox: str, user: str, credentials: Sequence[str], resources: Sequence[str]) -> None:
+        await self.writer.execute_raw(
+            'DELETE FROM "LiteLLM_CredentialGrant" WHERE sandbox_id = $1 AND user_id = $2', sandbox, user
+        )
+        if not credentials:
+            return
+        await self.writer.execute_raw(
+            """
+            WITH renewed AS (
+                UPDATE "LiteLLM_ScopedCredentials" SET expires_at = now() + interval '24 hours'
+                WHERE id = ANY($3::text[]) AND expires_at > now()
+            )
+            INSERT INTO "LiteLLM_CredentialGrant" (sandbox_id, user_id, credential_id, resource, expires_at)
+            SELECT $1, $2, c.id, NULLIF(granted.resource, ''), now() + interval '24 hours'
+            FROM unnest($3::text[], $4::text[]) AS granted(id, resource)
+            JOIN "LiteLLM_ScopedCredentials" c ON c.id = granted.id
+            ON CONFLICT (sandbox_id, credential_id) DO UPDATE
+                SET user_id = EXCLUDED.user_id, resource = EXCLUDED.resource, expires_at = EXCLUDED.expires_at
+            """,
+            sandbox,
+            user,
+            list(credentials),
+            list(resources),
+        )
+
+    async def granted(self, sandbox: str, credential_id: str) -> Mapping[str, object] | None:
+        rows: Final = await self.writer.query_raw(
+            f"""
+            SELECT {_COLUMNS}, c.credential_b64 AS encrypted, g.user_id AS grantee, g.resource
+            FROM "LiteLLM_CredentialGrant" g JOIN "LiteLLM_ScopedCredentials" c ON c.id = g.credential_id
+            WHERE g.sandbox_id = $1 AND g.credential_id = $2 AND g.expires_at > now() AND {_LIVE}
+            """,
+            sandbox,
+            credential_id,
+        )
+        return rows[0] if rows else None
+
+    async def expire(self) -> None:
+        await self.writer.execute_raw('DELETE FROM "LiteLLM_ScopedCredentials" WHERE expires_at <= now()')
+        await self.writer.execute_raw('DELETE FROM "LiteLLM_CredentialGrant" WHERE expires_at <= now()')

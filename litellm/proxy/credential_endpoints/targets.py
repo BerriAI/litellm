@@ -1,52 +1,34 @@
-"""Operator-defined destinations for scoped credentials."""
+"""Operator-registered HTTPS operations that a scoped credential may authenticate."""
 
 import hashlib
 import os
 import re
 from collections.abc import Mapping
 from functools import lru_cache
-from itertools import chain, combinations
+from itertools import combinations
 from types import MappingProxyType
 from typing import Final, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+
+PLACEHOLDER: Final = "moyai-placeholder"
 
 
 class Target(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     id: str = Field(pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
-    use: Literal["shell", "tool"] = "shell"
     host: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]+\.[a-z][a-z0-9-]+$")
-    port: int | None = Field(default=None, ge=1, le=65535)
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
-    path: str
-    operation: str = Field(default="default", pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+    path: str = Field(pattern=r"^/(?:[a-zA-Z0-9_-]+|\{id\})(?:/(?:[a-zA-Z0-9_-]+|\{id\}))*$")
     header: Literal["Authorization", "X-API-Key"] = "Authorization"
-    tools: tuple[str, ...] = ()
 
-    @model_validator(mode="after")
-    def check_destination(self) -> "Target":
-        if self.use == "tool":
-            if (
-                not self.tools
-                or self.header != "Authorization"
-                or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+/?", self.path)
-            ):
-                raise ValueError("Supply the connector host, exact path and exposed tools")
-            if any(not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,256}", tool) for tool in self.tools):
-                raise ValueError("Supply valid connector tool names")
-        elif self.port is not None or self.tools:
-            raise ValueError("Shell operations require the default HTTPS port and an exact route")
-        elif self.path.count("{id}") > 1 or not re.fullmatch(
-            r"/(?:[a-zA-Z0-9_-]+|\{id\})(?:/(?:[a-zA-Z0-9_-]+|\{id\}))*", self.path
-        ):
+    @field_validator("path")
+    @classmethod
+    def one_resource(cls, path: str) -> str:
+        if path.count("{id}") > 1:
             raise ValueError("Supply one exact HTTPS route, optionally with a numeric {id}")
-        return self
-
-    @property
-    def authority(self) -> str:
-        return f"{self.host}:{self.port}" if self.port else self.host
+        return path
 
     @property
     def revision(self) -> str:
@@ -58,6 +40,9 @@ class Target(BaseModel):
         if resource is not None and not re.fullmatch(r"[0-9]{1,32}", resource):
             raise HTTPException(403, "Invalid resource")
         return self.path.replace("{id}", resource or "")
+
+    def header_value(self, value: str) -> str:
+        return f"Bearer {value}" if self.header == "Authorization" else value
 
 
 def _overlap(left: Target, right: Target) -> bool:
@@ -79,11 +64,9 @@ def _parse(raw: str) -> Mapping[str, Target]:
     except ValidationError:
         raise HTTPException(503, "Invalid credential target configuration") from None
     targets: Final = {item.id: item for item in entries}
-    tools: Final = tuple(chain.from_iterable(item.tools for item in entries))
-    if len(targets) != len(entries) or len(tools) != len(set(tools)):
+    if len(targets) != len(entries):
         raise HTTPException(503, "Ambiguous credential targets")
-    routes: Final = (entry for entry in entries if entry.use == "shell")
-    if any(_overlap(left, right) for left, right in combinations(routes, 2)):
+    if any(_overlap(left, right) for left, right in combinations(entries, 2)):
         raise HTTPException(503, "Overlapping credential routes")
     return MappingProxyType(targets)
 
@@ -92,8 +75,8 @@ def registered_targets() -> Mapping[str, Target]:
     return _parse(os.getenv("LITELLM_CREDENTIAL_TARGETS", "[]"))
 
 
-def require_target(use: str, target: str) -> Target:
-    entry: Final = registered_targets().get(target)
-    if not entry or entry.use != use:
-        raise HTTPException(403, "Unregistered credential target")
-    return entry
+def resolver_endpoint() -> str | None:
+    if not os.getenv("LITELLM_CREDENTIAL_JWKS"):
+        return None
+    endpoint: Final = os.getenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT") or os.getenv("PROXY_BASE_URL", "")
+    return endpoint.rstrip("/") if endpoint.startswith("https://") else None

@@ -11678,7 +11678,7 @@ class ProxyStartupEvent:
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler has no type stubs
             traced_background_job("expire_scoped_credentials", expire_scoped_credentials),
             "interval",
-            seconds=60,
+            hours=1,
             id="expire_scoped_credentials",
             replace_existing=True,
         )

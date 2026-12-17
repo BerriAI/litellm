@@ -12,7 +12,6 @@ from mcp.types import (
     ErrorData,
     RequestParamsMeta,
 )
-from starlette.requests import Request
 
 from litellm.constants import MCP_CLIENT_TIMEOUT
 from litellm.proxy._types import UserAPIKeyAuth
@@ -36,14 +35,6 @@ class SamplingCallback(Protocol):
 
 class ElicitationCallback(Protocol):
     async def __call__(self, context: object, params: ElicitRequestParams) -> ElicitResult | ErrorData: ...
-
-
-def take_scoped_tool_grant() -> object:
-    from litellm.proxy.mcp_server.scoped_assignment import TOOL_GRANT_KEY
-
-    context: Final = get_active_mcp_request_ctx()
-    request: Final = context.request if context is not None else None
-    return request.scope.pop(TOOL_GRANT_KEY, None) if isinstance(request, Request) else None
 
 
 def has_active_mcp_request_context() -> bool:

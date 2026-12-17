@@ -9,7 +9,7 @@ from typing import Final
 
 import httpx2
 from fastapi import HTTPException
-from pydantic import SecretStr, TypeAdapter
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
@@ -35,14 +35,12 @@ from litellm.proxy.mcp_server.outbound_credentials.adapter import (
 from litellm.proxy.mcp_server.outbound_credentials.resolver import resolve_credentials_with_source
 from litellm.proxy.mcp_server.outbound_credentials.types import (
     DEFAULT_CREDENTIAL_HEADER,
-    ApiKeyConfig,
     AuthorizationCodeConfig,
     AuthResolution,
     ClientCredentialsConfig,
     CredError,
     IdJagConfig,
     PassthroughConfig,
-    ScopedAssignment,
     ServerSpec,
     TokenExchangeConfig,
 )
@@ -421,7 +419,6 @@ async def prepare_upstream_client(
     elicitation_callback: ElicitationCallback | None = None,
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
-    assignment: SecretStr | None = None,
 ) -> MCPClient:
     if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
@@ -433,26 +430,8 @@ async def prepare_upstream_client(
             resolved_auth=auth,
             upstream_transport=upstream_transport,
         )
-    from litellm.proxy.mcp_server.scoped_assignment import connector
-
-    scoped: Final = connector(server) is not None
-    if scoped != (assignment is not None):
-        raise HTTPException(403, "Credential assignment does not match the registered source")
-    if scoped and (mcp_auth_header or extra_headers):
-        raise HTTPException(403, "Scoped credential required without caller overrides")
     transport: Final[MCPTransportType] = server.transport or MCPTransport.sse
     server_spec: Final = None if transport == MCPTransport.stdio else to_server_spec_fail_closed(server)
-    scoped_spec: Final = (
-        ServerSpec(
-            server_id=server.server_id,
-            resource=server.url or "",
-            config=ApiKeyConfig(
-                header_name="Authorization", value_prefix="Bearer", key_source=ScopedAssignment(value=assignment)
-            ),
-        )
-        if assignment is not None
-        else None
-    )
     spec: Final = (
         None
         if server_spec is not None
@@ -461,7 +440,7 @@ async def prepare_upstream_client(
         and not isinstance(
             server_spec.config, (AuthorizationCodeConfig, IdJagConfig, PassthroughConfig, TokenExchangeConfig)
         )
-        else scoped_spec or server_spec
+        else server_spec
     )
     auth_value: Final = await resolve_mcp_auth(server, mcp_auth_header) if spec is None else None
     auth_header_name: Final = resolved_token_header(server, mcp_auth_header) if spec is None else None

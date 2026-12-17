@@ -2661,11 +2661,6 @@ if MCP_AVAILABLE:
             if scope.get("method") == "OPTIONS":
                 await Response(status_code=204, headers={"Allow": "GET, POST, DELETE, OPTIONS"})(scope, receive, send)
                 return
-            assertion: Final = StarletteRequest(scope).headers.get("x-scoped-assertion")
-            if assertion is not None:
-                scope["headers"] = [  # rebind-ok: strip control headers before downstream ASGI auth or forwarding
-                    (k, v) for k, v in _scope_headers(scope) if k.lower() != b"x-scoped-assertion"
-                ]
             path: Final = _scope_path(scope)
             peek: Final = _LazyPeekedBody(receive) if scope.get("method") == "POST" else None
             if peek is not None:
@@ -2695,11 +2690,6 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
-            if assertion is not None:
-                from litellm.proxy.mcp_server.scoped_assignment import TOOL_GRANT_KEY, admit_assertion
-
-                grant: Final = await admit_assertion(assertion, body)
-                scope[TOOL_GRANT_KEY] = grant  # rebind-ok: attach to this ASGI message only
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1

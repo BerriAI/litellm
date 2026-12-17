@@ -2565,10 +2565,6 @@ async def _execute_mcp_tool(
         else ()
     )
     if local_tool:
-        from litellm.proxy.mcp_server.scoped_assignment import connector
-
-        if mcp_server and connector(mcp_server):
-            raise HTTPException(403, "Scoped connectors require managed HTTP tool dispatch")
         # OpenAPI-backed tools used to bypass `pre_call_tool_check` —
         # only the managed path ran allowed/banned-tool checks, key/team
         # tool permissions, and parameter validation. Run the same checks

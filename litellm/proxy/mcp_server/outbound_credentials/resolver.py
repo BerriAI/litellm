@@ -86,7 +86,6 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     PassthroughConfig,
     PrivateKeyJwtAuth,
     ResolvedCredential,
-    ScopedAssignment,
     ServerSpec,
     SharedKey,
     Subject,
@@ -224,7 +223,7 @@ class UpstreamCredentialProvider:
 
     def _api_key(self, config: ApiKeyConfig) -> Result[httpx2.Auth, CredError]:
         match config.key_source:
-            case (SharedKey() | ScopedAssignment()) as source:
+            case SharedKey() as source:
                 header_name, header_value = config.header(source.value.get_secret_value())
                 return Ok(StaticHeaderAuth(header_value, header_name=header_name))
             case Byok():
