@@ -15,6 +15,7 @@ from typing import Final, Protocol
 EXPECTED_PYTHON_TAG: Final = "cp310"
 EXPECTED_ABI_TAG: Final = "abi3"
 EXPECTED_PLATFORM_TAG: Final = "linux_x86_64"
+DASHBOARD_ENTRY_POINT: Final = "litellm/proxy/_experimental/out/index.html"
 
 
 class CommandRunner(Protocol):
@@ -144,6 +145,7 @@ def main(
             )
             or any(part.endswith(".dSYM") for part in PurePosixPath(member.filename).parts)
         )
+        dashboard_present: Final = any(member.filename == DASHBOARD_ENTRY_POINT for member in wheel_members)
         native_member: Final = native_members[0]
         uncompressed_wheel_size: Final = sum(member.file_size for member in wheel_members)
         native_path: Final = wheel.parent / "native" / Path(native_member.filename).name
@@ -248,6 +250,7 @@ def main(
         (f"Native extension does not exceed {native_size_limit / 1_000_000:.0f} MB", native_size_within_limit),
         ("Tokenizer vocabularies are not duplicated in the native extension", not duplicated_vocabularies),
         ("Wheel contents are valid", not unexpected_members),
+        ("Admin UI export is packaged", dashboard_present),
     )
 
     verified_report: Final = size_report + "\n".join(
@@ -263,6 +266,7 @@ def main(
         message
         for failed, message in (
             (bool(debug_sections), f"{native_member.filename} contains debug sections: {', '.join(debug_sections)}"),
+            (not dashboard_present, f"wheel does not contain {DASHBOARD_ENTRY_POINT}"),
             (not static_symbol_table_absent, f"{native_member.filename} contains a static symbol table"),
             (not extension_entry_point_present, "native extension does not export PyInit__rust"),
             (

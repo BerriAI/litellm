@@ -208,7 +208,14 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Stand in for the Admin UI export a release builds
+        run: |
+          mkdir -p litellm/proxy/_experimental/out
+          echo '<!doctype html>' > litellm/proxy/_experimental/out/index.html
+
       - run: uv build --wheel --out-dir dist
+
+      - run: rm -rf litellm/proxy/_experimental/out
 
       - run: python .github/scripts/verify_linux_native_wheel.py dist/*.whl
         env:

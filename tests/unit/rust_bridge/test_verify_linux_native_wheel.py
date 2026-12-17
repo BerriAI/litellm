@@ -47,6 +47,7 @@ verifier: Final = cast(_VerifierModule, _LOADED_VERIFIER)
 _EXPECTED_TAG: Final = "cp310-abi3-linux_x86_64"
 _NATIVE_MEMBER: Final = "litellm/rust_bridge/_rust.abi3.so"
 _DIST_INFO: Final = "litellm-1.100.0.dist-info"
+_DASHBOARD_MEMBER: Final = "litellm/proxy/_experimental/out/index.html"
 
 
 def _write_wheel(
@@ -57,10 +58,13 @@ def _write_wheel(
     dist_info: str = _DIST_INFO,
     duplicate_wheel: bool = False,
     native_bytes: bytes = b"synthetic native extension",
+    dashboard: bool = True,
 ) -> Path:
     wheel: Final = tmp_path / f"litellm-1.100.0-{filename_tag}.whl"
     with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(_NATIVE_MEMBER, native_bytes)
+        if dashboard:
+            archive.writestr(_DASHBOARD_MEMBER, "built dashboard")
         archive.writestr(
             f"{dist_info}/METADATA",
             "Metadata-Version: 2.1\nName: litellm\nVersion: 1.100.0\n",
@@ -127,10 +131,15 @@ def _run_verifier(
 
 def test_accepts_expected_release_wheel_tags(tmp_path: Path) -> None:
     wheel: Final = _write_wheel(tmp_path, filename_tag=_EXPECTED_TAG)
-    with zipfile.ZipFile(wheel, "a") as archive:
-        archive.writestr("litellm/proxy/_experimental/out/index.html", "built dashboard")
 
     assert _run_verifier(wheel) == 0
+
+
+def test_rejects_wheel_without_the_admin_ui_export(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    wheel: Final = _write_wheel(tmp_path, filename_tag=_EXPECTED_TAG, dashboard=False)
+
+    assert _run_verifier(wheel) == 1
+    assert _DASHBOARD_MEMBER in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
