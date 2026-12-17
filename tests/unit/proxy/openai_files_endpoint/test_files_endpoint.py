@@ -796,7 +796,7 @@ def test_create_file_returns_the_clients_call_id_on_a_successful_upload(
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     monkeypatch.setattr(
         "litellm.proxy.openai_files_endpoints.files_endpoints.files_config",
-        [{"custom_llm_provider": "openai", "api_key": "sk-test"}],
+        [{"custom_llm_provider": "openai", "api_key": "<API_KEY>"}],
     )
     setup_proxy_logging_object(monkeypatch, llm_router)
 

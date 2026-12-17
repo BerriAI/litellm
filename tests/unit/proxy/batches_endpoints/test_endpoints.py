@@ -1654,14 +1654,14 @@ async def test_create__tells_the_caller_not_to_resend_only_a_create_the_provider
     ("caller", "notice"),
     [
         (
-            UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.INTERNAL_USER),
             "The provider may already have created this batch, but LiteLLM has no record of it, "
             "so it will not show in your batch list and you cannot cancel it here. "
             "Ask your LiteLLM admin to look for it at the provider before you send it again, "
             "since a second send may run it twice",
         ),
         (
-            UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.PROXY_ADMIN),
+            UserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN),
             "The provider may already have created this batch, but LiteLLM has no record of it, "
             "so it will not show in your batch list. Look for it at the provider before you send it again, "
             "since a second send may run it twice",
