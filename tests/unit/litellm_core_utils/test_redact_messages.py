@@ -2347,8 +2347,21 @@ async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_pr
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "echoed",
+    [
+        pytest.param({}, id="no_tool_choice"),
+        pytest.param(
+            {
+                "output": [],
+                "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "f"}]},
+            },
+            id="allowed_tools_tool_choice",
+        ),
+    ],
+)
 async def test_responses_api_reply_without_output_still_reaches_callbacks_when_message_logging_is_off(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, echoed: dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     recorder: Final = TestCustomLogger()
@@ -2380,6 +2393,7 @@ async def test_responses_api_reply_without_output_still_reaches_callbacks_when_m
                 "object": "response",
                 "status": "completed",
                 "usage": {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17},
+                **echoed,
             },
         ),
         logging_obj=logging_obj,

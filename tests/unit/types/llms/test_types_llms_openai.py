@@ -1,10 +1,12 @@
 import asyncio
+import warnings
 from collections.abc import Mapping
 from itertools import chain
 from typing import Final, Optional
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import TypeAdapter
 
 import json
 
@@ -19,6 +21,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStreamEvents,
 )
 
@@ -871,3 +874,13 @@ def test_allowed_tools_tool_choice_echo_survives_every_serialization():
 
     assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
     assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+
+
+def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
+
+    assert validated == choice
