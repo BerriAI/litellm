@@ -17318,6 +17318,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/refresh-schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Refresh Schedule
+         * @description Read the schedule that refreshes cached skills from their remote Git sources.
+         */
+        get: operations["get_refresh_schedule_skill_hub_refresh_schedule_get"];
+        put?: never;
+        /**
+         * Set Refresh Schedule
+         * @description Refresh every cached skill from its stored remote Git source on an interval.
+         *
+         *     Each run downloads without credentials, so a skill whose source needs an access token is skipped and
+         *     stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+         *     source cannot change what is served without a review. A new version is published only when the source
+         *     content changed.
+         */
+        post: operations["set_refresh_schedule_skill_hub_refresh_schedule_post"];
+        /**
+         * Cancel Refresh Schedule
+         * @description Stop refreshing cached skills on an interval.
+         */
+        delete: operations["cancel_refresh_schedule_skill_hub_refresh_schedule_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/skill-hub/skills": {
         parameters: {
             query?: never;
@@ -21177,7 +21210,7 @@ export interface paths {
          *         user_email: Optional[str]
          *             Filter users by partial email match
          *         search: Optional[str]
-         *             Combined search: matches users whose user_id or user_email contains the value (case-insensitive)
+         *             Combined search: matches users whose user_id, user_email, or user_alias contains the value (case-insensitive)
          *         team: Optional[str]
          *             Filter users by team id. Will match if user has this team in their teams array.
          *         page: int
@@ -23166,6 +23199,30 @@ export interface paths {
         get: operations["get_mcp_access_groups_v1_mcp_access_groups_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Hosted Connector Catalog
+         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
+         */
+        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
+        put?: never;
+        /**
+         * Setup Hosted Connector
+         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
+         */
+        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -38074,6 +38131,97 @@ export interface components {
              */
             vault_token?: string | null;
         };
+        /** HostedConnector */
+        HostedConnector: {
+            /** Description */
+            description: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "connected" | "connect" | "external" | "unavailable";
+            /** Transport */
+            transport: string;
+        };
+        /** HostedConnectorCatalog */
+        HostedConnectorCatalog: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request" | "none";
+            /** Mcps */
+            mcps: components["schemas"]["HostedConnector"][];
+            /** Pending */
+            pending: string[];
+            /** Teams */
+            teams: components["schemas"]["HostedConnectorTeam"][];
+        };
+        /** HostedConnectorReceipt */
+        HostedConnectorReceipt: {
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "created" | "pending" | "sharing_failed";
+        };
+        /** HostedConnectorSetup */
+        HostedConnectorSetup: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request";
+            /**
+             * Audience
+             * @default personal
+             * @enum {string}
+             */
+            audience: "personal" | "teams" | "organization";
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "pylon" | "linear";
+            /**
+             * Read Only
+             * @default true
+             */
+            read_only: boolean;
+            /**
+             * Region
+             * @default us
+             * @enum {string}
+             */
+            region: "us" | "eu";
+            /**
+             * Request Id
+             * @description Use a fresh UUID for each shared account and reuse it for retries.
+             */
+            request_id?: string;
+            /**
+             * Teams
+             * @default []
+             */
+            teams: string[];
+            /** Token */
+            token?: string | null;
+        };
+        /** HostedConnectorTeam */
+        HostedConnectorTeam: {
+            /** Id */
+            id: string;
+            /** In Organization */
+            in_organization: boolean;
+            /** Name */
+            name: string;
+        };
         /** Hyperparameters */
         Hyperparameters: {
             /** Batch Size */
@@ -51905,6 +52053,70 @@ export interface components {
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
+        /** SkillHubRefreshResult */
+        SkillHubRefreshResult: {
+            /**
+             * Refreshed
+             * @description Skills that got a new version
+             * @default []
+             */
+            refreshed: string[];
+            /**
+             * Skipped
+             * @description Skills that could not be refreshed
+             * @default []
+             */
+            skipped: components["schemas"]["SkillHubRefreshSkip"][];
+            /**
+             * Unchanged
+             * @description Skills whose source had not changed
+             * @default []
+             */
+            unchanged: string[];
+        };
+        /** SkillHubRefreshSchedule */
+        SkillHubRefreshSchedule: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes, or null when no refresh is scheduled
+             */
+            interval_hours: number | null;
+            /** @description What the most recent finished scheduled refresh did with each cached skill */
+            last_result: components["schemas"]["SkillHubRefreshResult"] | null;
+            /**
+             * Last Run
+             * @description When the most recent scheduled refresh started
+             */
+            last_run: string | null;
+            /**
+             * Next Run
+             * @description When the next scheduled refresh is due
+             */
+            next_run: string | null;
+            /**
+             * Scheduled
+             * @description Whether cached skills are refreshed from their sources on an interval
+             */
+            scheduled: boolean;
+        };
+        /** SkillHubRefreshScheduleRequest */
+        SkillHubRefreshScheduleRequest: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes of the cached skills
+             */
+            interval_hours: number;
+        };
+        /** SkillHubRefreshSkip */
+        SkillHubRefreshSkip: {
+            /** Name */
+            name: string;
+            /**
+             * Reason
+             * @description Why the skill was not refreshed
+             */
+            reason: string;
+        };
         /** SkillHubRegistration */
         SkillHubRegistration: {
             author?: components["schemas"]["PluginAuthor"] | null;
@@ -83961,6 +84173,79 @@ export interface operations {
             };
         };
     };
+    get_refresh_schedule_skill_hub_refresh_schedule_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
+    set_refresh_schedule_skill_hub_refresh_schedule_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillHubRefreshScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_refresh_schedule_skill_hub_refresh_schedule_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
     list_skills_skill_hub_skills_get: {
         parameters: {
             query?: {
@@ -89648,7 +89933,7 @@ export interface operations {
                 sso_user_ids?: string | null;
                 /** @description Filter users by partial email match */
                 user_email?: string | null;
-                /** @description Combined search: matches users whose 'user_id' or 'user_email' contains the value (case-insensitive). */
+                /** @description Combined search: matches users whose 'user_id', 'user_email', or 'user_alias' contains the value (case-insensitive). */
                 search?: string | null;
                 /** @description Filter users by team id */
                 team?: string | null;
@@ -93020,6 +93305,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    hosted_connector_catalog_v1_mcp_connectors_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorCatalog"];
+                };
+            };
+        };
+    };
+    setup_hosted_connector_v1_mcp_connectors_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostedConnectorSetup"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

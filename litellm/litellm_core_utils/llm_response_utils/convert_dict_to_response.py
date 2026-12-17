@@ -1088,6 +1088,7 @@ def convert_to_model_response_object(
                 model_response_object.usage = _usage_from_provider_payload(response_object["usage"])
             else:
                 model_response_object.usage = _unreported_provider_usage()
+                set_hidden_param(model_response_object, "usage_missing", True)
             if "created" in response_object:
                 model_response_object.created = safe_convert_created_field(response_object["created"])
 

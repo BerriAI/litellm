@@ -369,6 +369,7 @@ impl<H: RouterHost> Call<'_, H> {
         let caller = Caller {
             team_id: request.team_id.as_deref(),
             proxy_admin: request.proxy_admin,
+            key_models: &request.key_models,
             allowed_models: &request.allowed_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
