@@ -282,6 +282,17 @@ def _store(gateway: Gateway, guard_url: str, name: str, policy: int, variant: Va
     return string_value(JSON_OBJECT.validate_json(response.content)["guardrail_id"])
 
 
+def _delete(gateway: Gateway, identity: str) -> None:
+    deleted: Final = gateway.request("DELETE", f"/guardrails/{identity}")
+    assert deleted.status_code == 200, deleted.text
+
+
+def _store_until(created: ExitStack, gateway: Gateway, guard_url: str, name: str, policy: int, variant: Variant) -> str:
+    identity: Final = _store(gateway, guard_url, name, policy, variant)
+    created.callback(_delete, gateway, identity)
+    return identity
+
+
 def _config(provider_url: str, guard_url: str, names: Mapping[tuple[Source, Variant], str]) -> dict[str, JsonValue]:
     base: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     return {
@@ -329,29 +340,28 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
         for source in SOURCES
         for variant in SETTINGS
     }
-    with wire_server(_provider) as provider, wire_server(guard.respond) as guard_wire:
+    with (
+        wire_server(_provider) as provider,
+        wire_server(guard.respond) as guard_wire,
+        ExitStack() as created,
+    ):
         stored: Final = {
-            variant: _store(session_gateway, guard_wire.url, name, POLICIES[(source, variant)], variant)
+            variant: _store_until(created, session_gateway, guard_wire.url, name, POLICIES[(source, variant)], variant)
             for (source, variant), name in names.items()
             if source == "stored"
         }
-        try:
-            directory: Final = tmp_path_factory.mktemp("zscaler-streaming")
-            config_path: Final = directory / "zscaler-streaming.yaml"
-            config_path.write_text(yaml.safe_dump(_config(provider.url, guard_wire.url, names)))
-            with owned_proxy_process(
-                session_gateway,
-                directory,
-                {},
-                config=config_path,
-                workers=2,
-                healthcheck=WorkerHealthcheck.LENIENT,
-            ) as proxy:
-                yield Rig(proxy, guard, guard_wire.url, names, stored)
-        finally:
-            for identity in stored.values():
-                deleted = session_gateway.request("DELETE", f"/guardrails/{identity}")
-                assert deleted.status_code == 200, deleted.text
+        directory: Final = tmp_path_factory.mktemp("zscaler-streaming")
+        config_path: Final = directory / "zscaler-streaming.yaml"
+        config_path.write_text(yaml.safe_dump(_config(provider.url, guard_wire.url, names)))
+        with owned_proxy_process(
+            session_gateway,
+            directory,
+            {},
+            config=config_path,
+            workers=2,
+            healthcheck=WorkerHealthcheck.LENIENT,
+        ) as proxy:
+            yield Rig(proxy, guard, guard_wire.url, names, stored)
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,5 +663,4 @@ def test_patching_a_stored_guardrail_applies_the_setting_on_every_worker(
         after: Final = tuple(chain.from_iterable(_converged_on(rig, pid, name, after_edit) for pid in workers))
         assert all(after_edit(attempt) for attempt in after), [attempt.response.text for attempt in after]
     finally:
-        deleted: Final = rig.gateway.request("DELETE", f"/guardrails/{identity}")
-        assert deleted.status_code == 200, deleted.text
+        _delete(rig.gateway, identity)
