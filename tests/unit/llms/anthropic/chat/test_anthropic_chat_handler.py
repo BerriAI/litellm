@@ -5044,12 +5044,16 @@ class _UsageRecorder(CustomLogger):
         self.logged_tokens: tuple[int, int] | None = None
         self.logged: Final = threading.Event()
 
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+    def log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, int]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         payload: Final = kwargs["standard_logging_object"]
         self.logged_tokens = (payload["prompt_tokens"], payload["completion_tokens"])
         self.logged.set()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, int]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
 
