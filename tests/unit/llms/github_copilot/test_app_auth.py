@@ -570,12 +570,14 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     args: Final = {
         "model": "github_copilot/claude-sonnet-5.5",
         "messages": [{"role": "user", "content": "hi"}],
-        "headers": {"x-forwarded": "client", "Copilot-Integration-ID": "client-integration"},
+        "headers": {"x-forwarded": "client", "Copilot-Integration-ID": "client-integration", "x-trace": "headers"},
+        "extra_headers": {"X-Trace": "extra-headers"},
         **(app_fields if app else {}),
     }
     _ = await litellm.acompletion(**args) if async_call else litellm.completion(**args)
     sent: Final = upstream.calls.last.request.headers
     assert sent["x-forwarded"] == "client"
+    assert sent.get_list("x-trace") == ["extra-headers"]
     if app:
         assert sent["authorization"] == "Bearer installation-token"
         assert sent.get_list("copilot-integration-id") == ["copilot-developer-cli"]

@@ -3270,14 +3270,14 @@ def _complete_custom_openai(
         copilot_defaults: Final = get_copilot_default_headers(
             user_session.token if user_session is not None else Authenticator().get_api_key()
         )
-        caller_headers: Final = {
-            name: str(value) for name, value in {**(headers or {}), **(extra_headers or {})}.items()
-        }
-        caller_header_names: Final = frozenset(name.lower() for name in caller_headers)
-        copilot_headers: Final = {
-            **{name: value for name, value in copilot_defaults.items() if name.lower() not in caller_header_names},
-            **caller_headers,
-        }
+        copilot_headers: Final = dict(
+            {
+                name.lower(): (name, str(value))
+                for name, value in itertools.chain(
+                    copilot_defaults.items(), (headers or {}).items(), (extra_headers or {}).items()
+                )
+            }.values()
+        )
         if user_session is not None:
             pin_session_authorization(copilot_headers, user_session.token, user_session.integration_id)
         extra_headers = copilot_headers
