@@ -187,7 +187,7 @@ class TestTransformRequest:
             }
         }
 
-    @pytest.mark.parametrize("response_format", ["json", "text"])
+    @pytest.mark.parametrize("response_format", ["json", "text", "verbose_json"])
     def test_non_subtitle_response_format_sends_no_mode(self, config, response_format):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe",
@@ -209,7 +209,6 @@ class TestTransformRequest:
     @pytest.mark.parametrize(
         "optional_params",
         [
-            {"response_format": "verbose_json"},
             {"timestamp_granularities": ["segment"]},
             {"response_format": "verbose_json", "timestamp_granularities": ["segment"]},
         ],
@@ -285,7 +284,6 @@ class TestTransformResponse:
         assert response.get("duration") is None
 
 
-
 class TestNonCompletedInteractionThroughRouter:
     @pytest.fixture
     def router(self, monkeypatch):
@@ -345,36 +343,43 @@ class TestNonCompletedInteractionThroughRouter:
         assert "sensitive transcript text" not in "".join(traceback.format_exception(excinfo.value))
 
 
-TWO_SENTENCE_RESPONSE = {
-    "id": "v1_abc456",
-    "status": "completed",
-    "steps": [
-        {
-            "type": "model_output",
-            "content": [
-                {
-                    "type": "text",
-                    "text": "Hello world. Good night.",
-                    "annotations": [
-                        {"type": "word_info", "text": "Hello", "start_offset": "0.100s", "end_offset": "0.400s"},
-                        {"type": "word_info", "text": "world.", "start_offset": "0.500s", "end_offset": "0.900s"},
-                        {"type": "word_info", "text": "Good", "start_offset": "1.200s", "end_offset": "1.500s"},
-                        {"type": "word_info", "text": "night.", "start_offset": "1.600s", "end_offset": "2.000s"},
-                    ],
-                }
-            ],
-        }
-    ],
-}
-TWO_SENTENCE_WORDS = [
-    {"word": "Hello", "start": 0.1, "end": 0.4},
-    {"word": "world.", "start": 0.5, "end": 0.9},
-    {"word": "Good", "start": 1.2, "end": 1.5},
-    {"word": "night.", "start": 1.6, "end": 2.0},
-]
+LONG_SENTENCE = (
+    "Four score and seven years ago, our fathers brought forth on this continent a new nation, conceived in liberty."
+)
+LONG_SENTENCE_STARTS = tuple(round(0.4 + 0.5 * index, 1) for index in range(len(LONG_SENTENCE.split())))
+
+
+def word_annotation(text, start, speaker=None):
+    annotation = {
+        "type": "word_info",
+        "text": text,
+        "start_offset": f"{start:.3f}s",
+        "end_offset": f"{start + 0.3:.3f}s",
+    }
+    return annotation if speaker is None else {**annotation, "speaker": speaker}
+
+
+def two_sentence_response(speaker=None):
+    words = [
+        *(word_annotation(word, start, speaker) for word, start in zip(LONG_SENTENCE.split(), LONG_SENTENCE_STARTS)),
+        word_annotation("Good", 12.0, speaker),
+        word_annotation("night.", 12.4, speaker),
+    ]
+    return {
+        "id": "v1_abc456",
+        "status": "completed",
+        "steps": [
+            {
+                "type": "model_output",
+                "content": [{"type": "text", "text": f"{LONG_SENTENCE} Good night.", "annotations": words}],
+            }
+        ],
+    }
+
+
 TWO_SENTENCE_SEGMENTS = [
-    {"id": 0, "start": 0.1, "end": 0.9, "text": "Hello world."},
-    {"id": 1, "start": 1.2, "end": 2.0, "text": "Good night."},
+    {"id": 0, "start": 0.4, "end": 9.7, "text": LONG_SENTENCE},
+    {"id": 1, "start": 12.0, "end": 12.7, "text": "Good night."},
 ]
 
 
@@ -396,41 +401,48 @@ def transform_through_handler(config, optional_params, payload):
 
 
 class TestSegmentsThroughHandler:
+    @pytest.mark.parametrize("response_format", [None, "json", "verbose_json"])
+    def test_segment_granularity_returns_whole_sentences_without_top_level_words(self, config, response_format):
+        optional_params = {"timestamp_granularities": ["segment"]} | (
+            {} if response_format is None else {"response_format": response_format}
+        )
+        response = transform_through_handler(config, optional_params, two_sentence_response())
+        assert response["segments"] == TWO_SENTENCE_SEGMENTS
+        assert "words" not in response
+        assert response.text == f"{LONG_SENTENCE} Good night."
+        assert response["duration"] == 12.7
+
+    def test_segment_and_word_granularities_return_speaker_segments_and_words(self, config):
+        response = transform_through_handler(
+            config,
+            {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]},
+            two_sentence_response(speaker="spk:0"),
+        )
+        assert response["segments"] == [{**segment, "speaker": "spk:0"} for segment in TWO_SENTENCE_SEGMENTS]
+        assert len(response["words"]) == len(LONG_SENTENCE.split()) + 2
+        assert response["words"][0] == {"word": "Four", "start": 0.4, "end": 0.7, "speaker": "spk:0"}
+
+    def test_segment_granularity_without_word_annotations_returns_empty_segments(self, config):
+        payload = two_sentence_response()
+        payload["steps"][0]["content"][0]["annotations"] = []
+        response = transform_through_handler(config, {"timestamp_granularities": ["segment"]}, payload)
+        assert response["segments"] == []
+        assert response.text == f"{LONG_SENTENCE} Good night."
+
     @pytest.mark.parametrize(
         "optional_params",
         [
+            {},
+            {"response_format": "json"},
             {"response_format": "verbose_json"},
-            {"response_format": "verbose_json", "timestamp_granularities": ["segment"]},
+            {"timestamp_granularities": ["word"]},
             {"response_format": "verbose_json", "timestamp_granularities": ["word"]},
-            {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]},
-            {"timestamp_granularities": ["segment"]},
+            {"response_format": "srt"},
+            {"response_format": "vtt"},
         ],
     )
-    def test_segment_requests_return_segments(self, config, optional_params):
-        response = transform_through_handler(config, optional_params, TWO_SENTENCE_RESPONSE)
-        assert response["segments"] == TWO_SENTENCE_SEGMENTS
-        assert response["words"] == TWO_SENTENCE_WORDS
-        assert response.text == "Hello world. Good night."
-        assert response["duration"] == 2.0
-
-    def test_verbose_json_without_word_annotations_returns_empty_segments(self, config):
-        payload = json.loads(json.dumps(TWO_SENTENCE_RESPONSE))
-        payload["steps"][0]["content"][0]["annotations"] = []
-        response = transform_through_handler(config, {"response_format": "verbose_json"}, payload)
-        assert response["segments"] == []
-        assert response.text == "Hello world. Good night."
-
-    @pytest.mark.parametrize(
-        "optional_params", [{}, {"response_format": "json"}, {"timestamp_granularities": ["word"]}]
-    )
-    def test_requests_without_segments_get_none(self, config, optional_params):
-        response = transform_through_handler(config, optional_params, TWO_SENTENCE_RESPONSE)
-        assert "segments" not in response
-        assert response["words"] == TWO_SENTENCE_WORDS
-
-    @pytest.mark.parametrize("response_format", ["srt", "vtt"])
-    def test_subtitle_formats_get_no_segments(self, config, response_format):
-        response = transform_through_handler(config, {"response_format": response_format}, TWO_SENTENCE_RESPONSE)
+    def test_requests_without_segment_granularity_get_no_segments(self, config, optional_params):
+        response = transform_through_handler(config, optional_params, two_sentence_response())
         assert "segments" not in response
 
 
@@ -459,8 +471,9 @@ class TestSubtitleSynthesisThroughHandler:
         assert "words" not in response
         assert response.usage.total_tokens == 200
 
-    def test_json_format_keeps_plain_text_and_words(self, config):
-        response = self._transform(config, "json")
+    @pytest.mark.parametrize("response_format", ["json", "verbose_json"])
+    def test_non_subtitle_formats_keep_plain_text_and_words(self, config, response_format):
+        response = self._transform(config, response_format)
         assert response.text == "Hello world."
         assert response["words"] == [
             {"word": "Hello", "start": 0.1, "end": 0.4, "speaker": "spk:0"},

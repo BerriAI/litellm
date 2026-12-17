@@ -194,8 +194,12 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
     ) -> TranscriptionResponse:
         response: Final = self.transform_audio_transcription_response(raw_response=raw_response)
-        if _wants_segments(optional_params.get("timestamp_granularities"), optional_params.get("response_format")):
-            response["segments"] = list(synthesize_transcription_segments(response.get("words")))
+        timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+        if not _wants_segments(timestamp_granularities):
+            return response
+        response["segments"] = list(synthesize_transcription_segments(response.get("words")))
+        if not _wants_words(timestamp_granularities, optional_params.get("response_format")) and "words" in response:
+            delattr(response, "words")
         return response
 
 
@@ -213,7 +217,6 @@ _SEGMENT_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
         "timestamp_granularities": ("word",),
     },
 }
-VERBOSE_JSON_RESPONSE_FORMAT: Final = "verbose_json"
 
 
 def _build_interaction_request(
@@ -250,16 +253,14 @@ def _wants_words(timestamp_granularities: object, response_format: object) -> bo
     )
 
 
-def _wants_segments(timestamp_granularities: object, response_format: object) -> bool:
-    return (isinstance(timestamp_granularities, list) and "segment" in timestamp_granularities) or (
-        response_format == VERBOSE_JSON_RESPONSE_FORMAT
-    )
+def _wants_segments(timestamp_granularities: object) -> bool:
+    return isinstance(timestamp_granularities, list) and "segment" in timestamp_granularities
 
 
 def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
     if _wants_words(timestamp_granularities, response_format):
         return _WORD_TIMESTAMP_CONFIG
-    if _wants_segments(timestamp_granularities, response_format):
+    if _wants_segments(timestamp_granularities):
         return _SEGMENT_TIMESTAMP_CONFIG
     return _EMPTY_TRANSCRIPTION_CONFIG
 
