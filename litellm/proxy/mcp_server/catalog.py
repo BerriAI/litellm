@@ -93,6 +93,9 @@ def _configuration_identity(server: MCPServer) -> str:
                 | (frozenset() if server.issuer_is_anchored else frozenset(("issuer",))),
             ),
             **_auth_profile_secrets_digest(server),
+            "upstream_resource_metadata_url": server.upstream_resource_metadata_url,
+            "use_litellm_resource_url": server.use_litellm_resource_url,
+            "resource_metadata_cache_ttl_seconds": server.resource_metadata_cache_ttl_seconds,
         },
         sort_keys=True,
     )
@@ -320,7 +323,10 @@ class CatalogSnapshots:
         return (
             snapshot.servers == self.manager.live_registry()
             and not any(server.spec_path for server in self.manager.registry.values())
-            and not any(oauth_endpoints_unresolved(server) for server in snapshot.servers.values())
+            and not any(
+                server.upstream_resource_metadata_url is None and oauth_endpoints_unresolved(server)
+                for server in snapshot.servers.values()
+            )
         )
 
     async def _publish_refresh(self, revision: int | None, *, reuse_unchanged: bool = False) -> None:
