@@ -31,6 +31,8 @@ pub struct Caller<'a> {
     pub team_id: Option<&'a str>,
     /// The caller's `user_role` is `proxy_admin`.
     pub proxy_admin: bool,
+    /// The key's own `models`.
+    pub key_models: &'a [String],
     /// The caller's `models` plus `team_models`.
     pub allowed_models: &'a [String],
     /// The endpoint the pick runs under (`endpoint_selection`), which deployments may refuse.
@@ -387,6 +389,7 @@ pub fn routable(
     let caller = Caller {
         team_id: request.team_id.as_deref(),
         proxy_admin: request.proxy_admin,
+        key_models: &request.key_models,
         allowed_models: &request.allowed_models,
         endpoint: request.endpoint.as_deref(),
         requested: &request.model,
@@ -447,9 +450,13 @@ pub fn resolve_request(
         let accessible = if caller.allowed_models.iter().any(|m| m == name) {
             vec![deployment]
         } else {
-            filter_by_access_groups(&group, vec![deployment], caller.allowed_models, || {
-                model_access_groups(registry, &group, team_id)
-            })
+            filter_by_access_groups(
+                &group,
+                vec![deployment],
+                caller.key_models,
+                caller.allowed_models,
+                || model_access_groups(registry, &group, team_id),
+            )
         };
         if accessible.is_empty() {
             return Ok(None);
@@ -527,9 +534,13 @@ pub fn resolve_request(
         ),
     };
     let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
-        let allowed = filter_by_access_groups(model, deployments, caller.allowed_models, || {
-            model_access_groups(registry, model, team_id)
-        });
+        let allowed = filter_by_access_groups(
+            model,
+            deployments,
+            caller.key_models,
+            caller.allowed_models,
+            || model_access_groups(registry, model, team_id),
+        );
         filter_reserved_deployments(model, allowed, caller, now)
     };
     let listed_any = !listed.is_empty();
@@ -620,6 +631,41 @@ mod tests {
             {"model_name": "shared", "litellm_params": {"model": "openai/pub"}, "model_info": {"id": "pub", "access_groups": ["public"]}},
             {"model_name": "shared", "litellm_params": {"model": "openai/priv"}, "model_info": {"id": "priv", "access_groups": ["private"]}},
         ]))
+    }
+
+    #[rstest]
+    #[case::a_key_kept_to_one_group_is_not_widened_by_its_team(&["public"], &["private", "public"], "shared", &["pub"])]
+    #[case::a_key_kept_to_one_group_cannot_pin_its_teams_other_group(&["public"], &["private", "public"], "priv", &[])]
+    #[case::a_key_kept_to_one_group_is_not_widened_by_a_team_naming_the_model(&["public"], &["public", "shared"], "shared", &["pub"])]
+    #[case::a_key_inheriting_its_team_keeps_every_team_group(&["all-team-models"], &["all-team-models", "private", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_with_no_list_keeps_every_team_group(&[], &["private", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_naming_the_model_keeps_the_whole_group(&["shared"], &["public", "shared"], "shared", &["pub", "priv"])]
+    #[case::a_key_allowing_every_model_keeps_the_whole_group(&["*"], &["*", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_that_does_not_reach_the_model_stays_kept_to_its_teams_group(&["other"], &["other", "public"], "shared", &["pub"])]
+    fn a_keys_own_access_groups_narrow_before_its_teams(
+        shared_group: Registry,
+        #[case] key: &[&str],
+        #[case] allowed: &[&str],
+        #[case] name: &str,
+        #[case] expected: &[&str],
+    ) {
+        let key_models: Vec<String> = key.iter().map(|m| (*m).to_owned()).collect();
+        let allowed_models: Vec<String> = allowed.iter().map(|m| (*m).to_owned()).collect();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &allowed_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &shared_group,
+            name,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
     }
 
     #[rstest]
