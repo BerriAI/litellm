@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
@@ -1337,6 +1338,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._merge_provider_specific_fields(dict(self._compaction_summary.provider_specific_fields(reply.model)))
         return reply
 
+    async def _async_done_event(self) -> BaseLiteLLMOpenAIResponseObject:
+        if self.litellm_model_response is None:
+            self.litellm_model_response = self._with_compaction_summary(
+                await asyncify(self.create_litellm_model_response)()
+            )
+        return self.common_done_event_logic(sync_mode=False)
+
     def common_done_event_logic(self, sync_mode: bool = True) -> BaseLiteLLMOpenAIResponseObject:
         if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
             self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
@@ -1528,7 +1536,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         return self._pending_response_events.pop(0)
 
                 except StopAsyncIteration:
-                    return self.common_done_event_logic(sync_mode=False)
+                    return await self._async_done_event()
 
         except Exception as e:
             # Handle HTTP errors

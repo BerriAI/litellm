@@ -13,6 +13,7 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
+import threading
 from collections.abc import AsyncIterator, Callable, Iterable
 from itertools import accumulate, chain, islice, product
 from typing import Final
@@ -1085,6 +1086,30 @@ async def test_streaming_events_share_the_chat_completion_response_id():
     decoded = ResponsesAPIRequestUtils.decode_responses_api_response_id(response_ids[0])
     assert decoded["response_id"] == CHAT_COMPLETION_ID
     assert decoded["custom_llm_provider"] == "anthropic"
+
+
+class _ThreadRecordingIterator(LiteLLMCompletionStreamingIterator):
+    def create_litellm_model_response(self) -> ModelResponse | None:
+        self.assembly_thread = threading.get_ident()
+        return super().create_litellm_model_response()
+
+
+@pytest.mark.asyncio
+async def test_async_stream_assembles_the_final_response_off_the_event_loop():
+    iterator: Final = _ThreadRecordingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper([_chunk("Hello"), _chunk("!", finish_reason="stop")]),
+        request_input="Say hello",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+        litellm_metadata={},
+    )
+
+    events: Final = [event async for event in iterator]
+
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert events[-1].response.output_text == "Hello!"
+    assert iterator.assembly_thread != threading.get_ident(), "the final response was assembled on the event loop"
 
 
 class _ClosableStreamWrapper(_FakeStreamWrapper):
