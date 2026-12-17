@@ -1715,7 +1715,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # A held tool call is released only on a verdict that covered it. A stream that stopped without
                 # its terminal marker (an upstream error, a cut connection) is scanned closed the way this endpoint
                 # ends a stream, as it is after a client disconnect.
-                ended_responses: Final[list[object]] = (
+                ended_responses: Final = (
                     list(endpoint_translation.released_stream_as_ended(responses_so_far))
                     if holds_tool_calls and pending_end_of_stream_items
                     else responses_so_far
