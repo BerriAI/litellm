@@ -1,4 +1,5 @@
 import { act, fireEvent, render, waitFor, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useFormContext } from "react-hook-form";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MountedFormHost } from "../../../tests/mounted-form-host";
@@ -128,6 +129,23 @@ describe("AdvancedSettings", () => {
     await waitFor(() => {
       expect(screen.queryByText("Custom pricing is not recommended")).not.toBeInTheDocument();
     });
+  });
+
+  it("goes back to per token price boxes when the form is reset", async () => {
+    renderAdvancedSettings();
+    act(() => {
+      fireEvent.click(screen.getByText("Advanced Settings"));
+    });
+    fireEvent.click(await screen.findByRole("switch", { name: "Custom Pricing" }));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("combobox", { name: "Pricing Model" }));
+    await user.click(await screen.findByRole("option", { name: "Per Second" }));
+    expect(screen.queryByLabelText(/^Cache Write Cost \(per 1M tokens\)/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset form" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "Custom Pricing" }));
+
+    expect(await screen.findByLabelText(/^Cache Write Cost \(per 1M tokens\)/)).toBeInTheDocument();
   });
 
   it("hides every PTU field when PTU cost attribution is disabled", async () => {

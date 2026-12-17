@@ -108,16 +108,15 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
   const [jsonRules] = React.useState(() => ({ litellm: createJsonRules(), modelInfo: createJsonRules() }));
   const { control: formControl } = useFormContext<MountedFormValues>();
   const customPricing = useWatch({ control: formControl, name: "custom_pricing" }) === true;
-  const [pricingModel, setPricingModel] = React.useState<"per_token" | "per_second">("per_token");
+  const pricingModel =
+    useWatch({ control: formControl, name: "pricing_model" }) === "per_second" ? "per_second" : "per_token";
   const [showCacheControl, setShowCacheControl] = React.useState(false);
   const ptuCostAttributionEnabled = usePtuCostAttributionEnabled();
 
   const handlePricingModelChange =
     (onChange: (value: string) => void) =>
     (value: "per_token" | "per_second" | null): void => {
-      if (value === null) return;
-      onChange(value);
-      setPricingModel(value);
+      if (value !== null) onChange(value);
     };
 
   return (
@@ -336,7 +335,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                   {(control) => (
                     <Select
                       items={PRICING_MODEL_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }))}
-                      value={(control.value as "per_token" | "per_second" | undefined) ?? "per_token"}
+                      value={pricingModel}
                       onValueChange={handlePricingModelChange(control.onChange)}
                     >
                       <SelectTrigger id={control.id} onBlur={control.onBlur} className="w-full">
