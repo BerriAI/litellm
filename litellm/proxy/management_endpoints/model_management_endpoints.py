@@ -2117,14 +2117,6 @@ async def patch_model(
                 param=None,
             )
 
-        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            raise ProxyException(
-                message="Only proxy admins can change a model's blocked flag.",
-                type=ProxyErrorTypes.auth_error.value,
-                code=status.HTTP_403_FORBIDDEN,
-                param="blocked",
-            )
-
         removals: Final = _param_keys_to_remove(patch_data)
         incoming_params: Final = (
             updateLiteLLMParams.model_validate(
@@ -2178,6 +2170,17 @@ async def patch_model(
             if member_marker is not None
             else patch_data
         )
+
+        # Pause/resume (`blocked`) is a proxy-admin-only privilege. Team admins
+        # passed the auth check above for team-scoped models, but they must not
+        # be able to unblock (or block) a model their proxy admin has paused.
+        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            raise ProxyException(
+                message="Only proxy admins can change a model's blocked flag.",
+                type=ProxyErrorTypes.auth_error.value,
+                code=status.HTTP_403_FORBIDDEN,
+                param="blocked",
+            )
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=incoming_params,
@@ -3301,6 +3304,13 @@ class ModelManagementAuthChecks:
 
             caller_is_admin: Final = await get_team_access().allows(user_api_key_dict, team_obj, TEAM_ADMIN_ONLY)
             if member_operation is not None and not caller_is_admin:
+                if incoming_model_params is not None and incoming_model_params.blocked is not None:
+                    raise ProxyException(
+                        message="Only proxy admins can change a model's blocked flag.",
+                        type=ProxyErrorTypes.auth_error.value,
+                        code=status.HTTP_403_FORBIDDEN,
+                        param="blocked",
+                    )
                 from litellm.proxy.proxy_server import llm_router
 
                 if llm_router is None or (member_operation == "update" and incoming_model_params is None):
