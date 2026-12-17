@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ARG FLAVOR=standard
+ARG LITELLM_TELEMETRY_MODE=default
 
 # Base image for building
 ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
@@ -331,9 +332,12 @@ USER 65532:65532
 
 RUN nginx -t
 
-FROM runtime-app AS runtime-standard
-ARG LITELLM_TELEMETRY=""
-ENV LITELLM_TELEMETRY=${LITELLM_TELEMETRY}
+FROM runtime-app AS runtime-standard-default
+
+FROM runtime-app AS runtime-standard-disabled
+ENV LITELLM_TELEMETRY=false
+
+FROM runtime-standard-${LITELLM_TELEMETRY_MODE} AS runtime-standard
 
 FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan
 RUN echo "FLAVOR=fips needs --build-context fips-scan=litellm/deploy/docker" >&2 && exit 1

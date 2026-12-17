@@ -309,17 +309,21 @@ def test_activity_tracker_records_and_sanitizes_provider_model_usage() -> None:
 def test_dockerfile_supports_telemetry_build_arg_and_disables_fips() -> None:
     dockerfile_path = Path(__file__).resolve().parents[3] / "litellm" / "deploy" / "docker" / "Dockerfile"
     text = dockerfile_path.read_text(encoding="utf-8")
-    standard_idx = text.index("FROM runtime-app AS runtime-standard")
-    fips_scan_idx = text.index("FROM $LITELLM_FIPS_BUILD_IMAGE AS fips-scan", standard_idx)
-    standard_stage = text[standard_idx:fips_scan_idx]
-    assert 'ARG LITELLM_TELEMETRY=""' in standard_stage
-    assert "ENV LITELLM_TELEMETRY=${LITELLM_TELEMETRY}" in standard_stage
+    assert "ARG LITELLM_TELEMETRY_MODE=default" in text
+
+    default_idx = text.index("FROM runtime-app AS runtime-standard-default")
+    disabled_idx = text.index("FROM runtime-app AS runtime-standard-disabled", default_idx)
+    standard_idx = text.index("FROM runtime-standard-${LITELLM_TELEMETRY_MODE} AS runtime-standard", disabled_idx)
+    default_stage = text[default_idx:disabled_idx]
+    disabled_stage = text[disabled_idx:standard_idx]
+    assert "ENV LITELLM_TELEMETRY" not in default_stage
+    assert "ENV LITELLM_TELEMETRY=false" in disabled_stage
 
     fips_idx = text.index("FROM runtime-app AS runtime-fips")
     runtime_idx = text.index("FROM runtime-${FLAVOR} AS runtime", fips_idx)
     fips_stage = text[fips_idx:runtime_idx]
     assert "ENV LITELLM_TELEMETRY=false" in fips_stage
 
-    assert oss_telemetry_enabled({"LITELLM_TELEMETRY": ""}) is True
+    assert oss_telemetry_enabled({}) is True
     assert oss_telemetry_enabled({"LITELLM_TELEMETRY": "false"}) is False
 
