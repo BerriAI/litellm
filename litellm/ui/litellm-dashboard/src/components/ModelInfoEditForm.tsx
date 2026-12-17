@@ -4,7 +4,7 @@ import { CircleHelp, Lock, TriangleAlert } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
 
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -110,6 +110,8 @@ const Display: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div className="mt-1 rounded-sm bg-muted p-2">{children}</div>
 );
 
+const AIR_GAPPED_COST_MAP_DOCS_URL =
+  "https://docs.litellm.ai/docs/proxy/custom_model_cost_map#air-gapped-and-egress-restricted-deployments";
 const FIELD_LABEL_CLASS = "text-sm font-medium text-foreground";
 
 const FieldLabel: React.FC<{ htmlFor?: string; children: React.ReactNode }> = ({ htmlFor, children }) =>
@@ -339,7 +341,18 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               <Alert>
                 <TriangleAlert />
                 <AlertTitle>{t("modelInfoEditForm.customPricing.warningTitle")}</AlertTitle>
-                <AlertDescription>{t("modelInfoEditForm.customPricing.warning")}</AlertDescription>
+                <AlertDescription>
+                  <Trans
+                    i18nKey="modelInfoEditForm.customPricing.warning"
+                    components={{
+                      docs: (
+                        <a href={AIR_GAPPED_COST_MAP_DOCS_URL} target="_blank" rel="noopener noreferrer">
+                          {AIR_GAPPED_COST_MAP_DOCS_URL}
+                        </a>
+                      ),
+                    }}
+                  />
+                </AlertDescription>
               </Alert>
             )}
             {(!isEditing || customPricing) && (

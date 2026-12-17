@@ -21610,7 +21610,7 @@
       "onDescription": "Prices set here override the model cost map for this model. Turn off and save to clear them.",
       "offDescription": "This model follows the model cost map. Turn on to set your own prices.",
       "warningTitle": "Custom pricing is not recommended",
-      "warning": "Only set custom prices if you have a custom deal with the provider and you know what you are doing. We recommend using the model cost map instead and pulling it regularly. Prices set here stay fixed when the cost map is refreshed.",
+      "warning": "Setting custom pricing is dangerous, do it at your own peril. We recommend using the model cost map instead and refreshing it regularly. If your network doesn't allow egress, see <docs/>. Custom set prices are fixed in place when the cost map is refreshed.",
       "customBadge": "Custom"
     }
   },

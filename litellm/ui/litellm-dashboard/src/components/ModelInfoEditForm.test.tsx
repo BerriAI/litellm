@@ -181,6 +181,11 @@ describe("ModelInfoEditForm custom pricing toggle", () => {
     await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
 
     expect(screen.getByText("Custom pricing is not recommended")).toBeInTheDocument();
+    expect(screen.getByText(/Setting custom pricing is dangerous, do it at your own peril/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /air-gapped-and-egress-restricted-deployments/ })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/proxy/custom_model_cost_map#air-gapped-and-egress-restricted-deployments",
+    );
     expect(screen.getByPlaceholderText("Enter input cost")).toHaveValue(2.5);
     expect(screen.getByLabelText("Input Cost above 272k tokens (per 1M tokens)")).toHaveValue(5);
     expect(screen.getByLabelText("Output Cost above 272k tokens (per 1M tokens)")).toHaveValue(22.5);
