@@ -1588,8 +1588,6 @@ class RealTimeStreaming:
         for idx, message in enumerate(pending):
             try:
                 await self._send_client_message_to_backend(message)
-            except RealtimeTranscriptionProtocolError:
-                raise
             except Exception as e:
                 unsent = pending[idx:]
                 self._pending_messages_until_setup = unsent + self._pending_messages_until_setup
