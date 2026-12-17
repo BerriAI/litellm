@@ -211,8 +211,9 @@ def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
     change = ChangeSet(upsert=[Deployment.model_validate(_deployment("invalid", {metric: -1}))])
 
     if ignore_invalid_deployments:
-        assert router.apply(change).upserted != [None]
-        assert "invalid" in router.get_model_ids()
+        _ = router.apply(change)
+        loaded = {entry["model_info"]["id"]: entry["litellm_params"].get(metric) for entry in router.get_model_list()}
+        assert loaded == {"valid": 1, "invalid": 0}
     else:
         with pytest.raises(ValueError, match="finite values of 0 or more"):
             router.apply(change)
