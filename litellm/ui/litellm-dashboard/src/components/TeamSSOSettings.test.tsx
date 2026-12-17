@@ -292,7 +292,7 @@ describe("TeamSSOSettings", () => {
 
     expect(
       await screen.findByText(
-        /auto-created from SSO groups, SCIM, or team_id_upsert \(a JWT request or a UI SSO login\)/i,
+        /auto-created from SSO groups, SCIM, LDAP sync, or team_id_upsert \(a JWT request or a UI SSO login\)/i,
       ),
     ).toBeInTheDocument();
   });

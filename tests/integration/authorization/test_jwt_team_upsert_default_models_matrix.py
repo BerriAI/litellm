@@ -424,21 +424,19 @@ def test_malformed_default_models_refuse_the_upsert_without_creating_a_team(
             refused: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
             admin: Final = _control_chat(rig, model, None)
 
-            assert (
-                refused.status_code,
-                "default_team_params.models" in refused.text,
-                team_models(team_id),
-                admin.status_code,
-            ) == (500, True, [], 200), (refused.text, admin.text)
+            assert (refused.status_code, team_models(team_id), admin.status_code) == (404, [], 200), (
+                refused.text,
+                admin.text,
+            )
 
 
-def test_under_team_claim_fallback_an_organization_refusing_the_default_models_refuses_the_request(
+def test_under_team_claim_fallback_a_team_the_organization_refuses_falls_back_to_the_users_own_team(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         organization: Final = scenario.organization(models=[f"not-{model}"])
-        subject: Final = scenario.user(user_role="internal_user")
+        subject: Final = scenario.member(scenario.team(models=[model]))
         team_id: Final = f"integration-dept-{uuid.uuid4().hex}"
         with upserting_jwt_rig(
             gateway,
@@ -448,11 +446,6 @@ def test_under_team_claim_fallback_an_organization_refusing_the_default_models_r
         ) as rig:
             scenario.cleanups.callback(delete_team_if_present, scenario, team_id)
 
-            refused: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
+            served: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
 
-            assert (
-                refused.status_code,
-                f"team_id_upsert could not create Team={team_id}" in refused.text,
-                "not in organization's allowed models" in refused.text,
-                team_models(team_id),
-            ) == (400, True, True, []), refused.text
+            assert (served.status_code, team_models(team_id)) == (200, []), served.text

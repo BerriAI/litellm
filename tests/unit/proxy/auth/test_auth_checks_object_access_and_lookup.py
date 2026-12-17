@@ -2283,7 +2283,9 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
 
 @pytest.mark.asyncio
 @patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
-async def test_a_team_upsert_the_organization_refuses_fails_with_the_organizations_reason(mock_new_team, monkeypatch):
+async def test_a_team_upsert_the_organization_refuses_reads_as_unavailable_and_logs_the_organizations_reason(
+    mock_new_team, monkeypatch, caplog
+):
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
 
     async def refuse_as_new_team_does(**kwargs: object) -> None:
@@ -2296,15 +2298,13 @@ async def test_a_team_upsert_the_organization_refuses_fails_with_the_organizatio
 
     mock_new_team.side_effect = refuse_as_new_team_does
 
-    with pytest.raises(HTTPException) as raised:
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as raised:
         await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
 
-    assert (raised.value.status_code, raised.value.detail) == (
-        400,
-        {
-            "error": "team_id_upsert could not create Team=new-dept. "
-            "Model 'approved-model' not in organization's allowed models."
-        },
+    assert raised.value.status_code == 503
+    assert (
+        "team_id_upsert could not create Team=new-dept. Model 'approved-model' not in organization's allowed models."
+        in caplog.text
     )
 
 
@@ -2332,14 +2332,17 @@ async def test_a_team_upsert_that_loses_the_creation_race_returns_the_team_the_w
 @pytest.mark.parametrize("models", ["approved-model", [1, 2]], ids=["string", "integers"])
 @pytest.mark.asyncio
 @patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
-async def test_a_team_upsert_with_malformed_default_models_names_the_setting(mock_new_team, monkeypatch, models):
+async def test_a_team_upsert_with_malformed_default_models_logs_the_setting_and_creates_no_team(
+    mock_new_team, monkeypatch, caplog, models
+):
     monkeypatch.setattr(litellm, "default_team_params", {"models": models})
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
 
-    with pytest.raises(HTTPException) as raised:
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as raised:
         await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
 
-    assert (raised.value.status_code, "default_team_params.models" in str(raised.value.detail)) == (500, True)
+    assert raised.value.status_code == 503
+    assert "litellm_settings.default_team_params.models must be a list of model names" in caplog.text
     mock_new_team.assert_not_called()
 
 

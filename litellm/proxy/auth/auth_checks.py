@@ -127,7 +127,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
-from litellm.proxy.common_utils.openai_error_payload import error_status_code
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -3768,13 +3767,6 @@ class TeamNotFoundError(HTTPException):
         super().__init__(status_code=404, detail=detail)
 
 
-class TeamUpsertFailedError(HTTPException):
-    def __init__(self, team_id: str, reason: str, status_code: int) -> None:
-        super().__init__(
-            status_code=status_code, detail={"error": f"team_id_upsert could not create Team={team_id}. {reason}"}
-        )
-
-
 class AccessGroupNotFoundError(HTTPException):
     """The access group row is provably absent, as opposed to merely unreadable. ``get_access_object``
     reports every failure as a 404, so a group that was never created and a database that would not
@@ -3820,10 +3812,13 @@ async def _upsert_team(team_id: str, prisma_client: PrismaClient) -> LiteLLM_Tea
 
     try:
         default_models: Final = TypeAdapter(list[str]).validate_python(_get_default_team_param("models") or [])
-    except ValidationError as error:
-        raise TeamUpsertFailedError(
-            team_id, "litellm_settings.default_team_params.models must be a list of model names.", 500
-        ) from error
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "team_id_upsert could not create Team=%s. litellm_settings.default_team_params.models must be a list "
+            "of model names.",
+            team_id,
+        )
+        raise
     try:
         created: Final = await new_team(
             data=NewTeamRequest(team_id=team_id, models=default_models),
@@ -3835,9 +3830,10 @@ async def _upsert_team(team_id: str, prisma_client: PrismaClient) -> LiteLLM_Tea
             _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
         )
         if created_concurrently is None:
-            raise TeamUpsertFailedError(
-                team_id, _creation_failure_reason(error), error_status_code(error, 500)
-            ) from error
+            verbose_proxy_logger.warning(
+                "team_id_upsert could not create Team=%s. %s", team_id, _creation_failure_reason(error)
+            )
+            raise
         return created_concurrently
     return LiteLLM_TeamTableCachedObj.model_validate(created)
 
@@ -4012,7 +4008,7 @@ async def read_team(
         return team.model_copy(
             update={"members_with_roles": [] if member is None else [member], "members": [], "admins": []}
         ).model_copy(deep=True)
-    except (TeamNotFoundError, TeamUpsertFailedError):
+    except TeamNotFoundError:
         raise
     except Exception as error:
         return TeamReadFailed(error)

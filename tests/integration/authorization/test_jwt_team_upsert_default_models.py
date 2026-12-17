@@ -129,7 +129,7 @@ def test_jwt_upserted_team_starts_with_default_team_models_and_other_teams_keep_
 
 @pytest.mark.parametrize(
     ("organization_allows_default", "expected_status"),
-    [(False, 400), (True, 200)],
+    [(False, 404), (True, 200)],
     ids=["organization-excludes-default-model", "organization-allows-default-model"],
 )
 def test_jwt_team_upsert_creates_the_team_only_when_the_default_organization_allows_the_default_models(
