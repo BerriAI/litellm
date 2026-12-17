@@ -50,6 +50,12 @@ export interface generalSettingsItem {
 
 const NUMERIC_INPUT_WIDTH = "w-36";
 
+const MCP_TOOL_NAMES = "mcp_unprefixed_single_server_tools";
+
+const isReadOnly = (setting: generalSettingsItem) =>
+  setting.editable === false &&
+  (setting.field_name === MCP_TOOL_NAMES || setting.field_name === "request_tag_mappings");
+
 const toNumericValue = (raw: string): number | null => (raw === "" ? null : Number(raw));
 
 const toListValue = (raw: string): string[] | null => {
@@ -99,6 +105,8 @@ const SettingValueEditor: React.FC<{
   if (setting.field_type === "Boolean") {
     return (
       <Switch
+        aria-label={setting.field_name === MCP_TOOL_NAMES ? setting.field_name : undefined}
+        disabled={isReadOnly(setting)}
         checked={setting.field_value === true || setting.field_value === "true"}
         onCheckedChange={(checked) => onChange(setting.field_name, checked)}
       />
@@ -381,10 +389,10 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                           <SettingValueEditor setting={value} onChange={handleInputChange} />
                         </TableCell>
                         <TableCell>
-                          {value.stored_in_db == true ? (
-                            <StatusBadge tone="success" label={t("routerSettings.generalSettings.status.inDb")} />
-                          ) : value.stored_in_db == false ? (
+                          {value.stored_in_db == false || (value.field_name === MCP_TOOL_NAMES && isReadOnly(value)) ? (
                             <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.inConfig")} />
+                          ) : value.stored_in_db == true ? (
+                            <StatusBadge tone="success" label={t("routerSettings.generalSettings.status.inDb")} />
                           ) : (
                             <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.notSet")} />
                           )}
@@ -392,14 +400,15 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                         <TableCell>
                           <Button
                             disabled={
-                              value.field_name === "request_tag_mappings" &&
-                              (value.editable === false || !requestTagMappingsAreValid(value.field_value))
+                              isReadOnly(value) ||
+                              (value.field_name === "request_tag_mappings" &&
+                                !requestTagMappingsAreValid(value.field_value))
                             }
                             onClick={() => handleUpdateField(value.field_name)}
                           >
                             {t("routerSettings.generalSettings.update")}
                           </Button>
-                          {value.field_name === "request_tag_mappings" && value.editable === false ? null : (
+                          {isReadOnly(value) ? null : (
                             <span
                               onClick={() => handleResetField(value.field_name)}
                               className="inline-flex shrink-0 cursor-pointer items-center justify-center px-1.5 py-1.5 text-destructive"

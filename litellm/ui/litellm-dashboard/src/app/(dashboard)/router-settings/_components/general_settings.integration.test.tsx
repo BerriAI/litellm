@@ -80,6 +80,48 @@ describe("GeneralSettings General tab", () => {
     vi.mocked(deleteConfigFieldSetting).mockClear();
   });
 
+  const nameSetting = "mcp_unprefixed_single_server_tools";
+
+  async function renderNameSetting(configValue: boolean | null, storedInDb: boolean | null = null) {
+    vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+      ...SETTINGS_FIXTURE,
+      {
+        field_name: nameSetting,
+        field_type: "Boolean",
+        field_description: "Use upstream tool names",
+        field_default_value: false,
+        field_value: configValue,
+        editable: configValue === null,
+        stored_in_db: storedInDb,
+      },
+    ]);
+    const user = userEvent.setup();
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+    const row = within(await settingsRow(nameSetting));
+    const toggle = row.getByRole("switch", { name: nameSetting });
+    return { user, row, toggle, update: row.getByRole("button", { name: "Update" }) };
+  }
+
+  it("saves upstream MCP tool names as a boolean only after Update", async () => {
+    const { user, toggle, update } = await renderNameSetting(null);
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    expect(updateConfigFieldSetting).not.toHaveBeenCalled();
+    await user.click(update);
+    expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([["token", nameSetting, true]]);
+  });
+
+  it.each([false, true])("leaves the MCP naming switch read-only when YAML sets it to %s", async (value) => {
+    const { user, row, toggle, update } = await renderNameSetting(value, true);
+    expect(row.getByText("In Config")).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-checked", String(value));
+    expect(update).toBeDisabled();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", String(value));
+    expect(updateConfigFieldSetting).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["maximum_spend_logs_retention_period", null, "7d"],
     ["maximum_health_check_retention_period", "30d", "14d"],
