@@ -49,9 +49,11 @@ from pydantic import (
     SerializeAsAny,
     SerializerFunctionWrapHandler,
     TypeAdapter,
+    ValidationError,
     field_serializer,
     field_validator,
     model_serializer,
+    model_validator,
 )
 from typing_extensions import (
     NotRequired,
@@ -1850,9 +1852,32 @@ class ContentPartDonePartRefusal(BaseLiteLLMOpenAIResponseObject):
     refusal: str
 
 
+_STRING_KEYED_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
 class ContentPartDonePartReasoningText(BaseLiteLLMOpenAIResponseObject):
     type: Literal["reasoning_text"]
-    reasoning: str
+    text: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_text_from_deprecated_reasoning(cls, data: object) -> object:
+        try:
+            fields: Final = _STRING_KEYED_FIELDS.validate_python(data)
+        except ValidationError:
+            return data
+        if "reasoning" not in fields:
+            return data
+        text: Final = fields.get("text", fields["reasoning"])
+        return {**{key: value for key, value in fields.items() if key != "reasoning"}, "text": text}
+
+    @property
+    def reasoning(self) -> str:
+        return self.text
+
+    @reasoning.setter
+    def reasoning(self, value: str) -> None:
+        self.text = value
 
 
 PART_UNION_TYPES = ContentPartDonePartOutputText | ContentPartDonePartRefusal | ContentPartDonePartReasoningText
