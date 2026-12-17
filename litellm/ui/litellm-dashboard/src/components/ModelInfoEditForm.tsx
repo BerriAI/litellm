@@ -200,6 +200,12 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     defaultValues: toModelEditFormValues(localModelData, isWildcardModel),
   });
 
+  React.useEffect(() => {
+    if (isEditing) return;
+    form.reset(toModelEditFormValues(localModelData, isWildcardModel));
+    clearTouched();
+  }, [isEditing, localModelData, isWildcardModel, form, clearTouched]);
+
   const submit = (event: React.FormEvent<HTMLFormElement>) =>
     form.handleSubmit(async (values) => {
       await onSubmit(values, isFieldTouched);

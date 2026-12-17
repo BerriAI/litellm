@@ -104,7 +104,11 @@ export default function ModelInfoView({
   const [credentialsList, setCredentialsList] = useState<CredentialItem[]>([]);
 
   // Fetch model data using hook
-  const { data: rawModelDataResponse, isLoading: isLoadingModel } = useModelsInfo(
+  const {
+    data: rawModelDataResponse,
+    isLoading: isLoadingModel,
+    refetch: refetchModel,
+  } = useModelsInfo(
     1,
     50,
     undefined,
@@ -362,6 +366,8 @@ export default function ModelInfoView({
       };
 
       await modelPatchUpdateCall(accessToken, updateData, modelId);
+      const refreshed = await refetchModel?.();
+      const savedModelInfo: Record<string, unknown> | undefined = refreshed?.data?.data?.[0]?.model_info;
 
       const updatedModelData = {
         ...localModelData,
@@ -371,7 +377,7 @@ export default function ModelInfoView({
           selectedCredentialName === null
             ? localLitellmParams
             : { ...localLitellmParams, litellm_credential_name: selectedCredentialName },
-        model_info: withoutPricingOverrides(updatedModelInfo, pricingPatch.remove),
+        model_info: savedModelInfo ?? withoutPricingOverrides(updatedModelInfo, pricingPatch.remove),
       };
 
       setLocalModelData(updatedModelData);
