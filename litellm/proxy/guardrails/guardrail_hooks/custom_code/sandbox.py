@@ -16,7 +16,7 @@ restriction intact.
 
 import ast
 import operator
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from types import CodeType
 from typing import Final
 
@@ -34,6 +34,8 @@ from RestrictedPython.Guards import (
     safer_getattr,
 )
 from RestrictedPython.transformer import copy_locations
+
+import litellm
 
 from .bounded_execution import budget_ok, budgeted_iter
 from .primitives import get_custom_code_primitives
@@ -111,6 +113,12 @@ def _inplacevar_(op: str, x: object, y: object) -> object:
     return fn(x, y)
 
 
+def _getattr_(obj: object, name: str) -> object:
+    if litellm.custom_code_awaitables_await_only is False or not isinstance(obj, (Awaitable, AsyncIterator)):
+        return safer_getattr(obj, name)  # pyright: ignore[reportUnknownVariableType]  # RestrictedPython ships no type hints
+    raise AttributeError(f'"{name}" is not available on awaitable objects')
+
+
 def _build_sandbox_builtins() -> dict[str, object]:
     # ``limited_builtins`` overrides ``list``/``tuple``/``range`` from
     # ``safe_builtins`` with bounds-checking variants (e.g. ``limited_range``
@@ -133,7 +141,7 @@ def build_sandbox_globals() -> dict[str, object]:
     return {
         **get_custom_code_primitives(),
         "__builtins__": _build_sandbox_builtins(),
-        "_getattr_": safer_getattr,
+        "_getattr_": _getattr_,
         "_getitem_": default_guarded_getitem,
         "_getiter_": budgeted_iter,
         "_iter_unpack_sequence_": guarded_iter_unpack_sequence,
