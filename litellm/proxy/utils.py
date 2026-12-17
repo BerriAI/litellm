@@ -6282,7 +6282,7 @@ class ProxyLogging:
         source: Final = upstream if read_tap is None else read_tap
         current_response = _without_token_id_only_chunks(source) if drops_token_ids else source
         guarded_layers: Final[list[AsyncGenerator[object, None]]] = []  # mutable-ok: closed on disconnect
-        for resolved_callback, kind in running_overrides:
+        for position, (resolved_callback, kind) in enumerate(running_overrides, start=1):
             effective_kind = (
                 "apply_guardrail"
                 if (
@@ -6319,6 +6319,9 @@ class ProxyLogging:
                 user_api_key_dict=user_api_key_dict,
             )
             guarded_layers.append(current_response)
+            if effective_kind == "apply_guardrail" and (position < len(running_overrides) or post_call_pipelines):
+                current_response = ProxyLogging._released_copies(current_response, copy.deepcopy)
+                guarded_layers.append(current_response)
 
         pipeline_translation: Final = (
             resolve_endpoint_translation(user_api_key_dict, None) if post_call_pipelines else None
@@ -6431,7 +6434,7 @@ class ProxyLogging:
         guarded_layers: Final[list[AsyncGenerator[object, None]]] = []  # mutable-ok: closed on disconnect
         for guardrail, holds_until_moderated in guardrails:
             if guarded_layers:
-                current_response = ProxyLogging._released_copies(current_response)
+                current_response = ProxyLogging._released_copies(current_response, copy.copy)
                 guarded_layers.append(current_response)
             current_response = self._wrap_streaming_iterator_with_enrichment(
                 guardrail,
@@ -6647,11 +6650,13 @@ class ProxyLogging:
                     )
 
     @staticmethod
-    async def _released_copies(items: AsyncIterable[object]) -> AsyncGenerator[object, None]:
-        """Each item a guardrail layer released, copied for the next layer, so a rewrite the earlier layer writes
-        back once its stream ends never reaches items the next layer is still holding."""
+    async def _released_copies(
+        items: AsyncIterable[object], copy_item: Callable[[object], object]
+    ) -> AsyncGenerator[object, None]:
+        """Each item a guardrail layer released, copied for the next layer, so text the earlier layer writes back
+        into its items after a scan never reaches items the next layer is still holding."""
         async for item in items:
-            yield copy.copy(item)
+            yield copy_item(item)
 
     @staticmethod
     async def _close_guarded_layers(layers: Sequence[AsyncGenerator[object, None]]) -> None:

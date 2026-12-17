@@ -381,7 +381,7 @@ def _line_text(line: str, endpoint: Endpoint) -> str:
     )
 
 
-def _body(endpoint: Endpoint, marker: str, guardrail: str) -> dict[str, JsonValue]:
+def _body(endpoint: Endpoint, marker: str, *guardrails: str) -> dict[str, JsonValue]:
     prompt: Final[dict[str, JsonValue]] = (
         {"input": marker} if endpoint == "responses" else {"messages": [{"role": "user", "content": marker}]}
     )
@@ -390,7 +390,7 @@ def _body(endpoint: Endpoint, marker: str, guardrail: str) -> dict[str, JsonValu
         **prompt,
         **({"max_tokens": 64} if endpoint == "messages" else {}),
         "stream": True,
-        "guardrails": [guardrail],
+        "guardrails": [*guardrails],
     }
 
 
@@ -398,9 +398,9 @@ def _new_marker(action: Action) -> str:
     return f"zscaler-{action}-{uuid.uuid4().hex}"
 
 
-def _send(rig: Rig, endpoint: Endpoint, guardrail: str, action: Action, *, via: Gateway | None = None) -> Streamed:
+def _send(rig: Rig, endpoint: Endpoint, action: Action, *guardrails: str, via: Gateway | None = None) -> Streamed:
     marker: Final = _new_marker(action)
-    response: Final = (via or rig.gateway).request("POST", PATHS[endpoint], _body(endpoint, marker, guardrail))
+    response: Final = (via or rig.gateway).request("POST", PATHS[endpoint], _body(endpoint, marker, *guardrails))
     scans: Final = rig.guard.for_marker(marker)
     assert all(scan.direction == "OUT" for scan in scans), scans
     content: Final = "".join(_line_text(line, endpoint) for line in response.text.splitlines())
@@ -410,7 +410,7 @@ def _send(rig: Rig, endpoint: Endpoint, guardrail: str, action: Action, *, via: 
 def _stream(
     rig: Rig, endpoint: Endpoint, source: Source, variant: Variant, action: Action, status: int = 200
 ) -> Streamed:
-    streamed: Final = _send(rig, endpoint, rig.names[(source, variant)], action)
+    streamed: Final = _send(rig, endpoint, action, rig.names[(source, variant)])
     assert streamed.response.status_code == status, streamed.response.text
     assert {scan.policy for scan in streamed.scans} <= {POLICIES[(source, variant)]}, streamed.scans
     return streamed
@@ -493,6 +493,20 @@ def test_release_on_scan_releases_only_scanned_windows(rig: Rig, endpoint: Endpo
     held: Final = _stream(rig, endpoint, source, "buffered", "late")
     assert held.content == _full_text(held.marker), held.response.text
     assert len(held.scans) == 1, held.scans
+
+
+@pytest.mark.parametrize("variant", ["buffered", "release"])
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_buffering_after_a_live_guardrail_delivers_the_reply_unchanged(
+    rig: Rig, endpoint: Endpoint, variant: Variant
+) -> None:
+    live, held = rig.names[("yaml", "unset")], rig.names[("yaml", variant)]
+    streamed: Final = _send(rig, endpoint, "pass", live, held)
+    full_text: Final = _full_text(streamed.marker)
+    assert streamed.response.status_code == 200, streamed.response.text
+    assert streamed.content == full_text, streamed.response.text
+    assert {scan.policy for scan in streamed.scans} == {POLICIES[("yaml", "unset")], POLICIES[("yaml", variant)]}
+    assert all(full_text.startswith(scan.text) for scan in streamed.scans), streamed.scans
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -593,7 +607,7 @@ def _on_one_worker(rig: Rig, pid: int, guardrail: str) -> tuple[Streamed, ...]:
         for other in sorted(rig.proxy.worker_pids() - {pid}):
             paused.enter_context(rig.proxy.suspended(other))
         alone: Final = Gateway(client, rig.gateway.key, rig.gateway.upstream_url)
-        return tuple(_send(rig, "chat", guardrail, "block", via=alone) for _ in range(2))
+        return tuple(_send(rig, "chat", "block", guardrail, via=alone) for _ in range(2))
 
 
 def _converged_on(rig: Rig, pid: int, guardrail: str, satisfied: Callable[[Streamed], bool]) -> tuple[Streamed, ...]:

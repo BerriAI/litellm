@@ -39,7 +39,8 @@ class ZscalerAIGuardStreamingParams(BaseModel):
         default=None,
         description=(
             "With streaming_buffer_until_moderated, release held text after each passing scan instead of at "
-            "end of stream. Off by default."
+            "end of stream. Zscaler AI Guard can allow partial text that it blocks once more has arrived, so "
+            "flagged text can still reach the client. Off by default."
         ),
     )
     streaming_end_of_stream_only: bool | None = Field(
