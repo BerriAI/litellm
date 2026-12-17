@@ -36,7 +36,6 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     _update_team_model_in_db,
     _validate_ptu_model_info,
     add_new_model,
-    legacy_update_model_info_prices,
     update_db_model,
 )
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
@@ -1319,16 +1318,6 @@ class TestPtuDeploymentsAreNotBilledPerToken:
         for result in (written, saved_again, retried):
             assert field not in json.loads(result["litellm_params"])
             assert field not in json.loads(result["model_info"])
-
-    def test_a_model_info_price_is_not_charged_on_top_of_reserved_capacity(self):
-        price: Final = ModelInfo.model_validate({"input_cost_per_token": 5e-07})
-
-        patched: Final = update_db_model(
-            db_model=_deployment_with_stored_ptu(), updated_patch=updateDeployment(model_info=price)
-        )
-
-        assert not json.loads(patched["litellm_params"]).get("input_cost_per_token")
-        assert legacy_update_model_info_prices(_deployment_with_stored_ptu(), price, updateLiteLLMParams()) == {}
 
     def test_a_patch_pricing_a_ptu_deployment_is_refused(self):
         with pytest.raises(HTTPException) as exc:

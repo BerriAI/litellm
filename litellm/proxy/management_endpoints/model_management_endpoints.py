@@ -1514,10 +1514,6 @@ def _raise_if_ptu_deployment_is_priced(*, model_info: Mapping[str, object], supp
     )
 
 
-def _bills_reserved_capacity(model_info: Mapping[str, object]) -> bool:
-    return is_ptu_cost_attribution_enabled() and all(model_info.get(field) is not None for field in _PTU_PRICED_PAIR)
-
-
 def _ptu_zeroed_pricing(
     *,
     model_info: Mapping[str, object],
@@ -1717,12 +1713,8 @@ def _prices_typed_on_model_info(
     incoming_model_info: Mapping[str, object],
     cost_map_entries: Sequence[Mapping[str, object]],
     sent_litellm_params: Collection[str],
-    ptu_model_info: Mapping[str, object] | None = None,
 ) -> Mapping[str, int | float]:
     """Prices a caller set on ``model_info``, to be stored on ``litellm_params`` where a deployment bills from.
-
-    None on a deployment that bills reserved capacity, read from ``ptu_model_info`` when the request is
-    an update whose PTU config lives on the stored row. Its ``model_info`` prices stay ignored, as before.
 
     Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
     sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
@@ -1730,8 +1722,6 @@ def _prices_typed_on_model_info(
     that day's price. A price the same request also sets on ``litellm_params`` wins.
     """
     if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
-        return MappingProxyType({})
-    if _bills_reserved_capacity(ptu_model_info if ptu_model_info is not None else incoming_model_info):
         return MappingProxyType({})
     return MappingProxyType(
         {
@@ -1808,7 +1798,6 @@ def legacy_update_model_info_prices(
             _requested_model_entry(sent_litellm_params),
         ),
         sent_litellm_params.model_dump(exclude_unset=True),
-        {**db_model.model_info.model_dump(exclude_none=True), **requested},
     )
 
 
@@ -1957,11 +1946,6 @@ def update_db_model(
                     _requested_model_entry(updated_patch.litellm_params),
                 ),
                 updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else (),
-                {
-                    k: v
-                    for k, v in merged_model_info.items()
-                    if k not in _explicitly_cleared_ptu_fields(updated_patch.model_info)
-                },
             )
         )
 
