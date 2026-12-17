@@ -1466,6 +1466,49 @@ def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
     assert cost == 0.25
 
 
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+@pytest.mark.parametrize(
+    ("custom_pricing_overrides_provider_returned_cost", "deployment_pricing", "expected_cost"),
+    (
+        (False, {}, 0.25),
+        (True, {}, 0.25),
+        (False, {"custom_pricing": True, "router_model_id": "deployment-id"}, 0.25),
+        (True, {"custom_pricing": True, "router_model_id": "deployment-id"}, 10 * 0.001 + 20 * 0.002),
+    ),
+)
+def test_usage_block_cost_wins_over_a_base_model_like_the_upstream_cost_header_does(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    custom_pricing_overrides_provider_returned_cost: bool,
+    deployment_pricing: Mapping[str, object],
+    expected_cost: float,
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_pricing_overrides_provider_returned_cost", custom_pricing_overrides_provider_returned_cost
+    )
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            "cc-header-cost-chat": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            }
+        }
+    )
+    response: Final = ModelResponse(
+        model="cc-header-cost-chat",
+        choices=[Choices(message=Message(content="ok"))],
+        usage=Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, cost=0.25),
+    )
+
+    cost: Final = _price_chat_response(entry_point, response, base_model="cc-header-cost-chat", **deployment_pricing)
+
+    assert cost == pytest.approx(expected_cost)
+
+
 @pytest.mark.parametrize("custom_pricing_overrides_provider_returned_cost", [True, False])
 def test_an_image_deployment_custom_price_beats_the_upstream_cost_header_with_or_without_the_setting(
     monkeypatch: pytest.MonkeyPatch, custom_pricing_overrides_provider_returned_cost: bool
@@ -3568,21 +3611,20 @@ def test_rerank_cost_prefers_custom_deployment_pricing_over_the_reported_cost(_p
     assert cost == pytest.approx(_SEARCH_UNITS * 0.003)
 
 
-@pytest.mark.parametrize(
-    ("model", "pricing", "expected"),
-    [
-        (_UNMAPPED_RERANKER, {"base_model": _PRICED_RERANKER}, _MAP_PRICED_RERANK_COST),
-        (
-            _PRICED_RERANKER,
-            {"custom_cost_per_token": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.01}},
-            _SEARCH_UNITS * 0.01,
-        ),
-    ],
-)
-def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
-    model: str, pricing: dict[str, object], expected: float, _priced_test_reranker: None
-) -> None:
-    assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
+def test_rerank_cost_prefers_a_request_price_over_the_reported_cost(_priced_test_reranker: None) -> None:
+    cost: Final = _rerank_cost(
+        _provider_usage_rerank({"cost": 0.5}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": 0.01},
+    )
+
+    assert cost == pytest.approx(_SEARCH_UNITS * 0.01)
+
+
+@pytest.mark.parametrize("base_model", [_PRICED_RERANKER, _UNMAPPED_RERANKER])
+def test_rerank_with_a_base_model_bills_the_reported_cost(base_model: str, _priced_test_reranker: None) -> None:
+    cost: Final = _rerank_cost(_provider_usage_rerank({"cost": 0.5}), _UNMAPPED_RERANKER, base_model=base_model)
+
+    assert cost == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize(
@@ -3674,8 +3716,14 @@ def test_rerank_cost_bills_and_adjusts_a_registered_price_instead_of_the_reporte
 _FIXED_MARGIN: Final = {"cohere": {"fixed_amount": 0.001}}
 
 
-@pytest.mark.parametrize("usage", [None, {"cost": 0.5}])
-@pytest.mark.parametrize("pricing", [{"custom_pricing": True}, {"base_model": _UNMAPPED_RERANKER}])
+@pytest.mark.parametrize(
+    ("usage", "pricing"),
+    [
+        (None, {"custom_pricing": True}),
+        ({"cost": 0.5}, {"custom_pricing": True}),
+        (None, {"base_model": _UNMAPPED_RERANKER}),
+    ],
+)
 @pytest.mark.parametrize(("margin", "expected"), [({}, 0.0), (_FIXED_MARGIN, 0.001)])
 def test_caller_priced_rerank_without_a_resolvable_price_bills_only_the_configured_margin(
     usage: Mapping[str, object] | None,
