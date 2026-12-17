@@ -1486,7 +1486,9 @@ def convert_to_gemini_tool_call_invoke(
 
         from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and gemini_row_flag(model, "gemini_requires_thought_signature")
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:

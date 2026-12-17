@@ -688,6 +688,7 @@ def test_gemini_row_flag_wins_over_what_the_model_name_implies(
     assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
 
 
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
 @pytest.mark.parametrize(
     "uses_thinking_level, expected",
     [
@@ -695,15 +696,21 @@ def test_gemini_row_flag_wins_over_what_the_model_name_implies(
         (False, {"thinkingBudget": 1024, "includeThoughts": True}),
     ],
 )
-def test_reasoning_effort_is_sent_in_the_thinking_shape_the_cost_map_row_declares(
-    monkeypatch: pytest.MonkeyPatch, uses_thinking_level: bool, expected: Mapping[str, object]
+def test_reasoning_effort_is_sent_in_the_thinking_shape_the_called_provider_row_declares(
+    monkeypatch: pytest.MonkeyPatch, route: str, uses_thinking_level: bool, expected: Mapping[str, object]
 ) -> None:
+    from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     model: Final = "gemini-flash-custom" if uses_thinking_level else "gemini-3-custom"
-    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+    other_route: Final = "gemini" if route == "vertex_ai" else "vertex_ai"
+    monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+    monkeypatch.setitem(
+        litellm.model_cost, f"{other_route}/{model}", {"gemini_uses_thinking_level": not uses_thinking_level}
+    )
+    config: Final = VertexGeminiConfig() if route == "vertex_ai" else GoogleAIStudioGeminiConfig()
 
-    optional_params: Final = VertexGeminiConfig().map_openai_params(
+    optional_params: Final = config.map_openai_params(
         non_default_params={"reasoning_effort": "low"}, optional_params={}, model=model, drop_params=False
     )
 
@@ -3708,7 +3715,9 @@ def test_build_vertex_schema_unions_required_and_lets_a_branch_override_a_proper
                     "type": "object",
                     "required": ["a", "b"],
                     "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-                    "anyOf": [{"required": ["b", "c"], "properties": {"b": {"type": "integer"}, "c": {"type": "string"}}}],
+                    "anyOf": [
+                        {"required": ["b", "c"], "properties": {"b": {"type": "integer"}, "c": {"type": "string"}}}
+                    ],
                 }
             },
         }
@@ -3778,7 +3787,11 @@ def test_build_vertex_schema_drops_required_names_a_branch_does_not_define():
                 "field": {
                     "type": ["object", "null"],
                     "required": ["name"],
-                    "anyOf": [_named_branch("People"), {"properties": {"other": {"type": "string"}}}, {"maxProperties": 2}],
+                    "anyOf": [
+                        _named_branch("People"),
+                        {"properties": {"other": {"type": "string"}}},
+                        {"maxProperties": 2},
+                    ],
                 }
             },
         }
@@ -3964,9 +3977,7 @@ def test_build_vertex_schema_keeps_a_nested_required_list_to_the_properties_it_n
         "anyOf": [
             {
                 "type": "object",
-                "properties": {
-                    "inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
-                },
+                "properties": {"inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}},
                 "nullable": True,
             }
         ]
@@ -4087,9 +4098,7 @@ def test_build_vertex_schema_keeps_todays_output_when_a_merge_would_copy_many_pr
 
     built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
 
-    assert built["properties"]["entry"] == {
-        "anyOf": [{"type": "object", "properties": properties, "nullable": True}]
-    }
+    assert built["properties"]["entry"] == {"anyOf": [{"type": "object", "properties": properties, "nullable": True}]}
 
 
 def test_build_vertex_schema_gives_up_on_a_wide_anyof_merge_without_building_every_branch():

@@ -81,6 +81,7 @@ def _map_function_tools(
     tools: object | None,
     model: str,
     allow_parameters_json_schema: bool,
+    custom_llm_provider: str,
 ) -> tuple[Mapping[str, object], ...] | None | VertexGeminiCountContextError:
     try:
         tool_values: Final = _TOOLS.validate_python(tools or ())
@@ -107,7 +108,7 @@ def _map_function_tools(
                 send_integer_enums=send_integer_enums,
                 allow_parameters_json_schema=allow_parameters_json_schema,
             ),
-            gemini_row_flag(model, "gemini_supports_integer_enums"),
+            gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
         )
     except (AttributeError, TypeError, ValueError):
         return _INVALID_TOOLS
@@ -122,11 +123,13 @@ def vertex_gemini_count_context(
     tools: object | None,
     model: str,
     allow_parameters_json_schema: bool = True,
+    *,
+    custom_llm_provider: str = "vertex_ai",
 ) -> VertexGeminiCountContext | VertexGeminiCountContextError:
     system_parts: Final = _system_parts(system)
     if isinstance(system_parts, VertexGeminiCountContextError):
         return system_parts
-    function_tools: Final = _map_function_tools(tools, model, allow_parameters_json_schema)
+    function_tools: Final = _map_function_tools(tools, model, allow_parameters_json_schema, custom_llm_provider)
     if isinstance(function_tools, VertexGeminiCountContextError):
         return function_tools
     return VertexGeminiCountContext(

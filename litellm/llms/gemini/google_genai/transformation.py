@@ -312,7 +312,9 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         )
 
     @staticmethod
-    def _normalize_response_schema(generate_content_config_dict: dict[str, object], model: str) -> None:
+    def _normalize_response_schema(
+        generate_content_config_dict: dict[str, object], model: str, custom_llm_provider: str | None = None
+    ) -> None:
         schema_key: Final = next(
             (k for k in ("responseSchema", "response_schema") if k in generate_content_config_dict),
             None,
@@ -329,7 +331,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         if not isinstance(value, dict):
             return
 
-        if supports_response_json_schema(model):
+        if supports_response_json_schema(model, custom_llm_provider):
             if json_schema_key is not None:
                 generate_content_config_dict.pop(schema_key)
                 return
@@ -346,7 +348,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
                     send_integer_enums=send_integer_enums,
                     pin_consts=pin_consts,
                 ),
-                gemini_row_flag(model, "gemini_supports_integer_enums"),
+                gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
                 has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
             )
 
@@ -363,7 +365,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
             GenerateContentRequestDict,
         )
 
-        self._normalize_response_schema(generate_content_config_dict, model)
+        self._normalize_response_schema(generate_content_config_dict, model, self.custom_llm_provider)
 
         typed_generate_content_request: Final = GenerateContentRequestDict(
             model=model,

@@ -65,6 +65,13 @@ attributes! {
     deprecation_date: IsoDate,
     gemini_audio_only_live: bool,
     gemini_native_audio: bool,
+    gemini_requires_thought_signature: bool,
+    gemini_supports_function_call_id: bool,
+    gemini_supports_integer_enums: bool,
+    gemini_supports_penalty_parameters: bool,
+    gemini_supports_response_json_schema: bool,
+    gemini_uses_thinking_level: bool,
+    gemini_uses_v1alpha_api: bool,
     input_cost_per_token_cache_hit: UnitPrice,
     /// Databricks units, not USD.
     input_dbu_cost_per_token: Dbu,

@@ -126,7 +126,8 @@ def _name_takes_response_json_schema(model: str) -> bool:
 
 
 def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
-    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    provider: Final = "vertex_ai" if custom_llm_provider == "vertex_ai_beta" else custom_llm_provider
+    flag: Final = _gemini_catalog_flag(model, key, provider)
     if flag is not None:
         return flag
     if key == "gemini_supports_response_json_schema":
@@ -496,10 +497,10 @@ def get_supports_response_schema(
     return _supports_response_schema
 
 
-def supports_response_json_schema(model: str) -> bool:
+def supports_response_json_schema(model: str, custom_llm_provider: str | None = None) -> bool:
     """Gemini 1.x only takes the OpenAPI-style responseSchema. Every later Gemini model, numbered or not,
     takes responseJsonSchema, which keeps additionalProperties and standard lowercase JSON Schema types."""
-    return gemini_row_flag(model, "gemini_supports_response_json_schema")
+    return gemini_row_flag(model, "gemini_supports_response_json_schema", custom_llm_provider=custom_llm_provider)
 
 
 from typing import Literal
@@ -729,7 +730,9 @@ def get_gemini_url(
     error tracebacks.
     """
     _gemini_model_name: Final = f"models/{model}"
-    api_version: Final = "v1alpha" if gemini_row_flag(model, "gemini_uses_v1alpha_api") else "v1beta"
+    api_version: Final = (
+        "v1alpha" if gemini_row_flag(model, "gemini_uses_v1alpha_api", custom_llm_provider="gemini") else "v1beta"
+    )
 
     if mode == "chat":
         endpoint = "generateContent"
@@ -2376,7 +2379,11 @@ class VertexAITokenCounter(BaseTokenCounter):
             if isinstance(request_view, InferenceRequestViewError):
                 return count_context_error_response(request_view, request_model, model_to_use)
             count_context: Final = vertex_gemini_count_context(
-                system=request_view.system, tools=tools, model=model_to_use, allow_parameters_json_schema=False
+                system=request_view.system,
+                tools=tools,
+                model=model_to_use,
+                allow_parameters_json_schema=False,
+                custom_llm_provider="vertex_ai",
             )
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)
