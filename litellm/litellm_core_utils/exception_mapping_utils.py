@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.error_wording import mentions_context_window_exc
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
@@ -493,9 +494,12 @@ def _map_openai_exception(
             litellm_debug_info=extra_information,
             body=body,
         )
-    if ExceptionCheckers.is_error_str_rate_limit(
-        error_str, status_code=getattr(original_exception, "status_code", None)
-    ):
+    provider_status_code: Final = (
+        original_exception.provider_status_code
+        if isinstance(original_exception, UnparseableReplyError)
+        else getattr(original_exception, "status_code", None)
+    )
+    if ExceptionCheckers.is_error_str_rate_limit(error_str, status_code=provider_status_code):
         raise RateLimitError(
             message=f"RateLimitError: {exception_provider} - {message}",
             model=model,

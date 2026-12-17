@@ -4,15 +4,16 @@ import sys
 import traceback
 from datetime import datetime, timezone
 from typing import Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig, HostedVLLMRerankError
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -423,7 +424,7 @@ def test_hosted_vllm_rerank_unparseable_reply_stays_out_of_the_error() -> None:
         function_id="hosted-vllm-rerank-transform",
     )
 
-    with pytest.raises(HostedVLLMRerankError, match="200 response could not be parsed") as raised:
+    with pytest.raises(UnparseableReplyError, match="200 response could not be parsed") as raised:
         HostedVLLMRerankConfig().transform_rerank_response(
             model="hosted-vllm-model",
             raw_response=raw_response,
@@ -431,7 +432,6 @@ def test_hosted_vllm_rerank_unparseable_reply_stays_out_of_the_error() -> None:
             logging_obj=logging_obj,
         )
 
-    assert raised.value.status_code == 200
     assert reply_text not in str(raised.value)
     assert reply_text not in "".join(traceback.format_exception(raised.value))
 
@@ -447,7 +447,7 @@ def test_hosted_vllm_rerank_reply_cut_at_429_bytes_is_not_reported_as_a_rate_lim
         request=httpx.Request("POST", "http://vllm.local:8000/rerank"),
     )
 
-    with patch.object(client, "post", return_value=reply), pytest.raises(litellm.APIError) as raised:
+    with patch.object(client, "post", return_value=reply), pytest.raises(litellm.APIConnectionError) as raised:
         litellm.rerank(
             model="hosted_vllm/BAAI/bge-reranker-base",
             api_base="http://vllm.local:8000",
@@ -498,3 +498,78 @@ def test_hosted_vllm_rerank_reply_missing_fields_stays_out_of_the_error(body: di
 
     assert "CANARY-REPLY-TEXT" not in str(raised.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
+
+
+def _cut_rerank_reply() -> httpx.Response:
+    return httpx.Response(
+        200,
+        content=b'{"id": "score-1", "results": [{"index": 0, "relevance_score": 0.5, "document": {"text": "abc',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "http://vllm.local:8000/rerank"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_hosted_vllm_rerank_unparseable_reply_does_not_cool_down_the_deployment() -> None:
+    client: Final = AsyncHTTPHandler()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "reranker",
+                "litellm_params": {"model": f"hosted_vllm/{name}", "api_base": "http://vllm.local:8000"},
+            }
+            for name in ("first", "second")
+        ],
+        num_retries=0,
+        allowed_fails=0,
+    )
+
+    async def rerank_once() -> str:
+        try:
+            await router.arerank(model="reranker", query="q", documents=["d"], client=client)
+        except Exception as error:
+            return type(error).__name__
+        return "no error"
+
+    with patch.object(client, "post", AsyncMock(side_effect=lambda *args, **kwargs: _cut_rerank_reply())):
+        outcomes: Final = [await rerank_once() for _ in range(6)]
+
+    assert outcomes == ["APIConnectionError"] * 6
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_class"),
+    [
+        (
+            {"message": "Rate limit reached for requests", "type": "requests", "code": "rate_limit_exceeded"},
+            litellm.RateLimitError,
+        ),
+        (
+            {
+                "message": "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            },
+            litellm.ContextWindowExceededError,
+        ),
+    ],
+    ids=["rate_limit", "context_window"],
+)
+def test_hosted_vllm_rerank_error_object_in_a_200_reply_keeps_its_error_class(
+    error: dict[str, str], expected_class: type[Exception]
+) -> None:
+    client: Final = HTTPHandler()
+    reply: Final = httpx.Response(
+        200, json={"error": error}, request=httpx.Request("POST", "http://vllm.local:8000/rerank")
+    )
+
+    with patch.object(client, "post", return_value=reply), pytest.raises(expected_class) as raised:
+        litellm.rerank(
+            model="hosted_vllm/BAAI/bge-reranker-base",
+            api_base="http://vllm.local:8000",
+            query="q",
+            documents=["d"],
+            client=client,
+        )
+
+    assert error["message"] in str(raised.value)

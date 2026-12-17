@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.logging_utils import (
     speech_request_body,
     track_llm_api_timing,
 )
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -682,7 +683,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message="Unexpected string response from Azure instead of an embedding response",
+                    message=(
+                        "Unexpected string response from Azure instead of an embedding response"
+                        f"{reply_wording_note(response)}"
+                    ),
                 ) from None
             stringified_response: Final = response.model_dump()
 
@@ -789,7 +793,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message="Unexpected string response from Azure instead of an embedding response",
+                    message=(
+                        "Unexpected string response from Azure instead of an embedding response"
+                        f"{reply_wording_note(response)}"
+                    ),
                 ) from None
             ## LOGGING
             logging_obj.post_call(

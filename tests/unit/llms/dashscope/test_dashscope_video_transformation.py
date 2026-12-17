@@ -929,7 +929,7 @@ class TestDashScopeVideoStatus:
         assert raised.value.status_code == 502
 
     def test_a_task_reply_that_fails_validation_raises_without_echoing_it(self):
-        reply = httpx.Response(
+        reply: Final = httpx.Response(
             200,
             content=b'{"output": {"task_id": ["CANARY-REPLY-TEXT"], "task_status": "SUCCEEDED"}}',
             headers={"content-type": "application/json"},

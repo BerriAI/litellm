@@ -331,13 +331,13 @@ class TestDashScopeRerankResponse:
             )
 
     def test_truncated_success_body_raises_without_echoing_the_reply(self):
-        truncated = httpx.Response(
+        truncated: Final = httpx.Response(
             status_code=200,
             content=b'{"output": {"results": [{"document": {"text": "CANARY-REPLY-TEXT',
             headers={"content-type": "application/json"},
             request=httpx.Request("POST", "https://example.invalid"),
         )
-        logging_obj = Logging(
+        logging_obj: Final = Logging(
             model="qwen3-rerank",
             messages=[],
             stream=False,

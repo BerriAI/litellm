@@ -13,6 +13,7 @@ import types
 from collections.abc import Mapping
 from typing import Final
 
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.types.llms.bedrock import (
     AmazonTitanV2EmbeddingRequest,
     AmazonTitanV2EmbeddingResponse,
@@ -111,7 +112,7 @@ class AmazonTitanV2Config:
             else:
                 raise ValueError(
                     "No embedding data found in response, it has no 'embeddingsByType' binary or float list "
-                    "and no 'embedding' field"
+                    f"and no 'embedding' field{reply_wording_note(_parsed_response)}"
                 ) from None
 
             transformed_responses.append(

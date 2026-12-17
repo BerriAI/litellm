@@ -1,12 +1,12 @@
 import json
 import re
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import PurePath
 from typing import Final, Protocol
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from pydantic_core import InitErrorDetails
 
 from litellm.litellm_core_utils.error_wording import mentions_context_window_exceeded, mentions_rate_limit
@@ -16,7 +16,9 @@ _MAX_LISTED_PROBLEMS: Final = 5
 
 
 class UnparseableReplyError(ValueError):
-    pass
+    def __init__(self, message: str, provider_status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.provider_status_code: Final = provider_status_code
 
 
 class ProviderReply(Protocol):
@@ -92,19 +94,38 @@ def _raised_at(error: Exception) -> str:
     return f" in {frames[-1].name} ({PurePath(frames[-1].filename).name})"
 
 
+class _ProviderErrorReply(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error: Mapping[str, JsonValue] | str
+
+
+def _provider_error(reply: object) -> Mapping[str, JsonValue] | str | None:
+    try:
+        parsed: Final = (
+            _ProviderErrorReply.model_validate_json(reply)
+            if isinstance(reply, str)
+            else _ProviderErrorReply.model_validate(reply)
+        )
+    except ValidationError:
+        return None
+    return parsed.error or None
+
+
 def reply_wording_note(reply: object) -> str:
-    match reply:
-        case str() as text if not text.lstrip().startswith(("{", "[")):
-            return "".join(
-                (
-                    "; the reply text reads as a rate limit" if mentions_rate_limit(text) else "",
-                    "; the reply text says the input is longer than the model's context length"
-                    if mentions_context_window_exceeded(text)
-                    else "",
-                )
-            )
-        case _:
-            return ""
+    error: Final = _provider_error(reply)
+    if error is not None:
+        return f"; the reply holds the provider's error {json.dumps(error, ensure_ascii=False)}"
+    if not isinstance(reply, str) or reply.lstrip().startswith(("{", "[")):
+        return ""
+    return "".join(
+        (
+            "; the reply text reads as a rate limit" if mentions_rate_limit(reply) else "",
+            "; the reply text says the input is longer than the model's context length"
+            if mentions_context_window_exceeded(reply)
+            else "",
+        )
+    )
 
 
 def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:

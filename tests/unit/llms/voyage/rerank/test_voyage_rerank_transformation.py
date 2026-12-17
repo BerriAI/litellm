@@ -5,6 +5,7 @@ Tests for Voyage AI rerank transformation functionality.
 import json
 import traceback
 import uuid
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -242,8 +243,8 @@ class TestVoyageRerankTransform:
         assert "Unauthorized" in str(exc_info.value)
 
     def test_transform_rerank_response_keeps_an_unparseable_reply_out_of_the_error(self):
-        canary = "CANARY-REPLY-TEXT"
-        truncated = httpx.Response(
+        canary: Final = "CANARY-REPLY-TEXT"
+        truncated: Final = httpx.Response(
             200,
             content=f'{{"object": "list", "data": [{{"index": 0, "document": "{canary}'.encode(),
             headers={"content-type": "application/json"},

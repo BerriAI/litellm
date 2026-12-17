@@ -14,7 +14,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.llms.voyage.common_utils import get_default_base_url, get_voyage_api_key
 from litellm.types.rerank import (
     RerankBilledUnits,
@@ -125,7 +125,9 @@ class VoyageRerankConfig(BaseRerankConfig):
         payload: Final = _JSON_OBJECT.validate_python(_json_response)
         _results: Final = payload.get("data")
         if _results is None:
-            raise ValueError("No results found in the response, it has no 'data' field") from None
+            raise ValueError(
+                f"No results found in the response, it has no 'data' field{reply_wording_note(payload)}"
+            ) from None
 
         # Transform to LiteLLM format
         transformed_results: Final = []

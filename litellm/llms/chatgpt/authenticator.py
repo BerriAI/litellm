@@ -12,7 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.asyncify import can_block_current_thread
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -237,7 +237,7 @@ class Authenticator:
         interval: Final = data.get("interval")
         if not device_auth_id or not user_code:
             raise GetDeviceCodeError(
-                message="Device code response missing device_auth_id or user_code",
+                message=f"Device code response missing device_auth_id or user_code{reply_wording_note(data)}",
                 status_code=400,
             )
         return {
@@ -329,7 +329,10 @@ class Authenticator:
         id_token: Final = _optional_str(data.get("id_token"))
         if not access_token or not refresh_token or not id_token:
             raise GetAccessTokenError(
-                message="Token exchange response missing access_token, refresh_token, or id_token",
+                message=(
+                    "Token exchange response missing access_token, refresh_token, or id_token"
+                    f"{reply_wording_note(data)}"
+                ),
                 status_code=400,
             )
         return {
@@ -368,7 +371,7 @@ class Authenticator:
         id_token: Final = _optional_str(data.get("id_token"))
         if not access_token or not id_token:
             raise RefreshAccessTokenError(
-                message="Refresh response missing access_token or id_token",
+                message=f"Refresh response missing access_token or id_token{reply_wording_note(data)}",
                 status_code=400,
             )
 

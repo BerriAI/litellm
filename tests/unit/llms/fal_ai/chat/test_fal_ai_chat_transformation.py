@@ -402,7 +402,7 @@ def test_transform_response_rejects_body_missing_usage_info():
 
 
 def test_transform_response_rejects_a_truncated_body_without_echoing_it():
-    raw = httpx.Response(
+    raw: Final = httpx.Response(
         200,
         content=b'{"output": "CANARY-REPLY-TEXT',
         headers={"content-type": "application/json"},

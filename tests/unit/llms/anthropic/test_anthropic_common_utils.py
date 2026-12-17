@@ -3947,7 +3947,7 @@ class TestModelDiscovery:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
         monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_REGULAR_KEY)
-        client = RecordingModelsClient(responses=[_models_page_response({"data": [{"id": ["CANARY-REPLY-TEXT"]}]})])
+        client: Final = RecordingModelsClient(responses=[_models_page_response({"data": [{"id": ["CANARY-REPLY-TEXT"]}]})])
         monkeypatch.setattr("litellm.module_level_client", client)
 
         with pytest.raises(Exception, match=r"HTTP 200: ValidationError \(string_type at data\.0\.id\)$") as exc_info:  # noqa: B017  # the callee raises a bare Exception; match pins the text

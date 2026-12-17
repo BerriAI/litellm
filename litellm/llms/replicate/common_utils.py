@@ -133,7 +133,11 @@ def replicate_prediction(raw_response: httpx.Response) -> Mapping[str, object]:
     except ValueError as error:
         raise ReplicateError(
             status_code=raw_response.status_code,
-            message=f"Replicate returned a non-JSON response: {unparseable_response_message(raw_response, error)[:500]}",
+            message=(
+                f"Replicate returned a non-JSON response: {raw_response.text[:500]}"
+                if raw_response.is_error
+                else unparseable_response_message(raw_response, error)
+            ),
             headers=raw_response.headers,
         ) from None
 

@@ -796,7 +796,7 @@ class TestTransformResponse:
         assert exc_info.value.message == "not json"
 
     def test_truncated_success_body_raises_without_echoing_the_reply(self):
-        raw = httpx.Response(
+        raw: Final = httpx.Response(
             status_code=200,
             headers={"content-type": "application/json"},
             content=b'{"choices": [{"message": {"content": "CANARY-REPLY-TEXT',

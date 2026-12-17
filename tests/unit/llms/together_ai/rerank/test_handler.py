@@ -119,3 +119,24 @@ def test_rerank_reply_missing_a_field_names_it_without_echoing_the_reply(
     assert names in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+PROVIDER_ERROR = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
+
+
+def test_rerank_reply_holding_a_provider_error_keeps_that_error(rerank_route: respx.Route):
+    rerank_route.mock(return_value=httpx.Response(200, json={"error": PROVIDER_ERROR}))
+
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        _rerank(is_async=False)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)
+
+
+async def test_async_rerank_reply_holding_a_provider_error_keeps_that_error(rerank_route: respx.Route):
+    rerank_route.mock(return_value=httpx.Response(200, json={"error": PROVIDER_ERROR}))
+
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        await _rerank(is_async=True)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)

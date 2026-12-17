@@ -314,8 +314,11 @@ class ReplicateConfig(BaseConfig):
         if prediction_url is None:
             raise ReplicateError(
                 status_code=400,
-                message="LiteLLM Error - prediction url is None - "
-                + unparseable_response_message(response, "no 'urls.get' field"),
+                message=(
+                    f"LiteLLM Error - prediction url is None - {response.text}"
+                    if response.is_error
+                    else unparseable_response_message(response, "it has no polling URL under 'urls'")
+                ),
                 headers=response.headers,
             ) from None
         return prediction_url

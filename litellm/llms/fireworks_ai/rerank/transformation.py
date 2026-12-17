@@ -15,6 +15,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.fireworks_ai.common_utils import FireworksAIMixin
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.rerank import (
@@ -283,7 +284,10 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         _results: Final = response_json.get("data") or response_json.get("results")
 
         if _results is None:
-            raise ValueError("No results found in the response, it has no 'data' or 'results' field") from None
+            raise ValueError(
+                f"No results found in the response, it has no 'data' or 'results' field"
+                f"{reply_wording_note(response_json)}"
+            ) from None
 
         rerank_results: Final[list[RerankResponseResult]] = []
 

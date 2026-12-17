@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -428,7 +428,10 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
             ):
                 raise HuggingFaceError(
                     status_code=422,
-                    message="response is not in expected format, expected a list of objects with 'generated_text'",
+                    message=(
+                        "response is not in expected format, expected a list of objects with 'generated_text'"
+                        f"{reply_wording_note(completion_response)}"
+                    ),
                     headers=None,
                 )
 

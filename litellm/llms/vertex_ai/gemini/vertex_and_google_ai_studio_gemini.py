@@ -57,7 +57,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tool_params_without_hosted_mcp,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -3134,7 +3134,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         cache_creation_tokens: int = 0,
     ) -> Usage:
         if completion_response is not None and "usageMetadata" not in completion_response:
-            raise ValueError("usageMetadata not found in completion_response") from None
+            raise ValueError(
+                f"usageMetadata not found in completion_response{reply_wording_note(completion_response)}"
+            ) from None
         cached_tokens: int | None = None
         # Separate variables for prompt tokens by modality
         prompt_audio_tokens: int | None = None

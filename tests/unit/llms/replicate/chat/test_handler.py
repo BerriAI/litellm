@@ -163,7 +163,7 @@ async def test_polled_output_that_is_not_text_keeps_the_reply_out_of_the_error(u
         await _apoll(body) if use_async else _poll(body)
 
     assert exc_info.value.status_code == 422
-    assert str(exc_info.value).startswith("Unable to parse response. 'output' is not text")
+    assert exc_info.value.message == "Unable to parse response. 'output' is not text: ValidationError (string_type at 1)"
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 

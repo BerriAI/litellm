@@ -14,6 +14,7 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
@@ -182,7 +183,7 @@ class IBMWatsonXRerankConfig(IBMWatsonXMixin, BaseRerankConfig):
         payload: Final = _JSON_OBJECT.validate_python(raw_response_json)
         _results: Final = payload.get("results")
         if _results is None:
-            raise ValueError("No results found in the response")
+            raise ValueError(f"No results found in the response{reply_wording_note(payload)}")
 
         transformed_results: Final = []
 

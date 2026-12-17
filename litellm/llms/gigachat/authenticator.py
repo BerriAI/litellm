@@ -18,7 +18,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import without_reply_content
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, without_reply_content
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -256,7 +256,7 @@ def _parse_token_response(response: httpx.Response) -> tuple[str, int]:
     if not access_token:
         raise GigaChatAuthError(
             status_code=500,
-            message="Invalid token response, it has no 'tok' or 'access_token' field",
+            message=f"Invalid token response, it has no 'tok' or 'access_token' field{reply_wording_note(data)}",
         )
 
     # expires_at is in milliseconds

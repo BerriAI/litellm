@@ -102,7 +102,7 @@ async def async_handle_prediction_response_streaming(
                 try:
                     # If output is None or not a list, treat as empty string
                     if isinstance(response_data["output"], list):
-                        output_string = "".join(response_data["output"])
+                        output_string = "".join(_TEXTS.validate_python(response_data["output"]))
                     elif response_data["output"] is None:
                         output_string = ""
                     else:

@@ -15,7 +15,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    reply_wording_note,
+    unparseable_response_message,
+)
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
@@ -200,13 +204,14 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception as e:
-            raise HostedVLLMRerankError(
-                status_code=raw_response.status_code,
-                message=unparseable_response_message(raw_response, e),
-                headers=raw_response.headers,
+            raise UnparseableReplyError(
+                unparseable_response_message(raw_response, e), provider_status_code=raw_response.status_code
             ) from None
 
-        return self._transform_response(dict(decoded_json_object(raw_response_json)))
+        reply: Final = dict(decoded_json_object(raw_response_json))
+        if reply.get("results") is None:
+            raise ValueError(f"No results found in the response{reply_wording_note(reply)}")
+        return self._transform_response(reply)
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return HostedVLLMRerankError(message=error_message, status_code=status_code, headers=headers)

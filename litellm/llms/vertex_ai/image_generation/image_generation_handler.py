@@ -8,6 +8,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import json_contains, subscript
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -33,7 +34,7 @@ class VertexImageGeneration(VertexLLM):
     ) -> ImageResponse:
         if not json_contains(json_response, "predictions"):
             raise litellm.InternalServerError(
-                message="image generation response does not contain 'predictions'",
+                message=f"image generation response does not contain 'predictions'{reply_wording_note(json_response)}",
                 llm_provider="vertex_ai",
                 model=model,
             ) from None

@@ -159,6 +159,53 @@ def test_a_2xx_text_page_reporting_a_context_window_overflow_is_still_classified
     assert content.decode().strip() not in message
 
 
+@pytest.mark.parametrize(
+    ("error", "reads_as_rate_limit", "reads_as_context_window"),
+    [
+        pytest.param(
+            {"message": "Rate limit reached for requests", "type": "requests", "code": "rate_limit_exceeded"},
+            True,
+            False,
+            id="rate-limit-object",
+        ),
+        pytest.param(
+            {
+                "message": "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+                "code": "context_length_exceeded",
+            },
+            False,
+            True,
+            id="context-window-object",
+        ),
+        pytest.param("Rate limit reached for requests", True, False, id="rate-limit-string"),
+    ],
+)
+def test_a_2xx_json_reply_holding_a_provider_error_keeps_that_error_in_the_message(
+    error: dict[str, str] | str, reads_as_rate_limit: bool, reads_as_context_window: bool
+) -> None:
+    content: Final = json.dumps({"error": error, "trace": _REPLY_TEXT}).encode()
+
+    message: Final = unparseable_response_message(_reply(200, content), KeyError("choices"))
+
+    assert json.dumps(error) in message
+    assert _REPLY_TEXT not in message
+    assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is reads_as_rate_limit
+    assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(json.dumps({"error": None, "detail": f"Rate limit {_REPLY_TEXT}"}).encode(), id="null-error"),
+        pytest.param(json.dumps({"result": f"Rate limit {_REPLY_TEXT}"}).encode(), id="no-error-member"),
+    ],
+)
+def test_a_2xx_json_reply_without_a_provider_error_adds_nothing_from_its_body(content: bytes) -> None:
+    message: Final = unparseable_response_message(_reply(200, content), KeyError("choices"))
+
+    assert message.endswith(f"(application/json, {len(content)} bytes): KeyError: 'choices'")
+
+
 def test_a_reply_without_a_content_type_is_described_by_its_size_alone() -> None:
     reply: Final = httpx.Response(200, content=_CUT_REPLY, request=httpx.Request("POST", "https://example.invalid"))
 

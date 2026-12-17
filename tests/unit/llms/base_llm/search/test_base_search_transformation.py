@@ -9,7 +9,7 @@ combination for every provider that carries a server-managed secret, while
 leaving keyless providers and legitimate operator overrides untouched.
 """
 
-from typing import Dict, Tuple, Type
+from typing import Dict, Final, Tuple, Type
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -338,8 +338,8 @@ async def test_query_param_key_not_leaked_with_dummy_caller_key(
 
 
 def test_a_search_reply_that_fails_validation_stays_out_of_the_error() -> None:
-    reply_text = "CANARY-REPLY-TEXT"
-    reply = {"results": [{"title": [reply_text], "url": "https://example.invalid", "snippet": ""}]}
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    reply: Final = {"results": [{"title": [reply_text], "url": "https://example.invalid", "snippet": ""}]}
     with pytest.raises(ValidationError) as raised:
         SearchResponse.model_validate(reply)
 

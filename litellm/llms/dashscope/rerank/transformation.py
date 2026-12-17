@@ -37,7 +37,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -213,7 +213,7 @@ class DashScopeRerankConfig(BaseRerankConfig):
         if results is None:
             raise DashScopeError(
                 status_code=raw_response.status_code,
-                message="No results in DashScope rerank response, it has no 'results' field",
+                message=f"No results in DashScope rerank response, it has no 'results' field{reply_wording_note(payload)}",
             ) from None
 
         # qwen3-rerank returns:

@@ -11,7 +11,7 @@ from litellm.constants import DEFAULT_GOOGLE_VIDEO_DURATION_SECONDS
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason, reply_wording_note
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.vertex_ai.videos.transformation import veo_video_count_from_parameters
@@ -349,11 +349,12 @@ class GeminiVideoConfig(BaseVideoConfig):
         - status: "processing"
         - usage: includes duration_seconds and optional video_resolution for cost calculation
         """
-        operation_response: Final = _operation_response(_json_payload(raw_response))
+        response_data: Final = _json_payload(raw_response)
+        operation_response: Final = _operation_response(response_data)
 
         operation_name: Final = operation_response.name
         if not operation_name:
-            raise ValueError("No operation name in Veo response")
+            raise ValueError(f"No operation name in Veo response{reply_wording_note(response_data)}")
 
         if custom_llm_provider:
             video_id = encode_video_id_with_provider(operation_name, custom_llm_provider, model)

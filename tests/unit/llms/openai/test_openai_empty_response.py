@@ -55,10 +55,10 @@ class TestEmptyResponseHandling:
 
     def test_sync_rate_limit_page_is_classified_as_a_rate_limit_without_its_text(self):
         page: Final = "Rate limit reached for requests. Please try again in 20s."
-        mock_raw_response = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
         mock_raw_response.headers = {}
         mock_raw_response.parse.return_value = page
-        mock_client = MagicMock()
+        mock_client: Final = MagicMock()
         mock_client.post.return_value = mock_raw_response
 
         with pytest.raises(OpenAIError) as exc_info:

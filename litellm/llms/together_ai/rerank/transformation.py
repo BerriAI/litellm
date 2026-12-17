@@ -4,11 +4,13 @@ Transformation logic from Cohere's /v1/rerank format to Together AI's  `/v1/rera
 Why separate file? Make it easy to see how transformation works
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from pydantic import TypeAdapter
 
 from litellm._uuid import uuid
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.types.rerank import (
     RerankBilledUnits,
     RerankResponse,
@@ -66,3 +68,8 @@ class TogetherAIRerankConfig:
         response: dict[str, object],  # mutable-ok: mirrors override contract
     ) -> RerankResponse:
         return self._transform_response(response)
+
+
+def require_results(response: Mapping[str, object]) -> None:
+    if response.get("results") is None:
+        raise ValueError(f"No results found in the response, it has no 'results' field{reply_wording_note(response)}")

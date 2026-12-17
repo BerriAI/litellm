@@ -131,7 +131,7 @@ def test_transform_response_reports_an_unsuccessful_prediction_by_status_without
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
 
-def test_get_prediction_url_without_urls_get_names_the_field_without_echoing_the_reply() -> None:
+def test_get_prediction_url_without_a_polling_url_says_so_without_echoing_the_reply() -> None:
     reply: Final = httpx.Response(
         201,
         json={"id": "p1", "status": "succeeded", "output": ["CANARY-REPLY-TEXT"], "urls": {}},
@@ -143,7 +143,10 @@ def test_get_prediction_url_without_urls_get_names_the_field_without_echoing_the
         ReplicateConfig().get_prediction_url(reply)
 
     assert exc_info.value.status_code == 400
-    assert "'urls.get'" in exc_info.value.message
+    assert exc_info.value.message == (
+        f"The provider's 201 response could not be parsed (application/json, {len(reply.content)} bytes): "
+        "it has no polling URL under 'urls'"
+    )
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
