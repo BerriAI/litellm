@@ -44,13 +44,13 @@ describe("nonAdminWorkspace helpers", () => {
     expect(formatSpendBudget(4.5, null)).toBe("$4.50");
   });
 
-  it("prioritizes explicit team-assigned models and records team names without duplicates", () => {
+  it("uses server-resolved userModels and attaches matching team names without duplicates", () => {
     const teams = [
       makeTeam({ team_id: "t1", team_alias: "Platform", models: ["gpt-4o", "claude-sonnet-4-5"] }),
       makeTeam({ team_id: "t2", team_alias: "Growth", models: ["gpt-4o", "gemini-2.5-pro"] }),
     ];
 
-    const result = deriveAccessibleModels(["gpt-4o", "extra-proxy-model"], teams);
+    const result = deriveAccessibleModels(["gpt-4o", "claude-sonnet-4-5", "gemini-2.5-pro", "gpt-4o"], teams);
 
     expect(result).toEqual([
       { name: "gpt-4o", teamNames: ["Platform", "Growth"] },
@@ -59,9 +59,25 @@ describe("nonAdminWorkspace helpers", () => {
     ]);
   });
 
-  it("includes proxy user models when a team grants all-proxy-models or the user has no teams", () => {
+  it("omits uncallable team access-group names when /models returns expanded callable models", () => {
+    const teams = [
+      makeTeam({ team_id: "t1", team_alias: "Platform", models: ["prod-access-group", "gpt-4o"] }),
+    ];
+
+    const result = deriveAccessibleModels(["gpt-4o", "claude-sonnet-4-5", "claude-haiku-4-5"], teams);
+
+    expect(result).toEqual([
+      { name: "gpt-4o", teamNames: ["Platform"] },
+      { name: "claude-sonnet-4-5", teamNames: [] },
+      { name: "claude-haiku-4-5", teamNames: [] },
+    ]);
+  });
+
+  it("falls back to explicit team models when userModels is empty and supports wildcard teams", () => {
+    const explicitTeam = [makeTeam({ team_alias: "Platform", models: ["gpt-4o", "all-proxy-models"] })];
     const wildcardTeam = [makeTeam({ models: ["all-proxy-models"] })];
 
+    expect(deriveAccessibleModels([], explicitTeam)).toEqual([{ name: "gpt-4o", teamNames: ["Platform"] }]);
     expect(deriveAccessibleModels(["gpt-4o", "claude-haiku-4-5"], wildcardTeam)).toEqual([
       { name: "gpt-4o", teamNames: [] },
       { name: "claude-haiku-4-5", teamNames: [] },

@@ -50,41 +50,38 @@ export function deriveAccessibleModels(
   teams: readonly Team[] | undefined,
 ): AccessibleModelItem[] {
   const teamModelMap = new Map<string, Set<string>>();
-  let hasWildcardTeam = false;
 
   for (const team of teams ?? []) {
     const teamLabel = team.team_alias?.trim() || team.team_id;
     for (const model of team.models ?? []) {
       const normalized = model?.trim();
-      if (!normalized) continue;
-      if (WILDCARD_MODELS.has(normalized)) {
-        hasWildcardTeam = true;
-        continue;
-      }
+      if (!normalized || WILDCARD_MODELS.has(normalized)) continue;
       const existing = teamModelMap.get(normalized) ?? new Set<string>();
       existing.add(teamLabel);
       teamModelMap.set(normalized, existing);
     }
   }
 
-  const ordered: AccessibleModelItem[] = [];
-  const seen = new Set<string>();
-
-  for (const [name, teamSet] of teamModelMap.entries()) {
-    seen.add(name);
-    ordered.push({ name, teamNames: Array.from(teamSet) });
+  const resolvedUserModels: string[] = [];
+  const seenUserModels = new Set<string>();
+  for (const rawModel of userModels ?? []) {
+    const name = rawModel?.trim();
+    if (!name || WILDCARD_MODELS.has(name) || seenUserModels.has(name)) continue;
+    seenUserModels.add(name);
+    resolvedUserModels.push(name);
   }
 
-  if (ordered.length === 0 || hasWildcardTeam) {
-    for (const rawModel of userModels ?? []) {
-      const name = rawModel?.trim();
-      if (!name || WILDCARD_MODELS.has(name) || seen.has(name)) continue;
-      seen.add(name);
-      ordered.push({ name, teamNames: [] });
-    }
+  if (resolvedUserModels.length > 0) {
+    return resolvedUserModels.map((name) => ({
+      name,
+      teamNames: Array.from(teamModelMap.get(name) ?? []),
+    }));
   }
 
-  return ordered;
+  return Array.from(teamModelMap.entries()).map(([name, teamSet]) => ({
+    name,
+    teamNames: Array.from(teamSet),
+  }));
 }
 
 export function summarizeWorkspaceKeys(
