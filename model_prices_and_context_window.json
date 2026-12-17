@@ -138002,13 +138002,13 @@
         "supports_xhigh_reasoning_effort": true
     },
     "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
-        "cache_read_input_token_cost": 7e-09,
-        "input_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 5e-09,
+        "input_cost_per_token": 2.5e-07,
         "litellm_provider": "baseten",
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 1e-06,
         "source": "https://inference.baseten.co/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -138598,13 +138598,13 @@
         "supports_xhigh_reasoning_effort": true
     },
     "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast": {
-        "cache_read_input_token_cost": 1.4e-08,
-        "input_cost_per_token": 6e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "input_cost_per_token": 5e-07,
         "litellm_provider": "baseten",
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 2.4e-06,
+        "output_cost_per_token": 2e-06,
         "source": "https://inference.baseten.co/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
