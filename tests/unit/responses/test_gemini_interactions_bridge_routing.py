@@ -41,7 +41,7 @@ def test_toggle_is_off_by_default_and_excludes_non_gemini_vertex_models(monkeypa
             custom_llm_provider="gemini",
             deployment_model_info={"mode": "chat"},
         )
-        is False
+        is True
     )
     assert (
         should_route_to_interactions_api(
@@ -139,6 +139,7 @@ async def test_router_deployment_mode_pins_isolate_interactions_and_generate_con
                 "litellm_params": {
                     "model": "gemini/gemini-3-flash-preview",
                     "api_key": "router-key",
+                    "use_interactions": False,
                 },
                 "model_info": {"mode": "chat"},
             },
@@ -541,7 +542,8 @@ def test_bridged_gemini_translates_openai_allowed_tools_tool_choice_while_unbrid
         ("gemini-40", "openai", {}, False),
         ("gemini-4-neon", "gemini", {"optional_params": {"use_interactions": False}}, False),
         ("gemini-4-neon", "gemini", {"optional_params": {"extra_body": {"use_interactions": False}}}, False),
-        ("gemini-4-neon", "gemini", {"deployment_model_info": {"mode": "chat"}}, False),
+        ("gemini-4-neon", "gemini", {"deployment_model_info": {"mode": "chat"}}, True),
+        ("gemini-3-flash-preview", "gemini", {"deployment_model_info": {"mode": "chat"}}, False),
         ("gemini-4-neon", "gemini", {"skip_bridge": True}, False),
         ("gemini-4-neon", "gemini", {"optional_params": {"safety_settings": [{"category": "c"}]}}, False),
         (
@@ -950,3 +952,28 @@ def test_bridged_chat_request_carries_the_callers_schema_search_tool_and_json_mi
         "store": False,
         **expected_in_body,
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "row_key", "flag", "expected"),
+    (
+        ("gemini-flash-next", "gemini", "gemini/gemini-flash-next", True, True),
+        ("gemini-flash-next", "vertex_ai", "vertex_ai/gemini-flash-next", True, True),
+        ("gemini-flash-next", "vertex_ai", "gemini/gemini-flash-next", True, False),
+        ("gemini-flash-next", "gemini", "gemini-flash-next", True, True),
+        ("gemini-9-unreleased", "gemini", "gemini/gemini-9-unreleased", False, False),
+        ("gemini-9-unreleased", "gemini", "gemini/another-model", False, True),
+    ),
+)
+def test_cost_map_row_flag_decides_the_default_route_before_the_generation_number_in_the_name(
+    model: str,
+    custom_llm_provider: str,
+    row_key: str,
+    flag: bool,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "route_all_chat_gemini_to_interactions", False)
+    monkeypatch.setitem(litellm.model_cost, row_key, {"gemini_routes_chat_to_interactions": flag})
+
+    assert should_route_to_interactions_api(model=model, custom_llm_provider=custom_llm_provider) is expected

@@ -224,13 +224,13 @@ def test_per_user_session_still_reports_the_configured_api_base():
         ),
         (
             "vertex_ai/gemini-3-flash-preview",
-            {"vertex_project": "proj-1", "vertex_location": "us-central1", "model_info": {"mode": "chat"}},
+            {"vertex_project": "proj-1", "vertex_location": "us-central1", "use_interactions": False},
             True,
             "us-central1-aiplatform.googleapis.com/v1/projects/proj-1/locations/us-central1/publishers/google/models/gemini-3-flash-preview:generateContent",
         ),
         (
             "vertex_ai/gemini-3-flash-preview",
-            {"vertex_ai_project": "proj-alias", "vertex_ai_location": "us-central1", "model_info": {"mode": "chat"}},
+            {"vertex_ai_project": "proj-alias", "vertex_ai_location": "us-central1", "use_interactions": False},
             True,
             "us-central1-aiplatform.googleapis.com/v1/projects/proj-alias/locations/us-central1/publishers/google/models/gemini-3-flash-preview:generateContent",
         ),

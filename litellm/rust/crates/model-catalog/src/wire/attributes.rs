@@ -65,6 +65,7 @@ attributes! {
     deprecation_date: IsoDate,
     gemini_audio_only_live: bool,
     gemini_native_audio: bool,
+    gemini_routes_chat_to_interactions: bool,
     input_cost_per_token_cache_hit: UnitPrice,
     /// Databricks units, not USD.
     input_dbu_cost_per_token: Dbu,

@@ -91433,6 +91433,7 @@
         ]
     },
     "gemini/gemini-4-argon": {
+        "gemini_routes_chat_to_interactions": true,
         "supports_media_in_tool_response": true,
         "supports_part_media_resolution": true,
         "cache_read_input_token_cost": 2e-07,
@@ -91497,6 +91498,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-argon": {
+        "gemini_routes_chat_to_interactions": true,
         "supports_media_in_tool_response": true,
         "supports_part_media_resolution": true,
         "cache_read_input_token_cost": 2e-07,
@@ -91558,6 +91560,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-argon-cyber-permissive": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_batches": 1e-07,
         "cache_read_input_token_cost_priority": 3.6e-07,
@@ -101463,6 +101466,7 @@
         "supports_vision": true
     },
     "gemini/gemini-4-carbon": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_batches": 1e-07,
         "cache_read_input_token_cost_flex": 1e-07,
@@ -101522,6 +101526,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-carbon": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_batches": 1e-07,
         "cache_read_input_token_cost_priority": 3.6e-07,
@@ -101581,6 +101586,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-carbon-cyber-permissive": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_batches": 1e-07,
         "cache_read_input_token_cost_priority": 3.6e-07,
@@ -114445,6 +114451,7 @@
         ]
     },
     "gemini/gemini-4-hydrogen": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 7.5e-08,
         "cache_read_input_token_cost_batches": 3.75e-08,
         "cache_read_input_token_cost_flex": 3.75e-08,
@@ -114505,6 +114512,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-hydrogen": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 7.5e-08,
         "cache_read_input_token_cost_batches": 3.75e-08,
         "cache_read_input_token_cost_priority": 1.35e-07,
@@ -133811,6 +133819,7 @@
         "supports_vision": true
     },
     "gemini/gemini-4-neon": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 1.5e-07,
         "cache_read_input_token_cost_batches": 7.5e-08,
         "cache_read_input_token_cost_flex": 7.5e-08,
@@ -133871,6 +133880,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-4-neon": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 1.5e-07,
         "cache_read_input_token_cost_batches": 7.5e-08,
         "cache_read_input_token_cost_priority": 2.7e-07,
@@ -134250,6 +134260,7 @@
         "supports_vision": true
     },
     "vertex_ai/gemini-4-neon-cyber-permissive": {
+        "gemini_routes_chat_to_interactions": true,
         "cache_read_input_token_cost": 1.5e-07,
         "cache_read_input_token_cost_batches": 7.5e-08,
         "cache_read_input_token_cost_priority": 2.7e-07,

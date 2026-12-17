@@ -808,6 +808,18 @@ def _is_gemini_4_or_newer(model: str) -> bool:
     return generation is not None and int(generation.group(1)) >= _FIRST_GEMINI_GENERATION_ON_INTERACTIONS
 
 
+def _routes_chat_to_interactions_by_default(model: str, custom_llm_provider: str) -> bool:
+    """The cost map row's ``gemini_routes_chat_to_interactions`` flag decides, the provider's own row before
+    the bare one, so a model whose name carries no generation number can be described by its row. A model
+    with no flagged row falls back to the generation number in its name."""
+    bare: Final = model.rsplit("/", 1)[-1]
+    prefix: Final = "vertex_ai" if custom_llm_provider in ("vertex_ai", "vertex_ai_beta") else "gemini"
+    rows: Final = (str_keyed_mapping(litellm.model_cost.get(name)) for name in (f"{prefix}/{bare}", bare))
+    flags: Final = (row.get("gemini_routes_chat_to_interactions") for row in rows if row is not None)
+    flag: Final = next((flag for flag in flags if isinstance(flag, bool)), None)
+    return _is_gemini_4_or_newer(model) if flag is None else flag
+
+
 def _explicit_use_interactions(optional_params: Mapping[str, object] | None) -> bool | None:
     if optional_params is None:
         return None
@@ -910,8 +922,6 @@ def should_route_to_interactions_api(
         else str_keyed_mapping(deployment_model_info),
         custom_llm_provider,
     )
-    if pinned_mode == "chat":
-        return False
     if pinned_mode == "interactions":
         return True
 
@@ -922,7 +932,7 @@ def should_route_to_interactions_api(
     if bool(litellm.route_all_chat_gemini_to_interactions):
         return True
     return (
-        _is_gemini_4_or_newer(model)
+        _routes_chat_to_interactions_by_default(model, custom_llm_provider)
         and interactions_safety_settings(
             requested_safety_settings(str_keyed_mapping(optional_params), llm_map), custom_llm_provider
         )
