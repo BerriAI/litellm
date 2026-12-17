@@ -29,6 +29,9 @@ _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _TEXTS: Final = TypeAdapter(tuple[str, ...])
 _TYPED_TEXT_PART_TYPES: Final = frozenset({"input_text", "output_text", "text"})
 _SESSION_AUTH_KEY: Final = "user_api_key_dict"
+PRE_CALL_HOOK_METADATA_KEY: Final = "pre_call_hook_metadata"
+_TURN_HOOK_METADATA_KEY: Final = "_pre_call_hook_metadata"
+_TURN_ONLY_KEYS: Final = frozenset({_SESSION_AUTH_KEY, _TURN_HOOK_METADATA_KEY})
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,15 +197,24 @@ def _block(guardrail: "CustomGuardrail", reason: str) -> RealtimeGuardrailBlock:
     )
 
 
-def _chat_hook_metadata(session_metadata: Mapping[str, object], auth: "UserAPIKeyAuth | None") -> Mapping[str, object]:
-    if auth is None:
-        return session_metadata
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-
+def _guardrail_request_data(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    session_metadata: Final = _json_object(request_data.get("litellm_metadata"))
+    if session_metadata is None or PRE_CALL_HOOK_METADATA_KEY not in session_metadata:
+        return request_data
     return {
-        **session_metadata,
-        **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=auth),
-        "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
+        **request_data,
+        "litellm_metadata": {
+            key: value for key, value in session_metadata.items() if key != PRE_CALL_HOOK_METADATA_KEY
+        },
+    }
+
+
+def _hook_metadata(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    session_metadata: Final = _json_object(request_data.get("litellm_metadata")) or {}
+    chat_metadata: Final = _json_object(session_metadata.get(PRE_CALL_HOOK_METADATA_KEY)) or {}
+    return {
+        **chat_metadata,
+        **{key: value for key, value in session_metadata.items() if key != PRE_CALL_HOOK_METADATA_KEY},
     }
 
 
@@ -217,17 +229,16 @@ async def _pre_call_hook_texts(
     from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 
     messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
-    session_metadata: Final = _json_object(request_data.get("litellm_metadata")) or {}
-    auth: Final = _session_auth(request_data)
+    hook_metadata: Final = _json_object(request_data.get(_TURN_HOOK_METADATA_KEY)) or {}
     screened: Final = await guardrail.async_pre_call_hook_on_messages(
         request_data={
-            "model": session_metadata.get("model_group"),
-            "metadata": dict(_chat_hook_metadata(session_metadata, auth)),
-            **{key: value for key, value in request_data.items() if key != _SESSION_AUTH_KEY},
+            "model": hook_metadata.get("model_group"),
+            "metadata": dict(hook_metadata),
+            **{key: value for key, value in request_data.items() if key not in _TURN_ONLY_KEYS},
             "stream": True,
         },
         messages=messages,
-        user_api_key_dict=auth,
+        user_api_key_dict=_session_auth(request_data),
     )
     if any(is_advisory_message(message) for message in screened):
         return _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
@@ -248,7 +259,7 @@ async def _screened_by(
         return await _pre_call_hook_texts(guardrail, texts, request_data, role, tool_call_id)
     screened: Final = await guardrail.apply_guardrail(
         inputs={"texts": list(texts), "images": []},
-        request_data=dict(request_data),
+        request_data={key: value for key, value in request_data.items() if key != _TURN_HOOK_METADATA_KEY},
         input_type="request",
     )
     return _screened_texts(screened, texts)
@@ -456,11 +467,13 @@ async def realtime_guardrail_verdict(
     callbacks: Iterable[object],
     tool_call_id: str = "",
 ) -> RealtimeGuardrailVerdict:
-    check_data: Final = {**request_data, "transcript": " ".join(texts), "stream": True}
+    guardrail_data: Final = _guardrail_request_data(request_data)
+    check_data: Final = {**guardrail_data, "transcript": " ".join(texts), "stream": True}
     in_scope: Final = realtime_screening_guardrails(role, event_hooks, check_data, callbacks)
     guardrail_request_data: Final = {
-        **{key: _turn_copy(value) for key, value in request_data.items()},
+        **{key: _turn_copy(value) for key, value in guardrail_data.items()},
         _SESSION_AUTH_KEY: user_api_key_dict,
+        _TURN_HOOK_METADATA_KEY: _hook_metadata(request_data),
     }
     joined: Final = _joins(texts)
     screened: Final = await _screen_each(in_scope, joined, guardrail_request_data, role, tool_call_id)

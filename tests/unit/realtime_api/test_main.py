@@ -17,7 +17,9 @@ import httpx
 import openai
 import pytest
 import respx
+from fastapi import Request
 from openai import AsyncOpenAI
+from pydantic import TypeAdapter
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from websockets.frames import Close
 
@@ -34,8 +36,12 @@ from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
 from litellm.llms.openai.workload_identity import _workload_identity_auth
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.models.credentials import CredentialItem
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.litellm_pre_call_utils import _apply_resolved_guardrails_to_metadata
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import ProxyLogging
 from litellm.realtime_api import main as realtime_main
 from litellm.realtime_api.main import with_resolved_session_model
 from litellm.types.guardrails import GuardrailEventHooks
@@ -2782,6 +2788,72 @@ async def test_a_pre_call_hook_on_a_realtime_turn_reads_the_sessions_model_as_a_
             )
 
     assert guardrail.models_seen == (model_seen,)
+
+
+_METADATA: Final = TypeAdapter(Mapping[str, object])
+
+
+class _MetadataRecordingHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="metadata-recording-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+        self.metadata_seen: tuple[Mapping[str, object], ...] = ()
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is True:
+            self.metadata_seen = (*self.metadata_seen, _METADATA.validate_python(data["metadata"]))
+        return data
+
+
+async def _proxy_prepared_request(
+    data: dict[str, object], route_type: Literal["acompletion", "_arealtime"], key: UserAPIKeyAuth
+) -> dict[str, object]:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = MagicMock(spec=Request)
+    request.headers = {}
+    prepared, _ = await ProxyBaseLLMRequestProcessing(data=data).common_processing_pre_call_logic(
+        request=request,
+        general_settings={},
+        user_api_key_dict=key,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=MagicMock(spec=ProxyConfig),
+        route_type=route_type,
+    )
+    return prepared
+
+
+@pytest.mark.asyncio
+async def test_a_pre_call_hook_on_a_realtime_turn_gets_the_metadata_a_chat_hook_gets_for_the_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _MetadataRecordingHookGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    key: Final = UserAPIKeyAuth(
+        api_key="hashed-session-key", user_id="intern", team_id="voice-team", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "voice-agent", "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"}}]
+    )
+
+    await _proxy_prepared_request(
+        {"model": "voice-agent", "messages": [{"role": "user", "content": "hello"}]}, "acompletion", key
+    )
+    session: Final = await _proxy_prepared_request(
+        {"model": "voice-agent", "websocket": _ClientThatTypesOneMessage("hello"), "realtime_mode": "realtime"},
+        "_arealtime",
+        key,
+    )
+    with patch("websockets.connect", _CapturingConnect(_BackendThatClosesOnceTheClientMessageArrives())):
+        await router._arealtime(**{**session, "user_api_key_dict": key})
+
+    chat_metadata, _session_start_metadata, turn_metadata = guardrail.metadata_seen
+    key_fields: Final = {name: value for name, value in chat_metadata.items() if name.startswith("user_api_key_")}
+    assert {name: turn_metadata.get(name) for name in key_fields} == key_fields
+    assert chat_metadata.keys() <= turn_metadata.keys()
 
 
 @pytest.mark.asyncio

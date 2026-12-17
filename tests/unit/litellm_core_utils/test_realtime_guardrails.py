@@ -18,6 +18,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.litellm_core_utils.realtime_guardrails import (
+    PRE_CALL_HOOK_METADATA_KEY,
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
     RealtimeMessageText,
@@ -900,9 +901,63 @@ async def test_a_pre_call_hook_reads_the_sessions_model_group_and_key_metadata_a
         ("hello",),
         "user",
         (GuardrailEventHooks.pre_call,),
-        {"litellm_metadata": {"model_group": model_group}},
+        {"litellm_metadata": {"model_group": model_group, PRE_CALL_HOOK_METADATA_KEY: {"user_api_key_alias": key_alias}}},
         UserAPIKeyAuth(api_key="hashed-session-key", key_alias=key_alias),
         (ModelAndKeyScopedHookGuardrail(),),
     )
 
     assert isinstance(verdict, RealtimeGuardrailBlock) is blocked
+
+
+class SessionMetadataRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="metadata-recorder", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.litellm_metadata_seen: tuple[object, ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**request_data["litellm_metadata"]})
+        return inputs
+
+
+class HookSessionMetadataRecordingGuardrail(SessionMetadataRecordingGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**data["litellm_metadata"]})
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail_type",
+    (SessionMetadataRecordingGuardrail, HookSessionMetadataRecordingGuardrail),
+    ids=("apply_guardrail", "pre_call hook"),
+)
+async def test_a_realtime_turn_gives_guardrails_the_sessions_metadata_without_the_chat_request_copy(
+    guardrail_type: type[SessionMetadataRecordingGuardrail],
+) -> None:
+    guardrail: Final = guardrail_type()
+
+    await realtime_guardrail_verdict(
+        ("hello",),
+        "user",
+        (GuardrailEventHooks.pre_call,),
+        {
+            "litellm_metadata": {
+                "model_group": "voice-agent",
+                PRE_CALL_HOOK_METADATA_KEY: {"user_api_key_alias": "intern-key", "headers": {"x-team": "voice"}},
+            }
+        },
+        UserAPIKeyAuth(api_key="hashed-session-key"),
+        (guardrail,),
+    )
+
+    assert guardrail.litellm_metadata_seen == ({"model_group": "voice-agent"},)
