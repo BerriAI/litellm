@@ -231,12 +231,28 @@ async def access_group_skills(user_api_key_dict: UserAPIKeyAuth) -> AccessGroupS
 AccessGroupSkillsLoader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[AccessGroupSkills]]
 
 
+_LLM_API_ONLY_ROUTES: Final = frozenset({"llm_api_routes", "llm_api_routes_without_mcp"})
+_STR_ROUTES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _allows_user_personal_skills(caller: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
+
+    if not caller.user_id or caller.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID:
+        return False
+    routes: Final = _STR_ROUTES.validate_python(caller.model_dump(include={"allowed_routes"})["allowed_routes"] or ())
+    # Never expose personal skills to llm_api-restricted keys (such as team-admin member keys).
+    if routes and frozenset(routes).issubset(_LLM_API_ONLY_ROUTES):
+        return False
+    # Team-scoped keys must not inherit another member's personal skills unless the owner minted the key.
+    return not (caller.team_id and caller.team_id != UI_TEAM_ID and caller.created_by != caller.user_id)
+
+
 async def _user_direct_skills(caller: UserAPIKeyAuth) -> frozenset[str]:
     from litellm.proxy.auth.auth_checks import get_user_object
-    from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    if prisma_client is None or not caller.user_id or caller.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID:
+    if prisma_client is None or not _allows_user_personal_skills(caller):
         return frozenset()
     try:
         user: Final = await get_user_object(

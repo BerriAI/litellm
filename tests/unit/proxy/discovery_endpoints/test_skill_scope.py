@@ -564,3 +564,15 @@ async def test_virtual_key_visibility_includes_user_personal_skill_grants(
     caller = _caller(user_id="user-1", role=LitellmUserRoles.INTERNAL_USER)
     visibility = await resolve_skill_visibility(caller, AsyncMock(return_value=AccessGroupSkills()))
     assert "eng-blog-post" in visibility.granted
+
+    # Team-admin-minted llm_api member key must NOT inherit the member's personal skills.
+    delegated_team_key = UserAPIKeyAuth(
+        api_key="sk-team-member",
+        user_id="user-1",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-eng",
+        allowed_routes=["llm_api_routes"],
+        created_by="team-admin-1",
+    )
+    team_visibility = await resolve_skill_visibility(delegated_team_key, AsyncMock(return_value=AccessGroupSkills()))
+    assert "eng-blog-post" not in team_visibility.granted
