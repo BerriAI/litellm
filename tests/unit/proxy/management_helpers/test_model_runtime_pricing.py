@@ -138,12 +138,19 @@ def test_provider_total_flag_follows_the_setting_billing_reads(
     assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is provider_total_wins
 
 
+def test_provider_total_still_beats_a_custom_price_on_a_deployment_with_a_base_model(catalog: None) -> None:
+    row: Final = _listed(
+        {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, {"id": "rp-base", "base_model": "acme-other"}
+    )
+
+    assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is True
+
+
 @pytest.mark.parametrize(
     ("model", "model_info"),
     [
         ("openai/acme-image", {"id": "rp-image"}),
         ("openai/acme-chat", {"id": "rp-video", "mode": "video_generation"}),
-        ("openai/acme-chat", {"id": "rp-base", "base_model": "acme-other"}),
     ],
 )
 def test_provider_total_never_beats_a_custom_price_billing_keeps(

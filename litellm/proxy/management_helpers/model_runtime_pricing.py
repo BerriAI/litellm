@@ -54,8 +54,8 @@ class RuntimePricing(BaseModel):
     - request_dependent: true when no price or base_model is set, so the row can change with the
       model, region, or service tier the provider reports on a response
     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
-      provider returns on a response is billed over it. False for an image or video model and for a deployment
-      with a base_model, whose calls keep the deployment's price
+      provider returns on a response is billed over it. False for an image or video model, whose calls keep the
+      deployment's price
     - prices: every price in the billing row with its value and where it came from
     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
       is true when the reservation is valid and PTU cost attribution is on, so the deployment
@@ -164,7 +164,6 @@ def runtime_pricing(
         pricing_provider=pricing_provider,
         request_dependent=not custom_pricing and base_model is None,
         provider_cost_beats_custom_price=custom_pricing
-        and base_model is None
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
             custom_cost_per_token=None,
