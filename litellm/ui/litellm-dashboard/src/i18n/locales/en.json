@@ -2493,6 +2493,24 @@
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing"
     },
+    "autoRefresh": {
+      "title": "Automatic refresh",
+      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh, unless the proxy config sets a token for their Git host in general_settings.skill_hub_refresh_tokens.",
+      "intervalLabel": "Refresh every (hours)",
+      "schedule": "Schedule",
+      "cancel": "Turn off",
+      "notScheduled": "Automatic refresh is off",
+      "scheduledEvery": "Refreshing every {{hours}}h. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "lastResult": "Last result: {{refreshed}} refreshed, {{unchanged}} unchanged, {{skipped}} not refreshed",
+      "never": "Never",
+      "soon": "Within the next few minutes",
+      "loadFailed": "Could not load the automatic refresh schedule",
+      "toasts": {
+        "scheduled": "Skills will refresh from their sources every {{hours}}h",
+        "cancelled": "Automatic refresh turned off",
+        "failed": "Could not update the automatic refresh schedule"
+      }
+    },
     "refresh": {
       "button": "Refresh from source",
       "title": "Refresh skill from source",
@@ -3655,6 +3673,10 @@
       "searching": "Searching...",
       "createUser": "Create User",
       "searchHelp": "Search by email or user ID to find users"
+    },
+    "sendInviteEmail": {
+      "label": "Email the key to its owner",
+      "tooltip": "Sends the new key to the owner's email address. Requires email notifications to be set up on the proxy and an email on the user"
     },
     "agent": {
       "label": "Select Agent",
@@ -6330,6 +6352,11 @@
           "description": "Hides Aria from navigation, Usage, and its workspace for all users, including admins. Active dashboards check for changes every 30 seconds.",
           "managedByConfig": "Managed by the deployment configuration."
         },
+        "disableBlogPosts": {
+          "label": "Hide blog posts for everyone",
+          "description": "Hides the What's new cards, the Updates feed, and the Blog links in navigation for all users, including admins.",
+          "managedByConfig": "Managed by the deployment configuration."
+        },
         "disableModelAdd": {
           "label": "Disable model add for internal users"
         },
@@ -6338,6 +6365,9 @@
         },
         "requireAuthForPublicAIHub": {
           "label": "Require authentication for public AI Hub"
+        },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "Show Agent Hub and MCP Hub on public AI Hub"
         },
         "forwardClientHeaders": {
           "label": "Forward client headers to LLM API",
@@ -7650,6 +7680,7 @@
       "empty": {
         "models": "No models assigned to this group",
         "mcpServers": "No MCP servers assigned to this group",
+        "mcpServersBlocked": "Every MCP server this group granted was deleted, so the group grants none until you add one",
         "agents": "No agents assigned to this group",
         "skills": "No skills assigned to this group",
         "vectorStores": "No vector stores assigned to this group"
@@ -7897,6 +7928,7 @@
       "storage": {
         "inDb": "In DB",
         "inConfig": "In Config",
+        "default": "Default",
         "notSet": "Not Set"
       },
       "resetField": "Reset {{field}}",
@@ -8966,10 +8998,8 @@
       "step1Title": "Select MCP Servers for the Hub",
       "selectAll": "Select All",
       "description": "Select the complete list of MCP servers to publish on the public hub. Uncheck a server to remove it from this list, or uncheck all to clear it. Authentication and access permissions still apply",
-      "legacyNote": "Legacy mode also lists servers with public IP access enabled. Set public_mcp_hub_strict_whitelist to true in your configuration to use only the publication list",
       "noServers": "No MCP servers available.",
       "publishServer": "Publish {{name}}",
-      "listedLegacy": "Listed by legacy mode",
       "listed": "Listed",
       "statusUnknown": "unknown",
       "moreTools": "+{{extra}} more",
@@ -8981,8 +9011,8 @@
       "publicWarning": "Anyone who can open <code>/ui/model_hub_table</code> can discover published servers. Explicitly published server IDs also allow requests from public IPs. Authentication and access permissions still apply",
       "publicationList": "MCP servers in the publication list:",
       "noPublished": "No explicitly published servers",
-      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server. Legacy mode may still list servers with public IP access enabled",
-      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers. Legacy mode may still list servers with public IP access enabled",
+      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server",
+      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers",
       "noMetadata": "This proxy does not provide explicit publication status for every MCP server. Update the proxy to manage visibility here, or edit litellm_settings.public_mcp_servers in its existing configuration",
       "loadingSettings": "Loading publication settings",
       "cancel": "Cancel",
@@ -9054,6 +9084,8 @@
       "perMillion": "/M",
       "modelsDescription": "Find pricing, context, and capabilities.",
       "skillsDescription": "Discover reusable skills for your agents.",
+      "agentsDescription": "Find agents you can call through this gateway.",
+      "mcpDescription": "Find MCP servers you can connect to through this gateway.",
       "filters": "Filters",
       "clearFilters": "Clear filters",
       "provider": "Provider",
@@ -9088,7 +9120,15 @@
       "clearAll": "Clear all",
       "loadingSkills": "Loading skills…",
       "skillCount_one": "{{count}} skill",
-      "skillCount_other": "{{count}} skills"
+      "skillCount_other": "{{count}} skills",
+      "agent": "Agent",
+      "mcpServer": "MCP server",
+      "allSkillTags": "All skill tags",
+      "allTransports": "All transports",
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "mcpServerCount_one": "{{count}} MCP server",
+      "mcpServerCount_other": "{{count}} MCP servers"
     },
     "modelHubPage": {
       "loading": "Loading..."
@@ -9323,6 +9363,7 @@
       "connect": "Connect a client"
     },
     "resourcePane": {
+      "ambiguous": "Several entries share the name “{{name}}”. Close this dialog and choose one from the list.",
       "search": "Search {{noun}}"
     },
     "agentsPane": {
@@ -13512,7 +13553,7 @@
       },
       "categoryConfiguration": {
         "title": "Blocked topics",
-        "subtitle": "Select topics to block using keyword and semantic analysis",
+        "subtitle": "Select topics to block. Topics match keyword and phrase lists, not meaning, so paraphrases and translations may get through",
         "placeholder": "Select a content category",
         "noMatches": "No matching categories",
         "add": "Add",
@@ -15685,6 +15726,7 @@
         "copied": "Copied!",
         "errorCode": "Error Code:",
         "errorMessage": "Message:",
+        "providerSpecificFields": "Provider Details:",
         "tags": "Tags",
         "maskedCount": "{{count}} masked"
       },
@@ -16919,6 +16961,7 @@
         "claudeCode": "Anthropic's coding agent",
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
+        "moyai": "Agent workspace and orchestration",
         "opencode": "Open-source terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
@@ -21025,7 +21068,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
-        "slashInName": "A budget cannot be set on a group whose name contains a slash"
+        "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
         "open": "Open budget actions for {{accessGroup}}",
@@ -22041,6 +22084,7 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",
         "teams": "Default Teams"
@@ -22274,6 +22318,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "Enter 2147483647 or less",
         "rateLimit": "Enter a non-negative whole number, or leave empty for unlimited",
         "budgetRequired": "Please enter a budget or select Unlimited Budget"
       },
@@ -22299,6 +22344,7 @@
         "noChange": "No change",
         "tpmLimit": "TPM Limit",
         "rpmLimit": "RPM Limit",
+        "maxParallelRequests": "Max Parallel Requests",
         "rateLimitHint": "Applies across all keys owned by this user. Team and key limits still apply as ceilings.",
         "rateLimitPlaceholder": "Unlimited",
         "modelMaxBudgetHint": "Cap this user's spend on individual models, each with its own reset window. Applies across every key the user holds.",

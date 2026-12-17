@@ -23,7 +23,7 @@ import builtins
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
 from typing import Any, Final, Protocol
@@ -918,7 +918,7 @@ class RouterBudgetLimiting(CustomLogger):
         if ttl_seconds is None:
             return None
 
-        return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
+        return datetime.fromtimestamp(self._clock() + ttl_seconds, tz=timezone.utc).isoformat()
 
     async def _init_provider_budget_in_cache(self, provider: str, budget_config: GenericBudgetInfo):
         """
