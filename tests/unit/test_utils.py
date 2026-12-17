@@ -1340,7 +1340,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_sampling_params": {"type": "boolean"},
             "supports_stop_sequences": {"type": "boolean"},
             "supports_max_completion_tokens": {"type": "boolean"},
-            "azure_ai_supports_stream_options": {"type": "boolean"},
+            "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},

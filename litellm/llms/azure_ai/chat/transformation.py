@@ -249,7 +249,7 @@ def _without_rejected_params(
     sendable: Final = {
         param: value
         for param, value in mapped_params.items()
-        if param != "stream_options" or not _lacks_capability(model, base_model, "azure_ai_supports_stream_options")
+        if param != "stream_options" or not _lacks_capability(model, base_model, "supports_stream_options")
     }
     if "max_completion_tokens" not in sendable or not _lacks_capability(
         model, base_model, "supports_max_completion_tokens"

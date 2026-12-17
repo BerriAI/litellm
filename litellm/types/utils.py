@@ -551,7 +551,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
 
 
 class CostMapCapabilityInfo(TypedDict, total=False):
-    azure_ai_supports_stream_options: ReadOnly[bool | None]
     supported_modalities: ReadOnly[Sequence[str] | None]
     supported_output_modalities: ReadOnly[Sequence[str] | None]
     supported_regions: ReadOnly[Sequence[str] | None]
@@ -576,6 +575,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]
