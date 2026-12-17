@@ -21774,14 +21774,13 @@
     "billedFromCostMap": "Billed from the cost map row {{row}}.",
     "requestDependent": "The row can change with the model, region, or service tier the provider reports on a response.",
     "providerCostBeatsCustomPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices, except on image and video calls. Set custom_pricing_overrides_provider_returned_cost: true under litellm_settings to bill these prices instead.",
-    "unpriced": "Nothing prices this model, so its calls bill at $0.",
+    "unresolved": "No price for this model can be resolved before a call. Its calls bill from the cost map row the response names, or at $0 when no row prices it.",
     "baseModel": "base_model: {{value}}",
     "pricingProvider": "pricing_provider: {{value}}",
     "field": "Field",
     "price": "Price",
     "source": "Source",
-    "sourceCostMap": "Cost map ({{row}})",
-    "showEntry": "Show the runtime cost map entry"
+    "sourceCostMap": "Cost map ({{row}})"
   },
   "modelPricingSummary": {
     "followsCostMap": "Follows the model cost map",

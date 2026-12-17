@@ -504,7 +504,6 @@
 {"path": "/model/update", "methods": ["POST"], "category": "management"},
 {"path": "/model/{model_id}/fleet/compare", "methods": ["POST"], "category": "management"},
 {"path": "/model/{model_id}/kubernetes_pods", "methods": ["GET"], "category": "management"},
-{"path": "/model/{model_id}/runtime_pricing", "methods": ["GET"], "category": "management"},
 {"path": "/model/{model_id}/update", "methods": ["PATCH"], "category": "management"},
 {"path": "/model_group/info", "methods": ["GET"], "category": "management"},
 {"path": "/model_group/make_public", "methods": ["POST"], "category": "management"},

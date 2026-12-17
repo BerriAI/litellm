@@ -1,13 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import {
-  useModelRuntimePricing,
-  type RuntimePrice,
-  type RuntimePricing,
-} from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
+import type { RuntimePrice, RuntimePricing } from "@/components/model_dashboard/types";
 import { formatPtuUtcDisplay } from "@/utils/ptuDatetime";
 import { ModelPricingSummary } from "./ModelPricingSummary";
 
@@ -86,7 +81,7 @@ const billsFlatCost = (pricing: RuntimePricing): boolean => pricing.ptu?.bills_f
 function BilledFrom({ pricing }: { pricing: RuntimePricing }) {
   const { t } = useTranslation();
   if (billsFlatCost(pricing)) return <p>{t("modelRuntimePricing.billedFromPtu")}</p>;
-  if (pricing.billed_from === "unpriced") return <p>{t("modelRuntimePricing.unpriced")}</p>;
+  if (pricing.billed_from === "unresolved") return <p>{t("modelRuntimePricing.unresolved")}</p>;
   if (pricing.billed_from === "deployment") {
     return <p>{t("modelRuntimePricing.billedFromDeployment", { row: pricing.inherits_from })}</p>;
   }
@@ -152,14 +147,6 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
           </TableBody>
         </Table>
       )}
-      <Collapsible className="mt-3">
-        <CollapsibleTrigger className="text-xs underline">{t("modelRuntimePricing.showEntry")}</CollapsibleTrigger>
-        <CollapsibleContent>
-          <pre className="mt-2 max-h-96 overflow-auto rounded bg-muted p-3 text-xs">
-            {JSON.stringify({ entry: pricing.entry, cost_map_source: pricing.cost_map_source }, null, 2)}
-          </pre>
-        </CollapsibleContent>
-      </Collapsible>
     </Card>
   );
 }
@@ -180,18 +167,18 @@ export const pricingCardModel = (pricing: RuntimePricing, model: SummaryModel): 
   };
 };
 
-export function ModelPricingCard({ modelId, model }: { modelId: string; model: SummaryModel }) {
+type Pricing = RuntimePricing | null | undefined;
+
+export function ModelPricingCard({ pricing, model }: { pricing: Pricing; model: SummaryModel }) {
   const { t } = useTranslation();
-  const { data } = useModelRuntimePricing(modelId);
   return (
     <Card className="block p-6">
       <p className="text-sm">{t("modelInfoView.overview.pricing")}</p>
-      <ModelPricingSummary model={data ? pricingCardModel(data, model) : model} />
+      <ModelPricingSummary model={pricing ? pricingCardModel(pricing, model) : model} />
     </Card>
   );
 }
 
-export function ModelRuntimePricingSection({ modelId }: { modelId: string }) {
-  const { data } = useModelRuntimePricing(modelId);
-  return data ? <ModelRuntimePricing pricing={data} /> : null;
+export function ModelRuntimePricingSection({ pricing }: { pricing: Pricing }) {
+  return pricing ? <ModelRuntimePricing pricing={pricing} /> : null;
 }

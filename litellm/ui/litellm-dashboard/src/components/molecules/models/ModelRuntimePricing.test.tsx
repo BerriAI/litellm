@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, it, expect } from "vitest";
 import { render, screen, within } from "@testing-library/react";
-import type { RuntimePricing } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
+import type { RuntimePricing } from "@/components/model_dashboard/types";
 import {
   ModelRuntimePricing,
   formatRuntimePrice,
@@ -11,7 +11,6 @@ import {
 } from "./ModelRuntimePricing";
 
 const deploymentPriced: RuntimePricing = {
-  model_id: "mixed",
   billed_from: "deployment",
   cost_map_key: null,
   inherits_from: "openai/gpt-4o-mini",
@@ -24,9 +23,7 @@ const deploymentPriced: RuntimePricing = {
     { field: "input_cost_per_token", value: 0.001, source: "litellm_params" },
     { field: "output_cost_per_token", value: 0.002, source: "model_info" },
   ],
-  entry: { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
   ptu: null,
-  cost_map_source: { source: "remote" },
 };
 
 const ptuConfig = {
@@ -79,11 +76,11 @@ describe("ModelRuntimePricing", () => {
     expect(screen.getByText(notice)).toBeInTheDocument();
   });
 
-  it("says an unpriced model bills at $0", () => {
+  it("says a model with no resolved price bills from the response or at $0", () => {
     render(
-      <ModelRuntimePricing pricing={{ ...costMapPriced, billed_from: "unpriced", cost_map_key: null, prices: [] }} />,
+      <ModelRuntimePricing pricing={{ ...costMapPriced, billed_from: "unresolved", cost_map_key: null, prices: [] }} />,
     );
-    expect(screen.getByText("Nothing prices this model, so its calls bill at $0.")).toBeInTheDocument();
+    expect(screen.getByText(/No price for this model can be resolved before a call/)).toBeInTheDocument();
   });
 });
 

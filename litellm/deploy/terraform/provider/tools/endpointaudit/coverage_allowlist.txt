@@ -79,7 +79,6 @@ GET /guardrails/ui/provider_specific_params
 GET /key/aliases
 GET /model/deprecations
 GET /model/{model_id}/kubernetes_pods
-GET /model/{model_id}/runtime_pricing
 GET /search_tools/ui/available_providers
 GET /team/available
 GET /team/metadata_schema

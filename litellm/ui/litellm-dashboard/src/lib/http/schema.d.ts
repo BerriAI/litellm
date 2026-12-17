@@ -11965,44 +11965,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/model/{model_id}/runtime_pricing": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Model Runtime Pricing
-         * @description ADMIN ONLY Endpoint
-         *
-         *     The prices this proxy bills a deployment's calls from, read from the same in-memory cost map
-         *     and through the same resolver the cost calculation uses
-         *
-         *     - billed_from: "deployment" when the deployment sets a price (the row registered under its id
-         *       bills), "cost_map" when a cost map row bills, "unpriced" when nothing prices it
-         *     - cost_map_key: the cost map row that bills when billed_from is "cost_map"
-         *     - inherits_from: the model whose cost map rates fill the fields the deployment leaves unset
-         *     - request_dependent: true when no price or base_model is set, so the row can change with the
-         *       model, region, or service tier the provider reports on a response
-         *     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
-         *       provider returns on a response is billed over it (image and video calls keep the deployment's price)
-         *     - prices: every price in the billing row with its value and where it came from
-         *     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
-         *       is true when the reservation is valid and PTU cost attribution is on, so the deployment
-         *       accrues an hourly flat cost in place of per-token rates
-         *     - entry: the complete billing row
-         *     - cost_map_source: where this pod loaded its cost map from
-         */
-        get: operations["model_runtime_pricing_model__model_id__runtime_pricing_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/model/{model_id}/update": {
         parameters: {
             query?: never;
@@ -50867,64 +50829,6 @@ export interface components {
             /** User */
             user?: string;
         };
-        /** RuntimePrice */
-        RuntimePrice: {
-            /** Field */
-            field: string;
-            /**
-             * Source
-             * @enum {string}
-             */
-            source: "litellm_params" | "model_info" | "cost_map";
-            /** Value */
-            value: unknown;
-        };
-        /** RuntimePricingResponse */
-        RuntimePricingResponse: {
-            /** Base Model */
-            base_model: string | null;
-            /**
-             * Billed From
-             * @enum {string}
-             */
-            billed_from: "deployment" | "cost_map" | "unpriced";
-            /** Cost Map Key */
-            cost_map_key: string | null;
-            /** Cost Map Source */
-            cost_map_source: {
-                [key: string]: unknown;
-            };
-            /** Entry */
-            entry: {
-                [key: string]: unknown;
-            };
-            /** Inherits From */
-            inherits_from: string | null;
-            /** Model Id */
-            model_id: string;
-            /** Prices */
-            prices: components["schemas"]["RuntimePrice"][];
-            /** Pricing Provider */
-            pricing_provider: string | null;
-            /** Provider Cost Beats Custom Price */
-            provider_cost_beats_custom_price: boolean;
-            ptu: components["schemas"]["RuntimePtu"] | null;
-            /** Request Dependent */
-            request_dependent: boolean;
-        };
-        /** RuntimePtu */
-        RuntimePtu: {
-            /** Bills Flat Cost */
-            bills_flat_cost: boolean;
-            /** Cost Per Ptu Per Hour */
-            cost_per_ptu_per_hour: number | string | null;
-            /** Ptu Count */
-            ptu_count: number | string | null;
-            /** Ptu Effective From */
-            ptu_effective_from: string | null;
-            /** Ptu Effective To */
-            ptu_effective_to: string | null;
-        };
         /** SCIMEnterpriseUser */
         SCIMEnterpriseUser: {
             /** Costcenter */
@@ -58488,15 +58392,6 @@ export interface components {
              * @constant
              */
             type?: "approximate";
-        };
-        /** updateDeployment */
-        updateDeployment: {
-            /** Blocked */
-            blocked?: boolean | null;
-            litellm_params?: components["schemas"]["updateLiteLLMParams"] | null;
-            model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
-            /** Model Name */
-            model_name?: string | null;
         };
         /** updateLiteLLMParams */
         updateLiteLLMParams: {
@@ -77488,7 +77383,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["updateDeployment"];
+                "application/json": components["schemas"]["PatchModelRequest"];
             };
         };
         responses: {
@@ -77565,37 +77460,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KubernetesPodsResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    model_runtime_pricing_model__model_id__runtime_pricing_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                model_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RuntimePricingResponse"];
                 };
             };
             /** @description Validation Error */
