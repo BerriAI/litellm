@@ -817,7 +817,6 @@ def test_server_side_error_hides_the_traceback_when_secret_redaction_is_off(
         pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
         pytest.param("/v1/chat/completions", {"messages": list(_USER_HI), "stream": True}, id="chat-stream"),
         pytest.param("/v1/responses", {"input": "hi"}, id="responses"),
-        pytest.param("/v1/messages", {"messages": list(_USER_HI), "max_tokens": 16}, id="messages"),
     ],
 )
 def test_server_side_attribute_error_tells_sdks_not_to_retry(
@@ -827,6 +826,17 @@ def test_server_side_attribute_error_tells_sdks_not_to_retry(
 
     assert response.status_code == 500, response.text
     assert response.headers.get("x-should-retry") == "false", response.headers
+
+
+def test_server_side_attribute_error_on_messages_leaves_anthropic_sdk_retries_on(
+    operator_misconfigured_client: TestClient,
+) -> None:
+    response: Final = operator_misconfigured_client.post(
+        "/v1/messages", json={"model": "misconfigured-gemini", "messages": list(_USER_HI), "max_tokens": 16}
+    )
+
+    assert response.status_code == 500, response.text
+    assert "x-should-retry" not in response.headers, response.headers
 
 
 def test_unreachable_provider_500_leaves_sdk_retries_on(
