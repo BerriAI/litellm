@@ -7116,6 +7116,26 @@ def test_get_usage_as_dict_keeps_token_details_of_a_chat_completion_with_zero_ou
     assert logged["completion_tokens_details"]["reasoning_tokens"] == expected_reasoning, logged
 
 
+def test_get_usage_as_dict_derives_text_tokens_from_the_chat_completion_count_not_the_zero_placeholder() -> None:
+    response: Final = ModelResponse(
+        model="test-model",
+        usage=Usage(
+            prompt_tokens=16,
+            completion_tokens=28,
+            total_tokens=44,
+            input_tokens=16,
+            output_tokens=0,
+            output_tokens_details={"reasoning_tokens": 5, "text_tokens": 23},
+        ),
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict(response.model_dump())
+
+    assert logged["completion_tokens"] == 28, logged
+    assert logged["completion_tokens_details"]["text_tokens"] == 23, logged
+    assert logged["completion_tokens_details"]["reasoning_tokens"] == 5, logged
+
+
 def test_get_usage_as_dict():
     """
     Test get_usage_as_dict returns usage as plain dict from response_obj or combined_usage_object.

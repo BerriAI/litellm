@@ -9344,21 +9344,24 @@ class StandardLoggingPayloadSetup:
         raw_fields: Final = as_str_mapping(_raw)
         if isinstance(raw_fields, dict):
             if ResponseAPILoggingUtils.is_response_api_usage(raw_fields):
-                chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
-                    raw_fields
-                ).model_dump()
                 if response_obj.get("object") == "chat.completion" and _responses_counts_are_zero_placeholders(
                     raw_fields
                 ):
                     return {
-                        **chat_usage,
+                        **ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+                            {
+                                **raw_fields,
+                                "input_tokens": raw_fields["prompt_tokens"],
+                                "output_tokens": raw_fields["completion_tokens"],
+                            }
+                        ).model_dump(),
                         **{
                             key: value
                             for key, value in raw_fields.items()
                             if key not in _RESPONSES_USAGE_FIELDS and value is not None
                         },
                     }
-                return chat_usage
+                return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_fields).model_dump()
             if InteractionsUsageObjectTransformation.is_interactions_usage_object(raw_fields):
                 return InteractionsUsageObjectTransformation.transform_interactions_usage_object(
                     raw_fields
