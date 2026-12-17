@@ -422,10 +422,9 @@ class _RaisesForProviderErrorEvents(ScriptedResponsesStream):
         return event
 
 
-def _fails_with_invalid_parameter(*leading: Event) -> object:
+def _fails_with_client_error(code: str, *leading: Event) -> object:
     failed: Final = Event(
-        "response.failed",
-        response=Mock(error={"code": "InvalidParameter", "message": "max_output_tokens is out of range"}),
+        "response.failed", response=Mock(error={"code": code, "message": "max_output_tokens is out of range"})
     )
 
     def primary(**_request: object) -> ScriptedResponsesStream:  # kwargs-ok: the host passes the request kwargs
@@ -434,12 +433,15 @@ def _fails_with_invalid_parameter(*leading: Event) -> object:
     return primary
 
 
-async def test_an_invalid_parameter_error_event_before_output_moves_to_the_fallback_group_without_a_retry():
+def _answers_hi(**_request: object) -> ScriptedResponsesStream:  # kwargs-ok: the host passes the request kwargs
+    return ScriptedResponsesStream((Event(_CREATED), Event(_TEXT_DELTA, delta="hi")), None, "d2", "openai", None)
+
+
+@pytest.mark.parametrize("code", ("InvalidParameter", "invalid_prompt", "invalid_api_key"))
+async def test_a_client_error_event_before_output_moves_to_the_fallback_group_without_a_retry(code: str):
     host: Final = ScriptedHost()
-    host.answer("openai/a", _fails_with_invalid_parameter(Event(_CREATED)))
-    host.answer(
-        "openai/b", lambda **_request: ScriptedResponsesStream((Event(_CREATED), Event(_TEXT_DELTA, delta="hi")), None, "d2", "openai", None)  # kwargs-ok: the host passes the request kwargs
-    )
+    host.answer("openai/a", _fails_with_client_error(code, Event(_CREATED)))
+    host.answer("openai/b", _answers_hi)
     core: Final = rust_core(
         host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=2
     )
@@ -464,7 +466,7 @@ async def test_an_invalid_parameter_error_event_stays_a_bad_request_when_no_fall
     leading: tuple[Event, ...], fallbacks: list[dict[str, list[str]]]
 ):
     host: Final = ScriptedHost()
-    host.answer("openai/a", _fails_with_invalid_parameter(*leading))
+    host.answer("openai/a", _fails_with_client_error("InvalidParameter", *leading))
     core: Final = rust_core(
         host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=fallbacks, num_retries=2
     )
