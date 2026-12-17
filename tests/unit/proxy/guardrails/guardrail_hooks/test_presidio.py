@@ -7409,6 +7409,45 @@ async def test_presidio_masks_chat_reply_commentary_and_preserves_the_json_answe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("released_with", ["answer", "stream_end", "tool_call"])
+async def test_presidio_restores_pii_in_a_streamed_reply_commentary(
+    released_with: Literal["answer", "stream_end", "tool_call"],
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="call_1", type="function", function=Function(name="save_contact", arguments="{}"), index=0
+    )
+    delta: Final = Delta(
+        role="assistant",
+        content='{"ok":true}' if released_with == "answer" else None,
+        tool_calls=[tool_call] if released_with == "tool_call" else None,
+        provider_specific_fields={"commentary": "Writing to <EMAIL_ADDRESS_1>", "other": "preserved"},
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(
+            id="chatcmpl-1",
+            choices=[
+                StreamingChoices(index=0, delta=delta, finish_reason="stop" if released_with == "stream_end" else None)
+            ],
+            model="gpt-5.4-mini",
+        )
+
+    sent: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": _EMAIL}}},
+        )
+    ]
+
+    assert [stream_item_field(chunk.choices[0].delta, "provider_specific_fields") for chunk in sent] == [
+        {"commentary": f"Writing to {_EMAIL}", "other": "preserved"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_legacy_pii_masking_config_registers_logging_only_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRESIDIO_ANALYZER_API_BASE", "http://localhost:5002")
     monkeypatch.setenv("PRESIDIO_ANONYMIZER_API_BASE", "http://localhost:5001")

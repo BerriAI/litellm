@@ -2099,12 +2099,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         starts: _PlaceholderStarts,
     ) -> tuple[ModelResponseStream, Mapping[int, str], Mapping[int, frozenset[str]]]:
         """Restore the chunk's finished placeholders and hold back an ending that may be the start of one."""
-        if not any(choice.delta.content or held_text.get(choice.index) for choice in chunk.choices):
+        if not any(
+            choice.delta.content or held_text.get(choice.index) or message_commentary(choice.delta)
+            for choice in chunk.choices
+        ):
             return chunk, held_text, streamed_tokens
         unmasked: Final = chunk.model_copy(deep=True)
         still_held: Final[dict[int, str]] = {}  # mutable-ok: filled per choice of this chunk, then returned read-only
         now_streamed: Final[dict[int, frozenset[str]]] = {}  # mutable-ok: filled per choice, returned read-only
         for choice in unmasked.choices:
+            if note := message_commentary(choice.delta):
+                write_message_commentary(choice.delta, self._unmask_pii_text(note, dict(pii_tokens)))
             text = held_text.get(choice.index, "") + (choice.delta.content or "")
             streamed = streamed_tokens.get(choice.index, frozenset())
             if choice.finish_reason is not None:
