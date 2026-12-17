@@ -9,7 +9,7 @@ import asyncio
 import copy
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -377,6 +377,60 @@ async def test_history_tool_call_answer_that_cannot_be_written_back_is_ignored_w
     await OpenAIResponsesHandler().process_input_messages(data, guardrail_type(guardrail_name="dropper"))
 
     assert data["input"] == original["input"]
+
+
+class TextAndCallMaskingGuardrail(PersimmonMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[LiteLLMLoggingObj] = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        return {**masked, "texts": [text.replace("persimmon", "[MASKED]") for text in inputs.get("texts", [])]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "arguments", "output"),
+    [
+        ({}, '{"q": "[MASKED]"}', "found [MASKED]"),
+        ({"scan_only_tool_results": True}, '{"q": "persimmon"}', "found [MASKED]"),
+        ({"skip_tool_message_in_guardrail": True}, '{"q": "[MASKED]"}', "found persimmon"),
+    ],
+    ids=["everything", "only-tool-results", "no-tool-results"],
+)
+async def test_history_mcp_call_is_scanned_as_a_tool_call_and_its_result(
+    scope: Mapping[str, bool], arguments: str, output: str
+) -> None:
+    guardrail: Final = TextAndCallMaskingGuardrail(guardrail_name="mask")
+    for name, value in scope.items():
+        setattr(guardrail, name, value)
+    call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "error": None}
+    unfinished: Final = {**call, "id": "mcp_2", "arguments": "{}", "output": None}
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "look it up"},
+            {**call, "arguments": '{"q": "persimmon"}', "output": "found persimmon"},
+            unfinished,
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"][1:] == [{**call, "arguments": arguments, "output": output}, unfinished]
+
+
+@pytest.mark.asyncio
+async def test_history_mcp_call_that_carries_content_still_has_its_content_scanned() -> None:
+    item: Final = {"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "content": "buy persimmon"}
+    data: Final = {"model": "gpt-4o", "input": [{"role": "user", "content": "look it up"}, item]}
+
+    await OpenAIResponsesHandler().process_input_messages(data, TextAndCallMaskingGuardrail(guardrail_name="mask"))
+
+    assert data["input"][1]["content"] == "buy [MASKED]"
 
 
 CUSTOM_TOOL_CALL_ITEM = {
@@ -1029,7 +1083,21 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2] == tool_output
 
     @pytest.mark.asyncio
-    async def test_bedrock_latest_user_masking_applies_with_a_multi_part_tool_output(self) -> None:
+    @pytest.mark.parametrize(
+        "tool_output",
+        [
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{"type": "input_text", "text": "order 42"}, {"type": "input_text", "text": "shipped"}],
+            },
+            {"type": "mcp_call", "id": "mcp_1", "name": "lookup", "arguments": "{}", "output": "order 42"},
+        ],
+        ids=["multi_part", "mcp_call"],
+    )
+    async def test_bedrock_latest_user_masking_applies_after_a_tool_output(
+        self, tool_output: dict[str, object]
+    ) -> None:
         sent_texts: Final[list[list[str]]] = []
 
         def bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
@@ -1041,11 +1109,6 @@ class TestToolResultItemsReachTextsGuardrails:
         guardrail: Final = _bedrock_guardrail(
             "bedrock-pre", bedrock_masking_emails, experimental_use_latest_role_message_only=True
         )
-        tool_output: Final = {
-            "type": "function_call_output",
-            "call_id": "call_1",
-            "output": [{"type": "input_text", "text": "order 42"}, {"type": "input_text", "text": "shipped"}],
-        }
         request: Final = {
             "model": "gpt-5.4-mini",
             "input": [
@@ -3971,6 +4034,117 @@ class TestStructuredMessagesWriteBack:
         assert _texts(next(item for item in result["input"] if item.get("role") == "assistant")) == ["Understood."]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail", "request_text", "result_text"),
+        [
+            (StructuredRewriteGuardrail(), COMPRESSED_MARKER, "three results"),
+            (ToolOutputRewriteGuardrail(), "look it up", COMPRESSED_MARKER),
+        ],
+        ids=["another-row", "its-result"],
+    )
+    async def test_an_earlier_mcp_call_stays_an_mcp_call_when_a_row_is_rewritten(
+        self, guardrail: CustomGuardrail, request_text: str, result_text: str
+    ) -> None:
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "arguments": "{}"}
+        reply: Final = {"role": "assistant", "content": "Found three."}
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [{"role": "user", "content": "look it up"}, {**call, "output": "three results"}, reply],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["input"] == [{"role": "user", "content": request_text}, {**call, "output": result_text}, reply]
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_mcp_call_stays_an_mcp_call_when_the_message_before_it_is_rewritten(self) -> None:
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "arguments": "{}"}
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {"role": "assistant", "content": "Let me check."},
+                {**call, "output": "three results"},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, AssistantRewriteGuardrail())
+
+        assert result["input"] == [
+            {"role": "user", "content": "look it up"},
+            {"role": "assistant", "content": COMPRESSED_MARKER},
+            {**call, "output": "three results"},
+            {"role": "user", "content": "thanks"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_rows_handed_back_unchanged_leave_reasoning_and_an_mcp_call_as_sent(self) -> None:
+        sent: Final = [
+            {"role": "user", "content": "look it up"},
+            {"role": "assistant", "content": "Let me check."},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
+            {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "f", "arguments": "{}", "output": "x"},
+            {"role": "user", "content": "thanks"},
+        ]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": copy.deepcopy(sent)}, RowsCopyingGuardrail()
+        )
+
+        assert result["input"] == sent
+
+    @pytest.mark.asyncio
+    async def test_mcp_call_arguments_masked_in_rows_are_written_to_the_mcp_call(self) -> None:
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "output": "ok"}
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {**call, "arguments": '{"q": "persimmon"}'},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, RowArgumentsMaskingGuardrail())
+
+        assert result["input"][1] == {**call, "arguments": '{"q": "[MASKED]"}'}
+
+    @pytest.mark.asyncio
+    async def test_a_function_call_sharing_an_mcp_call_id_still_gets_its_own_mask(self) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {"type": "mcp_call", "id": "X", "server_label": "docs", "name": "f", "arguments": "{}", "output": "ok"},
+                {"type": "function_call", "call_id": "X", "name": "g", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "X", "output": "persimmon"},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, RowArgumentsMaskingGuardrail())
+
+        assert "persimmon" not in json.dumps(result["input"])
+
+    @pytest.mark.asyncio
+    async def test_an_mcp_result_rewritten_as_text_parts_never_puts_a_list_in_the_mcp_call(self) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "f", "output": "x"},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, ToolRowPartsGuardrail())
+
+        mcp_outputs: Final = [item.get("output") for item in result["input"] if item.get("type") == "mcp_call"]
+        assert all(isinstance(output, str) for output in mcp_outputs)
+        assert COMPRESSED_MARKER in json.dumps(result["input"])
+
+    @pytest.mark.asyncio
     async def test_string_input_becomes_rewritten_message_list(self):
         handler = OpenAIResponsesHandler()
         data = {"model": "gpt-5.6", "input": "memo " * 400}
@@ -4249,6 +4423,50 @@ class AssistantRewriteGuardrail(CustomGuardrail):
         first = next(i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "assistant")
         rewritten = [{**m, "content": COMPRESSED_MARKER} if i == first else m for i, m in enumerate(messages)]
         return {**inputs, "structured_messages": rewritten}
+
+
+class RowsCopyingGuardrail(CustomGuardrail):
+    """Guardrail that hands back a new list holding the same rows, the way Headroom does when nothing compresses."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "structured_messages": copy.deepcopy(list(inputs.get("structured_messages") or []))}
+
+
+class RowArgumentsMaskingGuardrail(CustomGuardrail):
+    """Guardrail that masks persimmon inside the tool calls of the rows it returns."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = json.dumps(list(inputs.get("structured_messages") or []))
+        return {**inputs, "structured_messages": json.loads(rows.replace("persimmon", "[MASKED]"))}
+
+
+class ToolRowPartsGuardrail(CustomGuardrail):
+    """Guardrail that rewrites every tool-result row as a list of text parts."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = [
+            {**m, "content": [{"type": "text", "text": COMPRESSED_MARKER}]} if m.get("role") == "tool" else m
+            for m in inputs.get("structured_messages") or []
+        ]
+        return {**inputs, "structured_messages": rows}
 
 
 class DictStructuredMessagesGuardrail(CustomGuardrail):

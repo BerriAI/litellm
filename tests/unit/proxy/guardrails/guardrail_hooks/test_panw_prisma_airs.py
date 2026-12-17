@@ -5077,6 +5077,11 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 None,
                 id="reasoning",
             ),
+            pytest.param(
+                ({"type": "mcp_call", "id": "mcp_1", "name": "lookup", "arguments": "{}", "output": "tool result"},),
+                None,
+                id="mcp_call",
+            ),
         ],
     )
     async def test_flag_true_responses_scans_latest_user_and_earlier_tool_calls(
@@ -5100,7 +5105,9 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 data=request_data, guardrail_to_apply=handler
             )
 
-        earlier_tool_calls: Final = ["lookup\n{}" for item in history_tail if item.get("type") == "function_call"]
+        earlier_tool_calls: Final = [
+            "lookup\n{}" for item in history_tail if item.get("type") in ("function_call", "mcp_call")
+        ]
         assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, *earlier_tool_calls]
         assert result["input"][-1]["content"] == "[MASKED]"
         assert result["input"][0]["content"] == "First user turn"

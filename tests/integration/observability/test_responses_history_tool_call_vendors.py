@@ -181,7 +181,7 @@ class Rig:
         return [
             object_value(item)["arguments"]
             for item in list_value(bodies[0]["input"])
-            if object_value(item).get("type") in {"function_call", "tool_search_call"}
+            if object_value(item).get("type") in {"function_call", "tool_search_call", "mcp_call"}
         ]
 
 
@@ -223,6 +223,16 @@ SEARCH: Final[dict[str, JsonValue]] = {
 }
 
 
+MCP: Final[dict[str, JsonValue]] = {
+    "type": "mcp_call",
+    "id": "mcp_1",
+    "server_label": "docs",
+    "name": "shop",
+    "arguments": NOTE,
+    "output": "done",
+}
+
+
 def _offered_tool_calls(node: JsonValue) -> list[JsonValue]:
     """Arguments of every call in a ``tool_calls`` field of a vendor body, outside the conversation it carries."""
     if isinstance(node, str) and node.startswith("{"):
@@ -242,11 +252,11 @@ def _offered_tool_calls(node: JsonValue) -> list[JsonValue]:
 
 @pytest.mark.parametrize("vendor", TOOL_CALL_FIELD_VENDORS)
 def test_vendor_receives_earlier_responses_tool_calls_in_its_tool_calls_field(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call(), SEARCH)
+    status, text = rig.responses(vendor, *_call(), SEARCH, MCP)
     assert status == 200, text
     offered: Final = [_offered_tool_calls(body) for body in rig.vendor_bodies()]
-    assert offered == [[NOTE, json.dumps(QUERY)]], offered
-    assert len(rig.provider_calls()) == 2
+    assert offered == [[NOTE, json.dumps(QUERY), NOTE]], offered
+    assert len(rig.provider_calls()) == 3
 
 
 @pytest.mark.parametrize("vendor", TOOL_CALL_FIELD_VENDORS)
@@ -259,18 +269,22 @@ def test_vendor_already_receives_earlier_chat_tool_calls_in_its_tool_calls_field
 
 @pytest.mark.parametrize("vendor", REWRITING_VENDORS)
 def test_vendor_rewrite_of_an_earlier_tool_call_reaches_the_provider(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call(), SEARCH)
+    status, text = rig.responses(vendor, *_call(), SEARCH, MCP)
     assert status == 200, text
-    assert rig.provider_calls() == [json.dumps({"note": "buy [FRUIT]"}), {"query": "[FRUIT] shops"}]
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_calls() == [rewritten, {"query": "[FRUIT] shops"}, rewritten]
 
 
 def _times_seen(bodies: Sequence[Mapping[str, JsonValue]]) -> int:
     return sum(FRUIT in json.dumps(body) for body in bodies)
 
 
+@pytest.mark.parametrize("history", [_call(), (MCP,)], ids=["function_call", "mcp_call"])
 @pytest.mark.parametrize("vendor", MESSAGE_SCANNING_VENDORS)
-def test_a_vendor_that_reads_calls_from_messages_scans_an_earlier_function_call_once(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call())
+def test_a_vendor_that_reads_calls_from_messages_scans_an_earlier_call_once(
+    rig: Rig, vendor: str, history: Sequence[JsonValue]
+) -> None:
+    status, text = rig.responses(vendor, *history)
     assert status == 200, text
     assert _times_seen(rig.vendor_bodies()) == 1
     assert rig.provider_calls() == [NOTE]
