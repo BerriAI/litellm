@@ -727,7 +727,13 @@ def test_get_model_info_huggingface_models(monkeypatch):
     )
 
 
-_UNCHECKED_CAPABILITY_KEYS: Final = frozenset({"supports_native_structured_output", "supports_sampling_params"})
+_UNCHECKED_CAPABILITY_KEYS: Final = frozenset(
+    {
+        "supports_native_structured_output",
+        "supports_sampling_params",
+        "supports_bedrock_native_structured_output_by_default_v2",
+    }
+)
 
 
 def _capability_cells(model: str, entry: Mapping[str, object]) -> dict[str, tuple[str, object]]:
