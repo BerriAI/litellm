@@ -300,7 +300,12 @@ class CostCalculatorUtils:
             or custom_llm_provider == litellm.LlmProviders.AZURE.value
         ):
             usage_cost: Final = _openai_image_cost_from_usage(
-                model, completion_response, custom_llm_provider, pricing, report_token_cost, data_residency
+                model,
+                completion_response,
+                custom_llm_provider,
+                pricing,
+                report_token_cost,
+                data_residency if pricing is None else None,
             )
             if usage_cost is not None:
                 return usage_cost

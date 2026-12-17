@@ -443,11 +443,11 @@ def test_image_edit_prices_a_vertex_deployment_at_its_configured_location(
     assert cost_at("us-central1") == pytest.approx(0.044)
 
 
-@pytest.mark.parametrize("entry_point", ["image_generation", "image_edit"])
+@pytest.mark.parametrize("entry_point", ["image_generation", "image_generation_with_openai_client", "image_edit"])
 def test_openai_image_calls_bill_the_regional_uplift_of_the_data_residency_host(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    entry_point: Literal["image_generation", "image_edit"],
+    entry_point: Literal["image_generation", "image_generation_with_openai_client", "image_edit"],
 ) -> None:
     respx_mock.post(url__regex=r"https://(eu\.)?api\.openai\.com/v1/images/(generations|edits)").mock(
         return_value=httpx.Response(
@@ -477,7 +477,7 @@ def test_openai_image_calls_bill_the_regional_uplift_of_the_data_residency_host(
     )
 
     def cost_at(api_base: str) -> float:
-        call_type: Final = CallTypes.image_generation if entry_point == "image_generation" else CallTypes.image_edit
+        call_type: Final = CallTypes.image_edit if entry_point == "image_edit" else CallTypes.image_generation
         logging_obj: Final = Logging(
             model="gpt-image-fake-regional-model",
             messages=[],
@@ -496,6 +496,13 @@ def test_openai_image_calls_bill_the_regional_uplift_of_the_data_residency_host(
                 litellm_logging_obj=logging_obj,
             )
             if entry_point == "image_generation"
+            else litellm.image_generation(
+                model="openai/gpt-image-fake-regional-model",
+                prompt="a red circle",
+                client=OpenAI(base_url=api_base, api_key="<API_KEY>"),
+                litellm_logging_obj=logging_obj,
+            )
+            if entry_point == "image_generation_with_openai_client"
             else litellm.image_edit(
                 model="openai/gpt-image-fake-regional-model",
                 image=b"\x89PNG\r\n\x1a\nfakepng",

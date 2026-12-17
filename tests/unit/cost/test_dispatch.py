@@ -2450,6 +2450,25 @@ def test_gpt_image_cost_applies_the_regional_uplift_of_the_data_residency(
     assert cost == pytest.approx(list_cost * uplift)
 
 
+def test_gpt_image_deployment_prices_are_billed_without_the_regional_uplift(_local_model_cost_map: None) -> None:
+    usage: Final = ImageUsage(
+        input_tokens=100,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=100, image_tokens=0),
+        output_tokens=200,
+        total_tokens=300,
+    )
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="gpt-image-2.5-flare",
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        custom_llm_provider="openai",
+        model_info={"input_cost_per_token": 6e-06, "output_cost_per_image_token": 4e-05},
+        data_residency="eu",
+    )
+
+    assert cost == pytest.approx(100 * 6e-06 + 200 * 4e-05)
+
+
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is_all_zero(
     _local_model_cost_map: None, provider: str

@@ -426,7 +426,12 @@ def image_generation(
                 "model_info": model_info,
                 "preset_cache_key": None,
                 "stream_response": {},
-                "data_residency": infer_openai_data_residency(custom_llm_provider, api_base),
+                "data_residency": infer_openai_data_residency(
+                    custom_llm_provider,
+                    api_base
+                    if (openai_client := _supplied_openai_client(client)) is None
+                    else str(openai_client.base_url),
+                ),
                 **{
                     field: kwargs[field]
                     for field in CustomPricingLiteLLMParams.model_fields
