@@ -103,6 +103,54 @@ def test_public_readiness_reports_database_outage_and_allow_unavailable_setting(
                 }, disconnected_with_allow.text
 
 
+@pytest.mark.timeout(180)
+def test_database_outage_admits_requests_when_allow_unavailable_is_set(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _health_routing_config(tmp_path, {"allow_requests_on_db_unavailable": True})
+    with (
+        scratch_database() as database_url,
+        database_relay(database_url, _READINESS_PROBE_QUERY, outage_seconds=None) as (relay, relayed_url),
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"DATABASE_URL": plaintext_database_url(relayed_url), "PRISMA_HEALTH_WATCHDOG_ENABLED": "false"},
+            config=config,
+            workers=1,
+        ) as candidate,
+    ):
+        relay.arm()
+        disconnected: Final = eventually(
+            lambda: candidate.client.get("/health/readiness"),
+            lambda response: relay.tripped.is_set() and response.json() == {"status": "healthy", "db": "disconnected"},
+            seconds=45,
+            return_last_on_timeout=True,
+        )
+        assert relay.tripped.is_set(), "readiness database probe did not reach the relay"
+        assert disconnected.json() == {"status": "healthy", "db": "disconnected"}, disconnected.text
+
+        admitted: Final = candidate.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "unconfigured-outage-model", "messages": [{"role": "user", "content": "outage control"}]},
+            key="sk-" + uuid.uuid4().hex,
+        )
+        unknown_model_message: Final = (
+            "/chat/completions: Invalid model name passed in model=unconfigured-outage-model. "
+            "Call `/v1/models` to view available models for your key."
+        )
+        assert (admitted.status_code, JSON_OBJECT.validate_json(admitted.content)) == (
+            400,
+            {
+                "error": {
+                    "message": unknown_model_message,
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "400",
+                    "provider_specific_fields": {"error": unknown_model_message},
+                }
+            },
+        ), "the request never reached routing while the database was down"
+
+
 @pytest.mark.timeout(300)
 def test_public_readiness_reports_stalled_database_lookups(gateway: Gateway, tmp_path: Path) -> None:
     with scratch_database() as database_url:
