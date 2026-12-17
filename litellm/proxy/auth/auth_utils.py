@@ -1535,7 +1535,9 @@ def route_in_additonal_public_routes(current_route: str):
         if general_settings is None:
             return False
 
-        routes_defined: Final = general_settings.get("public_routes", [])
+        routes_defined: Final = RouteChecks.grants_reaching_route(
+            current_route, general_settings.get("public_routes", [])
+        )
 
         # Check exact match first
         if current_route in routes_defined:

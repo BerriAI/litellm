@@ -63,7 +63,7 @@ locals {
     "/toolset/*",
     "/v1/realtime*", "/realtime*",
     "/health*", "/metrics", "/test*",
-    "/interactions", "/v1/interactions", "/v1/interactions/*",
+    "/v1/interactions", "/v1/interactions/*",
   ]
 
   ui_path_prefixes = [

@@ -148,16 +148,12 @@ impl RouteGroups {
     /// whose templates match as starlette `compile_path` compiles them,
     /// an exact route, or a prefix ending in `*`.
     pub fn is_route_allowed<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
-        let gemini_v1_action = is_gemini_v1_action(route);
         allowed_routes
             .iter()
             .map(AsRef::as_ref)
             .any(|allowed| match self.0.get(allowed) {
                 Some(entries) => entries.matches_compiled(route),
-                None => {
-                    (!gemini_v1_action || reaches_gemini_v1_action(route, allowed))
-                        && matches_wildcard(route, allowed)
-                }
+                None => grants_route(route, allowed),
             })
     }
 
@@ -178,6 +174,13 @@ impl RouteGroups {
             })
             .collect()
     }
+}
+
+/// `route_matches_wildcard_pattern` over `grants_reaching_route`: an exact route or a prefix ending
+/// in `*`, never an OpenAI model-listing grant for a Gemini v1 action.
+pub(crate) fn grants_route(route: &str, allowed: &str) -> bool {
+    (!is_gemini_v1_action(route) || reaches_gemini_v1_action(route, allowed))
+        && matches_wildcard(route, allowed)
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.
