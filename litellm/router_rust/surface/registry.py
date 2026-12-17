@@ -142,6 +142,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
+    DEPLOYMENT_SCOPED_PRICING_FIELDS,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -547,8 +548,25 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     return warning
 
 
+_CUSTOM_PRICING_FIELDS_THAT_ARE_NOT_PRICES: Final = frozenset(
+    {
+        "output_vector_size",
+        "regional_processing_uplift_multiplier_eu",
+        "regional_processing_uplift_multiplier_us",
+        "fedramp_uplift_multiplier",
+        "regional_endpoint_uplift_multiplier",
+    }
+)
+
+
 def _is_custom_pricing_field(field: str) -> bool:
     return field in CustomPricingLiteLLMParams.model_fields or bool(ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
+
+
+def _is_price(field: str) -> bool:
+    return field in DEPLOYMENT_SCOPED_PRICING_FIELDS or (
+        _is_custom_pricing_field(field) and field not in _CUSTOM_PRICING_FIELDS_THAT_ARE_NOT_PRICES
+    )
 
 
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
@@ -557,9 +575,10 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     A deployment with any price on ``litellm_params`` is priced from there alone, never mixed with ``model_info``."""
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     custom_pricing: Final = {field: value for field, value in params.items() if _is_custom_pricing_field(field)}
+    priced_on_params: Final = any(_is_price(field) for field in custom_pricing)
     model_info: Final = _MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
     declared: Final = {
-        field: value for field, value in model_info.items() if not custom_pricing or not _is_custom_pricing_field(field)
+        field: value for field, value in model_info.items() if not (priced_on_params and _is_price(field))
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider

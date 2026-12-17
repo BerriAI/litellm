@@ -25,7 +25,7 @@ When none of those applies, each price field is taken from the first of these th
 1. Requested field. Built. `per_call_model_info` lays the pricing fields the request set over the deployment's registered entry and the cost map row.
 2. Provider returned field. Not built. Only a provider's total is read, never a single rate.
 3. Custom field in the deployment's `litellm_params`. Built, with the limit below.
-4. Custom field in the deployment's `model_info`. Built, with the limit below. `deployment_model_cost_payload` in `litellm/router_rust/surface/registry.py` lays `litellm_params` over `model_info` field by field.
+4. Custom field in the deployment's `model_info`. Built, with the limit below. `deployment_model_cost_payload` in `litellm/router_rust/surface/registry.py` lays `litellm_params` over `model_info`. A deployment with any price in `litellm_params` is priced from there alone, so every price in its `model_info` (`off_peak_pricing` included) is ignored and the two are never mixed field by field. `output_vector_size` and the uplift multipliers are not prices, so they neither trigger this nor are dropped by it.
 5. Cost map row. Partly built. A deployment with a custom price is priced from the entry registered under its id and not from the row. That entry inherits the row's cache, service tier, off-peak base, tiered output, and clip rates, and it does not inherit a flat `input_cost_per_token` or `output_cost_per_token`. A deployment that sets only one of the two bills the other at 0.
 6. Fallback value. A field no level has is 0, and a model with no price at all costs 0.
 

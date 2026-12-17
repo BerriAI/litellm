@@ -4679,35 +4679,43 @@ def test_deployment_model_cost_payload_folds_in_litellm_params_pricing():
 
 
 def test_a_litellm_params_price_keeps_model_info_prices_out_of_the_deployment_entry() -> None:
-    model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("params-priced-id", "info-priced-id")
+    ids: Final = ("params-priced-id", "info-priced-id", "params-multiplier-id")
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in ids}
+    info_prices: Final = {
+        "output_cost_per_token": 0.0009,
+        "input_cost_per_token_above_50k_tokens": 0.0007,
+        "off_peak_pricing": {
+            "windows": [{"start_utc": "16:30", "end_utc": "00:30"}],
+            "input_cost_per_token": 0.0001,
+            "output_cost_per_token": 0.0002,
+        },
     }
-    info_prices: Final = {"output_cost_per_token": 0.0009, "input_cost_per_token_above_50k_tokens": 0.0007}
+    info_settings: Final = {"max_input_tokens": 4242, "fedramp_uplift_multiplier": 1.5, "output_vector_size": 768}
+
+    def deployment(model_id: str, **params: float) -> dict[str, object]:
+        return Deployment(
+            model_name=model_id,
+            litellm_params=LiteLLM_Params(model="openai/an-unmapped-model", **params),
+            model_info=ModelInfo.model_validate({"id": model_id, **info_prices, **info_settings}),
+        ).to_json(exclude_none=True)
+
     try:
         Router(
             model_list=[
-                Deployment(
-                    model_name="params-priced",
-                    litellm_params=LiteLLM_Params(model="openai/an-unmapped-model", input_cost_per_token=0.000123),
-                    model_info=ModelInfo.model_validate(
-                        {"id": "params-priced-id", "max_input_tokens": 4242, **info_prices}
-                    ),
-                ).to_json(exclude_none=True),
-                Deployment(
-                    model_name="info-priced",
-                    litellm_params=LiteLLM_Params(model="openai/an-unmapped-model"),
-                    model_info=ModelInfo.model_validate({"id": "info-priced-id", **info_prices}),
-                ).to_json(exclude_none=True),
+                deployment("params-priced-id", input_cost_per_token=0.000123),
+                deployment("info-priced-id"),
+                deployment("params-multiplier-id", regional_endpoint_uplift_multiplier=1.1, output_vector_size=1024),
             ]
         )
         params_priced: Final = litellm.model_cost["params-priced-id"]
-        info_priced: Final = litellm.model_cost["info-priced-id"]
 
         assert params_priced["input_cost_per_token"] == 0.000123
-        assert params_priced["max_input_tokens"] == 4242
-        assert not params_priced.get("output_cost_per_token")
-        assert not params_priced.get("input_cost_per_token_above_50k_tokens")
-        assert {field: info_priced[field] for field in info_prices} == info_prices
+        assert {field: params_priced.get(field) for field in info_settings} == info_settings
+        assert [field for field in info_prices if params_priced.get(field)] == []
+        for model_id in ("info-priced-id", "params-multiplier-id"):
+            entry = litellm.model_cost[model_id]
+            assert {field: entry.get(field) for field in info_prices} == info_prices, model_id
+        assert litellm.model_cost["params-multiplier-id"]["output_vector_size"] == 1024
     finally:
         _restore_model_cost_entries(model_keys)
 
