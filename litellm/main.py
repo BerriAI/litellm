@@ -358,6 +358,7 @@ from .llms.nvidia_riva.audio_transcription.transformation import (
 from .llms.ollama.completion import handler as ollama
 from .llms.oobabooga.chat import oobabooga
 from .llms.openai.completion.handler import OpenAITextCompletion
+from .llms.openai.completion.utils import is_tokens_or_list_of_tokens
 from .llms.openai.image_variations.handler import OpenAIImageVariationsHandler
 from .llms.openai.openai import OpenAIChatCompletion
 from .llms.openai.transcriptions.handler import OpenAIAudioTranscription
@@ -3256,36 +3257,31 @@ def _complete_custom_openai(
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
     # Add GitHub Copilot headers (same as /responses endpoint does)
+    use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     if custom_llm_provider == "github_copilot":
         from litellm.llms.github_copilot.authenticator import Authenticator
         from litellm.llms.github_copilot.common_utils import (
             get_copilot_default_headers,
             pin_session_authorization,
+            with_caller_headers,
         )
         from litellm.llms.github_copilot.per_user_auth import (
             require_github_copilot_user_session,
         )
 
         user_session: Final = require_github_copilot_user_session(litellm_params)
-        copilot_headers: Final = get_copilot_default_headers(
-            user_session.token if user_session is not None else Authenticator().get_api_key()
+        copilot_token: Final = user_session.token if user_session is not None else Authenticator().get_api_key()
+        copilot_headers: Final = with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        pin_session_authorization(
+            copilot_headers, copilot_token, user_session.integration_id if user_session is not None else None
         )
-        is_app_session: Final = user_session is not None and user_session.is_app
-        if headers and is_app_session:
-            copilot_headers.update(
-                cast("dict[str, str]", headers)  # cast-ok: HTTP request headers have string names and values
-            )
-        if extra_headers:
-            copilot_headers.update(
-                cast("dict[str, str]", extra_headers)  # cast-ok: extra_headers is a str-valued request dict
-            )
-        if user_session is not None:
-            pin_session_authorization(copilot_headers, user_session.token, user_session.integration_id)
         extra_headers = copilot_headers
-        if is_app_session:
-            headers = dict[str, object](copilot_headers)  # rebind-ok: pin App headers in both transports
+        headers = (  # rebind-ok: both transports send the merged Copilot headers
+            {name: value for name, value in copilot_headers.items() if not isinstance(value, openai.Omit)}
+            if use_base_llm_http_handler
+            else dict(copilot_headers)
+        )
 
-    use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers
     attribution_source: Final = (
         provider_config if provider_config is not None else JSONProviderRegistry.get(custom_llm_provider)
@@ -7153,6 +7149,7 @@ def completion(
                 encoding=_get_encoding(),
                 stream=dispatch_stream,
                 cache=kwargs.get("cache"),
+                _headroom_request_context=kwargs.get("_headroom_request_context"),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
@@ -9085,10 +9082,11 @@ def text_completion(
             or custom_llm_provider == "azure_text"
             or custom_llm_provider == "text-completion-codestral"
             or custom_llm_provider == "text-completion-openai"
+            or custom_llm_provider in litellm.openai_text_completion_compatible_providers
         )
         and isinstance(prompt, list)
         and len(prompt) > 0
-        and (isinstance(prompt[0], list) or isinstance(prompt[0], int))
+        and is_tokens_or_list_of_tokens(prompt)
     ):
         # Support for token IDs as prompt (list of integers or list of lists of integers)
         messages = [{"role": "user", "content": prompt}]
