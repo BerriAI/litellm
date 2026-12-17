@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Discriminator, JsonValue, Tag, TypeA
 COMMAND_TOOL: Final = "run_command"
 MCP_TOOL: Final = "call_mcp_tool"
 FILE_WRITE_TOOLS: Final = frozenset(
-    {"write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
+    {"write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"}
 )
 _KNOWN_EVENTS: Final = frozenset({"step_update", "result"})
 
@@ -141,8 +141,20 @@ class AntigravityRun:
     @property
     def written_files(self) -> tuple[Path, ...]:
         return tuple(
-            Path(str(call.parameters.get("Path", ""))) for call in self.tool_calls if call.name in FILE_WRITE_TOOLS
+            Path(str(call.parameters.get("Path", "")))
+            for call in self.tool_calls
+            if call.name in FILE_WRITE_TOOLS and not call.error
         )
+
+
+def _total(usages: tuple[TokenUsage, ...]) -> TokenUsage:
+    return TokenUsage(
+        input_tokens=sum(usage.input_tokens for usage in usages),
+        output_tokens=sum(usage.output_tokens for usage in usages),
+        thinking_tokens=sum(usage.thinking_tokens for usage in usages),
+        cache_read_tokens=sum(usage.cache_read_tokens for usage in usages),
+        total_tokens=sum(usage.total_tokens for usage in usages),
+    )
 
 
 def antigravity_run(*, exit_code: int, stdout: str, stderr: str) -> AntigravityRun:
@@ -151,6 +163,7 @@ def antigravity_run(*, exit_code: int, stdout: str, stderr: str) -> AntigravityR
         event.step_update for event in events if isinstance(event, _StepUpdate) and event.step_update.state == "DONE"
     )
     result: Final = next((event.result for event in events if isinstance(event, _ResultEvent)), None)
+    request_usages: Final = tuple(step.usage for step in done if step.step_type == "agent_response" and step.usage)
     return AntigravityRun(
         exit_code=exit_code,
         conversation_id=(result.conversation_id or None) if result else None,
@@ -162,8 +175,8 @@ def antigravity_run(*, exit_code: int, stdout: str, stderr: str) -> AntigravityR
         ),
         answer=result.response if result else "",
         structured_output=result.structured_output if result else None,
-        usage=result.usage if result else None,
-        request_usages=tuple(step.usage for step in done if step.step_type == "agent_response" and step.usage),
+        usage=_total(request_usages) if result else None,
+        request_usages=request_usages,
         error=result.error if result else "",
         stderr=stderr,
     )

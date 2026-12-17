@@ -85,8 +85,55 @@ def test_a_finished_turn_yields_its_tools_answer_and_token_usage() -> None:
     assert tuple(call.error for call in run.tool_calls) == ("", "", "", "file does not exist")
     assert run.answer == "zebra\n"
     assert run.structured_output == {"value": "zebra"}
-    assert run.usage == TokenUsage.model_validate(_usage(thinking=67, cached=7195))
+    assert run.usage == TokenUsage(
+        input_tokens=200, output_tokens=20, thinking_tokens=38, cache_read_tokens=7195, total_tokens=220
+    )
     assert tuple(usage.thinking_tokens for usage in run.request_usages) == (38, 0)
+
+
+def test_a_resumed_run_reports_only_its_own_usage_not_the_conversation_total() -> None:
+    conversation_total: Final[dict[str, JsonValue]] = {
+        "input_tokens": 18195,
+        "output_tokens": 420,
+        "thinking_tokens": 271,
+        "cache_read_tokens": 29771,
+        "total_tokens": 18615,
+    }
+    stdout: Final = "\n".join(
+        (
+            _step("agent_response", usage=_usage(thinking=135, cached=7497)),
+            _step("agent_response", usage=_usage(thinking=30, cached=7735)),
+            _result(usage=conversation_total),
+        )
+    )
+
+    run: Final = antigravity_run(exit_code=0, stdout=stdout, stderr="")
+
+    assert run.usage == TokenUsage(
+        input_tokens=200, output_tokens=20, thinking_tokens=165, cache_read_tokens=15232, total_tokens=220
+    )
+
+
+def test_written_files_are_the_edits_and_writes_that_did_not_fail() -> None:
+    failed_write: Final = _step(
+        "tool",
+        tool_info={
+            "name": "write_file",
+            "parameters": {"Path": "/work/locked.txt"},
+            "error": {"type": "TOOL_ERROR", "message": "permission denied"},
+        },
+    )
+    stdout: Final = "\n".join(
+        (
+            _tool("edit_file", {"Path": "/work/notes.txt"}, ""),
+            failed_write,
+            _tool("write_file", {"Path": "/work/new.txt"}, ""),
+        )
+    )
+
+    run: Final = antigravity_run(exit_code=0, stdout=stdout, stderr="")
+
+    assert run.written_files == (Path("/work/notes.txt"), Path("/work/new.txt"))
 
 
 def test_a_success_status_with_a_failing_exit_code_is_not_a_success() -> None:
