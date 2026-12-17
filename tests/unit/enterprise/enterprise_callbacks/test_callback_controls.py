@@ -14,6 +14,7 @@ from litellm.integrations.langfuse.langfuse_prompt_management import (
     LangfusePromptManagement,
 )
 from litellm.integrations.s3_v2 import S3Logger
+from litellm.integrations.sqs import SQSLogger
 from litellm.types.utils import StandardCallbackDynamicParams
 
 
@@ -401,6 +402,23 @@ class TestEnterpriseCallbackControls:
             )
             is False
         )
+
+    @pytest.mark.parametrize(
+        ("callback", "expected"),
+        [
+            pytest.param(SQSLogger.__new__(SQSLogger), True, id="ui-sqs-stops-the-aws_sqs-logger"),
+            pytest.param("aws_sqs", True, id="ui-sqs-stops-aws_sqs-by-name"),
+            pytest.param(DataDogLogger.__new__(DataDogLogger), False, id="ui-sqs-leaves-other-loggers"),
+        ],
+    )
+    def test_sqs_in_disabled_callbacks_matches_only_the_aws_sqs_logger(
+        self, mock_premium_user: None, callback: object, expected: bool
+    ) -> None:
+        result: Final = EnterpriseCallbackControls.is_callback_disabled_dynamically(
+            callback, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=["sqs"])
+        )
+
+        assert result is expected
 
     def test_admin_can_disable_dynamic_callback_disabling(self, mock_request_headers):
         """
