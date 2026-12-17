@@ -314,6 +314,7 @@ class OssTelemetryRuntime:
         self._http_client: Callable[[], httpx.AsyncClient] = _shared_http_client
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._callback_registered: bool = False
+        self._last_callback_types: tuple[str, ...] = ()
         self._pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: keeps fire-and-forget tasks alive
 
     @property
@@ -397,9 +398,8 @@ class OssTelemetryRuntime:
     def record_active_callbacks(self) -> None:
         if not self.active:
             return
-        with contextlib.suppress(Exception):
-            for cb_type in self._snapshot_provider().callback_types:
-                self.activity.record_callback(cb_type)
+        for cb_type in self._last_callback_types:
+            self.activity.record_callback(cb_type)
 
     def emit_milestone(self, milestone: str) -> None:
         if not self.active:
@@ -419,7 +419,9 @@ class OssTelemetryRuntime:
             return
         try:
             runtime_props: Final = detect_runtime_environment(self._litellm_version).to_properties()
-            feature_props: Final = self._snapshot_provider().to_properties()
+            snapshot: Final = self._snapshot_provider()
+            self._last_callback_types = snapshot.callback_types
+            feature_props: Final = snapshot.to_properties()
             bucket, activity = self.activity.snapshot_and_reset()
             properties: Final[Mapping[str, JsonValue]] = {
                 **runtime_props,
