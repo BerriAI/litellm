@@ -2475,10 +2475,12 @@ class _KeywordHookGuardrail(CustomGuardrail):
         self.seen_messages: list[list[AllMessageValues]] = []
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object]:
-        self.seen_messages.append(data["messages"])
-        if any(self.keyword in message["content"] for message in data["messages"]):
+        messages: Final = data["messages"]
+        assert isinstance(messages, list)
+        self.seen_messages.append(messages)
+        if any(self.keyword in message["content"] for message in messages):
             raise HTTPException(status_code=400, detail="blocked by keyword-hook")
         return data
 

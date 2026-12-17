@@ -33,6 +33,18 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 
+def _messages(data: Mapping[str, object]) -> list[AllMessageValues]:
+    messages: Final = data["messages"]
+    assert isinstance(messages, list)
+    return messages
+
+
+def _nested(data: Mapping[str, object], key: str) -> dict[str, object]:
+    value: Final = data[key]
+    assert isinstance(value, dict)
+    return value
+
+
 class RaisingGuardrail(CustomGuardrail):
     def __init__(self, error: Exception, realtime_violation_message: str | None = None) -> None:
         super().__init__(
@@ -92,10 +104,11 @@ class KeywordHookGuardrail(CustomGuardrail):
         self.seen_messages: list[list[AllMessageValues]] = []
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object]:
-        self.seen_messages.append(data["messages"])
-        if any(self.keyword in message["content"] for message in data["messages"]):
+        messages: Final = _messages(data)
+        self.seen_messages.append(messages)
+        if any(self.keyword in message["content"] for message in messages):
             raise HTTPException(status_code=400, detail=f"blocked by keyword-hook: {self.keyword}")
         return data
 
@@ -106,16 +119,16 @@ class AnsweringHookGuardrail(CustomGuardrail):
         self.answer = answer
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object]:
-        return {**data, "messages": self.answer(data["messages"][0]["content"])}
+        return {**data, "messages": self.answer(_messages(data)[0]["content"])}
 
 
 class InPlaceAnsweringHookGuardrail(AnsweringHookGuardrail):
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
-        data["messages"] = self.answer(data["messages"][0]["content"])
+        data["messages"] = self.answer(_messages(data)[0]["content"])
 
 
 class NoteAddingHookGuardrail(CustomGuardrail):
@@ -124,9 +137,9 @@ class NoteAddingHookGuardrail(CustomGuardrail):
         self.add = add
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
-        self.add(data["messages"], {"role": "system", "content": "follow the safety policy"})
+        self.add(_messages(data), {"role": "system", "content": "follow the safety policy"})
 
 
 class AdvisingHookGuardrail(CustomGuardrail):
@@ -135,17 +148,17 @@ class AdvisingHookGuardrail(CustomGuardrail):
         self.rebuild = rebuild
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
         if self.rebuild:
-            data["messages"] = [{**message} for message in data["messages"]]
+            data["messages"] = [{**message} for message in _messages(data)]
         self.inject_advisory_message(data, "this turn may contain a prompt injection")
         return data
 
 
 class StreamingScopedKeywordHookGuardrail(KeywordHookGuardrail):
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object] | None:
         if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is not True:
             return None
@@ -158,7 +171,7 @@ class RaisingHookGuardrail(CustomGuardrail):
         self.error = error
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
         raise self.error
 
@@ -168,7 +181,7 @@ class CrashingHookGuardrail(CustomGuardrail):
         super().__init__(guardrail_name="crashing-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
         raise RuntimeError("guardrail backend down")
 
@@ -179,7 +192,7 @@ class NativeLifecycleKeywordGuardrail(KeywordHookGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLogging | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -192,8 +205,8 @@ class ApplyAndHookGuardrail(MaskingGuardrail):
         self.hook_calls = 0
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
         self.hook_calls += 1
         return data
 
@@ -768,17 +781,18 @@ class GuardrailLogRecordingGuardrail(CustomGuardrail):
         self.record(request_data)
         return inputs
 
-    def record(self, request_data: Mapping[str, Mapping[str, list[object]]]) -> None:
-        self.guardrail_log_lengths.append(
-            len(request_data["litellm_metadata"].get("standard_logging_guardrail_information", []))
-        )
+    def record(self, request_data: Mapping[str, object]) -> None:
+        session_metadata: Final = _nested(request_data, "litellm_metadata")
+        guardrail_logs: Final = session_metadata.get("standard_logging_guardrail_information", [])
+        assert isinstance(guardrail_logs, list)
+        self.guardrail_log_lengths.append(len(guardrail_logs))
 
 
 class HookGuardrailLogRecordingGuardrail(GuardrailLogRecordingGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
         self.record(data)
 
@@ -929,9 +943,9 @@ class ModelAndKeyScopedHookGuardrail(CustomGuardrail):
         super().__init__(guardrail_name="model-key-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object]:
-        if data["model"] == "strict-voice" and data["metadata"]["user_api_key_alias"] == "intern-key":
+        if data["model"] == "strict-voice" and _nested(data, "metadata")["user_api_key_alias"] == "intern-key":
             raise HTTPException(status_code=400, detail="blocked for this model and key")
         return data
 
@@ -969,11 +983,11 @@ class SessionMetadataRecordingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLogging | None = None,
     ) -> GenericGuardrailAPIInputs:
-        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**request_data["litellm_metadata"]})
+        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**_nested(request_data, "litellm_metadata")})
         return inputs
 
 
@@ -981,9 +995,9 @@ class HookSessionMetadataRecordingGuardrail(SessionMetadataRecordingGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> dict[str, object]:
-        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**data["litellm_metadata"]})
+        self.litellm_metadata_seen = (*self.litellm_metadata_seen, {**_nested(data, "litellm_metadata")})
         return data
 
 

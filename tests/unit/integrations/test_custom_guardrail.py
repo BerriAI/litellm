@@ -4759,7 +4759,7 @@ class _MessagesReplacingGuardrail(CustomGuardrail):
         self.replacement = replacement
 
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
     ) -> None:
         data["messages"] = self.replacement
 
