@@ -440,7 +440,7 @@ def test_closing_a_text_completion_stream_after_its_first_chunk_closes_the_provi
     stream: Final = litellm.completion(
         model="text-completion-openai/served",
         api_base="http://provider.test/v1",
-        api_key="sk-test",
+        api_key="<API_KEY>",
         messages=[{"role": "user", "content": "The capital of France is"}],
         stream=True,
     )

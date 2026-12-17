@@ -1,6 +1,7 @@
 import base64
 import json
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -11,7 +12,7 @@ import httpx
 import respx
 
 import litellm
-from litellm.litellm_core_utils.asyncify import handing_human_steps_to
+from litellm.litellm_core_utils.asyncify import T_Retval, handing_human_steps_to
 from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS, HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.llms.chatgpt.authenticator import (
     TOKEN_REFRESH_TIMEOUT_SECONDS,
@@ -149,10 +150,12 @@ class TestChatGPTAuthenticator:
         mock_wait.assert_not_called()
 
     @pytest.mark.parametrize("waiting_on", ["login", "cooldown"])
-    def test_get_access_token_hands_its_wait_for_a_human_to_the_thread_that_can_block(self, authenticator, waiting_on):
-        handed = []
+    def test_get_access_token_hands_its_wait_for_a_human_to_the_thread_that_can_block(
+        self, authenticator: Authenticator, waiting_on: str
+    ) -> None:
+        handed: Final[list[Callable[[], object]]] = []
 
-        def run_for_a_human(step):
+        def run_for_a_human(step: Callable[[], T_Retval]) -> T_Retval:
             handed.append(step)
             return step()
 
