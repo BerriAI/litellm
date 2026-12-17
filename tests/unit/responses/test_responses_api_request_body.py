@@ -2128,6 +2128,7 @@ async def test_a_responses_fallback_from_an_opted_in_deployment_is_billed_at_its
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     recorder: Final = _BilledResponseCost()
     proxy_logger, _ = litellm.utils.function_setup(
@@ -2248,6 +2249,7 @@ async def test_a_routed_compaction_bills_the_reported_cost_only_when_the_deploym
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, bill_provider_reported_cost: bool, billed: float
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     _compaction_reporting_a_cost(respx_mock, "http://compact.test/v1")
 
@@ -2270,6 +2272,7 @@ async def test_a_compaction_fallback_from_an_opted_in_deployment_is_billed_at_it
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post("http://limited.test/v1/responses/compact").mock(
         return_value=httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}})
