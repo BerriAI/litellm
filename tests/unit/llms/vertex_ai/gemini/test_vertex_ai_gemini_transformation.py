@@ -4631,7 +4631,7 @@ def test_gemini_streamed_server_side_tool_call_and_response_halves_replay_as_one
             "server_side_tool_invocations": [
                 {"tool_type": "MEDIA_PROCESSING", "id": "call_1", "args": None, "thought_signature": "call_signature"},
                 {
-                    "tool_type": "MEDIA_PROCESSING",
+                    "tool_type": None,
                     "id": "call_1",
                     "response": {"output": "frames"},
                     "response_thought_signature": "response_signature",

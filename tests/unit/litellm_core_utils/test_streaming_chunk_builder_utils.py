@@ -3385,7 +3385,7 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
                     "server_side_tool_invocations": [
                         {
                             "id": "call_1",
-                            "tool_type": "MEDIA_PROCESSING",
+                            "tool_type": None,
                             "response": None,
                             "response_thought_signature": "response-sig",
                         }

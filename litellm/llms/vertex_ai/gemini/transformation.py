@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
     string_field,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import invocation_with_half
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields
@@ -917,7 +918,9 @@ def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> S
     halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
     keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
     return tuple(
-        dict(chain.from_iterable(half.items() for key, half in zip(keys, halves, strict=True) if key == invocation_key))
+        reduce(
+            invocation_with_half, (half for key, half in zip(keys, halves, strict=True) if key == invocation_key), {}
+        )
         for invocation_key in dict.fromkeys(keys)
     )
 
