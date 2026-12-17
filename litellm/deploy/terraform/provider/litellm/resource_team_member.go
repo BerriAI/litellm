@@ -85,7 +85,7 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 
 	log.Printf("[INFO] Team member created with ID: %s", d.Id())
 
-	if maxBudget != nil {
+	if maxBudget != nil && !memberAddCreatedMembership(resp.Body) {
 		budgetResp, err := MakeRequest(client, "POST", "/team/member_update", map[string]interface{}{
 			"team_id":            d.Get("team_id").(string),
 			"user_id":            d.Get("user_id").(string),
@@ -102,6 +102,13 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 	}
 
 	return resourceLiteLLMTeamMemberRead(d, m)
+}
+
+func memberAddCreatedMembership(body io.Reader) bool {
+	var added struct {
+		UpdatedTeamMemberships []json.RawMessage `json:"updated_team_memberships"`
+	}
+	return json.NewDecoder(body).Decode(&added) == nil && len(added.UpdatedTeamMemberships) > 0
 }
 
 func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error {

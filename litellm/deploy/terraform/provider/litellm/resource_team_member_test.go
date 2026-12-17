@@ -164,7 +164,7 @@ func TestTeamMemberDeleteRejectsIncompleteResponse(t *testing.T) {
 	}
 }
 
-func newTeamMemberBudgetServer(t *testing.T, alreadyMember bool) (*httptest.Server, map[string]interface{}) {
+func newTeamMemberBudgetServer(t *testing.T, alreadyMember, denyUpdate bool) (*httptest.Server, map[string]interface{}) {
 	t.Helper()
 	isMember := alreadyMember
 	budgets := map[string]interface{}{}
@@ -174,21 +174,31 @@ func newTeamMemberBudgetServer(t *testing.T, alreadyMember bool) (*httptest.Serv
 			t.Errorf("decoding %s payload: %v", r.URL.Path, err)
 		}
 		budget, hasBudget := payload["max_budget_in_team"]
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/team/member_add":
-			if !isMember && hasBudget {
-				budgets["user-1"] = budget
+			if isMember {
+				w.Write([]byte(`{"updated_team_memberships":[]}`))
+				return
 			}
 			isMember = true
+			if hasBudget {
+				budgets["user-1"] = budget
+			}
+			w.Write([]byte(`{"updated_team_memberships":[{"user_id":"user-1","team_id":"team-1"}]}`))
 		case "/team/member_update":
+			if denyUpdate {
+				w.WriteHeader(http.StatusForbidden)
+				w.Write([]byte(`{"detail":"Virtual key is not allowed to call this route"}`))
+				return
+			}
 			if hasBudget {
 				budgets[payload["user_id"].(string)] = budget
 			}
+			w.Write([]byte(`{}`))
 		default:
 			t.Errorf("unexpected request path: %s", r.URL.Path)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(srv.Close)
 	return srv, budgets
@@ -220,16 +230,18 @@ func TestTeamMemberCreateSetsConfiguredBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		alreadyMember bool
+		denyUpdate    bool
 		maxBudget     *float64
 	}{
-		{"new member", false, &two},
-		{"already a member", true, &two},
-		{"explicit zero on an existing member", true, &zero},
-		{"new member without a budget", false, nil},
-		{"existing member without a budget", true, nil},
+		{"new member", false, false, &two},
+		{"new member with a key that cannot call member_update", false, true, &two},
+		{"already a member", true, false, &two},
+		{"explicit zero on an existing member", true, false, &zero},
+		{"new member without a budget", false, false, nil},
+		{"existing member without a budget", true, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, budgets := newTeamMemberBudgetServer(t, tc.alreadyMember)
+			srv, budgets := newTeamMemberBudgetServer(t, tc.alreadyMember, tc.denyUpdate)
 
 			if err := resourceLiteLLMTeamMemberCreate(teamMemberCreateData(t, tc.maxBudget), NewClient(srv.URL, "test-key", true)); err != nil {
 				t.Fatalf("create failed: %v", err)
