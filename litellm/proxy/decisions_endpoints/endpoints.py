@@ -632,13 +632,15 @@ async def google_decisions(
     and the media go after them. Question types are `noul`, `choice` and `score`. `model` is any decision model in
     the proxy model list, and decision models of other providers take this format too, LiteLLM translates the request
     and the answers. A `document` block or a block field such as `resolution` is refused with a 400 unless the request
-    or the proxy sets `drop_params`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
+    or the proxy sets `drop_params` or `best_effort`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """
     data: Final = _without_deployment_only_fields(await _json_request_data(request, user_api_key_dict, "asystemone"))
     translated: Final = systemone_request(
-        data, drops_params=litellm.drop_params is True or normalize_drop_params(data.get("drop_params")) is True
+        data,
+        drops_params=litellm.drop_params is True
+        or normalize_drop_params(data.get("drop_params"), best_effort=data.get("best_effort")) is True,
     )
     if isinstance(translated, InvalidGoogleDecisionsRequest):
         raise await _invalid_request(

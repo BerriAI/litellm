@@ -3367,12 +3367,14 @@ def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_wa
     ),
     ids=("document", "block_field"),
 )
+@pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort"))
 def test_a_google_field_the_proxy_cannot_send_is_a_400_unless_drop_params_drops_it(
     client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     unsupported_block: Mapping[str, object],
     named: str,
+    drop_flag: str,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     _route_decider_to_gemini(monkeypatch)
@@ -3387,7 +3389,7 @@ def test_a_google_field_the_proxy_cannot_send_is_a_400_unless_drop_params_drops_
     assert named in rejected.json()["error"]["message"]
     assert not upstream.called
 
-    dropped: Final = client.post("/v1beta/decisions", json={**request, "drop_params": True})
+    dropped: Final = client.post("/v1beta/decisions", json={**request, drop_flag: True})
 
     assert dropped.status_code == 200, dropped.text
     sent_input: Final = json.loads(upstream.calls[0].request.content)["input"]

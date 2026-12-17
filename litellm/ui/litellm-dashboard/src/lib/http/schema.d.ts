@@ -26085,7 +26085,7 @@ export interface paths {
          *     and the media go after them. Question types are `noul`, `choice` and `score`. `model` is any decision model in
          *     the proxy model list, and decision models of other providers take this format too, LiteLLM translates the request
          *     and the answers. A `document` block or a block field such as `resolution` is refused with a 400 unless the request
-         *     or the proxy sets `drop_params`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
+         *     or the proxy sets `drop_params` or `best_effort`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -58443,15 +58443,6 @@ export interface components {
              */
             type?: "approximate";
         };
-        /** updateDeployment */
-        updateDeployment: {
-            /** Blocked */
-            blocked?: boolean | null;
-            litellm_params?: components["schemas"]["updateLiteLLMParams"] | null;
-            model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
-            /** Model Name */
-            model_name?: string | null;
-        };
         /** updateLiteLLMParams */
         updateLiteLLMParams: {
             /** Adaptive Router Config */
@@ -77442,7 +77433,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["updateDeployment"];
+                "application/json": components["schemas"]["PatchModelRequest"];
             };
         };
         responses: {
