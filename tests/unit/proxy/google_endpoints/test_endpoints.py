@@ -20,17 +20,11 @@ from fastapi.testclient import TestClient
 from pydantic import JsonValue, ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
-from starlette.routing import Match
 
 import litellm
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.google_endpoints.endpoints import (
-    _google_count_tokens_request,
-    google_count_tokens,
-    google_generate_content,
-    google_stream_generate_content,
-)
+from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request, google_count_tokens
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 from tests._master_key import MASTER_KEY
@@ -274,6 +268,7 @@ _VERTEX_FREE_GROUP: Final = "vertex-free"
 _VERTEX_UNPRICED_GROUP: Final = "vertex-unpriced"
 _VERTEX_INPUT_ONLY_GROUP: Final = "vertex-input-only"
 _SPLIT_GROUP: Final = "vertex-split"
+_SLASHED_VERTEX_GROUP: Final = "google/vertex-argon"
 _SHARED_GROUP: Final = "vertex-shared"
 _LITERAL_STAR_ACCESS_GROUP: Final = "vertex-sha*"
 _SPLIT_DEPLOYMENTS: Final = MappingProxyType({"split-east": "east-project", "split-west": "west-project"})
@@ -283,6 +278,10 @@ _VERTEX_COLLECTION_URL: Final = (
 _VERTEX_INTERACTION_URL: Final = f"{_VERTEX_COLLECTION_URL}/{_INTERACTION_ID}"
 _GEMINI_INTERACTION_URL: Final = f"https://generativelanguage.googleapis.com/v1beta/interactions/{_INTERACTION_ID}"
 _INTERACTION: Final = {"id": _INTERACTION_ID, "object": "interaction", "status": "cancelled"}
+_GEMINI_REPLY: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi there"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, "totalTokenCount": 6},
+}
 _INTERACTIONS_COLLECTIONS: Final = ("/v1beta/interactions", "/v1/interactions")
 _BY_ID_CALLS: Final = tuple(
     (method, f"{collection}/{_INTERACTION_ID}{suffix}", suffix)
@@ -351,6 +350,7 @@ def interactions_proxy(
     router: Final = litellm.Router(
         model_list=[
             _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
+            _vertex_deployment(_SLASHED_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
             _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
             _vertex_deployment(
                 _VERTEX_PRICED_GROUP,
@@ -1089,25 +1089,39 @@ def test_a_follow_up_reaches_a_deployment_the_callers_grant_covers(
     assert upstream.call_count == 1
 
 
+def _gemini_action_reply(request: httpx.Request) -> httpx.Response:
+    action: Final = request.url.path.rsplit(":", 1)[1]
+    match action:
+        case "generateContent":
+            return httpx.Response(200, json=_GEMINI_REPLY)
+        case "streamGenerateContent":
+            return httpx.Response(
+                200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+            )
+        case "countTokens":
+            return httpx.Response(200, json={"totalTokens": 7})
+        case _:
+            raise AssertionError(action)
+
+
 @pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
-@pytest.mark.parametrize("model", ["gemini-text", "gemini/gemini-3.8-flash"])
+@pytest.mark.parametrize("model", [_VERTEX_GROUP, _SLASHED_VERTEX_GROUP])
 @pytest.mark.parametrize(
-    ("action", "handler"),
-    [
-        ("generateContent", google_generate_content),
-        ("streamGenerateContent", google_stream_generate_content),
-        ("countTokens", google_count_tokens),
-    ],
+    ("action", "answer"),
+    [("generateContent", "Hi there"), ("streamGenerateContent", "Hi there"), ("countTokens", "7")],
 )
-def test_proxy_app_sends_a_google_model_action_post_to_its_handler_under_every_api_version(
-    version: str, model: str, action: str, handler: object
+def test_a_google_model_action_post_reaches_the_deployment_under_every_api_version(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, version: str, model: str, action: str, answer: str
 ) -> None:
-    from litellm.proxy.proxy_server import app
+    upstream: Final = respx_mock.post(url__regex=rf"/models/gemini-4-argon:{action}").mock(
+        side_effect=_gemini_action_reply
+    )
 
-    scope: Final = {"type": "http", "method": "POST", "path": f"{version}/models/{model}:{action}", "root_path": ""}
-    matched: Final = next(route for route in app.router.routes if route.matches(scope)[0] is Match.FULL)
+    response: Final = interactions_proxy.post(f"{version}/models/{model}:{action}", json=_CONTENTS)
 
-    assert getattr(matched, "endpoint", None) is handler
+    assert response.status_code == 200, response.text
+    assert answer in response.text
+    assert upstream.call_count == 1
 
 
 @pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
