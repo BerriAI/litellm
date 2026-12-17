@@ -35,6 +35,7 @@ Example: block when response rejects the user (input_type response only):
 """
 
 import asyncio
+import copy
 import functools
 import inspect
 import threading
@@ -44,7 +45,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, cast
 
 from fastapi import HTTPException
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from typing_extensions import TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
@@ -74,6 +75,14 @@ DEFAULT_EXECUTION_TIMEOUT_SECONDS: Final = 30.0
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
     bucket: Final = request_data.get(key)
     return bucket if isinstance(bucket, Mapping) else {}
+
+
+_EXTRA_BODY_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+
+
+def _extra_body_copy(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = request_data.get("extra_body")
+    return copy.deepcopy(_EXTRA_BODY_ADAPTER.validate_python(extra_body)) if isinstance(extra_body, Mapping) else {}
 
 
 class CustomCodeGuardrailError(Exception):
@@ -367,6 +376,7 @@ class CustomCodeGuardrail(CustomGuardrail):
             "team_id": metadata.get("user_api_key_team_id"),
             "end_user_id": metadata.get("user_api_key_end_user_id"),
             "metadata": metadata,
+            "extra_body": _extra_body_copy(request_data),
         }
 
     def _process_result(

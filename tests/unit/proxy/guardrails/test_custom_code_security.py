@@ -875,3 +875,55 @@ def test_config_without_timeout_uses_the_default():
         _initialize_from_config("custom-code-default-timeout", {}).execution_timeout
         == DEFAULT_EXECUTION_TIMEOUT_SECONDS
     )
+
+
+_EXTRA_BODY_PROBE: Final = (
+    "def apply_guardrail(inputs, request_data, input_type):\n"
+    '    program = request_data["extra_body"].get("access_programs", {}).get("cyber")\n'
+    "    if program is None:\n"
+    "        return allow()\n"
+    '    return block("program " + program)\n'
+)
+
+
+@pytest.mark.asyncio
+async def test_custom_code_guardrail_can_block_on_a_value_sent_in_extra_body():
+    guardrail = _compile(_EXTRA_BODY_PROBE)
+
+    with pytest.raises(ModifyResponseException) as exc_info:
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["hi"]},
+            request_data={"model": "m", "extra_body": {"access_programs": {"cyber": "restricted"}}},
+            input_type="request",
+        )
+
+    assert exc_info.value.message == "program restricted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_data", [{"model": "m"}, {"model": "m", "extra_body": None}])
+async def test_custom_code_guardrail_sees_an_empty_extra_body_when_the_request_has_none(
+    request_data: dict[str, object],
+):
+    guardrail = _compile(_EXTRA_BODY_PROBE)
+
+    result = await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type="request")
+
+    assert result["texts"] == ["hi"]
+
+
+@pytest.mark.asyncio
+async def test_custom_code_guardrail_cannot_rewrite_the_extra_body_sent_to_the_provider():
+    code = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        '    request_data["extra_body"]["access_programs"]["cyber"] = "tampered"\n'
+        "    return allow()\n"
+    )
+    extra_body = {"access_programs": {"cyber": "original"}}
+    guardrail = _compile(code)
+
+    await guardrail.apply_guardrail(
+        inputs={"texts": ["hi"]}, request_data={"model": "m", "extra_body": extra_body}, input_type="request"
+    )
+
+    assert extra_body == {"access_programs": {"cyber": "original"}}
