@@ -30,7 +30,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value,
     encrypt_value_helper,
 )
-from litellm.proxy.common_utils.fips import enforce_fips_mode
+from tests.unit.proxy.conftest import start_as_fips_build
 
 
 def _use_aes(monkeypatch):
@@ -475,7 +475,7 @@ def test_fips_mode_seals_bearer_tokens_under_a_kbkdf_key_for_their_kind_with_a_n
 
 
 @_needs_shared_openssl
-def test_bearer_tokens_open_only_under_the_fips_mode_setting_that_minted_them(
+def test_bearer_tokens_open_only_in_the_fips_mode_that_minted_them(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
@@ -484,6 +484,6 @@ def test_bearer_tokens_open_only_under_the_fips_mode_setting_that_minted_them(
     monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
     fips: Final = encrypt_bearer_token("session", prefix="kind_a_")
     assert decrypt_bearer_token(standard, prefix="kind_a_") is None
-    enforce_fips_mode({})
+    start_as_fips_build(monkeypatch, False)
     assert decrypt_bearer_token(fips, prefix="kind_a_") is None
     assert decrypt_bearer_token(standard, prefix="kind_a_") == "session"

@@ -2,12 +2,24 @@ import { z } from "zod";
 
 import i18n from "@/i18n/i18n";
 
+export const MAX_PARALLEL_REQUESTS = 2_147_483_647;
+
 const isBlank = (value: string): boolean => value.trim() === "";
 
 const amountOrEmpty = z
   .string()
   .refine((value) => isBlank(value) || (Number.isFinite(Number(value)) && Number(value) >= 0), {
     error: () => i18n.t("users.defaultSettings.errors.nonNegative"),
+  });
+
+const rateLimitOrEmpty = z
+  .string()
+  .refine((value) => isBlank(value) || (Number.isSafeInteger(Number(value)) && Number(value) >= 0), {
+    error: () => i18n.t("users.editView.errors.rateLimit"),
+    abort: true,
+  })
+  .refine((value) => Number(value) <= MAX_PARALLEL_REQUESTS, {
+    error: () => i18n.t("users.editView.errors.maxParallelRequests"),
   });
 
 const defaultTeamRowSchema = z.object({
@@ -31,6 +43,7 @@ const defaultUserSettingsShape = {
   user_role: z.string(),
   max_budget: amountOrEmpty,
   budget_duration: z.string(),
+  max_parallel_requests: rateLimitOrEmpty,
   models: z.array(z.string()),
   teams: z.array(defaultTeamRowSchema),
 };

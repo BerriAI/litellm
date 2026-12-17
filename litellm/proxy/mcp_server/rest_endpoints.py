@@ -918,31 +918,6 @@ if MCP_AVAILABLE:
             if tool.name in pinnable
         }
 
-    async def _resolve_allowed_mcp_servers_for_tool_call(
-        user_api_key_dict: UserAPIKeyAuth,
-        server_id: str,
-    ) -> list[MCPServer]:
-        """Resolve allowed MCP servers for the given user and validate server_id access."""
-        auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
-        allowed_server_ids_set: Final[set[str]] = set()
-        for auth_context in auth_contexts:
-            servers = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=auth_context)
-            allowed_server_ids_set.update(servers)
-        if server_id not in allowed_server_ids_set:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "access_denied",
-                    "message": f"The key is not allowed to access server {server_id}",
-                },
-            )
-        allowed_mcp_servers: Final[list[MCPServer]] = []
-        for allowed_server_id in allowed_server_ids_set:
-            server = global_mcp_server_manager.get_mcp_server_by_id(allowed_server_id)
-            if server is not None:
-                allowed_mcp_servers.append(server)
-        return allowed_mcp_servers
-
     async def _list_tools_for_single_server(
         server_id: str,
         allowed_server_ids: Sequence[str],
