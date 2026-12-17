@@ -15,6 +15,7 @@ from e2e_http import Success, without_retries
 from e2e_metadata import step
 from mcp_client import McpClient
 from mcp_native_read import CleanupError, Connection, InvocationError, ToolRequest, read_native
+from run_hosted import Stage, record_read_outcome, record_setup_verified
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult
@@ -51,6 +52,7 @@ def hosted_connection(client: McpClient, provider: str) -> Generator[Connection,
         ]
         if matches != [(identity, alias)]:
             pytest.fail(f"{provider} setup server mismatch", pytrace=False)
+        record_setup_verified()
         yield Connection(PROXY_BASE_URL, alias, key)
     finally:
         logging.disable(previous)
@@ -64,18 +66,28 @@ def read_hosted(
     try:
         result: Final = asyncio.run(read_native(connection, request))
     except Exception as exc:
-        stage: Final = (
+        stage: Final[Stage] = (
             "cleanup"
             if isinstance(exc, CleanupError)
             else "invocation"
             if isinstance(exc, InvocationError)
             else "discovery"
         )
+        cleanup_failed: Final = isinstance(exc, CleanupError) or "session cleanup failed" in getattr(
+            exc, "__notes__", ()
+        )
+        invocation_count: Final = 1 if isinstance(exc, (CleanupError, InvocationError)) else 0
+        record_read_outcome(
+            stage=stage, invocation_count=invocation_count, decoded=False, cleanup_ok=not cleanup_failed
+        )
         cleanup: Final = " (cleanup failed)" if "session cleanup failed" in getattr(exc, "__notes__", ()) else ""
         raise pytest.fail.Exception(
             f"{provider} {stage} failed after {time.monotonic() - started:.2f}s{cleanup}", pytrace=False
         ) from None
     try:
-        return decode(result)
+        decoded: Final = decode(result)
     except Exception:
+        record_read_outcome(stage="response", invocation_count=1, decoded=False, cleanup_ok=True)
         raise pytest.fail.Exception(f"{provider} response invalid", pytrace=False) from None
+    record_read_outcome(stage=None, invocation_count=1, decoded=True, cleanup_ok=True)
+    return decoded
