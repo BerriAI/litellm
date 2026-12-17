@@ -524,7 +524,7 @@ def _routed_deployment(model_name: str, model: str) -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize("routed_model", ["openai/responses/gpt-4o", "azure/chat_completions/gpt-4o"])
+@pytest.mark.parametrize("routed_model", ["openai/responses/gpt-4o", "azure/responses/gpt-4o"])
 def test_router_deployment_under_a_routed_name_is_not_reported_as_unpriced(
     local_model_cost_map: None, routed_model: str
 ) -> None:
@@ -611,7 +611,6 @@ def _priced_row_or_error(model: str) -> tuple[object, ...]:
     ("routed_model", "plain_model"),
     [
         ("ai21/responses/jamba-1.5", "ai21/jamba-1.5"),
-        ("ai21/chat_completions/jamba-1.5", "ai21/jamba-1.5"),
         ("azure/responses/mistral-large-latest", "azure/mistral-large-latest"),
         ("openai/responses/gpt-4o", "openai/gpt-4o"),
     ],
@@ -620,6 +619,13 @@ def test_routed_name_never_resolves_to_a_row_its_plain_model_does_not(
     local_model_cost_map: None, routed_model: str, plain_model: str
 ) -> None:
     assert _priced_row_or_error(routed_model) == _priced_row_or_error(plain_model)
+
+
+def test_chat_completions_prefix_outside_openai_is_part_of_the_model_name(local_model_cost_map: None) -> None:
+    assert litellm.get_model_info(model="azure/gpt-4o")["max_input_tokens"] is not None
+
+    with pytest.raises(litellm.exceptions.ModelNotMappedError):
+        litellm.get_model_info(model="azure/chat_completions/gpt-4o")
 
 
 def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
