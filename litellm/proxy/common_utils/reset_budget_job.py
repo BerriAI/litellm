@@ -406,21 +406,27 @@ def _customer_clock_tier(row: _CustomerScopedRow, now: datetime) -> str | None:
     return row.budget_override_id if override_owns_clock else row.budget_id
 
 
-def _customer_reset_key(
-    row: _CustomerScopedRow, now: datetime, windows: Mapping[str, str]
-) -> tuple[float | None, str | None]:
+_CustomerResetKey: TypeAlias = tuple[float | None, str | None, datetime]
+
+
+def _customer_reset_key(row: _CustomerScopedRow, now: datetime, cascade: "_BudgetCascade") -> _CustomerResetKey:
     tier: Final = _customer_clock_tier(row, now)
     cap: Final = _customer_effective_cap(row, now) if _rollover_enabled() else None
-    return cap, windows.get(tier) if tier is not None else None
+    period_start: Final = cascade.period_starts.get(tier) if tier is not None else None
+    return (
+        cap,
+        cascade.windows.get(tier) if tier is not None else None,
+        now if period_start is None else period_start,
+    )
 
 
 def _customer_ids_by_reset(
-    rows: Sequence[_CustomerScopedRow], ids: Sequence[str], now: datetime, windows: Mapping[str, str]
-) -> Mapping[tuple[float | None, str | None], tuple[str, ...]]:
+    rows: Sequence[_CustomerScopedRow], ids: Sequence[str], now: datetime, cascade: "_BudgetCascade"
+) -> Mapping[_CustomerResetKey, tuple[str, ...]]:
     capped: Final = tuple(
         (row_id, row) for row_id, row in zip(ids, rows) if _customer_effective_cap(row, now) is not None
     )
-    keys: Final = tuple(_customer_reset_key(row, now, windows) for _, row in capped)
+    keys: Final = tuple(_customer_reset_key(row, now, cascade) for _, row in capped)
     return MappingProxyType(
         {
             key: tuple(row_id for (row_id, _), row_key in zip(capped, keys) if row_key == key)
@@ -430,19 +436,21 @@ def _customer_ids_by_reset(
 
 
 def _queue_customer_page_resets(
-    writes: WindowedSpendResetWrites,
-    id_field: str,
-    ids_by_reset: Mapping[tuple[float | None, str | None], tuple[str, ...]],
+    writes: WindowedSpendResetWrites, id_field: str, ids_by_reset: Mapping[_CustomerResetKey, tuple[str, ...]]
 ) -> None:
     """``_queue_enduser_tier_resets`` for one page of customer rows, grouped by the cap each row carries over and the
     window its clock tier closes."""
-    for (cap, window), ids in ids_by_reset.items():
+    for (cap, window, period_start), ids in ids_by_reset.items():
         page = {id_field: {"in": list(ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
         if cap is None:
-            writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window)
+            writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
             continue
-        writes.queue_spend_zero(where={**page, "spend": {"gt": 0, "lte": cap}}, window=window)
-        writes.queue_spend_decrement(where={**page, "spend": {"gt": cap}}, amount=cap, window=window)
+        writes.queue_spend_zero(
+            where={**page, "spend": {"gt": 0, "lte": cap}}, window=window, period_start=period_start
+        )
+        writes.queue_spend_decrement(
+            where={**page, "spend": {"gt": cap}}, amount=cap, window=window, period_start=period_start
+        )
 
 
 def _template_governed_where(now: datetime) -> Mapping[str, object]:
@@ -514,11 +522,35 @@ def _queue_budget_linked_resets(
     one transaction, so the reverse order lets the zero re-match a row the
     decrement just moved into the (0, cap] range and erase its carried spend."""
     for budget_id, cap in cascade.rollover_caps.items():
-        writes.queue_spend_zero(where={link: budget_id, **extra, "spend": {"gt": 0, "lte": cap}})
-        writes.queue_spend_decrement(where={link: budget_id, **extra, "spend": {"gt": cap}}, amount=cap)
+        writes.queue_spend_zero(
+            where={link: budget_id, **extra, "spend": {"gt": 0, "lte": cap}},
+            period_start=_tier_period_start(cascade, budget_id),
+        )
+        writes.queue_spend_decrement(
+            where={link: budget_id, **extra, "spend": {"gt": cap}},
+            amount=cap,
+            period_start=_tier_period_start(cascade, budget_id),
+        )
     plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
-    if plain_ids:
-        writes.queue_spend_zero(where=_budget_link_where(plain_ids, extra, link))
+    for period_start, budget_ids in _budget_ids_by_period_start(cascade, plain_ids).items():
+        writes.queue_spend_zero(where=_budget_link_where(budget_ids, extra, link), period_start=period_start)
+
+
+def _tier_period_start(cascade: "_BudgetCascade", budget_id: str) -> datetime:
+    period_start: Final = cascade.period_starts.get(budget_id)
+    return datetime.now(timezone.utc) if period_start is None else period_start
+
+
+def _budget_ids_by_period_start(
+    cascade: "_BudgetCascade", budget_ids: Sequence[str]
+) -> Mapping[datetime, tuple[str, ...]]:
+    starts: Final = tuple(_tier_period_start(cascade, budget_id) for budget_id in budget_ids)
+    return MappingProxyType(
+        {
+            period_start: tuple(budget_id for budget_id, start in zip(budget_ids, starts) if start == period_start)
+            for period_start in dict.fromkeys(starts)
+        }
+    )
 
 
 def _enduser_reset_where(cascade: "_BudgetCascade") -> Mapping[str, object]:
@@ -550,19 +582,29 @@ def _queue_enduser_page_resets(
     """
     for tier, user_ids in _enduser_ids_by_tier(tiers).items():
         _queue_enduser_tier_resets(
-            writes, user_ids, cap=cascade.rollover_caps.get(tier), window=cascade.windows.get(tier)
+            writes,
+            user_ids,
+            cap=cascade.rollover_caps.get(tier),
+            window=cascade.windows.get(tier),
+            period_start=_tier_period_start(cascade, tier),
         )
 
 
 def _queue_enduser_tier_resets(
-    writes: WindowedSpendResetWrites, user_ids: Sequence[str], cap: float | None, window: str | None
+    writes: WindowedSpendResetWrites,
+    user_ids: Sequence[str],
+    cap: float | None,
+    window: str | None,
+    period_start: datetime,
 ) -> None:
     page: Final = {"user_id": {"in": list(user_ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
     if cap is None:
-        writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window)
+        writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
         return
-    writes.queue_spend_zero(where={**page, "spend": {"gt": 0, "lte": cap}}, window=window)
-    writes.queue_spend_decrement(where={**page, "spend": {"gt": cap}}, amount=cap, window=window)
+    writes.queue_spend_zero(where={**page, "spend": {"gt": 0, "lte": cap}}, window=window, period_start=period_start)
+    writes.queue_spend_decrement(
+        where={**page, "spend": {"gt": cap}}, amount=cap, window=window, period_start=period_start
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,6 +628,7 @@ class _BudgetCascade:
     member_credit_budget_ids: frozenset[str] = frozenset()
     member_credit_cache_keys: tuple[str, ...] = ()
     windows: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    period_starts: Mapping[str, datetime] = field(default_factory=lambda: MappingProxyType({}))
     customer_ids: Mapping[CustomerSpendEntity, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
     customer_org_alias_keys: tuple[str, ...] = ()
     unlinked_enduser_tier: str | None = None
@@ -1336,6 +1379,13 @@ class ResetBudgetJob:
                 )
             ),
             windows=windows,
+            period_starts=MappingProxyType(
+                {
+                    b.budget_id: now if b.budget_reset_at is None else b.budget_reset_at
+                    for b in budgets_to_reset
+                    if b.budget_id is not None and b.budget_id in windows
+                }
+            ),
             unlinked_enduser_tier=_unlinked_enduser_tier(budget_ids),
             key_default_tiers=await self._key_default_tiers(budget_ids),
             customer_ids=MappingProxyType({"org": tuple(row.customer_org_id for row in customer_orgs)}),
@@ -1448,7 +1498,7 @@ class ResetBudgetJob:
             if not rows:
                 return
             ids = tuple(row_id(row) for row in rows)
-            ids_by_reset = _customer_ids_by_reset(rows, ids, now, cascade.windows)
+            ids_by_reset = _customer_ids_by_reset(rows, ids, now, cascade)
             await self._with_db_write_retry(
                 lambda: self._commit_customer_page(batch_table, id_field, ids_by_reset),
                 reason=f"reset_budget_write_customer_{entity}s_failure",
@@ -1466,7 +1516,7 @@ class ResetBudgetJob:
         self,
         batch_table: CustomerSpendTable,
         id_field: str,
-        ids_by_reset: Mapping[tuple[float | None, str | None], tuple[str, ...]],
+        ids_by_reset: Mapping[_CustomerResetKey, tuple[str, ...]],
     ) -> None:
         async with (
             db_span("reset_budget_customers", batch_table),
@@ -1542,11 +1592,7 @@ class ResetBudgetJob:
                         expected_duration=advance.duration,
                     )
                 else:
-                    uow.budgets.queue_window_advance(
-                        budget_id=advance.budget_id,
-                        budget_reset_at=advance.reset_at,
-                        expected_reset_at=advance.expected_reset_at,
-                    )
+                    uow.budgets.queue_window_advance(budget_id=advance.budget_id, budget_reset_at=advance.reset_at)
 
     async def _invalidate_budget_cascade_caches(self, cascade: _BudgetCascade) -> None:
         await self._invalidate_caches(

@@ -738,7 +738,7 @@ def test_reset_budget_for_enduser(reset_budget_job, mock_prisma_client):
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["test-enduser-1"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": now},
         }
     ]
     assert [batcher.committed for batcher in mock_prisma_client.db.batchers] == [True, True]
@@ -750,8 +750,7 @@ def test_reset_budget_for_enduser(reset_budget_job, mock_prisma_client):
     assert budget_writes[0]["where"] == {"budget_id": "test-budget-1"}
     assert budget_writes[0]["data"]["budget_reset_at"] > now
     assert budget_writes[0]["data"]["budget_reset_count"] == {"increment": 1}
-    assert budget_writes[0]["data"]["budget_period_start"] == now
-    assert set(budget_writes[0]["data"].keys()) == {"budget_reset_at", "budget_period_start", "budget_reset_count"}
+    assert set(budget_writes[0]["data"].keys()) == {"budget_reset_at", "budget_reset_count"}
 
 
 def _unlinked_enduser(user_id: str) -> types.SimpleNamespace:
@@ -789,7 +788,7 @@ def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spe
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["customer-spruce"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": mock_prisma_client.data["budget"][0].budget_reset_at},
         }
     ]
     assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
@@ -952,7 +951,8 @@ def test_enduser_reset_commits_in_pages_before_the_window_advances(reset_budget_
         3,
     ]
     assert [statement["where"]["spend"] for statement in statements] == [{"gt": 0}] * 3
-    assert [statement["data"] for statement in statements] == [{"spend": 0}] * 3
+    closed_at: Final = mock_prisma_client.data["budget"][0].budget_reset_at
+    assert [statement["data"] for statement in statements] == [{"spend": 0, "budget_period_start": closed_at}] * 3
     assert statements[0]["where"]["user_id"]["in"][0] == "cust-000000"
     assert statements[2]["where"]["user_id"]["in"] == ["cust-001000", "cust-001001", "cust-001002"]
     cascade: Final = batchers[3]
@@ -989,9 +989,11 @@ def test_enduser_page_keeps_each_tier_s_rollover_statements_to_its_own_users(
     cap, or a 15.0 spend on a 20.0 tier would be carried as 5.0."""
     _make_counter_invalidation_job(monkeypatch)
     mock_prisma_client.writer_db.litellm_budgettable = _DueTierTable({"tier-10": 3, "tier-20": 7})
+    tier_10_closed: Final = datetime.now(timezone.utc) - timedelta(hours=1)
+    tier_20_closed: Final = datetime.now(timezone.utc) - timedelta(hours=2)
     mock_prisma_client.data["budget"] = [
-        _budget_row(budget_id="tier-10", budget_duration="1d", max_budget=10.0),
-        _budget_row(budget_id="tier-20", budget_duration="1d", max_budget=20.0),
+        _budget_row(budget_id="tier-10", budget_duration="1d", max_budget=10.0, budget_reset_at=tier_10_closed),
+        _budget_row(budget_id="tier-20", budget_duration="1d", max_budget=20.0, budget_reset_at=tier_20_closed),
     ]
     mock_prisma_client.db.litellm_endusertable.set_find_many_results(
         [
@@ -1008,25 +1010,25 @@ def test_enduser_page_keeps_each_tier_s_rollover_statements_to_its_own_users(
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["cust-a", "cust-c"]}, "spend": {"gt": 0, "lte": 10.0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": tier_10_closed},
         },
         {
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["cust-a", "cust-c"]}, "spend": {"gt": 10.0}},
-            "data": {"spend": {"decrement": 10.0}},
+            "data": {"spend": {"decrement": 10.0}, "budget_period_start": tier_10_closed},
         },
         {
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["cust-b"]}, "spend": {"gt": 0, "lte": 20.0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": tier_20_closed},
         },
         {
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["cust-b"]}, "spend": {"gt": 20.0}},
-            "data": {"spend": {"decrement": 20.0}},
+            "data": {"spend": {"decrement": 20.0}, "budget_period_start": tier_20_closed},
         },
     ]
     windows: Final = _due_windows(mock_prisma_client, ["tier-10", "tier-20"])
@@ -1133,7 +1135,7 @@ def test_reset_budget_all(reset_budget_job, mock_prisma_client):
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["test-enduser-1"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": now},
         }
     ]
     assert len(_batch_writes(mock_prisma_client, "budget")) == 1
@@ -1178,7 +1180,33 @@ def test_budget_table_reset_zeroes_spend_on_every_linked_table(
     writes = _batch_writes(mock_prisma_client, table, op="update_many")
     assert len(writes) == 1, f"expected exactly 1 {table} write, got {writes}"
     assert writes[0]["where"] == expected_where
-    assert writes[0]["data"] == {"spend": 0}
+    assert writes[0]["data"] == {
+        "spend": 0,
+        "budget_period_start": mock_prisma_client.data["budget"][0].budget_reset_at,
+    }
+
+
+@pytest.mark.parametrize("table", [case[0] for case in _LINKED_TABLE_CASES])
+def test_tiers_that_closed_at_different_times_each_start_their_own_rows_period_at_their_close(
+    reset_budget_job, mock_prisma_client, table
+):
+    daily_closed: Final = datetime.now(timezone.utc) - timedelta(hours=1)
+    weekly_closed: Final = datetime.now(timezone.utc) - timedelta(days=2)
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id="daily", budget_duration="1d", budget_reset_at=daily_closed),
+        _budget_row(budget_id="weekly", budget_duration="7d", budget_reset_at=weekly_closed),
+        _budget_row(budget_id="also-daily", budget_duration="1d", budget_reset_at=daily_closed),
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert {
+        tuple(write["where"]["budget_id"]["in"]): write["data"]
+        for write in _batch_writes(mock_prisma_client, table, op="update_many")
+    } == {
+        ("daily", "also-daily"): {"spend": 0, "budget_period_start": daily_closed},
+        ("weekly",): {"spend": 0, "budget_period_start": weekly_closed},
+    }
 
 
 def _quiet_customer_evictions(monkeypatch):
@@ -1311,12 +1339,13 @@ def test_budget_table_reset_zeroes_customer_hierarchy_rows_on_the_budget_window(
 
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
+    closed_at: Final = mock_prisma_client.data["budget"][0].budget_reset_at
     assert _batch_writes(mock_prisma_client, "customer_org") == [
         {
             "table": "customer_org",
             "op": "update_many",
             "where": {"budget_id": {"in": ["tier"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": closed_at},
         }
     ]
     assert _page_writes(mock_prisma_client, "customer_team") == [
@@ -1324,7 +1353,7 @@ def test_budget_table_reset_zeroes_customer_hierarchy_rows_on_the_budget_window(
             "table": "customer_team",
             "op": "update_many",
             "where": {"customer_team_id": {"in": ["team-1"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": closed_at},
         }
     ]
     assert _page_writes(mock_prisma_client, "customer_member") == [
@@ -1332,7 +1361,7 @@ def test_budget_table_reset_zeroes_customer_hierarchy_rows_on_the_budget_window(
             "table": "customer_member",
             "op": "update_many",
             "where": {"customer_member_id": {"in": ["member-1"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": closed_at},
         }
     ]
     tables_in_commit_order = [{call["table"] for call in batcher.calls} for batcher in mock_prisma_client.db.batchers]
@@ -1369,9 +1398,11 @@ def test_customer_member_rollover_carries_spend_past_the_members_own_cap(
     the template's otherwise, whichever row owns the reset clock. A $100 template
     with an active $300 limit-only override leaves 250 of spend at zero, not at 150."""
     _quiet_customer_evictions(monkeypatch)
+    tier_closed: Final = datetime.now(timezone.utc) - timedelta(hours=1)
+    override_closed: Final = datetime.now(timezone.utc) - timedelta(hours=2)
     mock_prisma_client.data["budget"] = [
-        _budget_row(budget_id="tier", budget_duration="7d", max_budget=100.0),
-        _budget_row(budget_id="override-duration-override", budget_duration="1d"),
+        _budget_row(budget_id="tier", budget_duration="7d", max_budget=100.0, budget_reset_at=tier_closed),
+        _budget_row(budget_id="override-duration-override", budget_duration="1d", budget_reset_at=override_closed),
     ]
     mock_prisma_client.db.litellm_customermembertable.set_find_many_results(
         [
@@ -1393,13 +1424,32 @@ def test_customer_member_rollover_carries_spend_past_the_members_own_cap(
     writes = [(w["where"], w["data"]) for w in _page_writes(mock_prisma_client, "customer_member")]
     own_clock = {"in": ["duration-override"]}
     template_clock = {"in": ["expired-override", "template-only"]}
+    limit_override = {"in": ["limit-override"]}
     assert writes == [
-        ({"customer_member_id": own_clock, "spend": {"gt": 0, "lte": 100.0}}, {"spend": 0}),
-        ({"customer_member_id": own_clock, "spend": {"gt": 100.0}}, {"spend": {"decrement": 100.0}}),
-        ({"customer_member_id": template_clock, "spend": {"gt": 0, "lte": 100.0}}, {"spend": 0}),
-        ({"customer_member_id": template_clock, "spend": {"gt": 100.0}}, {"spend": {"decrement": 100.0}}),
-        ({"customer_member_id": {"in": ["limit-override"]}, "spend": {"gt": 0, "lte": 300.0}}, {"spend": 0}),
-        ({"customer_member_id": {"in": ["limit-override"]}, "spend": {"gt": 300.0}}, {"spend": {"decrement": 300.0}}),
+        (
+            {"customer_member_id": own_clock, "spend": {"gt": 0, "lte": 100.0}},
+            {"spend": 0, "budget_period_start": override_closed},
+        ),
+        (
+            {"customer_member_id": own_clock, "spend": {"gt": 100.0}},
+            {"spend": {"decrement": 100.0}, "budget_period_start": override_closed},
+        ),
+        (
+            {"customer_member_id": template_clock, "spend": {"gt": 0, "lte": 100.0}},
+            {"spend": 0, "budget_period_start": tier_closed},
+        ),
+        (
+            {"customer_member_id": template_clock, "spend": {"gt": 100.0}},
+            {"spend": {"decrement": 100.0}, "budget_period_start": tier_closed},
+        ),
+        (
+            {"customer_member_id": limit_override, "spend": {"gt": 0, "lte": 300.0}},
+            {"spend": 0, "budget_period_start": tier_closed},
+        ),
+        (
+            {"customer_member_id": limit_override, "spend": {"gt": 300.0}},
+            {"spend": {"decrement": 300.0}, "budget_period_start": tier_closed},
+        ),
     ]
 
 
@@ -1677,7 +1727,7 @@ def test_reset_budget_resets_endusers_with_null_budget_id(reset_budget_job, mock
             "table": "enduser",
             "op": "update_many",
             "where": {"user_id": {"in": ["enduser-explicit", "enduser-implicit"]}, "spend": {"gt": 0}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": test_budget.budget_reset_at},
         },
     ]
 
@@ -3092,7 +3142,10 @@ def test_access_group_reset_only_matches_rows_that_have_spend(reset_budget_job, 
     writes = _batch_writes(mock_prisma_client, "model_access_group", op="update_many")
     assert len(writes) == 1
     assert writes[0]["where"] == expected_where
-    assert writes[0]["data"] == {"spend": 0}
+    assert writes[0]["data"] == {
+        "spend": 0,
+        "budget_period_start": mock_prisma_client.data["budget"][0].budget_reset_at,
+    }
 
 
 def test_access_groups_are_untouched_when_no_budget_is_due(reset_budget_job, mock_prisma_client, monkeypatch):
@@ -3140,7 +3193,10 @@ def test_project_reset_zeroes_spend_on_due_tiers(reset_budget_job, mock_prisma_c
     writes = _batch_writes(mock_prisma_client, "project", op="update_many")
     assert len(writes) == 1
     assert writes[0]["where"] == expected_where
-    assert writes[0]["data"] == {"spend": 0}
+    assert writes[0]["data"] == {
+        "spend": 0,
+        "budget_period_start": mock_prisma_client.data["budget"][0].budget_reset_at,
+    }
     assert mock_prisma_client.db.batchers[0].committed is True
 
 
@@ -3159,17 +3215,18 @@ def test_budget_cascade_carries_access_group_overage_when_rollover_enabled(
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
     writes = _batch_writes(mock_prisma_client, "model_access_group")
+    closed_at: Final = mock_prisma_client.data["budget"][0].budget_reset_at
     assert {
         "table": "model_access_group",
         "op": "update_many",
         "where": {"budget_id": "budget-roll", "spend": {"gt": 10.0}},
-        "data": {"spend": {"decrement": 10.0}},
+        "data": {"spend": {"decrement": 10.0}, "budget_period_start": closed_at},
     } in writes
     assert {
         "table": "model_access_group",
         "op": "update_many",
         "where": {"budget_id": "budget-roll", "spend": {"gt": 0, "lte": 10.0}},
-        "data": {"spend": 0},
+        "data": {"spend": 0, "budget_period_start": closed_at},
     } in writes
     assert _replay_spend_writes(writes, 15.0) == 5.0
     assert _replay_spend_writes(writes, 8.0) == 0
@@ -4557,13 +4614,13 @@ def test_budget_cascade_carries_overage_per_tier_when_rollover_enabled(
         "table": "team_membership",
         "op": "update_many",
         "where": {"budget_id": "budget-roll", "spend": {"gt": 10.0}},
-        "data": {"spend": {"decrement": 10.0}},
+        "data": {"spend": {"decrement": 10.0}, "budget_period_start": budget.budget_reset_at},
     } in membership_writes
     assert {
         "table": "team_membership",
         "op": "update_many",
         "where": {"budget_id": "budget-roll", "spend": {"gt": 0, "lte": 10.0}},
-        "data": {"spend": 0},
+        "data": {"spend": 0, "budget_period_start": budget.budget_reset_at},
     } in membership_writes
     assert "spend:team_member:member-1:team-1" in counter_cache.deleted()
 
@@ -4614,13 +4671,13 @@ def test_budget_cascade_carries_enduser_overage_when_rollover_enabled(
         "table": "enduser",
         "op": "update_many",
         "where": {"user_id": {"in": ["enduser-roll"]}, "spend": {"gt": 10.0}},
-        "data": {"spend": {"decrement": 10.0}},
+        "data": {"spend": {"decrement": 10.0}, "budget_period_start": budget.budget_reset_at},
     } in enduser_writes
     assert {
         "table": "enduser",
         "op": "update_many",
         "where": {"user_id": {"in": ["enduser-roll"]}, "spend": {"gt": 0, "lte": 10.0}},
-        "data": {"spend": 0},
+        "data": {"spend": 0, "budget_period_start": budget.budget_reset_at},
     } in enduser_writes
 
 
@@ -5285,7 +5342,7 @@ def test_budget_cascade_zeroes_everything_when_rollover_disabled(reset_budget_jo
             "table": "team_membership",
             "op": "update_many",
             "where": {"budget_id": {"in": ["budget-off"]}},
-            "data": {"spend": 0},
+            "data": {"spend": 0, "budget_period_start": budget.budget_reset_at},
         }
     ]
 
@@ -5880,7 +5937,7 @@ async def test_reset_budget_endusers_are_zeroed_with_the_budget_window_advance(f
         "user_id": {"in": ["user1", "user2", "user3", "user4", "user5", "user6"]},
         "spend": {"gt": 0},
     }
-    assert enduser_writes[0]["data"] == {"spend": 0}
+    assert enduser_writes[0]["data"] == {"spend": 0, "budget_period_start": frozen_reset_clock}
 
     budget_writes: Final = [c for c in batch_calls if c["table"] == "budget"]
     assert len(budget_writes) == 1
@@ -5958,7 +6015,7 @@ async def test_reset_budget_continues_other_categories_on_failure(frozen_reset_c
     enduser_writes: Final = [_without_window_guard(c) for c in batch_calls if c["table"] == "enduser"]
     assert len(enduser_writes) == 1
     assert enduser_writes[0]["where"] == {"user_id": {"in": ["user1"]}, "spend": {"gt": 0}}
-    assert enduser_writes[0]["data"] == {"spend": 0}
+    assert enduser_writes[0]["data"] == {"spend": 0, "budget_period_start": frozen_reset_clock}
 
     key_writes: Final = [c for c in batch_calls if c["table"] == "key" and "token" in c["where"]]
     user_writes: Final = [c for c in batch_calls if c["table"] == "user"]
@@ -6516,7 +6573,7 @@ async def test_reset_budget_for_litellm_team_members_called():
     team_member_writes = [c for c in batch_calls if c["table"] == "team_membership"]
     assert len(team_member_writes) == 1
     assert team_member_writes[0]["where"]["budget_id"]["in"] == ["budget1"]
-    assert team_member_writes[0]["data"] == {"spend": 0}
+    assert team_member_writes[0]["data"] == {"spend": 0, "budget_period_start": _FROZEN_NOW}
 
 
 @pytest.mark.asyncio

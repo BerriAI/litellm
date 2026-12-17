@@ -72,10 +72,10 @@ _USER_CREDIT_RESET_SQL: Final = (
     " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
     " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
-_MEMBER_CREDIT_WINDOW_RESET_SQL: Final = f"""
+_MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
 WITH budget AS (
     UPDATE "LiteLLM_BudgetTable"
-    SET {_PERIOD_START_SET}, budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
+    SET budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
         updated_at = (NOW() AT TIME ZONE 'UTC')
     WHERE budget_id = $1 AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp AND budget_duration = $5::text
     RETURNING budget_id, max_budget,
@@ -90,7 +90,8 @@ SET rollover_credit = CASE WHEN credit_room IS NOT NULL THEN
     spend = CASE WHEN $2::boolean AND ABS(budget.max_budget) < 'Infinity'::double precision THEN
         GREATEST(0, member.spend - budget.max_budget
             - LEAST(COALESCE(credit_room, 0), GREATEST(0, COALESCE(member.rollover_credit, 0))))
-        ELSE 0 END
+        ELSE 0 END,
+    budget_period_start = COALESCE($4::timestamp, NOW() AT TIME ZONE 'UTC')
 FROM budget
 WHERE member.budget_id = budget.budget_id
 """
@@ -273,24 +274,24 @@ class TeamSpendResetWrites:
 
 @runtime_checkable
 class SpendResetWrites(Protocol):
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None: ...
+    def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None: ...
 
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None: ...
+    def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class LinkedSpendResetWrites:
     table: BatchTable
 
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None:
-        self.table.update_many(where=where, data={"spend": 0})
+    def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
+        self.table.update_many(where=where, data={"spend": 0, "budget_period_start": period_start})
 
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None:
+    def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None:
         """``decrement`` rather than a read-then-set, so spend written between the
         cascade's read and its commit survives the reset instead of being erased."""
         self.table.update_many(
             where=where,
-            data={"spend": {"decrement": amount}},
+            data={"spend": {"decrement": amount}, "budget_period_start": period_start},
         )
 
 
@@ -304,13 +305,18 @@ class WindowedSpendResetWrites:
 
     table: BatchTable
 
-    def queue_spend_zero(self, where: Mapping[str, object], window: str | None) -> None:
-        self.table.update_many(where=_not_reset_in(window, where), data=_stamped(window, {"spend": 0}))
-
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float, window: str | None) -> None:
+    def queue_spend_zero(self, where: Mapping[str, object], window: str | None, period_start: datetime) -> None:
         self.table.update_many(
             where=_not_reset_in(window, where),
-            data=_stamped(window, {"spend": {"decrement": amount}}),
+            data=_stamped(window, {"spend": 0, "budget_period_start": period_start}),
+        )
+
+    def queue_spend_decrement(
+        self, where: Mapping[str, object], amount: float, window: str | None, period_start: datetime
+    ) -> None:
+        self.table.update_many(
+            where=_not_reset_in(window, where),
+            data=_stamped(window, {"spend": {"decrement": amount}, "budget_period_start": period_start}),
         )
 
 
@@ -345,11 +351,11 @@ class TeamMembershipSpendResetWrites:
     resets: LinkedSpendResetWrites
     batch: PrismaBatch
 
-    def queue_spend_zero(self, where: Mapping[str, object]) -> None:
-        self.resets.queue_spend_zero(where)
+    def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
+        self.resets.queue_spend_zero(where, period_start)
 
-    def queue_spend_decrement(self, where: Mapping[str, object], amount: float) -> None:
-        self.resets.queue_spend_decrement(where, amount)
+    def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None:
+        self.resets.queue_spend_decrement(where, amount, period_start)
 
     def queue_total_spend_repair(self, budget_ids: Sequence[str]) -> None:
         self.batch.execute_raw(_TEAM_MEMBERSHIP_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
@@ -405,19 +411,13 @@ class BudgetWindowWrites:
     table: BatchTable
     batch: PrismaBatch
 
-    def queue_window_advance(
-        self, budget_id: str, budget_reset_at: datetime, expected_reset_at: datetime | None
-    ) -> None:
+    def queue_window_advance(self, budget_id: str, budget_reset_at: datetime) -> None:
         """``update_many`` so a tier deleted between the read and the commit is a
         no-op row count instead of a P2025 that aborts the whole chunk. The
         count names the tier's windows for the end-user reset stamps."""
         self.table.update_many(
             where={"budget_id": budget_id},
-            data={
-                "budget_reset_at": budget_reset_at,
-                "budget_period_start": _closed_period_end(expected_reset_at),
-                "budget_reset_count": {"increment": 1},
-            },
+            data={"budget_reset_at": budget_reset_at, "budget_reset_count": {"increment": 1}},
         )
 
     def queue_member_credit_window_advance(

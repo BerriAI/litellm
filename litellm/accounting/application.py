@@ -1,12 +1,10 @@
-from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.accounting.budget_periods import (
-    PeriodClock,
     ProjectedDelivery,
     add_lifetime_spend,
     current_period_starts,
@@ -36,14 +34,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def live_period_clock() -> PeriodClock:
-    return PeriodClock(litellm.max_end_user_budget_id, _utc_now, litellm.budget_rollover is True)
-
-
 @dataclass(frozen=True, slots=True)
 class AppliedDeliveries:
     contributions: tuple[Contribution, ...] = ()
@@ -58,7 +48,6 @@ async def apply_deliveries(
     writer: "DBSpendUpdateWriter",
     proxy_logging_obj: "ProxyLogging",
     lock_timeout_ms: int | None = None,
-    period_clock: Callable[[], PeriodClock] = live_period_clock,
 ) -> AppliedDeliveries:
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
@@ -66,7 +55,7 @@ async def apply_deliveries(
     charged: Final = sum_contributions(chain.from_iterable(item.contributions for item in projected))
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
     await lock_teams(transaction, charged_team_ids(entity_transactions(charged)))
-    starts: Final = await current_period_starts(transaction, projected, period_clock())
+    starts: Final = await current_period_starts(transaction, projected, litellm.budget_rollover is True)
     charges: Final = split_closed_periods(projected, starts)
     contributions: Final = sum_contributions(charges.current)
     await writer.apply_accounting_entities(

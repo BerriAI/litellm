@@ -9,6 +9,7 @@ from typing import Final
 
 import psycopg
 import pytest
+from psycopg import sql
 import pytest_asyncio
 from prisma import Prisma
 
@@ -261,6 +262,37 @@ async def test_deliveries_wait_for_a_concurrent_writer_instead_of_deadlocking(
     await asyncio.wait_for(delivery, timeout=20)
 
     assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("table", "spend"),
+    [
+        ("LiteLLM_UserTable", (0.0, 1.0, 1.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_TeamTable", (1.0, 0.0, 1.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_TeamMembership", (1.0, 1.0, 0.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_VerificationToken", (1.0, 1.0, 1.0, 0.0, 1.0, 1.0)),
+        ("LiteLLM_OrganizationTable", (1.0, 1.0, 1.0, 1.0, 0.0, 1.0)),
+        ("LiteLLM_ProjectTable", (1.0, 1.0, 1.0, 1.0, 1.0, 0.0)),
+    ],
+)
+@pytest.mark.asyncio(loop_scope="function")
+async def test_a_delivery_waiting_on_a_budget_reset_counts_only_toward_the_period_the_reset_starts(
+    database: str, accounting: PrismaClient, table: str, spend: tuple[float, ...]
+) -> None:
+    """A reset that zeroes a row while a delivery waits on that row's lock commits a period starting after the
+    request was served, so the delivery reads that start once the lock is granted and leaves the charge out."""
+    with psycopg.connect(database) as writer:
+        writer.execute("SET lock_timeout = '10s'")
+        writer.execute(
+            sql.SQL("UPDATE {} SET spend = 0, budget_period_start = %s").format(sql.Identifier(table)),
+            (datetime(2026, 12, 16, 1),),
+        )
+        delivery: Final = asyncio.create_task(_apply_delivery(accounting))
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        writer.commit()
+    await asyncio.wait_for(delivery, timeout=20)
+
+    assert _spend(database) == spend
 
 
 @pytest.mark.asyncio(loop_scope="function")

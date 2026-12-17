@@ -9,8 +9,8 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm.accounting.budget_periods import (
-    PeriodClock,
     ProjectedDelivery,
+    add_lifetime_spend,
     current_period_starts,
     current_window_starts,
     open_window_charges,
@@ -27,7 +27,6 @@ _PERIOD_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
 _KEY: Final = ("LiteLLM_VerificationToken", (("token", "key"),))
 _TEAM: Final = ("LiteLLM_TeamTable", (("team_id", "team"),))
 _CUSTOMER: Final = ("LiteLLM_EndUserTable", (("user_id", "customer"),))
-_CLOCK: Final = PeriodClock(None, lambda: _PERIOD_START + timedelta(hours=1), False)
 
 
 def _delivery(served: datetime | None, spend: float, key: str = "key") -> ProjectedDelivery:
@@ -69,8 +68,6 @@ def _window_delivery(served: datetime | None, stamped: datetime) -> ProjectedDel
 
 def _transaction(clocks: Mapping[str, tuple[Mapping[str, object], ...]]) -> MagicMock:
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if statement.startswith("SELECT 1 AS locked"):
-            return ()
         first_table: Final = re.search(r'"(LiteLLM_\w+)"', statement)
         return clocks.get(first_table.group(1), ()) if first_table else ()
 
@@ -186,85 +183,67 @@ def test_a_stored_charge_whose_request_has_no_duration_is_served_when_its_reques
     assert served_at(stored) == ended
 
 
-_EARLIER_RESET: Final = _PERIOD_START - timedelta(days=3)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("duration", "reset_at", "recorded_start", "team_start"),
+    ("recorded_start", "team_start"),
     [
-        ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START, _PERIOD_START),
-        ("1d", _PERIOD_START + timedelta(days=1), _EARLIER_RESET, _EARLIER_RESET),
-        ("5d", _PERIOD_START + timedelta(days=5), None, None),
-        ("7d", _PERIOD_START, _EARLIER_RESET, _PERIOD_START),
-        ("7d", _PERIOD_START.replace(tzinfo=None), _EARLIER_RESET, _PERIOD_START),
-        ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START.replace(tzinfo=None), _PERIOD_START),
-        (None, _PERIOD_START, _EARLIER_RESET, _EARLIER_RESET),
-        ("not-a-duration", _PERIOD_START, _EARLIER_RESET, _EARLIER_RESET),
-        ("1d", None, None, None),
+        (_PERIOD_START, _PERIOD_START),
+        (_PERIOD_START.replace(tzinfo=None), _PERIOD_START),
+        (datetime(2026, 11, 2, 8, tzinfo=timezone(timedelta(hours=8))), _PERIOD_START),
+        (None, None),
     ],
-    ids=[
-        "recorded-reset",
-        "edited-since-reset",
-        "never-reset",
-        "reset-due",
-        "naive-reset-due",
-        "naive-recorded-reset",
-        "due-without-duration",
-        "due-with-unknown-duration",
-        "no-clock",
-    ],
+    ids=["recorded-reset", "naive-is-utc", "other-offset", "never-reset"],
 )
-async def test_a_period_starts_at_the_last_reset_or_at_a_due_one(
-    duration: str | None, reset_at: datetime | None, recorded_start: datetime | None, team_start: datetime | None
+async def test_a_period_starts_where_the_locked_row_records_its_last_reset(
+    recorded_start: datetime | None, team_start: datetime | None
 ) -> None:
     transaction: Final = _transaction(
         {
-            "LiteLLM_VerificationToken": (
-                {
-                    "k0": "key",
-                    "budget_duration": "1d",
-                    "budget_reset_at": _PERIOD_START + timedelta(days=1),
-                    "budget_period_start": _PERIOD_START,
-                },
-            ),
-            "LiteLLM_TeamTable": (
-                {
-                    "k0": "team",
-                    "budget_duration": duration,
-                    "budget_reset_at": reset_at,
-                    "budget_period_start": recorded_start,
-                },
-            ),
+            "LiteLLM_VerificationToken": ({"k0": "key", "budget_period_start": _PERIOD_START},),
+            "LiteLLM_TeamTable": ({"k0": "team", "budget_period_start": recorded_start},),
         }
     )
 
-    starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), _CLOCK)
+    starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), False)
 
     assert starts == ({_KEY: _PERIOD_START, _TEAM: team_start} if team_start else {_KEY: _PERIOD_START})
 
 
 @pytest.mark.asyncio
-async def test_a_customer_charged_through_keys_with_different_budgets_starts_at_the_latest_period() -> None:
-    weekly: Final = {
-        "k0": "customer",
-        "budget_duration": "7d",
-        "budget_reset_at": _PERIOD_START + timedelta(days=6),
-        "budget_period_start": _PERIOD_START - timedelta(days=1),
-    }
-    daily: Final = {
-        "k0": "customer",
-        "budget_duration": "1d",
-        "budget_reset_at": _PERIOD_START + timedelta(days=1),
-        "budget_period_start": _PERIOD_START,
-    }
-    transaction: Final = _transaction({"LiteLLM_EndUserTable": (daily, weekly)})
-
-    starts: Final = await current_period_starts(
-        transaction, (_delivery(None, 0.25, "weekly-key"), _delivery(None, 0.5, "daily-key")), _CLOCK
+async def test_with_rollover_on_a_charge_served_before_the_recorded_reset_still_counts_in_the_period() -> None:
+    transaction: Final = _transaction(
+        {"LiteLLM_VerificationToken": ({"k0": "key", "budget_period_start": _PERIOD_START},)}
     )
+    delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
 
-    assert starts == {_CUSTOMER: _PERIOD_START}
+    starts: Final = await current_period_starts(transaction, (delivery,), True)
+
+    assert _spend(split_closed_periods((delivery,), starts).current)[_KEY] == 0.25
+
+
+
+@pytest.mark.asyncio
+async def test_a_charge_kept_out_of_its_period_still_adds_to_the_key_and_team_member_lifetime_spend() -> None:
+    row: Final = {
+        "request_id": "request",
+        "startTime": _PERIOD_START.isoformat(),
+        "api_key": "key",
+        "user": "user",
+        "team_id": "team",
+        "spend": 0.25,
+        "metadata": {"accounting_entities": {"api_key": "key", "user": "user", "team_id": "team"}},
+    }
+    delivery: Final = ProjectedDelivery(_PERIOD_START - timedelta(hours=1), project(row))
+    starts: Final = {(item.table, item.key): _PERIOD_START for item in delivery.contributions}
+    transaction: Final = MagicMock()
+    transaction.execute_raw = AsyncMock()
+
+    await add_lifetime_spend(transaction, sum_contributions(split_closed_periods((delivery,), starts).closed))
+
+    assert [json.loads(call.args[1]) for call in transaction.execute_raw.await_args_list] == [
+        [{"token": "key", "cost": 0.25}],
+        [{"team_id": "team", "user_id": "user", "cost": 0.25}],
+    ]
 
 
 _CLOSED_WINDOW: Final = _PERIOD_START - timedelta(days=1)
