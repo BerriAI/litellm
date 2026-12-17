@@ -50,20 +50,20 @@ export const nearLimitBudget = (
   thresholdPercent: number = NEAR_LIMIT_THRESHOLD_PERCENT,
 ): NearLimitBudget | null => {
   if (usedUpBudget(budgets, keyThrottlesOnBudget) !== null) return null;
-  const candidates = budgets.flatMap((budget) => {
-    const percent = budgetUsagePercent(budget);
-    const isNearLimit = percent !== null && percent >= thresholdPercent && percent < 100;
-    if (budget.spend == null || !isNearLimit) return [];
-    return [
-      {
-        budget,
-        spend: budget.spend,
-        remaining: Math.max(0, budget.maxBudget - budget.spend),
-        percent,
-        throttles: budgetThrottles(budget, keyThrottlesOnBudget),
-      },
-    ];
-  });
-  if (candidates.length === 0) return null;
-  return candidates.reduce((tightest, next) => (next.remaining < tightest.remaining ? next : tightest));
+  let headroom = canStillSpend(budgets, keyThrottlesOnBudget);
+  if (headroom.kind === "measured" && headroom.throttles && headroom.spend >= headroom.budget.maxBudget) {
+    const blockingBudgets = budgets.filter((budget) => !budgetThrottles(budget, keyThrottlesOnBudget));
+    headroom = canStillSpend(blockingBudgets, false);
+  }
+  if (headroom.kind !== "measured") return null;
+  const percent = budgetUsagePercent(headroom.budget);
+  const isNearLimit = percent !== null && percent >= thresholdPercent && percent < 100;
+  if (!isNearLimit) return null;
+  return {
+    budget: headroom.budget,
+    spend: headroom.spend,
+    remaining: headroom.remaining,
+    percent,
+    throttles: headroom.throttles,
+  };
 };

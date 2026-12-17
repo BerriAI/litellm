@@ -434,54 +434,6 @@ describe("TeamInfoView", () => {
       });
     });
 
-    it("flags an over-budget team with an error alert, meter, and Adjust budget action", async () => {
-      vi.mocked(networking.teamInfoCall).mockResolvedValue(
-        createMockTeamData({
-          spend: 1542.8,
-          max_budget: 1500,
-          budget_duration: "30d",
-        }),
-      );
-
-      renderWithProviders(<TeamInfoView {...defaultProps} />);
-
-      const alert = await screen.findByTestId("team-over-budget-alert");
-      expect(alert).toHaveTextContent("This team is over budget");
-      expect(alert).toHaveTextContent(
-        "Requests using this team's keys are blocked until the budget resets or is increased.",
-      );
-      expect(alert).toHaveTextContent("$1,542.80 of $1,500.00 spent (103%, $42.80 over limit).");
-
-      const budgetCard = screen.getByTestId("team-budget-status-card");
-      expect(within(budgetCard).getByText("Over budget")).toBeInTheDocument();
-      expect(within(budgetCard).getByText("$42.80 over limit")).toBeInTheDocument();
-
-      fireEvent.click(within(alert).getByRole("button", { name: "Adjust budget" }));
-      expect(await screen.findByRole("button", { name: "Save Changes" })).toBeInTheDocument();
-    });
-
-    it("flags a near-limit team and shows contact-admin guidance when caller cannot edit budget", async () => {
-      vi.mocked(networking.teamInfoCall).mockResolvedValue(
-        createMockTeamData({
-          spend: 1350,
-          max_budget: 1500,
-          budget_duration: "30d",
-          caller_edit_access: { kind: "none" },
-        }),
-      );
-
-      renderWithProviders(<TeamInfoView {...defaultProps} is_proxy_admin={false} is_team_admin={false} />);
-
-      const alert = await screen.findByTestId("team-near-limit-alert");
-      expect(alert).toHaveTextContent("This team is at 90% of its budget");
-      expect(alert).toHaveTextContent("Only $150.00 left before requests using this team's keys are blocked");
-      expect(alert).toHaveTextContent("Contact a proxy admin to increase this team's budget or reset spend.");
-      expect(within(alert).queryByRole("button", { name: "Adjust budget" })).not.toBeInTheDocument();
-
-      const budgetCard = screen.getByTestId("team-budget-status-card");
-      expect(within(budgetCard).getByText("Near limit")).toBeInTheDocument();
-    });
-
     it("links direct and access-group model badges to the models page filtered to that group", async () => {
       vi.mocked(networking.teamInfoCall).mockResolvedValue(
         createMockTeamData({

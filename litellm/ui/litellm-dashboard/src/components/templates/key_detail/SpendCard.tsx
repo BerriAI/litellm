@@ -91,12 +91,7 @@ export function SpendCard(props: SpendCardProps) {
         {props.budgets.length > 0 ? (
           <ul className="m-0 list-none p-0" data-testid="applied-budgets">
             {props.budgets.map((budget) => (
-              <BudgetRow
-                key={budget.scope}
-                budget={budget}
-                isBinding={bindingScope === budget.scope}
-                {...props}
-              />
+              <BudgetRow key={budget.scope} budget={budget} isBinding={bindingScope === budget.scope} {...props} />
             ))}
           </ul>
         ) : (

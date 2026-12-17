@@ -28,7 +28,8 @@ export const headroomKey = (usedUp: boolean, throttles: boolean): ParseKeys => {
 };
 
 export const resetSentence = (budget: AppliedBudget, formattedResetTime: string | null): TextRef => {
-  if (formattedResetTime) return { key: "keyDetail.overview.canStillSpend.resetsAt", values: { time: formattedResetTime } };
+  if (formattedResetTime)
+    return { key: "keyDetail.overview.canStillSpend.resetsAt", values: { time: formattedResetTime } };
   if (budget.budgetDuration) {
     return { key: "keyDetail.overview.canStillSpend.resetsEvery", values: { duration: budget.budgetDuration } };
   }

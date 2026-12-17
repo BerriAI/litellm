@@ -4,14 +4,15 @@ import { getTeamBudgetStatus } from "./teamBudgetStatus";
 
 describe("getTeamBudgetStatus", () => {
   it("marks a team with no max budget as unlimited", () => {
-    expect(getTeamBudgetStatus(42, null)).toEqual({
+    const expected = {
       level: "unlimited",
       spend: 42,
       maxBudget: null,
       usagePercent: null,
       remaining: null,
       overage: 0,
-    });
+    };
+    expect(getTeamBudgetStatus(42, null)).toEqual(expected);
   });
 
   it("marks a team below 85% usage as ok with remaining headroom", () => {

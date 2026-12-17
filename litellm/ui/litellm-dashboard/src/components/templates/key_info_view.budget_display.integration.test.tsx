@@ -489,14 +489,15 @@ describe("KeyInfoView budget reset visibility", () => {
       ...baseAuthorized,
       userRole: "Admin",
     } as unknown as ReturnType<typeof useAuthorized>);
-    const team: Team = makeTeam({
+    const teamOverrides: Partial<Team> = {
       team_id: "team-prod",
       team_alias: "Platform Core",
       max_budget: 5000,
       spend: 12.51,
       budget_duration: "30d",
       budget_reset_at: "2026-08-01T00:00:00Z",
-    });
+    };
+    const team: Team = makeTeam(teamOverrides);
     const org: Organization = {
       organization_id: "org-prod",
       organization_alias: "Acme Corp",
