@@ -20,7 +20,7 @@ import websockets.exceptions  # registers websockets.exceptions on the websocket
 import litellm
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import OPENAI_TO_GEMINI_TTS_VOICES
-from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig, vertex_realtime_config
 
 # ---------------------------------------------------------------------------
 # Config unit tests
@@ -28,25 +28,17 @@ from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfi
 
 
 def test_get_complete_url_regional():
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     url = cfg.get_complete_url(api_base=None, model="gemini-2.0-flash-live-001")
     assert url == (
-        "wss://us-central1-aiplatform.googleapis.com"
-        "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+        "wss://us-central1-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
     )
 
 
 def test_get_complete_url_global():
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="global"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
     url = cfg.get_complete_url(api_base=None, model="gemini-2.0-flash-live-001")
-    assert url == (
-        "wss://aiplatform.googleapis.com"
-        "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
-    )
+    assert url == ("wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent")
 
 
 @pytest.mark.parametrize("location", ["us", "eu"])
@@ -70,9 +62,7 @@ def test_get_complete_url_host_matches_shared_vertex_host(location: str):
 
 
 def test_get_complete_url_custom_api_base():
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     url = cfg.get_complete_url(
         api_base="https://custom-gateway.example.com",
         model="gemini-2.0-flash-live-001",
@@ -82,20 +72,14 @@ def test_get_complete_url_custom_api_base():
 
 
 def test_validate_environment_sets_bearer_and_project():
-    cfg = VertexAIRealtimeConfig(
-        access_token="mytoken", project="proj-123", location="us-central1"
-    )
-    headers = cfg.validate_environment(
-        headers={}, model="gemini-2.0-flash-live-001", api_key=None
-    )
+    cfg = VertexAIRealtimeConfig(access_token="mytoken", project="proj-123", location="us-central1")
+    headers = cfg.validate_environment(headers={}, model="gemini-2.0-flash-live-001", api_key=None)
     assert headers["Authorization"] == "Bearer mytoken"
     assert headers["x-goog-user-project"] == "proj-123"
 
 
 def test_session_configuration_request_model_format():
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     raw = cfg.session_configuration_request("gemini-2.0-flash-live-001")
     parsed = json.loads(raw)
     assert parsed["setup"]["model"] == (
@@ -104,9 +88,7 @@ def test_session_configuration_request_model_format():
 
 
 def test_vertex_requires_session_configuration_feature_flag(monkeypatch):
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     # Default remains backwards-compatible (auto setup on connect)
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
@@ -118,9 +100,7 @@ def test_vertex_requires_session_configuration_feature_flag(monkeypatch):
 
 
 def test_vertex_session_update_defaults_to_audio_modality():
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     session_update = {
         "type": "session.update",
@@ -160,9 +140,7 @@ def test_vertex_audio_only_live_model_coerces_text_modality_to_audio(
     patch_native_audio_cost_map_entry,
 ):
     """Regression: TEXT-only responseModalities causes 1007 on native-audio Live models."""
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     session_update = {
         "type": "session.update",
         "session": {
@@ -208,9 +186,7 @@ def test_vertex_session_update_normalizes_ga_remapped_fields(
     be normalised back to the flat beta keys before ``map_openai_params``
     runs so client preferences aren't silently dropped.
     """
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     session_update = {
         "type": "session.update",
@@ -236,12 +212,7 @@ def test_vertex_session_update_normalizes_ga_remapped_fields(
 
     assert setup_payload["generationConfig"]["responseModalities"] == ["AUDIO"]
     assert setup_payload["inputAudioTranscription"] == {}
-    assert (
-        setup_payload["realtimeInputConfig"]["automaticActivityDetection"][
-            "silenceDurationMs"
-        ]
-        == 1500
-    )
+    assert setup_payload["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] == 1500
 
 
 def test_vertex_keeps_turn_detection_tuning_when_auto_response_is_off():
@@ -274,7 +245,6 @@ def test_vertex_keeps_turn_detection_tuning_when_auto_response_is_off():
     }
 
 
-
 @pytest.mark.parametrize(
     ("session", "disabled"),
     [
@@ -294,6 +264,7 @@ def test_vertex_turns_activity_detection_off_for_null_turn_detection(session, di
     setup: Final = json.loads(messages[0])["setup"]
     assert setup["realtimeInputConfig"]["automaticActivityDetection"]["disabled"] is disabled
 
+
 # ---------------------------------------------------------------------------
 # Round-trip test: text-in / text-out via RealTimeStreaming
 # ---------------------------------------------------------------------------
@@ -306,9 +277,7 @@ def test_vertex_turns_activity_detection_off_for_null_turn_detection(session, di
 
 SETUP_COMPLETE = json.dumps({"setupComplete": {}})
 
-SERVER_TEXT_DELTA = json.dumps(
-    {"serverContent": {"modelTurn": {"parts": [{"text": "Hello from Vertex AI!"}]}}}
-)
+SERVER_TEXT_DELTA = json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "Hello from Vertex AI!"}]}}})
 
 # generationComplete fires RESPONSE_TEXT_DONE; turnComplete fires RESPONSE_DONE
 # They must be separate messages (the transformer processes one top-level key per message).
@@ -357,9 +326,7 @@ async def test_vertex_realtime_text_in_text_out():
     client_ws.send_text = AsyncMock(side_effect=_client_send_text)
 
     # Client sends one text message then raises to end the loop
-    client_ws.receive_text = AsyncMock(
-        side_effect=[CLIENT_TEXT_MESSAGE, Exception("client done")]
-    )
+    client_ws.receive_text = AsyncMock(side_effect=[CLIENT_TEXT_MESSAGE, Exception("client done")])
 
     # --- mock backend WebSocket (Vertex AI side) ---
     backend_ws = MagicMock()
@@ -435,9 +402,7 @@ def test_vertex_warns_when_dropping_guardrail_turn_detection_update(caplog):
     suppression is being silently dropped."""
     import logging
 
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     session_update = {
         "type": "session.update",
@@ -453,8 +418,7 @@ def test_vertex_warns_when_dropping_guardrail_turn_detection_update(caplog):
 
     assert result == []
     assert any(
-        "Vertex AI Realtime" in record.message
-        and "create_response=False" in record.message
+        "Vertex AI Realtime" in record.message and "create_response=False" in record.message
         for record in caplog.records
     )
 
@@ -464,9 +428,7 @@ def test_vertex_does_not_warn_when_dropping_non_guardrail_session_update(caplog)
     routine drop and should stay at debug level (no warning)."""
     import logging
 
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     session_update = {
         "type": "session.update",
@@ -481,8 +443,7 @@ def test_vertex_does_not_warn_when_dropping_non_guardrail_session_update(caplog)
         )
 
     assert not any(
-        "Vertex AI Realtime" in record.message and "session.update" in record.message
-        for record in caplog.records
+        "Vertex AI Realtime" in record.message and "session.update" in record.message for record in caplog.records
     )
 
 
@@ -494,9 +455,7 @@ async def test_async_realtime_does_not_forward_client_query_params_to_vertex_bac
 
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
 
     captured = {}
 
@@ -523,13 +482,9 @@ async def test_async_realtime_does_not_forward_client_query_params_to_vertex_bac
     assert "intent=" not in captured["url"]
 
 
-
-
 def test_vertex_function_call_output_omits_id():
     """Regression: Vertex Live rejects ``id`` on toolResponse.functionResponses (1007)."""
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     cfg._tool_call_id_to_name["call_abc123"] = "terminate_call"
 
     messages = cfg.transform_realtime_request(
@@ -561,9 +516,7 @@ def test_vertex_native_audio_keeps_requested_voice(patch_native_audio_cost_map_e
     Stripping it silently dropped voice selection for every Vertex native-audio
     session. TEXT is still coerced away, which Vertex does reject.
     """
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     session_update = {
         "type": "session.update",
         "session": {
@@ -612,9 +565,7 @@ def test_vertex_native_audio_drops_openai_stock_voice(patch_native_audio_cost_ma
     client sending OpenAI's default voice would lose the session entirely.
     Dropping the voice keeps the session alive on the model's default voice.
     """
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     session_update = {
         "type": "session.update",
         "session": {"audio": {"output": {"voice": "alloy"}}},
@@ -632,9 +583,7 @@ def test_vertex_native_audio_drops_openai_stock_voice(patch_native_audio_cost_ma
 
 def test_vertex_native_audio_unmapped_voice_passes_through(patch_native_audio_cost_map_entry):
     """A voice name outside the OpenAI stock set is forwarded verbatim so Gemini-native names keep working."""
-    cfg = VertexAIRealtimeConfig(
-        access_token="tok", project="my-proj", location="us-central1"
-    )
+    cfg = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
     session_update = {
         "type": "session.update",
         "session": {"audio": {"output": {"voice": "Kore"}}},
@@ -696,7 +645,9 @@ def test_vertex_drops_an_undocumented_voice_with_drop_params():
     cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1", drop_params=True)
     session_update: Final = {"type": "session.update", "session": {"voice": "Nova", "instructions": "Be brief."}}
 
-    assert cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    assert (
+        cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    )
     messages: Final = cfg.transform_realtime_request(
         json.dumps(session_update), "gemini-live-2.5-flash", session_configuration_request=None
     )
@@ -711,7 +662,9 @@ def test_vertex_sends_the_documented_voice_an_openai_tts_voice_maps_to(voice, dr
     )
     session_update: Final = {"type": "session.update", "session": {"voice": voice}}
 
-    assert cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    assert (
+        cfg.setup_session_update_rejection("gemini-live-2.5-flash", session_update["session"], setup_sent=False) is None
+    )
     messages: Final = cfg.transform_realtime_request(
         json.dumps(session_update), "gemini-live-2.5-flash", session_configuration_request=None
     )
@@ -810,7 +763,10 @@ def test_vertex_default_setup_follows_the_vertex_cost_map_row_over_the_ai_studio
     monkeypatch.setattr(
         litellm,
         "model_cost",
-        {f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}": gemini_entry, f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": vertex_entry},
+        {
+            f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}": gemini_entry,
+            f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": vertex_entry,
+        },
     )
 
     setup: Final = json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
@@ -1056,3 +1012,219 @@ def test_vertex_session_ignores_thinking_levels_listed_only_for_google_ai_studio
     )
 
     assert "thinkingConfig" not in json.loads(messages[0])["setup"]["generationConfig"]
+
+
+def test_vertex_gemini_4_live_translate_cost_map_and_global_routing(local_model_cost_map: None) -> None:
+    model_info: Final = litellm.get_model_info("vertex_ai/gemini-4-live-translate")
+
+    assert model_info["litellm_provider"] == "vertex_ai"
+    assert model_info["mode"] == "realtime"
+    assert model_info["input_cost_per_audio_token"] == 3.5e-06
+    assert model_info["output_cost_per_audio_token"] == 2.1e-05
+    assert litellm.model_cost["vertex_ai/gemini-4-live-translate"]["supported_regions"] == ["global"]
+    assert litellm.model_cost["vertex_ai/gemini-4-live-translate"]["gemini_live_translation"] is True
+    assert VertexAIRealtimeConfig.health_check_mode("gemini-4-live-translate") == "realtime"
+
+    async def _resolve_token() -> str:
+        return "tok"
+
+    cfg: Final = vertex_realtime_config(
+        "gemini-4-live-translate",
+        access_token="tok",
+        resolve_access_token=_resolve_token,
+        project="my-proj",
+        location=None,
+        drop_params=False,
+    )
+    assert isinstance(cfg, VertexAIRealtimeConfig)
+    assert cfg.get_complete_url(api_base=None, model="gemini-4-live-translate") == (
+        "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+    )
+
+
+@pytest.mark.parametrize("model", ["gemini-4-live-translate", "gemini-3.5-live-translate-preview"])
+def test_vertex_live_translation_default_setup_sets_translation_config(local_model_cost_map: None, model: str) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+
+    health_setup: Final = json.loads(cfg.session_configuration_request(model))["setup"]
+    session_setup: Final = json.loads(
+        cfg.transform_realtime_request(
+            json.dumps({"type": "session.update", "session": {}}),
+            model,
+            session_configuration_request=None,
+        )[0]
+    )["setup"]
+
+    assert health_setup["generationConfig"]["translationConfig"] == {"targetLanguageCode": "en"}
+    assert session_setup["generationConfig"]["translationConfig"] == {"targetLanguageCode": "en"}
+
+
+def test_vertex_live_translation_maps_flat_and_nested_translation_params(local_model_cost_map: None) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+
+    flat_messages: Final = cfg.transform_realtime_request(
+        json.dumps(
+            {
+                "type": "session.update",
+                "session": {
+                    "target_language_code": "es",
+                    "echo_target_language": False,
+                    "translation_config": {"target_language_code": "fr", "echo_target_language": True},
+                },
+            }
+        ),
+        "gemini-4-live-translate",
+        session_configuration_request=None,
+    )
+    nested_messages: Final = cfg.transform_realtime_request(
+        json.dumps(
+            {
+                "type": "session.update",
+                "session": {"translation_config": {"targetLanguageCode": "fr", "echoTargetLanguage": True}},
+            }
+        ),
+        "gemini-4-live-translate",
+        session_configuration_request=None,
+    )
+
+    assert json.loads(flat_messages[0])["setup"]["generationConfig"]["translationConfig"] == {
+        "targetLanguageCode": "es",
+        "echoTargetLanguage": False,
+    }
+    assert json.loads(nested_messages[0])["setup"]["generationConfig"]["translationConfig"] == {
+        "targetLanguageCode": "fr",
+        "echoTargetLanguage": True,
+    }
+
+
+def test_vertex_non_translation_model_omits_default_translation_config(local_model_cost_map: None) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+    setup: Final = json.loads(cfg.session_configuration_request("gemini-live-2.5-flash"))["setup"]
+
+    assert "translationConfig" not in setup["generationConfig"]
+
+
+def test_vertex_live_translation_accepts_expanded_prebuilt_voices_and_drops_openai_stock_voices(
+    local_model_cost_map: None,
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+    prebuilt_voice: Final = "es-ES-Chirp3-HD-Aoede"
+
+    assert (
+        cfg.setup_session_update_rejection(
+            "gemini-4-live-translate",
+            {"target_language_code": "es", "voice": prebuilt_voice},
+            setup_sent=False,
+        )
+        is None
+    )
+    prebuilt_setup: Final = json.loads(
+        cfg.transform_realtime_request(
+            json.dumps({"type": "session.update", "session": {"target_language_code": "es", "voice": prebuilt_voice}}),
+            "gemini-4-live-translate",
+            session_configuration_request=None,
+        )[0]
+    )["setup"]
+    default_setup: Final = json.loads(
+        cfg.transform_realtime_request(
+            json.dumps({"type": "session.update", "session": {"target_language_code": "es", "voice": "alloy"}}),
+            "gemini-4-live-translate",
+            session_configuration_request=None,
+        )[0]
+    )["setup"]
+
+    assert prebuilt_setup["generationConfig"]["speechConfig"] == {
+        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": prebuilt_voice}}
+    }
+    assert "speechConfig" not in default_setup["generationConfig"]
+
+
+@pytest.mark.parametrize(
+    ("session", "param"),
+    [
+        ({"target_language_code": ""}, "session.target_language_code"),
+        ({"target_language_code": 123}, "session.target_language_code"),
+        ({"echo_target_language": "yes"}, "session.echo_target_language"),
+        ({"translation_config": "es"}, "session.translation_config"),
+        ({"translation_config": {"target_language_code": ""}}, "session.translation_config.target_language_code"),
+        ({"translation_config": {"echoTargetLanguage": "no"}}, "session.translation_config.echoTargetLanguage"),
+    ],
+)
+def test_vertex_live_translation_rejects_invalid_translation_params(
+    local_model_cost_map: None, session: dict[str, object], param: str
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+
+    rejection: Final = cfg.setup_session_update_rejection("gemini-4-live-translate", session, setup_sent=False)
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+def test_vertex_live_translation_accumulates_standalone_usage_and_bills_on_close(
+    local_model_cost_map: None,
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+    transform_input: Final = {
+        "session_configuration_request": cfg.session_configuration_request("gemini-4-live-translate"),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    usage_frame: Final = json.dumps(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 25,
+                "candidatesTokenCount": 25,
+                "totalTokenCount": 50,
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+                "candidatesTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+            }
+        }
+    )
+
+    for _ in range(3):
+        cfg.transform_realtime_response(usage_frame, "gemini-4-live-translate", MagicMock(), transform_input)
+
+    flushed: Final = cfg.unbilled_response_on_session_close("gemini-4-live-translate")
+
+    assert flushed is not None
+    assert flushed["response"]["status"] == "completed"
+    assert flushed["response"]["status_details"] is None
+    usage: Final = flushed["response"]["usage"]
+    assert usage["input_tokens"] == 75
+    assert usage["output_tokens"] == 75
+    assert usage["total_tokens"] == 150
+    assert usage["input_token_details"]["audio_tokens"] == 75
+    assert usage["output_token_details"]["audio_tokens"] == 75
+    cost: Final = litellm.completion_cost(
+        completion_response=flushed["response"],
+        model="vertex_ai/gemini-4-live-translate",
+    )
+    assert cost == pytest.approx(75 * 3.5e-06 + 75 * 2.1e-05)
+    assert cfg.unbilled_response_on_session_close("gemini-4-live-translate") is None
+
+
+def test_vertex_non_translation_model_keeps_last_standalone_usage_and_skips_close_flush(
+    local_model_cost_map: None,
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+    transform_input: Final = {
+        "session_configuration_request": cfg.session_configuration_request("gemini-live-2.5-flash"),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    usage_frame: Final = json.dumps({"usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 25}})
+
+    cfg.transform_realtime_response(usage_frame, "gemini-live-2.5-flash", MagicMock(), transform_input)
+    cfg.transform_realtime_response(usage_frame, "gemini-live-2.5-flash", MagicMock(), transform_input)
+
+    assert cfg._pending_usage_metadata == {"promptTokenCount": 25, "candidatesTokenCount": 25}
+    assert cfg.unbilled_response_on_session_close("gemini-live-2.5-flash") is None

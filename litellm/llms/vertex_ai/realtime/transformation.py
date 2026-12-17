@@ -70,9 +70,12 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         return False
 
     def _rejects_undocumented_voices(self, model: str) -> bool:
-        return True
+        return not self._is_live_translation_model(model)
 
     def _supports_avatars(self) -> bool:
+        return True
+
+    def _supports_live_translation(self) -> bool:
         return True
 
     @classmethod

@@ -137,6 +137,12 @@ _AVATAR_CONFIG_KEYS: Final[Mapping[str, str]] = {
     "avatar": "avatarName",
     "avatar_video_bitrate_bps": "videoBitrateBps",
 }
+_TRANSLATION_CONFIG_KEYS: Final[tuple[str, ...]] = (
+    "target_language_code",
+    "echo_target_language",
+    "translation_config",
+)
+_DEFAULT_LIVE_TRANSLATION_TARGET_LANGUAGE: Final = "en"
 
 
 def _is_undocumented_live_voice(voice: object) -> bool:
@@ -303,7 +309,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
-        self._pending_usage_metadata: dict[str, object] | None = None
+        self._pending_usage_metadata: Mapping[str, object] | None = None
         self._carried_usage_metadata: Mapping[str, object] | None = None
         self._in_progress_response_id: str | None = None
         self._held_answer_started: bool = False
@@ -336,6 +342,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return True
 
     def _supports_avatars(self) -> bool:
+        return False
+
+    def _supports_live_translation(self) -> bool:
         return False
 
     def setup_must_complete_before_content(self, setup_message: Mapping[str, object]) -> bool:
@@ -526,6 +535,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "voice",
             "avatar",
             "avatar_video_bitrate_bps",
+            "target_language_code",
+            "echo_target_language",
+            "translation_config",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -568,9 +580,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         session: Final = cast(object, non_default_params)  # cast-ok: the inherited signature takes an untyped dict
         session_params: Final = as_str_mapping(session) or {}
         thinking_level: Final = self._thinking_level(model, session_params.get("reasoning"))
+        translation_config: Final = self._translation_config(model, session_params)
         generation_config: Final = {
             **_JSON_OBJECT.validate_python(optional_params["generationConfig"]),
             **({"thinkingConfig": {"thinkingLevel": thinking_level}} if thinking_level else {}),
+            **({"translationConfig": dict(translation_config)} if translation_config else {}),
         }
         avatar_config: Final = self._avatar_config(session_params)
         return {
@@ -604,6 +618,39 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not self._supports_avatars():
             return {}
         return {_AVATAR_CONFIG_KEYS[key]: session[key] for key in _AVATAR_CONFIG_KEYS if session.get(key)}
+
+    def _translation_config(self, model: str, session: Mapping[str, object]) -> Mapping[str, object]:
+        if not self._supports_live_translation():
+            return {}
+        nested: Final = as_str_mapping(session.get("translation_config")) or {}
+        raw_target: Final = (
+            session.get("target_language_code")
+            if session.get("target_language_code") is not None
+            else (
+                nested.get("target_language_code")
+                if nested.get("target_language_code") is not None
+                else nested.get("targetLanguageCode")
+            )
+        )
+        target_language_code: Final = (
+            raw_target.strip()
+            if isinstance(raw_target, str) and raw_target.strip()
+            else (_DEFAULT_LIVE_TRANSLATION_TARGET_LANGUAGE if self._is_live_translation_model(model) else None)
+        )
+        raw_echo: Final = (
+            session.get("echo_target_language")
+            if session.get("echo_target_language") is not None
+            else (
+                nested.get("echo_target_language")
+                if nested.get("echo_target_language") is not None
+                else nested.get("echoTargetLanguage")
+            )
+        )
+        echo_target_language: Final = raw_echo if isinstance(raw_echo, bool) else None
+        return {
+            **({"targetLanguageCode": target_language_code} if target_language_code is not None else {}),
+            **({"echoTargetLanguage": echo_target_language} if echo_target_language is not None else {}),
+        }
 
     def _realtime_input_config(self, turn_detection: object) -> BidiGenerateContentRealtimeInputConfig | None:
         if turn_detection is None:
@@ -703,6 +750,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         entry: Final = cls._model_cost_entry(model)
         return bool(entry.get("gemini_native_audio") or entry.get("gemini_audio_only_live"))
 
+    @classmethod
+    def _is_live_translation_model(cls, model: str) -> bool:
+        return bool(cls._model_cost_entry(model).get("gemini_live_translation"))
+
     @staticmethod
     def _is_realtime_text_output_entry(entry: Mapping[str, object]) -> bool:
         endpoints: Final = entry.get("supported_endpoints")
@@ -771,6 +822,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             )
         return (
             self._avatar_rejection(session)
+            or self._translation_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
@@ -788,6 +840,78 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             ),
             param=f"session.{param}",
         )
+
+    def _translation_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        if not self._supports_live_translation():
+            param: Final = next((key for key in _TRANSLATION_CONFIG_KEYS if session.get(key) is not None), None)
+            if param is None:
+                return None
+            return RealtimeSessionUpdateRejection(
+                code="invalid_value",
+                message=(
+                    f"Invalid value for 'session.{param}': Gemini Live translation config is only served through "
+                    "Vertex AI, so use a vertex_ai/ model. Set drop_params to drop it instead"
+                ),
+                param=f"session.{param}",
+            )
+        target: Final = session.get("target_language_code")
+        if target is not None and not (isinstance(target, str) and bool(target.strip())):
+            return RealtimeSessionUpdateRejection(
+                code="invalid_value",
+                message=(
+                    "Invalid value for 'session.target_language_code': expected a non-empty BCP-47 language code. "
+                    "Set drop_params to drop it instead"
+                ),
+                param="session.target_language_code",
+            )
+        echo: Final = session.get("echo_target_language")
+        if echo is not None and not isinstance(echo, bool):
+            return RealtimeSessionUpdateRejection(
+                code="invalid_value",
+                message=(
+                    "Invalid value for 'session.echo_target_language': expected a boolean. "
+                    "Set drop_params to drop it instead"
+                ),
+                param="session.echo_target_language",
+            )
+        raw_nested: Final = session.get("translation_config")
+        if raw_nested is None:
+            return None
+        nested: Final = as_str_mapping(raw_nested)
+        if nested is None:
+            return RealtimeSessionUpdateRejection(
+                code="invalid_value",
+                message=(
+                    "Invalid value for 'session.translation_config': expected a mapping. "
+                    "Set drop_params to drop it instead"
+                ),
+                param="session.translation_config",
+            )
+        nested_target_key: str
+        for nested_target_key in ("target_language_code", "targetLanguageCode"):
+            nested_target = nested.get(nested_target_key)
+            if nested_target is not None and not (isinstance(nested_target, str) and bool(nested_target.strip())):
+                return RealtimeSessionUpdateRejection(
+                    code="invalid_value",
+                    message=(
+                        f"Invalid value for 'session.translation_config.{nested_target_key}': "
+                        "expected a non-empty BCP-47 language code. Set drop_params to drop it instead"
+                    ),
+                    param=f"session.translation_config.{nested_target_key}",
+                )
+        nested_echo_key: str
+        for nested_echo_key in ("echo_target_language", "echoTargetLanguage"):
+            nested_echo = nested.get(nested_echo_key)
+            if nested_echo is not None and not isinstance(nested_echo, bool):
+                return RealtimeSessionUpdateRejection(
+                    code="invalid_value",
+                    message=(
+                        f"Invalid value for 'session.translation_config.{nested_echo_key}': "
+                        "expected a boolean. Set drop_params to drop it instead"
+                    ),
+                    param=f"session.translation_config.{nested_echo_key}",
+                )
+        return None
 
     def _modality_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
         param: Final = "output_modalities" if "output_modalities" in session else "modalities"
@@ -1942,17 +2066,25 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         unbilled_cancellation: Final = self._pending_usage_metadata is not None and (
             cancelled_response_id is not None or self._discarding_cancelled_turn
         )
-        if not unbilled_cancellation and self._carried_usage_metadata is None:
+        unbilled_live_translation: Final = self._pending_usage_metadata is not None and self._is_live_translation_model(
+            model
+        )
+        if not unbilled_cancellation and self._carried_usage_metadata is None and not unbilled_live_translation:
             return None
         response_id: Final = cancelled_response_id or self._in_progress_response_id
         self._cancelled_response_id = None
         self._end_response()
+        cancel_reason: Final[Literal["turn_detected", "client_cancelled"] | None] = (
+            None
+            if unbilled_live_translation and not unbilled_cancellation and self._carried_usage_metadata is None
+            else ("client_cancelled" if cancelled_response_id is None else "turn_detected")
+        )
         return self.transform_response_done_event(
             message=BidiGenerateContentServerMessage(),
             current_response_id=response_id,
             current_conversation_id=None,
             output_items=None,
-            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
+            cancel_reason=cancel_reason,
         )
 
     def transform_realtime_response(
@@ -2345,8 +2477,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         )
                     )
                 if interrupted and "turnComplete" not in turn_server_content:
-                    if "usageMetadata" in json_message:
-                        self._pending_usage_metadata = json_message["usageMetadata"]
+                    interrupted_usage = as_str_mapping(server_frame.get("usageMetadata"))
+                    if interrupted_usage is not None:
+                        self._pending_usage_metadata = interrupted_usage
                     server_content_handled = True
                     continue
                 _has_pending_function_call = current_item_chunks and any(
@@ -2417,9 +2550,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 and not (key == "serverContent" and server_content_handled)
                 and not (key == "toolCall" and tool_call_handled)
             ]
-            standalone_usage_metadata = json_message.get("usageMetadata")
-            if isinstance(standalone_usage_metadata, dict):
-                self._pending_usage_metadata = standalone_usage_metadata
+            standalone_usage_metadata: Final = as_str_mapping(server_frame.get("usageMetadata"))
+            if standalone_usage_metadata is not None:
+                previous_usage: Final = as_str_mapping(self._pending_usage_metadata)
+                self._pending_usage_metadata = (
+                    _summed_usage_metadata(previous_usage, standalone_usage_metadata)
+                    if previous_usage is not None and self._is_live_translation_model(model)
+                    else standalone_usage_metadata
+                )
             if not unhandled_known_keys:
                 return {
                     "response": returned_message,

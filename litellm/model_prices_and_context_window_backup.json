@@ -74585,6 +74585,7 @@
         "supports_audio_input": true
     },
     "vertex_ai/gemini-3.5-live-translate-preview": {
+        "gemini_live_translation": true,
         "input_cost_per_audio_token": 3.5e-06,
         "input_cost_per_second": 8.75e-05,
         "input_cost_per_token": 3.5e-06,
@@ -74593,6 +74594,7 @@
         "output_cost_per_audio_token": 2.1e-05,
         "output_cost_per_token": 2.1e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "successor_model": "vertex_ai/gemini-4-live-translate",
         "supported_endpoints": [
             "/v1/realtime"
         ],
@@ -74605,6 +74607,40 @@
         ],
         "supports_audio_input": true,
         "supports_audio_output": true
+    },
+    "vertex_ai/gemini-4-live-translate": {
+        "gemini_live_translation": true,
+        "input_cost_per_audio_token": 3.5e-06,
+        "input_cost_per_second": 8.75e-05,
+        "input_cost_per_token": 3.5e-06,
+        "litellm_provider": "vertex_ai",
+        "max_input_tokens": 16384,
+        "max_output_tokens": 32768,
+        "mode": "realtime",
+        "output_cost_per_audio_token": 2.1e-05,
+        "output_cost_per_token": 2.1e-05,
+        "source": "https://docs.cloud.google.com/gemini/platform/models/gemini/4-live-translate",
+        "supported_endpoints": [
+            "/v1/realtime",
+            "/vertex_ai/live"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "audio",
+            "text"
+        ],
+        "supported_regions": [
+            "global"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": false,
+        "supports_prompt_caching": false,
+        "supports_reasoning": false,
+        "supports_response_schema": false,
+        "supports_web_search": false
     },
     "perplexity/pplx-embed-context-v1-0.6b": {
         "input_cost_per_token": 8e-09,

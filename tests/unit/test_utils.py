@@ -1258,6 +1258,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_audio_input": {"type": "boolean"},
             "supports_audio_output": {"type": "boolean"},
             "gemini_native_audio": {"type": "boolean"},
+            "gemini_live_translation": {"type": "boolean"},
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},
             "supports_embedding_dimensions": {"type": "boolean"},
