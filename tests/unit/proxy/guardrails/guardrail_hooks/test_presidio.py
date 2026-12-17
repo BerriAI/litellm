@@ -5110,7 +5110,9 @@ async def test_output_parse_pii_streaming_responses_terminal_event_unmasked(
 
     event_class = ResponseIncompleteEvent if incomplete else ResponseCompletedEvent
     terminal_event = event_class(
-        type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE if incomplete else ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+        type=(
+            ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE if incomplete else ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+        ),
         response=ResponsesAPIResponse(
             id="resp_1",
             created_at=1,

@@ -263,7 +263,7 @@ def _cut_off_placeholder(
         min_overlap = max(1, min(20, len(token) // 2))
         for size in range(min(len(text), len(token) - 1), min_overlap - 1, -1):
             if token.startswith(text[-size:]):
-                # Prefer the first value not yet returned, as before. Only fall back
+                # Prefer the first value not yet returned. Only fall back
                 # to a repeated value if the fragment identifies a single repeat.
                 if not seen:
                     return text[:-size], original
