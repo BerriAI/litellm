@@ -10,6 +10,7 @@ import {
   longContextTiers,
   newLongContextParams,
   withoutPricingOverrides,
+  withPriceEdits,
   type TouchedPricingField,
 } from "./customPricing";
 import { editableModelExtraParams } from "@/utils/modelEditParams";
@@ -217,6 +218,18 @@ describe("long context prices and the LiteLLM Params JSON", () => {
       input_cost_per_token_above_200k_tokens: 0.000004,
     });
     expect(newLongContextParams(params, { input_cost_per_token_above_200k_tokens: 4 })).toEqual({});
+  });
+});
+
+describe("withPriceEdits", () => {
+  it("drops removed prices and adds typed ones without changing the params it was given", () => {
+    const params = { model: "gpt-4o-mini", output_cost_per_token: 0.000026 };
+
+    expect(withPriceEdits(params, ["output_cost_per_token"], { input_cost_per_token: 0.000009 })).toEqual({
+      model: "gpt-4o-mini",
+      input_cost_per_token: 0.000009,
+    });
+    expect(params).toEqual({ model: "gpt-4o-mini", output_cost_per_token: 0.000026 });
   });
 });
 

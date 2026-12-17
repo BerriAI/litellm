@@ -23,6 +23,7 @@ import {
   buildPricingPatch,
   editedModelInfoBox,
   modelInfoBoxPriceEdits,
+  withPriceEdits,
   newLongContextParams,
   withoutPricingOverrides,
 } from "./model-edit/customPricing";
@@ -344,8 +345,7 @@ export default function ModelInfoView({
         return;
       }
       const { removedPrices, typedPrices } = modelInfoBoxPriceEdits(pricingEdit.stored, modelInfoBox, pricingPatch);
-      for (const param of removedPrices) delete updatedLitellmParams[param];
-      Object.assign(updatedLitellmParams, typedPrices);
+      const pricedLitellmParams = withPriceEdits(updatedLitellmParams, removedPrices, typedPrices);
       const editedModelInfo = modelInfoBox ? editedModelInfoBox(modelInfoBox, removedPrices) : modelData?.model_info;
       const formModelInfo: Record<string, unknown> = {
         ...editedModelInfo,
@@ -363,7 +363,7 @@ export default function ModelInfoView({
       // Final guard: never PATCH a redacted secret. The /model/info snapshot that seeds this form masks secrets;
       // without this strip a masked value would be re-encrypted over the real secret.
       // Credential rotation has its own dedicated path (UpdateModelCredentialsModal).
-      const safeLitellmParams = stripMaskedSecrets(updatedLitellmParams);
+      const safeLitellmParams = stripMaskedSecrets(pricedLitellmParams);
       const localLitellmParams = Object.fromEntries(
         Object.entries({ ...localModelData?.litellm_params, ...safeLitellmParams }).filter(
           ([key]) => key !== "litellm_credential_name" && !paramsToRemove.includes(key),

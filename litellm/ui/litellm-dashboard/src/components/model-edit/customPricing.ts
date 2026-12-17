@@ -163,6 +163,15 @@ export const modelInfoBoxPriceEdits = (
   return { removedPrices, typedPrices: pricesTypedInModelInfoBox(stored, modelInfoBox, patch, removedPrices) };
 };
 
+export const withPriceEdits = (
+  litellmParams: Readonly<Record<string, unknown>>,
+  removedPrices: readonly string[],
+  typedPrices: Readonly<Record<string, number>>,
+): Record<string, unknown> => ({
+  ...Object.fromEntries(Object.entries(litellmParams).filter(([key]) => !removedPrices.includes(key))),
+  ...typedPrices,
+});
+
 const MODEL_INFO_RESPONSE_ONLY_KEYS: ReadonlySet<string> = new Set(["key", "pricing_overrides"]);
 
 /**
