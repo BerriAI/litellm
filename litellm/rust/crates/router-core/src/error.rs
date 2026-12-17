@@ -455,7 +455,7 @@ pub struct AttemptError {
     /// (`is_agentic_followup_failure`): never retried, since a retry reruns every paid round. The
     /// failure keeps its own class, which decides its fallbacks and cooldown as for any failure.
     pub agentic_followup: bool,
-    /// A file, batch, or fine-tuning job create the provider may already hold
+    /// A file, batch, fine-tuning job, video, or container create the provider may already hold
     /// (`is_create_that_may_already_exist`): neither retried nor sent to a fallback, since either
     /// sends the create again.
     pub create_may_exist: bool,

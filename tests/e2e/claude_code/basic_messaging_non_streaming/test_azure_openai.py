@@ -26,13 +26,14 @@ green if all four pass.
 from __future__ import annotations
 
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
+
 from claude_code._basic_messaging import run_basic_messaging_cell
 
 AZURE_OPENAI_MODELS = [
     "gpt-6-1-sol-azure-openai",
     "gpt-5-6-terra-azure-openai",
     "gpt-6-luna-azure-openai",
-    "gpt-6-astra-azure-openai",
+    "gpt-6-3-astra-azure-openai",
 ]
 
 

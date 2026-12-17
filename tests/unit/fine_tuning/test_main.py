@@ -439,3 +439,22 @@ async def test_an_openai_fine_tuning_job_create_waits_the_callers_timeout_and_re
         await _create_job(is_async, _create_request("openai", api_base, timeout=0.5, max_retries=1))
 
     assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize(
+    ("operation", "kwargs"),
+    [
+        ("create_fine_tuning_job", {"model": BASE_MODEL, "training_file": "file-abc123"}),
+        ("cancel_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+        ("list_fine_tuning_jobs", {}),
+        ("retrieve_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+    ],
+)
+def test_unsupported_provider_error_names_the_operation_that_was_called(
+    operation: str, kwargs: Mapping[str, str]
+) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
+        getattr(litellm, operation)(**kwargs, custom_llm_provider="cohere")
+
+    assert f"cohere for '{operation}'" in exc_info.value.message
+    assert exc_info.value.response.request.method.lower() == operation
