@@ -7,6 +7,7 @@ import enum
 import functools
 import hashlib
 import hmac
+import math
 import re
 import secrets
 from collections.abc import Container, Mapping, Sequence
@@ -28,6 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from openai import Timeout as SDKTimeout
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -597,6 +599,12 @@ def _none_when_malformed_outside_strict_validation(
         return None
 
 
+def _reject_negative_or_non_finite_number(value: object) -> object:
+    if isinstance(value, (int, float)) and (not math.isfinite(value) or value < 0):
+        raise ValueError("must be a finite number >= 0")
+    return value
+
+
 _DAILY_RESET_TIME_PATTERN: Final = re.compile(r"\d{2}:\d{2}")
 
 
@@ -626,8 +634,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     oauth_client_secret: str | None = Field(default=None, repr=False)
     oauth_scope: str | None = None
     responses_api_version: str | None = None
-    tpm: int | None = None
-    rpm: int | None = None
+    tpm: Annotated[int, Field(ge=0)] | None = None
+    rpm: Annotated[int, Field(ge=0)] | None = None
+    weight: Annotated[object, AfterValidator(_reject_negative_or_non_finite_number)] = None
     itpm: int | None = None
     otpm: int | None = None
     tpd: int | None = None
@@ -866,7 +875,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     daily_reset_time: ReadOnly[str | None]
     tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: int | float | None
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None

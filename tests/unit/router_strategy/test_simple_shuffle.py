@@ -2,8 +2,10 @@ from collections import Counter
 from inspect import isawaitable
 
 import pytest
+from pydantic import ValidationError
 
 from litellm import Router
+from litellm.router_strategy.simple_shuffle import simple_shuffle
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 
 DRAWS = 200
@@ -102,3 +104,38 @@ def test_scoped_weights_approximate_the_configured_split() -> None:
         for _ in range(1000)
     )
     assert 700 < counts["primary"] < 900
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [{"weight": -1}, {"weight": -0.5}, {"weight": float("nan")}, {"weight": float("inf")}, {"rpm": -5}, {"tpm": -5}],
+    ids=["weight-negative", "weight-negative-float", "weight-nan", "weight-inf", "rpm-negative", "tpm-negative"],
+)
+def test_router_rejects_a_negative_or_non_finite_shuffle_metric(metric: LiteLLMParamsTypedDict) -> None:
+    with pytest.raises(ValidationError, match=next(iter(metric))):
+        Router(
+            model_list=[_deployment("invalid", metric), _deployment("valid", {next(iter(metric)): 1})],  # pyright: ignore[reportArgumentType]  # metric name is dynamic
+            routing_strategy="simple-shuffle",
+            num_retries=0,
+        )
+
+
+def test_fractional_weight_still_splits_traffic() -> None:
+    router = Router(
+        model_list=[_deployment("light", {"weight": 0.25}), _deployment("heavy", {"weight": 1})],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+    )
+
+    counts = Counter(router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(1000))
+
+    assert 100 < counts["light"] < 300
+
+
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+@pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf")], ids=["negative", "nan", "inf"])
+def test_simple_shuffle_refuses_an_unvalidated_negative_or_non_finite_metric(metric: str, invalid: float) -> None:
+    candidates = [{"litellm_params": {metric: invalid}}, {"litellm_params": {metric: 1}}]
+
+    with pytest.raises(ValueError, match=metric):
+        simple_shuffle(lambda _: None, candidates, "group", None)

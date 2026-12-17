@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
@@ -23,9 +24,11 @@ def _metric_weight(deployment: Mapping[str, object], metric: str) -> float:
     value: Final = params.get(metric) if params is not None else None
     if value is None:
         return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    raise TypeError(f"Deployment {metric} must be numeric")
+    if not isinstance(value, (int, float)):
+        raise TypeError(f"Deployment {metric} must be numeric")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Deployment {metric} must be a finite number >= 0, got {value!r}")
+    return float(value)
 
 
 def _scoped_weights(
