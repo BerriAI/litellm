@@ -536,7 +536,7 @@ def _calls_openai(params: Mapping[str, object], proxied: Callable[[], bool]) -> 
     if not isinstance(model, str) or params.get("use_litellm_proxy") is True or proxied():
         return False
     named: Final = custom if isinstance(custom, str) else None
-    if declared_provider(model, named) == "openai":
+    if declared_provider(model, named) == "openai" and declared_provider(model) in (None, "openai"):
         return True
     try:
         return resolve_model_and_provider_for_metadata(model, named)[1] == "openai"

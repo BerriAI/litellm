@@ -848,6 +848,21 @@ def test_a_bare_openai_model_name_supplies_its_key_and_a_bare_name_of_another_pr
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
+def test_a_model_whose_prefix_routes_it_to_another_provider_keeps_its_key_despite_an_openai_provider() -> None:
+    router: Final = _router_with(
+        {"model": f"cohere/{min(litellm.cohere_chat_models)}", "custom_llm_provider": "openai", "api_key": "key-cohere"},
+        {"model": "anthropic/claude-2", "custom_llm_provider": "openai", "api_key": "key-anthropic-text"},
+        {"model": "gpt-5.5", "custom_llm_provider": "openai", "api_key": "key-bare-openai"},
+        {"model": "openai/gpt-5.5", "custom_llm_provider": "openai", "api_key": "key-prefixed-openai"},
+    )
+
+    assert _keys(router, _listed(4)) == {
+        "catalog-model-2": "key-bare-openai",
+        "catalog-model-3": "key-prefixed-openai",
+    }
+
+
+@pytest.mark.usefixtures("openai_call_defaults")
 def test_a_key_for_another_server_or_a_redirected_environment_never_goes_to_openai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
