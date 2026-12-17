@@ -10,8 +10,10 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
+import { NO_DEFAULT_MODELS } from "@/components/team/teamModelAccess";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ParseKeys } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
@@ -538,8 +540,8 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     }
   }, [autoOpenCreate, prefillData, teams, hasPrefilled, form, userRole, filterTeam]);
 
-  // Check if team selection is required
-  const isTeamSelectionRequired = modelsToPick.includes("no-default-models");
+  const { data: currentUser } = useCurrentUser();
+  const isTeamSelectionRequired = (currentUser?.models ?? []).includes(NO_DEFAULT_MODELS);
   const isFormDisabled = isTeamSelectionRequired && !selectedCreateKeyTeam;
   const ownerUnavailable = Boolean(controlPlane && (keyOwner === "service_account" || keyOwner === "agent"));
 
