@@ -31,7 +31,10 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory has untyped optional parameters
@@ -45,7 +48,7 @@ from litellm.proxy.common_utils.codex_model_catalog import (
     codex_drivable_entries,
 )
 from litellm.router_api import RoutingContext
-from litellm.secret_managers.main import get_secret_str
+from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -505,13 +508,18 @@ def _global_openai_key() -> str | None:
     return litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY") or None
 
 
+def _proxied_by_default() -> bool:
+    return litellm.use_litellm_proxy is True or get_secret_bool("USE_LITELLM_PROXY") is True
+
+
 @dataclass(frozen=True, slots=True)
 class _GlobalOpenAISettings:
-    """The base and key the OpenAI handler falls back to, each read at most once per listing, since a secret
-    manager answers every read."""
+    """The base and key the OpenAI handler falls back to and whether every call goes to a LiteLLM proxy instead,
+    each read at most once per listing, since a secret manager answers every read."""
 
     base: Callable[[], str | None] = field(default_factory=lambda: cache(_global_openai_base))
     key: Callable[[], str | None] = field(default_factory=lambda: cache(_global_openai_key))
+    proxied: Callable[[], bool] = field(default_factory=lambda: cache(_proxied_by_default))
 
 
 def _sends_to_openai(bases: Sequence[object], global_base: Callable[[], str | None]) -> bool:
@@ -522,15 +530,18 @@ def _sends_to_openai(bases: Sequence[object], global_base: Callable[[], str | No
     return not fallback or _is_openai_host(fallback)
 
 
-def _call_provider(params: Mapping[str, object]) -> str | None:
+def _calls_openai(params: Mapping[str, object], proxied: Callable[[], bool]) -> bool:
     model: Final = params.get("model")
     custom: Final = params.get("custom_llm_provider")
-    if not isinstance(model, str):
-        return None
+    if not isinstance(model, str) or params.get("use_litellm_proxy") is True or proxied():
+        return False
+    named: Final = custom if isinstance(custom, str) else None
+    if declared_provider(model, named) == "openai":
+        return True
     try:
-        return resolve_model_and_provider_for_metadata(model, custom if isinstance(custom, str) else None)[1]
+        return resolve_model_and_provider_for_metadata(model, named)[1] == "openai"
     except BadRequestError:
-        return None
+        return False
 
 
 def _resolved_key(api_key: object, global_key: Callable[[], str | None]) -> str | None:
@@ -551,10 +562,8 @@ def _deployment_openai_key(
         else MappingProxyType({})
     )
     effective: Final = MappingProxyType({**credential, **params})
-    if (
-        effective.get("use_litellm_proxy") is True
-        or _call_provider(effective) != "openai"
-        or not _sends_to_openai(tuple(effective.get(name) for name in _BASE_PARAMS), global_settings.base)
+    if not _calls_openai(effective, global_settings.proxied) or not _sends_to_openai(
+        tuple(effective.get(name) for name in _BASE_PARAMS), global_settings.base
     ):
         return None
     key: Final = _resolved_key(effective.get("api_key"), global_settings.key)

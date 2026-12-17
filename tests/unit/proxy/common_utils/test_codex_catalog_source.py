@@ -956,6 +956,9 @@ def test_a_deployment_sent_through_a_litellm_proxy_keeps_its_key_from_openai(mon
     )
 
     assert _keys(router, _listed(2)) == {"catalog-model-1": "key-plain-openai"}
+    monkeypatch.setattr(litellm, "use_litellm_proxy", True)
+    assert _keys(router, _listed(2)) == {}
+    monkeypatch.setattr(litellm, "use_litellm_proxy", False)
     monkeypatch.setenv("USE_LITELLM_PROXY", "True")
     assert _keys(router, _listed(2)) == {}
 
@@ -989,11 +992,11 @@ def _record_secret_reads(monkeypatch: pytest.MonkeyPatch) -> _RecordingSecretMan
     return manager
 
 
-_GLOBAL_OPENAI_SETTINGS: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY")
+_GLOBAL_OPENAI_SETTINGS: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "USE_LITELLM_PROXY")
 
 
 @pytest.mark.usefixtures("openai_call_defaults")
-def test_a_listing_asks_the_secret_manager_for_each_global_openai_setting_at_most_once(
+def test_a_listing_asks_the_secret_manager_for_each_global_call_setting_at_most_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     router: Final = _router_with(*({"model": "openai/gpt-5.5"} for _ in range(5)))
