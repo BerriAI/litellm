@@ -31,7 +31,7 @@ from litellm.llms.databricks.chat.transformation import (
     _sanitize_empty_content,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponseStream, StreamingChoices
+from litellm.types.utils import ChatCompletionMessageToolCall, Function, ModelResponseStream, StreamingChoices
 import asyncio
 from unittest.mock import Mock
 from litellm._version import version
@@ -492,6 +492,7 @@ def test_transform_messages_drops_the_prefill_prefix_flag():
     "function_payload",
     [
         pytest.param({"name": "get_time", "arguments": ""}, id="empty-string"),
+        pytest.param({"name": "get_time", "arguments": "   "}, id="whitespace-only"),
         pytest.param({"name": "get_time", "arguments": None}, id="none"),
         pytest.param({"name": "get_time"}, id="omitted"),
     ],
@@ -636,6 +637,75 @@ def test_transform_messages_normalizes_only_empty_arguments_in_mixed_parallel_to
 
     assert result == expected
     assert messages == original
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-5-5", id="claude"),
+        pytest.param("databricks-meta-llama-3-3-70b-instruct", id="non-claude"),
+    ],
+)
+def test_transform_messages_normalizes_basemodel_tool_calls_in_dict_message(model: str) -> None:
+    tool_call = ChatCompletionMessageToolCall(
+        id="call_1",
+        type="function",
+        function=Function(name="get_time", arguments=""),
+    )
+    messages = [
+        {"role": "user", "content": "What time is it?"},
+        {"role": "assistant", "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+
+    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == [
+        {"role": "user", "content": "What time is it?"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+    assert tool_call.function.arguments == ""
+    assert messages[1]["tool_calls"][0] is tool_call
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-5-5", id="claude"),
+        pytest.param("databricks-meta-llama-3-3-70b-instruct", id="non-claude"),
+    ],
+)
+def test_transform_messages_normalizes_tuple_tool_calls(model: str) -> None:
+    messages = [
+        {"role": "user", "content": "What time is it?"},
+        {
+            "role": "assistant",
+            "tool_calls": ({"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": ""}},),
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+    original = copy.deepcopy(messages)
+
+    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == [
+        {"role": "user", "content": "What time is it?"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+    assert messages == original
+    assert isinstance(messages[1]["tool_calls"], tuple)
 
 
 def test_transform_request_preserves_unity_model_service_name():

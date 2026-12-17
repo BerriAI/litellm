@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -123,21 +123,39 @@ def _collapse_single_text_block(message: Mapping[str, object]) -> Mapping[str, o
             return message
 
 
+_TOOL_CALL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+
+
+def _mapping_view(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, BaseModel):
+        return as_str_mapping(value.model_dump(exclude_none=True))
+    return as_str_mapping(value)
+
+
+def _tool_call_entries(value: object) -> tuple[object, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        return ()
+    return _TOOL_CALL_ENTRIES.validate_python(value)
+
+
+def _is_empty_tool_call_arguments(arguments: object) -> bool:
+    return arguments is None or (isinstance(arguments, str) and not arguments.strip())
+
+
 def _tool_call_with_non_empty_arguments(tool_call: object) -> object:
-    fields: Final = as_str_mapping(tool_call)
+    fields: Final = _mapping_view(tool_call)
     if fields is None:
         return tool_call
-    function: Final = as_str_mapping(fields.get("function"))
+    function: Final = _mapping_view(fields.get("function"))
     if function is None:
         return tool_call
-    arguments: Final = function.get("arguments")
-    if arguments is not None and arguments != "":
+    if not _is_empty_tool_call_arguments(function.get("arguments")):
         return tool_call
     return {**fields, "function": {**function, "arguments": "{}"}}
 
 
 def _normalize_empty_tool_call_arguments(message: Mapping[str, object]) -> Mapping[str, object]:
-    tool_calls: Final = as_object_list(message.get("tool_calls"))
+    tool_calls: Final = _tool_call_entries(message.get("tool_calls"))
     if not tool_calls:
         return message
     normalized: Final = tuple(_tool_call_with_non_empty_arguments(tool_call) for tool_call in tool_calls)
