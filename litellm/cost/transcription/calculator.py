@@ -3,7 +3,6 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS, TRANSCRIPTION_ADDON_PRICING_MODELS_KEY
-from litellm.cost.shared.duration import has_token_or_tiered_pricing
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import raw_cost_map_entry as _raw_cost_map_entry
 from litellm.cost.shared.response_usage import get_transcription_usage_duration as _get_transcription_usage_duration
@@ -97,14 +96,17 @@ def _transcription_addon_cost(response: object, custom_llm_provider: str | None,
 def deployment_row_transcription_cost(
     row: ModelInfo, *, model: str, custom_llm_provider: str, usage: Usage, response: object | None, duration: float
 ) -> tuple[float, float] | None:
-    """Price the audio seconds from the deployment's own row, with the provider's minimum duration and add-on charges.
-    None means the row has no per-second price, or has token prices and the call reports tokens."""
+    """Price a transcription from the deployment's own row. None means the row prices neither the reported tokens nor seconds."""
     from litellm.cost.shared.audio import cost_per_second as openai_cost_per_second
 
     model_without_prefix: Final = model.removeprefix(f"{custom_llm_provider}/")
+    prices_tokens: Final = (
+        _declared_transcription_rate(row, _TRANSCRIPTION_TOKEN_RATE_KEYS) is not None
+        or row.get("tiered_pricing") is not None
+    )
+    if prices_tokens and _reports_tokens(usage):
+        return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=custom_llm_provider, model_info=row)
     if row.get("input_cost_per_second") is None and row.get("output_cost_per_second") is None:
-        return None
-    if has_token_or_tiered_pricing(row) and _reports_tokens(usage):
         return None
     billed_duration: Final = transcription_billed_duration(model_without_prefix, custom_llm_provider, duration)
     prompt_cost, completion_cost = openai_cost_per_second(

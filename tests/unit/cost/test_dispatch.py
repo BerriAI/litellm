@@ -3573,7 +3573,11 @@ def _cost_on_a_deployment_with_id(
             id="web-searches",
         ),
         pytest.param(
-            {"input_cost_per_audio_token": 5e-3, "output_cost_per_audio_token": 7e-3, "cache_read_input_token_cost": 1e-4},
+            {
+                "input_cost_per_audio_token": 5e-3,
+                "output_cost_per_audio_token": 7e-3,
+                "cache_read_input_token_cost": 1e-4,
+            },
             Usage(
                 prompt_tokens=1000,
                 completion_tokens=200,
@@ -3626,6 +3630,57 @@ def test_a_deployment_whose_id_is_its_model_name_is_billed_like_one_with_an_id_o
     assert billed > 1.0
     assert billed == pytest.approx(
         _cost_on_a_deployment_with_id("an-id-of-its-own", call_provider, call_type, prices, usage)
+    )
+
+
+def _token_reporting_transcription_cost_on_a_deployment_with_id(deployment_id: str, seconds: float | None) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-transcription",
+                "litellm_params": {
+                    "model": f"groq/{_MODEL_USED_AS_ID}",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_audio_token": 1e-3,
+                    "input_cost_per_second": 0.05,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    transcription: Final = _transcription_lasting(seconds)
+    transcription.usage = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=100),
+    )
+    return completion_cost(
+        completion_response=transcription,
+        model=_MODEL_USED_AS_ID,
+        custom_llm_provider="groq",
+        call_type="atranscription",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+
+@pytest.mark.parametrize("seconds", (12.0, None))
+def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_deployment_id_is_its_model_name(
+    monkeypatch: pytest.MonkeyPatch, seconds: float | None
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"groq/{_MODEL_USED_AS_ID}",
+        {"litellm_provider": "groq", "mode": "audio_transcription", "input_cost_per_second": 1e-5},
+    )
+
+    billed: Final = _token_reporting_transcription_cost_on_a_deployment_with_id(_MODEL_USED_AS_ID, seconds)
+
+    assert billed > 0.05
+    assert billed == pytest.approx(
+        _token_reporting_transcription_cost_on_a_deployment_with_id("an-id-of-its-own", seconds)
     )
 
 
