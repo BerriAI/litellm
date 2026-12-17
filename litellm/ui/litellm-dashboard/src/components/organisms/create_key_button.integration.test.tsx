@@ -1860,6 +1860,7 @@ describe("CreateKey", () => {
     });
 
     it("registers no Optional Settings field while a team choice is still required", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
       vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "team-model" }] });
       vi.mocked(userGetInfoV2).mockResolvedValue(userInfoWithModels(["no-default-models"]));
       renderCreateKey();
@@ -1868,6 +1869,15 @@ describe("CreateKey", () => {
       expect(await screen.findByText(/Please select a team to continue/)).toBeInTheDocument();
       expect(screen.queryByLabelText(/Key Name/)).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Optional Settings/i })).not.toBeInTheDocument();
+    });
+
+    it("lets a proxy admin with no default models create a key without a team", async () => {
+      vi.mocked(userGetInfoV2).mockResolvedValue(userInfoWithModels(["no-default-models"]));
+      renderCreateKey();
+      await userEvent.click(screen.getByTestId("create-key-button"));
+
+      expect(await screen.findByLabelText(/Key Name/)).toBeInTheDocument();
+      expect(screen.queryByText(/Please select a team to continue/)).not.toBeInTheDocument();
     });
   });
 

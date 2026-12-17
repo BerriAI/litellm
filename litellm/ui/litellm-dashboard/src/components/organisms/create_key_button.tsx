@@ -541,7 +541,8 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   }, [autoOpenCreate, prefillData, teams, hasPrefilled, form, userRole, filterTeam]);
 
   const { data: currentUser } = useCurrentUser();
-  const isTeamSelectionRequired = (currentUser?.models ?? []).includes(NO_DEFAULT_MODELS);
+  const isTeamSelectionRequired =
+    !isProxyAdminRole(userRole ?? "") && (currentUser?.models ?? []).includes(NO_DEFAULT_MODELS);
   const isFormDisabled = isTeamSelectionRequired && !selectedCreateKeyTeam;
   const ownerUnavailable = Boolean(controlPlane && (keyOwner === "service_account" || keyOwner === "agent"));
 
