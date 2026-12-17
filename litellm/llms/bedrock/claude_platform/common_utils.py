@@ -73,11 +73,17 @@ def resolve_unsupported_override(
     return None
 
 
+CONTEXT_MANAGEMENT_BETAS: Final = frozenset(
+    {
+        ANTHROPIC_BETA_HEADER_VALUES.CONTEXT_MANAGEMENT_2025_06_27.value,
+        ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_01_12.value,
+    }
+)
+
+
 def sends_context_management_beta(headers: Mapping[str, object] | None) -> bool:
     betas: Final = ",".join(str(value) for name, value in (headers or {}).items() if name.lower() == "anthropic-beta")
-    return ANTHROPIC_BETA_HEADER_VALUES.CONTEXT_MANAGEMENT_2025_06_27.value in {
-        beta.strip() for beta in betas.split(",")
-    }
+    return not CONTEXT_MANAGEMENT_BETAS.isdisjoint(beta.strip() for beta in betas.split(","))
 
 
 def unsupported_request_params(

@@ -729,8 +729,41 @@ def test_chat_completion_claude_platform_ignores_an_override_nested_under_extra_
 
 @pytest.mark.parametrize("form", ["top_level", "nested"])
 @pytest.mark.parametrize("header_name", ["anthropic-beta", "Anthropic-Beta"])
+@pytest.mark.parametrize(
+    ("beta", "edit_type"),
+    [("context-management-2025-06-27", "clear_tool_uses_20250919"), ("compact-2026-01-12", "compact_20260112")],
+)
 def test_chat_completion_claude_platform_keeps_context_management_sent_with_its_beta_header(
-    form: str, header_name: str
+    form: str, header_name: str, beta: str, edit_type: str
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+    context_management: Final = {"edits": [{"type": edit_type}]}
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_headers={header_name: f"other-beta-2025-01-01, {beta}"},
+        client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+        **(
+            {"context_management": context_management}
+            if form == "top_level"
+            else {"extra_body": {"context_management": context_management, "aws_probe": 1}}
+        ),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
+    assert beta in requests[0]["headers"]["anthropic-beta"]
+
+
+@pytest.mark.parametrize("form", ["top_level", "nested"])
+@pytest.mark.parametrize("beta", ["other-beta-2025-01-01", "compact-2026-09-04"])
+def test_chat_completion_claude_platform_drops_context_management_sent_with_another_beta_header(
+    form: str, beta: str
 ) -> None:
     import litellm
 
@@ -742,33 +775,7 @@ def test_chat_completion_claude_platform_keeps_context_management_sent_with_its_
         messages=[{"role": "user", "content": "hello"}],
         max_tokens=10,
         workspace_id="wrkspc_test",
-        extra_headers={header_name: "other-beta-2025-01-01, context-management-2025-06-27"},
-        client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
-        **(
-            {"context_management": context_management}
-            if form == "top_level"
-            else {"extra_body": {"context_management": context_management, "aws_probe": 1}}
-        ),
-        **API_KEY_KWARGS,
-    )
-
-    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
-    assert "context-management-2025-06-27" in requests[0]["headers"]["anthropic-beta"]
-
-
-@pytest.mark.parametrize("form", ["top_level", "nested"])
-def test_chat_completion_claude_platform_drops_context_management_sent_with_another_beta_header(form: str) -> None:
-    import litellm
-
-    requests: Final[list[dict[str, object]]] = []
-    context_management: Final = {"edits": [{"type": "clear_tool_uses_20250919"}]}
-
-    litellm.completion(
-        model="bedrock/claude_platform/claude-sonnet-4-6",
-        messages=[{"role": "user", "content": "hello"}],
-        max_tokens=10,
-        workspace_id="wrkspc_test",
-        extra_headers={"anthropic-beta": "other-beta-2025-01-01"},
+        extra_headers={"anthropic-beta": beta},
         client=_sync_gateway_client(requests),
         **(
             {"context_management": context_management}
