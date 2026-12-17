@@ -7153,6 +7153,7 @@ def completion(
                 encoding=_get_encoding(),
                 stream=dispatch_stream,
                 cache=kwargs.get("cache"),
+                _headroom_request_context=kwargs.get("_headroom_request_context"),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream

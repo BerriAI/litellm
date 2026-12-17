@@ -2139,3 +2139,15 @@ async def test_a_bridged_messages_read_on_stops_at_the_messages_drain_time_limit
     assert provider_stream.closed is True
     assert provider_stream.read_after_the_cut is False
     assert success_recorder.billed_tokens == ()
+
+
+def test_messages_stream_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
+    responses_stream: Final = SimpleNamespace(
+        _hidden_params={"additional_headers": provider_headers, "model_id": "responses-deployment"}
+    )
+    wrapper: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="m")
+
+    assert get_hidden_params_dict(wrapper.async_anthropic_sse_wrapper()) == {"additional_headers": provider_headers}

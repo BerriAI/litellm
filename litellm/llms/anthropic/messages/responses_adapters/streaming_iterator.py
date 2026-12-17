@@ -17,6 +17,7 @@ from litellm._uuid import uuid
 from litellm.constants import ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
@@ -833,6 +834,8 @@ class AnthropicResponsesSSEByteStream:
     def __init__(self, wrapper: AnthropicResponsesStreamWrapper) -> None:
         self._wrapper: Final = wrapper
         self._frames: Final = wrapper._sse_frames()  # pyright: ignore[reportPrivateUsage]  # the wrapper's own byte stream
+        bridged_hidden_params: Final = fireworks_provider_headers_hidden_params(wrapper.responses_stream)
+        self._hidden_params: Final[dict[str, object]] = dict(bridged_hidden_params)  # mutable-ok: the proxy tags it
 
     def __aiter__(self) -> "AnthropicResponsesSSEByteStream":
         return self
