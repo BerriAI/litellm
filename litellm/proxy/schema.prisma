@@ -282,6 +282,7 @@ model LiteLLM_AgentsTable {
   identity_managed Boolean @default(false)
   enabled Boolean @default(true)
   execution_mode String @default("autonomous")
+  version Int @default(0)
   identity LiteLLM_AgentIdentity?
   retired_identities LiteLLM_RetiredAgentIdentity[]
   tpm_limit  Int?
@@ -292,6 +293,34 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_ResourceVersion {
+  id            String    @id @default(uuid())
+  resource_type String
+  resource_id   String
+  config        Json?
+  // Null creates an agent. Zero edits an agent that predates versioning.
+  made_from     Int?
+  from_proposal Boolean   @default(false)
+  schema_version Int      @default(1)
+  restored_from Int?
+  version       Int?
+  status        String
+  team_id       String?
+  // Deletion clears review authority while preserving the original team in the audit record.
+  review_team_id String?
+  review_team   LiteLLM_TeamTable? @relation(fields: [review_team_id], references: [team_id], onDelete: SetNull, onUpdate: SetNull)
+  created_by    String
+  decided_by    String?
+  note          String?
+  created_at    DateTime  @default(now())
+  decided_at    DateTime?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([status, created_at, id])
+  @@index([created_by, created_at])
+  @@index([review_team_id])
 }
 
 model LiteLLM_AgentIdentity {
@@ -418,6 +447,7 @@ model LiteLLM_TeamTable {
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
     artifacts LiteLLM_ArtifactTable[]
+    change_requests LiteLLM_ResourceVersion[]
 
     @@index([organization_id])
     @@index([team_alias])

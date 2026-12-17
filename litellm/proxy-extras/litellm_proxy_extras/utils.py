@@ -17,9 +17,10 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
-from litellm_proxy_extras.migration_dry_run import dry_run
+from litellm_proxy_extras.migration_dry_run import dry_run, resource_version_refusal
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_recovery import RESOURCE_VERSION_MIGRATION
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -53,7 +54,7 @@ def str_to_bool(value: str | None) -> bool:
     return value.lower() in ("true", "1", "t", "y", "yes")
 
 
-def _get_prisma_env() -> dict:
+def _get_prisma_env() -> dict[str, str]:
     """Get environment variables for Prisma, handling offline mode if configured."""
     prisma_env = os.environ.copy()
     if str_to_bool(os.getenv("PRISMA_OFFLINE_MODE")):
@@ -252,6 +253,26 @@ def _get_prisma_command() -> str:
     return "prisma"
 
 
+def push_schema(prisma_command: str, *, timeout: float, env: Mapping[str, str], skip_generate: bool = False) -> None:
+    """Push the schema, then apply the history CHECK constraints Prisma cannot express."""
+    ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
+    flags: Final = ("--skip-generate",) if skip_generate else ()
+    command: Final = (prisma_command, "db", "push", "--accept-data-loss", *flags)
+    prisma_toolchain.run_prisma(command, timeout=timeout, env=env, stdout=None, stderr=None)
+    _apply_resource_version_migration(prisma_command, "schema.prisma", timeout, env)
+
+
+def _apply_resource_version_migration(
+    prisma_command: str, schema_path: str, timeout: float, env: Mapping[str, str]
+) -> None:
+    prisma_toolchain.run_prisma(
+        [prisma_command, "db", "execute", "--schema", schema_path, "--file", str(RESOURCE_VERSION_MIGRATION)],
+        timeout=timeout,
+        env=env,
+        stderr=None,
+    )
+
+
 class ProxyExtrasDBManager:
     @staticmethod
     def _get_prisma_dir() -> str:
@@ -316,20 +337,6 @@ class ProxyExtrasDBManager:
                 env=prisma_env,
             )
 
-            # 3. Mark the migration as applied since it represents current state
-            logger.info("Marking baseline migration as applied...")
-            prisma_toolchain.run_prisma(
-                [
-                    _get_prisma_command(),
-                    "migrate",
-                    "resolve",
-                    "--applied",
-                    "0_init",
-                ],
-                timeout=prisma_command_timeout(),
-                env=prisma_env,
-            )
-
             return True
         except subprocess.TimeoutExpired:
             logger.warning("Migration timed out - the database might be under heavy load.")
@@ -342,7 +349,7 @@ class ProxyExtrasDBManager:
             raise e
 
     @staticmethod
-    def _get_migration_names(migrations_dir: str) -> list:
+    def _get_migration_names(migrations_dir: str) -> list[str]:
         """Get all migration directory names from the migrations folder"""
         migration_paths = glob.glob(f"{migrations_dir}/migrations/*/migration.sql")
         logger.info(f"Found {len(migration_paths)} migrations at {migrations_dir}")
@@ -623,9 +630,20 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _mark_migrations_applied(migrations_dir: str) -> None:
-        migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
-        logger.info(f"Resolving {len(migration_names)} migrations")
-        for migration_name in migration_names:
+        migration_names: Final = ProxyExtrasDBManager._get_migration_names(migrations_dir)
+        if RESOURCE_VERSION_MIGRATION.parent.name in migration_names:
+            _apply_resource_version_migration(
+                _get_prisma_command(),
+                str(Path(migrations_dir) / "schema.prisma"),
+                prisma_command_timeout(),
+                _get_prisma_env(),
+            )
+        # Recording 0_init before validation sends a failed retry through historical migrations.
+        if "0_init" in migration_names:
+            ProxyExtrasDBManager._resolve_specific_migration("0_init")
+        remaining: Final = tuple(name for name in migration_names if name != "0_init")
+        logger.info(f"Resolving {len(remaining)} migrations")
+        for migration_name in remaining:
             try:
                 logger.info(f"Resolving migration: {migration_name}")
                 prisma_toolchain.run_prisma(
@@ -1114,13 +1132,7 @@ class ProxyExtrasDBManager:
             original_dir = os.getcwd()
             os.chdir(migrations_dir)
             try:
-                prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                    timeout=prisma_command_timeout(),
-                    env=_get_prisma_env(),
-                    stdout=None,
-                    stderr=None,
-                )
+                push_schema(_get_prisma_command(), timeout=prisma_command_timeout(), env=_get_prisma_env())
                 return True
             except (
                 subprocess.CalledProcessError,
@@ -1489,6 +1501,235 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def _partial_version_storage(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> str | None:
+        """A first deployment may create empty storage, but must never reset a surviving version."""
+        from psycopg import sql
+
+        agents: Final = sql.Identifier(schema, "LiteLLM_AgentsTable")
+        history: Final = sql.Identifier(schema, "LiteLLM_ResourceVersion")
+        present: Final = connection.execute(
+            """SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass(%s)
+                              AND attname = 'version' AND NOT attisdropped), to_regclass(%s) IS NOT NULL""",
+            (agents.as_string(), history.as_string()),
+        ).fetchone()
+        if present == (True, False):
+            if (
+                connection.execute(sql.SQL("SELECT 1 FROM {} WHERE version <> 0 LIMIT 1").format(agents)).fetchone()
+                is not None
+            ):
+                return "LiteLLM_ResourceVersion"
+        elif present == (False, True):
+            if connection.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(history)).fetchone() is not None:
+                return "LiteLLM_AgentsTable.version"
+        return None
+
+    @staticmethod
+    def _resource_version_drift(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> str | None:
+        """Check existing objects before adoption and require the full schema after migration."""
+        import psycopg
+        from psycopg import sql
+
+        migration: Final = RESOURCE_VERSION_MIGRATION.parent.name
+        catalog: Final = sql.SQL(
+            """WITH storage AS (
+                   SELECT to_regclass(%s) AS agents, to_regclass(%s) AS history,
+                          to_regclass(%s) AS guard, %s AS applied, has_schema_privilege(oid, 'CREATE') AS can_create
+                   FROM pg_namespace WHERE nspname = %s
+               ), history_columns(name, data_type, required, default_expr) AS (
+                   VALUES ('id', 'pg_catalog.text', TRUE, NULL),
+                          ('resource_type', 'pg_catalog.text', TRUE, NULL),
+                          ('resource_id', 'pg_catalog.text', TRUE, NULL),
+                          ('config', 'pg_catalog.jsonb', FALSE, NULL),
+                          ('made_from', 'pg_catalog.int4', FALSE, NULL),
+                          ('from_proposal', 'pg_catalog.bool', TRUE, 'false'),
+                          ('schema_version', 'pg_catalog.int4', TRUE, '1'),
+                          ('restored_from', 'pg_catalog.int4', FALSE, NULL),
+                          ('version', 'pg_catalog.int4', FALSE, NULL),
+                          ('status', 'pg_catalog.text', TRUE, NULL),
+                          ('team_id', 'pg_catalog.text', FALSE, NULL),
+                          ('review_team_id', 'pg_catalog.text', FALSE, NULL),
+                          ('created_by', 'pg_catalog.text', TRUE, NULL),
+                          ('decided_by', 'pg_catalog.text', FALSE, NULL),
+                          ('note', 'pg_catalog.text', FALSE, NULL),
+                          ('created_at', 'pg_catalog.timestamp', TRUE, 'CURRENT_TIMESTAMP'),
+                          ('decided_at', 'pg_catalog.timestamp', FALSE, NULL)
+               ), expected_checks(name, expression) AS (
+                   -- Match pg_get_expr's identifier quoting and type visibility in this session.
+                   VALUES ('LiteLLM_ResourceVersion_deployed_has_version',
+                           format($$((%%I = 'deployed'::%%s) = (%%I IS NOT NULL))$$,
+                                  'status', 'pg_catalog.text'::regtype, 'version')),
+                          ('LiteLLM_ResourceVersion_proposed_is_undecided',
+                           format($$(((%%I = 'proposed'::%%s) = (%%I IS NULL)) AND ((%%I = 'proposed'::%%s) = (%%I IS NULL)))$$,
+                                  'status', 'pg_catalog.text'::regtype, 'decided_by',
+                                  'status', 'pg_catalog.text'::regtype, 'decided_at'))
+               ), expected_indexes(name, key_columns, is_unique, is_primary) AS (
+                   VALUES ('LiteLLM_ResourceVersion_pkey', ARRAY['id'], TRUE, TRUE),
+                          ('LiteLLM_ResourceVersion_resource_type_resource_id_version_key',
+                           ARRAY['resource_type', 'resource_id', 'version'], TRUE, FALSE),
+                          ('LiteLLM_ResourceVersion_status_created_at_id_idx',
+                           ARRAY['status', 'created_at', 'id'], FALSE, FALSE),
+                          ('LiteLLM_ResourceVersion_review_team_id_idx', ARRAY['review_team_id'], FALSE, FALSE),
+                          ('LiteLLM_ResourceVersion_created_by_created_at_idx',
+                           ARRAY['created_by', 'created_at'], FALSE, FALSE)
+               ), history_indexes AS (
+                   SELECT relname, indisvalid, indisready, indpred IS NULL AS unconditional, indisunique, indisprimary,
+                          (to_jsonb(i)->>'indnullsnotdistinct')::boolean IS TRUE AS nulls_equal, indnatts,
+                          ARRAY(
+                              SELECT attname::pg_catalog.text FROM unnest(indkey) WITH ORDINALITY AS key(attnum, position)
+                              JOIN pg_attribute a ON a.attrelid = indrelid AND a.attnum = key.attnum
+                              -- indclass excludes INCLUDE columns, including on servers without indnkeyatts.
+                              WHERE NOT a.attisdropped AND key.position <= cardinality(indclass) ORDER BY key.position
+                          ) AS keys
+                   FROM storage JOIN pg_index i ON indrelid = history JOIN pg_class ON oid = indexrelid
+               ), missing(name) AS (
+                   SELECT 'LiteLLM_AgentsTable.version' FROM storage WHERE (applied OR EXISTS (
+                       SELECT FROM pg_attribute WHERE attrelid = agents AND attname = 'version' AND NOT attisdropped
+                   )) AND NOT EXISTS (
+                       SELECT FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+                       WHERE attrelid = agents AND atttypid = 'pg_catalog.int4'::regtype
+                       AND attname = 'version' AND NOT attisdropped
+                       AND attnotnull AND pg_get_expr(adbin, adrelid) = '0'
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion' FROM storage WHERE applied AND history IS NULL
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion.' || name FROM history_columns CROSS JOIN storage
+                   WHERE history IS NOT NULL AND NOT EXISTS (
+                       SELECT FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+                       WHERE attrelid = history AND attname = history_columns.name AND NOT attisdropped
+                       AND atttypid = data_type::regtype AND attnotnull = required
+                       AND pg_get_expr(adbin, adrelid) IS NOT DISTINCT FROM default_expr
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion.' || a.attname FROM storage
+                   JOIN pg_attribute a ON a.attrelid = history
+                   WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND NOT a.atthasdef
+                   AND a.attidentity = '' AND NOT EXISTS (SELECT FROM history_columns WHERE name = a.attname)
+                   UNION ALL
+                   -- An extra unique key must allow multiple pending proposals per resource.
+                   SELECT relname FROM history_indexes WHERE indisunique
+                   AND NOT EXISTS (SELECT FROM expected_indexes WHERE name = relname)
+                   AND NOT ('id' = ANY(keys) OR
+                            (NOT nulls_equal AND keys @> ARRAY['resource_type', 'resource_id', 'version']))
+                   UNION ALL
+                   SELECT name FROM expected_checks CROSS JOIN storage
+                   LEFT JOIN pg_constraint c ON c.conrelid = history AND c.conname = expected_checks.name
+                   WHERE history IS NOT NULL AND (
+                       (applied AND (c.oid IS NULL OR NOT c.convalidated))
+                       OR (c.oid IS NOT NULL AND (c.contype <> 'c'
+                           OR pg_get_expr(c.conbin, c.conrelid) IS DISTINCT FROM expected_checks.expression))
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion_review_team_id_fkey' FROM storage
+                   WHERE history IS NOT NULL AND NOT EXISTS (
+                       SELECT FROM pg_constraint c
+                       JOIN pg_attribute a ON a.attrelid = history AND a.attname = 'review_team_id'
+                       JOIN pg_class t ON t.oid = c.confrelid AND t.relname = 'LiteLLM_TeamTable'
+                       JOIN pg_attribute k ON k.attrelid = t.oid AND k.attname = 'team_id'
+                       WHERE c.conrelid = history AND c.contype = 'f' AND c.convalidated
+                         AND c.conkey = ARRAY[a.attnum] AND c.confkey = ARRAY[k.attnum]
+                         AND c.confdeltype = 'n' AND c.confupdtype = 'n'
+                         AND t.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = history)
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion_storage_guard' FROM storage
+                   WHERE (guard IS NOT NULL OR (applied AND can_create)
+                          OR (NOT can_create AND EXISTS (
+                              SELECT FROM pg_class WHERE oid IN (agents, history) AND pg_has_role(relowner, 'USAGE')
+                          )))
+                   AND 2 <> (
+                       SELECT count(DISTINCT d.refobjid)
+                       FROM pg_rewrite r JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass
+                       JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                       WHERE r.ev_class = guard AND r.rulename = '_RETURN' AND d.refclassid = 'pg_class'::regclass
+                       AND d.refobjid IN (agents, history) AND a.attname = 'version' AND NOT a.attisdropped
+                   )
+                   UNION ALL
+                   SELECT name FROM expected_indexes CROSS JOIN storage
+                   -- The migration builds absent secondary indexes, but skips existing names.
+                   WHERE (applied OR (is_primary AND history IS NOT NULL)
+                          OR to_regclass(format('%%I.%%I', %s::text, name)) IS NOT NULL) AND NOT EXISTS (
+                       SELECT FROM history_indexes WHERE relname = expected_indexes.name
+                       AND indisvalid AND indisready AND unconditional
+                       AND indisunique = is_unique AND indisprimary = is_primary
+                       AND NOT nulls_equal AND indnatts = cardinality(key_columns) AND keys = key_columns
+                   )
+               )
+               SELECT name FROM missing ORDER BY name"""
+        )
+        tables: Final = (
+            sql.Identifier(schema, "LiteLLM_AgentsTable").as_string(),
+            sql.Identifier(schema, "LiteLLM_ResourceVersion").as_string(),
+            sql.Identifier(schema, "LiteLLM_ResourceVersion_storage_guard").as_string(),
+        )
+        applied: Final = sql.SQL(
+            """SELECT FROM {} WHERE migration_name = %s AND finished_at IS NOT NULL
+               AND rolled_back_at IS NULL LIMIT 1"""
+        ).format(sql.Identifier(schema, "_prisma_migrations"))
+
+        def migration_recorded() -> bool | None:
+            try:
+                return connection.execute(applied, (migration,)).fetchone() is not None
+            except psycopg.errors.UndefinedTable:
+                return False
+            except psycopg.errors.InsufficientPrivilege:
+                return None
+
+        recorded: Final = migration_recorded()
+        rows: Final = connection.execute(catalog, (*tables, recorded is not False, schema, schema)).fetchall()
+        if not rows and recorded is False:
+            partial: Final = ProxyExtrasDBManager._partial_version_storage(connection, schema)
+            if partial:
+                return (
+                    f"Migration {migration} cannot recreate missing {partial} while versioned data survives. "
+                    "Restore matching agent and history data from backup before retrying."
+                )
+        if not rows:
+            return None
+        if recorded is None:
+            ledger: Final = sql.Identifier(schema, "_prisma_migrations").as_string()
+            return (
+                f"Cannot verify migration {migration}. Grant SELECT on {ledger} "
+                "to the upgrade role or set DIRECT_URL to a role that can read it before retrying."
+            )
+        missing: Final = ", ".join(str(name) for (name,) in rows)
+        return (
+            f"Migration {migration} has missing or incompatible storage: {missing}. "
+            "Stop old schema updates and verify a backup before recovery. Recreating storage cannot restore lost data."
+        )
+
+    @staticmethod
+    def check_resource_version_storage(env: Mapping[str, str], *, use_migrate: bool) -> None:
+        database_url: Final = env.get("DATABASE_URL")
+        if not database_url:
+            return
+        try:
+            import psycopg
+        except ImportError as exc:
+            if not use_migrate:
+                raise RuntimeError("Install psycopg to verify resource version storage before prisma db push.") from exc
+            logger.warning("Skipping the resource version storage check because psycopg could not be imported.")
+            return
+
+        direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(env.get("DIRECT_URL") or database_url)
+        schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
+        try:
+            connection: Final = psycopg.connect(direct_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
+        except psycopg.OperationalError as exc:
+            if not use_migrate:
+                raise RuntimeError(f"Cannot verify resource version storage: {_redact_credentials(str(exc))}") from None
+            # Prisma can create a missing database on first deploy.
+            logger.warning("Could not connect for the resource version check before migration.")
+            return
+        try:
+            with connection:
+                refusal: Final = ProxyExtrasDBManager._resource_version_drift(connection, schema)
+        except psycopg.Error as exc:
+            raise RuntimeError(f"Cannot verify resource version storage: {_redact_credentials(str(exc))}") from None
+        if refusal:
+            raise RuntimeError(refusal)
+
+    @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
         Set up the database using either prisma migrate or prisma db push
@@ -1560,18 +1801,23 @@ class ProxyExtrasDBManager:
         (False, Postgres's own error) when one does not."""
         import psycopg
 
-        if not use_migrate:
-            return (True, "The schema is pushed rather than migrated, there is nothing to dry-run.")
+        push_summary: Final = (True, "The schema is pushed rather than migrated, there is nothing to dry-run.")
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
-            return (False, "DATABASE_URL is not set.")
+            return (False, "DATABASE_URL is not set.") if use_migrate else push_summary
         direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(
             os.environ.get("DIRECT_URL") or database_url
         )
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        prisma_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir())
         try:
             with psycopg.connect(direct_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
+                refusal: Final = ProxyExtrasDBManager._resource_version_drift(connection, schema)
+                if refusal:
+                    return (False, refusal)
+                if not use_migrate:
+                    push_error: Final = resource_version_refusal(connection, schema)
+                    return (False, push_error) if push_error else push_summary
+                prisma_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir())
                 result: Final = dry_run(
                     connection,
                     schema,
@@ -1580,6 +1826,8 @@ class ProxyExtrasDBManager:
                 )
         except psycopg.OperationalError as exc:
             return (False, f"Could not reach the database: {_redact_credentials(str(exc))}")
+        except psycopg.Error as exc:
+            return (False, f"Cannot verify resource version storage: {_redact_credentials(str(exc))}")
         return (result.ok, dry_run_report(result))
 
     @staticmethod
@@ -1621,6 +1869,8 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _run_migrations(use_migrate: bool, use_v2_resolver: bool) -> bool:
+        if use_migrate:
+            ProxyExtrasDBManager.check_resource_version_storage(os.environ, use_migrate=True)
         if use_v2_resolver:
             logger.info("Using v2 migration resolver (--use_v2_migration_resolver)")
             return ProxyExtrasDBManager._setup_database_v2(use_migrate=use_migrate)
@@ -1809,13 +2059,7 @@ class ProxyExtrasDBManager:
                     # Use prisma db push with increased timeout
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-                    prisma_toolchain.run_prisma(
-                        [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                        timeout=prisma_command_timeout(),
-                        stdout=None,
-                        stderr=None,
-                        env=_get_prisma_env(),
-                    )
+                    push_schema(_get_prisma_command(), timeout=prisma_command_timeout(), env=_get_prisma_env())
                     return True
             except subprocess.TimeoutExpired:
                 logger.error(

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras.migration_data_checks import pending_migrations
+from litellm_proxy_extras.migration_recovery import RESOURCE_VERSION_MIGRATION
 
 if TYPE_CHECKING:
     import psycopg
@@ -44,7 +45,7 @@ class Rejected:
 class Baseline:
     """A database with tables but no `_prisma_migrations`: the boot baselines it instead of replaying
     history, so the dry run asks the same question the boot does. `refusal` is None when the boot
-    will baseline, otherwise its reason (a custom migration folder, or the schema diff)."""
+    will baseline, otherwise its reason (custom history, schema drift, or invalid resource versions)."""
 
     refusal: str | None
 
@@ -87,6 +88,20 @@ def _attempt(
     except psycopg.Error as exc:
         return clock() - started, exc
     return clock() - started, None
+
+
+def resource_version_refusal(
+    connection: psycopg.Connection[tuple[object, ...]], schema: str, clock: Callable[[], float] = time.monotonic
+) -> str | None:
+    """Check the history constraints omitted by Prisma schema push without persisting any DDL."""
+    from psycopg import sql
+
+    history: Final = sql.Identifier(schema, "LiteLLM_ResourceVersion").as_string(connection)
+    if connection.execute("SELECT to_regclass(%s)", (history,)).fetchone() == (None,):
+        return None
+    migration: Final[Migration] = (RESOURCE_VERSION_MIGRATION.parent.name, RESOURCE_VERSION_MIGRATION.read_text())
+    _, error = _attempt(connection, schema, (migration,), clock)
+    return str(error).strip() if error is not None else None
 
 
 def _run(
@@ -144,7 +159,10 @@ def dry_run(
     `baseline_check` (None when the boot would baseline, otherwise why it refuses) stands in for
     the replay on a database that has tables but no migration history, which the boot baselines."""
     if baseline_check is not None and not _has_ledger(connection, schema) and _has_litellm_tables(connection, schema):
-        return DryRun((), None, Baseline(baseline_check()))
+        refusal: Final = baseline_check()
+        if refusal is not None:
+            return DryRun((), None, Baseline(refusal))
+        return DryRun((), None, Baseline(resource_version_refusal(connection, schema, clock)))
     pending: Final = pending_migrations(connection, schema, migrations_dir)
     return reduce(
         lambda done, position: _run(connection, schema, pending, position, done, clock),
