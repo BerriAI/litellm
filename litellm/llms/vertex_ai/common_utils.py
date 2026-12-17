@@ -1121,13 +1121,15 @@ def _is_untyped_string_enum(schema: Mapping[str, JsonValue]) -> bool:
     )
 
 
-def _type_untyped_string_enums(schema: JsonValue, depth: int = 0) -> None:
-    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
-        return
-    if depth > 0 and _is_untyped_string_enum(schema):
-        schema["type"] = "string"  # rebind-ok: the schema builders edit their own copy in place
-    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
-        _type_untyped_string_enums(subschema, depth=depth + 1)
+def _type_untyped_string_enums(schema: JsonValue) -> None:
+    pending: Final[list[tuple[JsonValue, int]]] = [(schema, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(node, dict):
+            continue
+        if depth > 0 and _is_untyped_string_enum(node):
+            node["type"] = "string"
+        pending.extend((subschema, depth + 1) for subschema in chain.from_iterable(starmap(_subschemas, node.items())))
 
 
 def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int = 0) -> None:
