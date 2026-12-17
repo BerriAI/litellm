@@ -201,6 +201,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
     logged_call_details,
+    logged_request_body,
     logged_request_messages,
     logs_provider_request,
     truncate_base64_in_messages,
@@ -10243,8 +10244,10 @@ def get_standard_logging_object_payload(
                 classifier_audit_fields(
                     MappingProxyType(
                         {
-                            "classifier_input": logging_obj.classifier_input,
-                            "originating_request_masked": proxy_server_request.get("originating_request_masked"),
+                            "classifier_input": logging_obj.classifier_input if logs_provider_request() else None,
+                            "originating_request_masked": logged_request_body(
+                                proxy_server_request.get("originating_request_masked")
+                            ),
                         }
                     )
                 )

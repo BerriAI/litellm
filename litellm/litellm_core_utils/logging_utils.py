@@ -222,6 +222,7 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
 _PART_LIST_KEYS: Final = ("content", "output", "outputs", "images")
 _IMAGE_LIST_KEY: Final = "images"
 _REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
+_CALLER_REQUEST_KEYS: Final = ("body", "originating_request_masked")
 _PROVIDER_REQUEST_KEYS: Final = ("complete_input_dict", "retried_request_body", "raw_request_typed_dict")
 
 
@@ -313,6 +314,14 @@ def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def logged_request_body(body: object) -> object:
+    """Return *body*, the caller's request, as loggers record it under ``litellm.strip_base64_files_from_logs``."""
+    if logs_provider_request():
+        return body
+    fields: Final = as_str_mapping(body)
+    return None if fields is None else _with_logged_messages(fields)
+
+
 def _logged_provider_args(details: Mapping[str, object]) -> Mapping[str, object]:
     additional_args: Final = as_str_mapping(details.get("additional_args"))
     return {} if additional_args is None else {"additional_args": _with_logged_messages(additional_args)}
@@ -321,13 +330,15 @@ def _logged_provider_args(details: Mapping[str, object]) -> Mapping[str, object]
 def _logged_client_request(details: Mapping[str, object]) -> Mapping[str, object]:
     litellm_params: Final = as_str_mapping(details.get("litellm_params"))
     proxy_request: Final = as_str_mapping(litellm_params.get("proxy_server_request")) if litellm_params else None
-    body: Final = as_str_mapping(proxy_request.get("body")) if proxy_request else None
-    if litellm_params is None or proxy_request is None or body is None:
+    if litellm_params is None or proxy_request is None:
         return {}
     return {
         "litellm_params": {
             **litellm_params,
-            "proxy_server_request": {**proxy_request, "body": _with_logged_messages(body)},
+            "proxy_server_request": {
+                key: logged_request_body(value) if key in _CALLER_REQUEST_KEYS else value
+                for key, value in proxy_request.items()
+            },
         }
     }
 

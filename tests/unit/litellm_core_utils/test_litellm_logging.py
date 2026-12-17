@@ -7157,14 +7157,20 @@ def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_
         "messages": messages,
         "input": messages,
         "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
-        "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
+        "litellm_params": {
+            "proxy_server_request": {
+                "url": "/v1/chat/completions",
+                "body": {"messages": messages},
+                "originating_request_masked": {"messages": messages},
+            }
+        },
         "retried_request_body": {"model": "gpt-4o", "messages": messages},
     }
 
     getattr(logging_obj, moment)("sentry", None)
 
     logged: Final = breadcrumb.call_args.kwargs["message"]
-    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((3, 0) if strip else (5, 5))
+    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((4, 0) if strip else (6, 6))
     assert logging_obj.model_call_details["messages"][0]["content"][1]["type"] == "image_url"
 
 
@@ -14265,6 +14271,44 @@ def test_classifier_audit_obeys_message_logging_before_payload_emission(
     else:
         assert "classifier_input" not in payload
         assert "originating_request_masked" not in payload
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("turns_key", ["messages", "input"])
+def test_classifier_audit_drops_attachments_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, turns_key: str
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    question: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    caller_body: Final = {"model": "auto", turns_key: [{"role": "user", "content": [question, image]}]}
+    classifier_body: Final = {"contents": [{"parts": [{"inline_data": {"data": "QUJD"}}]}]}
+    logging_obj.call_type = "acompletion"
+    logging_obj.model_call_details["litellm_params"] = {
+        "metadata": {"internal_call_origin": "autorouter_classifier"},
+        "proxy_server_request": {"body": {}, "originating_request_masked": caller_body},
+    }
+    logging_obj.pre_call(input=[], api_key=None, additional_args={"complete_input_dict": classifier_body})
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={**logging_obj.model_call_details, "call_type": "acompletion"},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    logged: Final = {key: payload[key] for key in ("classifier_input", "originating_request_masked") if key in payload}
+    assert logged == (
+        {"originating_request_masked": {"model": "auto", turns_key: [{"role": "user", "content": [question]}]}}
+        if strip
+        else {"classifier_input": classifier_body, "originating_request_masked": caller_body}
+    )
 
 
 @pytest.mark.parametrize("call_type,origin", [("completion", None), ("aembedding", "autorouter_classifier")])
