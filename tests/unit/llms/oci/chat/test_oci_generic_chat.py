@@ -331,6 +331,25 @@ class TestGenericMessageAdaptation:
             ("TOOL", "call_2", "result_2_second"),
         ]
 
+    def test_duplicate_assistant_tool_call_ids_use_first_position(self):
+        messages = [
+            {"role": "user", "content": "run tools"},
+            _assistant_tool_calls_message("dup", "other", "dup"),
+            _tool_result_message("other", "result_other"),
+            _tool_result_message("dup", "result_dup_first"),
+            _tool_result_message("dup", "result_dup_second"),
+        ]
+
+        adapted = adapt_messages_to_generic_oci_standard(messages)
+
+        assert _message_summaries(adapted) == [
+            ("USER", None, "run tools"),
+            ("ASSISTANT", None, None),
+            ("TOOL", "dup", "result_dup_first"),
+            ("TOOL", "dup", "result_dup_second"),
+            ("TOOL", "other", "result_other"),
+        ]
+
     def test_multi_turn_parallel_tool_rounds_reordered_independently(self):
         messages = [
             {"role": "user", "content": "first question"},

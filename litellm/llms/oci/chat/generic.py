@@ -176,7 +176,9 @@ def _sort_tool_results(
     run: Sequence[OCIMessage],
     tool_calls: Sequence[OCIToolCall],
 ) -> tuple[OCIMessage, ...]:
-    positions: Final[Mapping[str, int]] = {tc.id: pos for pos, tc in enumerate(tool_calls) if tc.id is not None}
+    positions: Final[Mapping[str, int]] = {
+        tc.id: pos for pos, tc in reversed(tuple(enumerate(tool_calls))) if tc.id is not None
+    }
     fallback: Final = len(tool_calls)
 
     def _position(message: OCIMessage) -> int:
