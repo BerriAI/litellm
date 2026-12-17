@@ -20,6 +20,7 @@ func resourceKey() *schema.Resource {
 		ReadContext:   resourceKeyRead,
 		UpdateContext: resourceKeyUpdate,
 		DeleteContext: resourceKeyDelete,
+		CustomizeDiff: validateLoggingCallbackDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -71,11 +72,12 @@ func resourceKey() *schema.Resource {
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
+			loggingCallbackAttr: loggingCallbackSchema(),
 			"server_metadata": {
 				Type:        schema.TypeMap,
 				Computed:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
-				Description: "Every metadata entry the proxy stores for this key, including ones not declared in metadata. Read-only, so drift on undeclared entries shows up on refresh without Terraform taking ownership of them. Entries the provider already exposes as their own attributes (model_rpm_limit, model_tpm_limit, tags, guardrails, enforced_params, allowed_passthrough_routes, rpm_limit_type, tpm_limit_type, prompts) are omitted, and non-string values are JSON encoded",
+				Description: "Read-only metadata stored by the proxy, including entries not declared in metadata. Non-string values are JSON encoded. Entries exposed as separate attributes and callback credential values are omitted.",
 			},
 			"tpm_limit": {
 				Type:     schema.TypeInt,
@@ -286,6 +288,12 @@ func resourceKeyCreate(ctx context.Context, d *schema.ResourceData, m interface{
 
 	key := &Key{}
 	mapResourceDataToKey(d, key)
+	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
+		key.Metadata = mergeKeyMetadata(key.Metadata, nil, nil)
+		if err := writeLoggingCallbackMetadata(d, key.Metadata); err != nil {
+			return diag.FromErr(err)
+		}
+	}
 	// A config-supplied key value becomes the key itself; when absent the
 	// proxy generates one. Write-only attributes are invisible to d.Get in
 	// real Terraform runs, so read the raw config first.
@@ -359,6 +367,9 @@ func resourceKeyRead(ctx context.Context, d *schema.ResourceData, m interface{})
 	}
 
 	d.Set("server_metadata", serverKeyMetadata(key.Metadata))
+	if err := readLoggingCallbacks(d, key.Metadata); err != nil {
+		return diag.FromErr(err)
+	}
 	key.Metadata = declaredKeyMetadata(key.Metadata, d.Get("metadata").(map[string]interface{}))
 	mapKeyToResourceData(d, key)
 	return nil
@@ -467,7 +478,9 @@ func suppressUnconfiguredAllowedRoutes(k, old, new string, d *schema.ResourceDat
 var errKeyGone = errors.New("no longer exists")
 
 func plannedKeyMetadata(c *Client, d *schema.ResourceData) (map[string]interface{}, error) {
-	if !d.HasChange("metadata") {
+	metadataChanged := d.HasChange("metadata")
+	callbacksChanged := d.HasChange(loggingCallbackAttr)
+	if !metadataChanged && !callbacksChanged {
 		return nil, nil
 	}
 	current, err := c.GetKey(d.Id())
@@ -477,8 +490,23 @@ func plannedKeyMetadata(c *Client, d *schema.ResourceData) (map[string]interface
 	if current == nil {
 		return nil, fmt.Errorf("key %s %w", d.Id(), errKeyGone)
 	}
-	oldDeclared, newDeclared := d.GetChange("metadata")
-	return mergeKeyMetadata(current.Metadata, oldDeclared.(map[string]interface{}), newDeclared.(map[string]interface{})), nil
+	var oldDeclared, newDeclared map[string]interface{}
+	if metadataChanged {
+		oldValue, newValue := d.GetChange("metadata")
+		oldDeclared, newDeclared = oldValue.(map[string]interface{}), newValue.(map[string]interface{})
+	}
+	metadata := mergeKeyMetadata(current.Metadata, oldDeclared, newDeclared)
+	if callbacksChanged {
+		for _, field := range keyFieldsStoredInMetadata {
+			if d.HasChange(field) {
+				delete(metadata, field)
+			}
+		}
+		if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+			return nil, err
+		}
+	}
+	return metadata, nil
 }
 
 func declaredKeyMetadata(server, declared map[string]interface{}) map[string]interface{} {
@@ -494,10 +522,14 @@ func declaredKeyMetadata(server, declared map[string]interface{}) map[string]int
 	return result
 }
 
-func serverKeyMetadata(server map[string]interface{}) map[string]string {
+func formatServerMetadata(server map[string]interface{}, excluded []string) map[string]string {
 	result := make(map[string]string, len(server))
 	for k, v := range server {
-		if slices.Contains(keyFieldsStoredInMetadata, k) {
+		if slices.Contains(excluded, k) {
+			continue
+		}
+		v, ok := callbackMetadataForState(k, v)
+		if !ok {
 			continue
 		}
 		if s, ok := v.(string); ok {
@@ -511,6 +543,10 @@ func serverKeyMetadata(server map[string]interface{}) map[string]string {
 		result[k] = string(encoded)
 	}
 	return result
+}
+
+func serverKeyMetadata(server map[string]interface{}) map[string]string {
+	return formatServerMetadata(server, keyFieldsStoredInMetadata)
 }
 
 func mergeKeyMetadata(server, oldDeclared, newDeclared map[string]interface{}) map[string]interface{} {
@@ -541,34 +577,51 @@ func resourceKeyDelete(ctx context.Context, d *schema.ResourceData, m interface{
 	return nil
 }
 
+func configuredKeyFloat(d *schema.ResourceData, attr string) *float64 {
+	configured, hasRaw := attrConfigured(d, attr)
+	if hasRaw {
+		if !configured {
+			return nil
+		}
+		val := d.Get(attr).(float64)
+		return &val
+	}
+	if v, ok := d.GetOk(attr); ok {
+		val := v.(float64)
+		return &val
+	}
+	return nil
+}
+
+func configuredKeyInt(d *schema.ResourceData, attr string) *int {
+	configured, hasRaw := attrConfigured(d, attr)
+	if hasRaw {
+		if !configured {
+			return nil
+		}
+		val := d.Get(attr).(int)
+		return &val
+	}
+	if v, ok := d.GetOk(attr); ok {
+		val := v.(int)
+		return &val
+	}
+	return nil
+}
+
 func mapResourceDataToKey(d *schema.ResourceData, key *Key) {
 	key.KeyType = d.Get("key_type").(string)
 	key.Models = expandStringList(d.Get("models").([]interface{}))
-	if v, ok := d.GetOk("max_budget"); ok {
-		val := v.(float64)
-		key.MaxBudget = &val
-	}
+	key.MaxBudget = configuredKeyFloat(d, "max_budget")
 	key.UserID = d.Get("user_id").(string)
 	key.TeamID = d.Get("team_id").(string)
-	if v, ok := d.GetOk("max_parallel_requests"); ok {
-		val := v.(int)
-		key.MaxParallelRequests = &val
-	}
+	key.MaxParallelRequests = configuredKeyInt(d, "max_parallel_requests")
 	key.Metadata = d.Get("metadata").(map[string]interface{})
-	if v, ok := d.GetOk("tpm_limit"); ok {
-		val := v.(int)
-		key.TPMLimit = &val
-	}
-	if v, ok := d.GetOk("rpm_limit"); ok {
-		val := v.(int)
-		key.RPMLimit = &val
-	}
+	key.TPMLimit = configuredKeyInt(d, "tpm_limit")
+	key.RPMLimit = configuredKeyInt(d, "rpm_limit")
 	key.BudgetDuration = d.Get("budget_duration").(string)
 	key.AllowedCacheControls = expandStringList(d.Get("allowed_cache_controls").([]interface{}))
-	if v, ok := d.GetOk("soft_budget"); ok {
-		val := v.(float64)
-		key.SoftBudget = &val
-	}
+	key.SoftBudget = configuredKeyFloat(d, "soft_budget")
 	key.KeyAlias = d.Get("key_alias").(string)
 	key.Duration = d.Get("duration").(string)
 	key.Aliases = d.Get("aliases").(map[string]interface{})

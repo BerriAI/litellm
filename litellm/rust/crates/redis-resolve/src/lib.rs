@@ -17,7 +17,7 @@ mod tls;
 
 pub use configured::{Surface, resolve};
 pub use error::{Error, Expected, PythonException};
-pub use keys::{Asked, Fallback, FromUrl, Handling, Kwarg, Read, Setting, When};
+pub use keys::{Fallback, FromUrl, Handling, Kwarg, Read, RejectWhen, Setting, When};
 pub use options::is_present;
 
 use options::Options;

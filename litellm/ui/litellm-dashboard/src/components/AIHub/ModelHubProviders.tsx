@@ -7,10 +7,9 @@ import { useTranslation } from "react-i18next";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/cva.config";
-import { displayMode } from "@/lib/decisionModels";
 
 export function formatModelModeLabel(mode: string | undefined): string {
-  const label = (displayMode(mode) ?? "chat").replaceAll("_", " ");
+  const label = (mode ?? "chat").replaceAll("_", " ");
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 

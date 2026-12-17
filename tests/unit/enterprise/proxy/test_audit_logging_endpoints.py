@@ -193,7 +193,8 @@ class _StoredAuditRow(BaseModel):
     updated_values: object = None
 
 
-OLD_TEAM_STATE: Final = {"team_id": "team-1", "max_budget": 5.0, "metadata": {"api_key": "sk-abcdef1234567890"}}
+STORED_SECRET: Final = "-".join(("sk", "abcdef1234567890"))
+OLD_TEAM_STATE: Final = {"team_id": "team-1", "max_budget": 5.0, "metadata": {"api_key": STORED_SECRET}}
 
 
 @pytest.mark.parametrize("field", ["before_value", "updated_values"])
@@ -210,7 +211,7 @@ def test_a_row_stored_as_json_text_is_listed_as_an_object_with_keys_masked(
     assert response.status_code == 200, response.text
     listed: Final = response.json()["audit_logs"][0][field]
     assert {name: listed[name] for name in ("team_id", "max_budget")} == {"team_id": "team-1", "max_budget": 5.0}
-    assert "sk-abcdef1234567890" not in response.text
+    assert STORED_SECRET not in response.text
 
 
 def test_a_row_stored_as_json_text_is_fetched_by_id_as_an_object(mock_prisma_client: MagicMock) -> None:
@@ -222,4 +223,122 @@ def test_a_row_stored_as_json_text_is_fetched_by_id_as_an_object(mock_prisma_cli
 
     assert response.status_code == 200, response.text
     assert response.json()["before_value"]["team_id"] == "team-1"
-    assert "sk-abcdef1234567890" not in response.text
+    assert STORED_SECRET not in response.text
+
+
+WARNING_IGNORE_ENTRIES: Final = [
+    {"id": "debug_logging", "ignore": None},
+    {"id": "env_credential_login", "ignore": {"ignored_by": "admin", "ignored_until": "2026-12-10T00:00:00Z"}},
+]
+NON_OBJECT_STORED_VALUES: Final = (WARNING_IGNORE_ENTRIES, [], 0.5, False, "5m", "true", "null", "0", "")
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NON_OBJECT_STORED_VALUES)
+def test_a_row_stored_as_a_list_or_scalar_is_listed_with_the_stored_value(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [
+        _StoredAuditRow.model_validate({"before_value": {"team_id": "team-1"}}),
+        _StoredAuditRow.model_validate({"id": "non-object-row", field: stored}),
+    ]
+    mock_prisma_client.db.litellm_auditlog.count.return_value = 2
+
+    response: Final = client.get("/audit")
+
+    assert response.status_code == 200, response.text
+    assert [log[field] for log in response.json()["audit_logs"] if log["id"] == "non-object-row"] == [stored]
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NON_OBJECT_STORED_VALUES)
+def test_a_row_stored_as_a_list_or_scalar_is_fetched_by_id_with_the_stored_value(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = _StoredAuditRow.model_validate({field: stored})
+
+    response: Final = client.get("/audit/old-row-1")
+
+    assert response.status_code == 200, response.text
+    assert response.json()[field] == stored
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+def test_a_row_stored_as_json_list_text_is_returned_as_the_list(mock_prisma_client: MagicMock, field: str) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = _StoredAuditRow.model_validate(
+        {field: json.dumps(WARNING_IGNORE_ENTRIES)}
+    )
+
+    response: Final = client.get("/audit/old-row-1")
+
+    assert response.status_code == 200, response.text
+    assert response.json()[field] == WARNING_IGNORE_ENTRIES
+
+
+NATIVE_VALUES_HOLDING_A_SECRET: Final = (
+    [{"id": "provider", "api_key": STORED_SECRET}],
+    {"team_id": "team-1", "metadata": {"api_key": STORED_SECRET}},
+    [[{"api_key": STORED_SECRET}]],
+)
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NATIVE_VALUES_HOLDING_A_SECRET)
+def test_a_row_stored_as_a_native_list_or_object_is_listed_with_keys_masked(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [_StoredAuditRow.model_validate({field: stored})]
+    mock_prisma_client.db.litellm_auditlog.count.return_value = 1
+
+    response: Final = client.get("/audit")
+
+    assert response.status_code == 200, response.text
+    assert STORED_SECRET not in response.text
+    assert type(response.json()["audit_logs"][0][field]) is type(stored)
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NATIVE_VALUES_HOLDING_A_SECRET)
+def test_a_row_stored_as_a_native_list_or_object_is_fetched_by_id_with_keys_masked(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = _StoredAuditRow.model_validate({field: stored})
+
+    response: Final = client.get("/audit/old-row-1")
+
+    assert response.status_code == 200, response.text
+    assert STORED_SECRET not in response.text
+    assert type(response.json()[field]) is type(stored)
+
+
+def _audit_client(role: str | None) -> TestClient:
+    role_app: Final = FastAPI()
+    role_app.include_router(audit_router)
+    role_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    return TestClient(role_app)
+
+
+@pytest.mark.parametrize("role", ["org_admin", "internal_user", "internal_user_viewer", "team", None])
+@pytest.mark.parametrize("path", ["/audit", "/audit/test-audit-log-1"])
+def test_non_proxy_admin_roles_cannot_read_audit_logs(
+    mock_prisma_client: MagicMock, role: str | None, path: str
+) -> None:
+    response: Final = _audit_client(role).get(path)
+
+    assert response.status_code == 403, response.text
+    mock_prisma_client.db.litellm_auditlog.find_many.assert_not_called()
+    mock_prisma_client.db.litellm_auditlog.find_unique.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["proxy_admin", "proxy_admin_viewer"])
+def test_proxy_admin_and_viewer_roles_can_read_audit_logs(mock_prisma_client: MagicMock, role: str) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [AuditLogResponse(**MOCK_AUDIT_LOG)]
+    mock_prisma_client.db.litellm_auditlog.count.return_value = 1
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = AuditLogResponse(**MOCK_AUDIT_LOG)
+    role_client: Final = _audit_client(role)
+
+    list_response: Final = role_client.get("/audit")
+    detail_response: Final = role_client.get("/audit/test-audit-log-1")
+
+    assert list_response.status_code == 200, list_response.text
+    assert detail_response.status_code == 200, detail_response.text

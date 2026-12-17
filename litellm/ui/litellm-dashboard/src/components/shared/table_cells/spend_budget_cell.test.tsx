@@ -115,4 +115,22 @@ describe("SpendBudgetCell", () => {
     expect(screen.getByText("of $50")).toBeInTheDocument();
     expect(screen.queryByLabelText("question-circle")).not.toBeInTheDocument();
   });
+
+  it.each([
+    [0.01, "0.01"],
+    [0.49, "0.49"],
+    [1.5, "1.50"],
+    [10.49, "10.49"],
+    [99.99, "99.99"],
+    [1234.56, "1,234.56"],
+    [0.015, "0.015"],
+    [0.00005, "0.00005"],
+    [0.1 + 0.2, "0.30"],
+    [50, "50"],
+  ])("shows a %s budget as $%s when no budget precision is passed", (maxBudget, formatted) => {
+    render(<SpendBudgetCell spend={0.004} maxBudget={maxBudget} />);
+
+    expect(screen.getByText(`of $${formatted}`)).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuetext", `$0.0040 of $${formatted}`);
+  });
 });

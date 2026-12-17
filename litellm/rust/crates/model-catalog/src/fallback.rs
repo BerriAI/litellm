@@ -43,11 +43,11 @@ impl CapabilityRules {
     pub fn matching(&self, model: &str) -> Option<Fields> {
         let matched: Vec<&CapabilityRule> =
             self.0.iter().filter(|rule| rule.matches(model)).collect();
-        (!matched.is_empty()).then(|| merged(matched))
+        (!matched.is_empty()).then(|| merge_model_info(matched))
     }
 
     pub fn filling(&self, model: &str, provider: &str) -> Fields {
-        merged(
+        merge_model_info(
             self.0
                 .iter()
                 .filter(|rule| rule.fills(provider) && rule.matches(model)),
@@ -91,7 +91,7 @@ fn pattern(rule: &FallbackRule) -> Result<Regex, fancy_regex::Error> {
         .build()
 }
 
-fn merged<'a>(rules: impl IntoIterator<Item = &'a CapabilityRule>) -> Fields {
+fn merge_model_info<'a>(rules: impl IntoIterator<Item = &'a CapabilityRule>) -> Fields {
     rules
         .into_iter()
         .flat_map(|rule| rule.model_info.clone())

@@ -3,8 +3,15 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest";
 
 import type { CredentialItem } from "@/components/networking";
+import type { Team } from "@/components/key_team_helpers/key_list";
 
-import ModelInfoEditForm, { perMillionToPerToken } from "./ModelInfoEditForm";
+import ModelInfoEditForm from "./ModelInfoEditForm";
+import { perMillionToPerToken } from "./model-edit/schema";
+
+const mockUseAuthorized = vi.fn();
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => mockUseAuthorized(),
+}));
 
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
@@ -27,8 +34,11 @@ const renderForm = ({
   onSubmit = vi.fn().mockResolvedValue(undefined),
   isEditing = true,
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
-} = {}) =>
-  render(
+  teams = [] as Team[],
+  premiumUser = true,
+} = {}) => {
+  mockUseAuthorized.mockReturnValue({ premiumUser });
+  return render(
     <ModelInfoEditForm
       localModelData={{
         model_name: "gpt-4o",
@@ -51,9 +61,37 @@ const renderForm = ({
       tagsList={{}}
       credentialsList={credentialsList}
       healthCheckModelOptions={[]}
-      teams={[]}
+      teams={teams}
     />,
   );
+};
+
+describe("ModelInfoEditForm team picker", () => {
+  const teams = [{ team_id: "team-1", team_alias: "alpha" }] as Team[];
+
+  it("lets a premium proxy pick a team and submits it", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, teams, premiumUser: true });
+
+    await user.click(screen.getByText("Select a team"));
+    await user.click(await screen.findByText("alpha (team-1)"));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ team_id: "team-1" }), expect.any(Function));
+  });
+
+  it("disables the Team picker on a non-premium proxy and says why", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ teams, premiumUser: false });
+
+    await user.click(screen.getByText("Select a team"));
+    expect(screen.queryByText("alpha (team-1)")).not.toBeInTheDocument();
+
+    await user.hover(screen.getByText("Team").querySelector("svg")!);
+    expect(await screen.findByText(/This is an enterprise-only feature/)).toBeInTheDocument();
+  });
+});
 
 describe("perMillionToPerToken", () => {
   it.each([

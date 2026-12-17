@@ -129,10 +129,13 @@ class AWSKeyManagementService_V2:
 
 
 def decrypt_env_var() -> Mapping[str, str | bool]:
+    from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
+
+    compute_sigv4_hmac_in_fips_provider_in_a_fips_build()
     # setup client class
     aws_kms: Final = AWSKeyManagementService_V2()
     # iterate through env - for `aws_kms/`
-    new_values: Final = {}
+    new_values: Final[dict[str, str | bool]] = {}
     for k, v in os.environ.items():
         if (k is not None and isinstance(k, str) and k.lower().startswith("litellm_secret_aws_kms")) or (
             v is not None and isinstance(v, str) and v.startswith("aws_kms/")

@@ -1,7 +1,9 @@
 import type { TFunction } from "i18next";
 import React, { useState } from "react";
-import { FormProvider, useForm, useWatch } from "react-hook-form";
+import { useWatch } from "react-hook-form";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ChevronDown, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -21,7 +23,7 @@ import {
   MCPServerCostInfo,
   TRANSPORT,
   TRANSPORT_ITEMS,
-  AUTH_TYPE_ITEMS,
+  mcpAuthTypeItems,
   getMcpOAuthMode,
   MCP_OAUTH2_FLOW_M2M,
   isClientForwardedTokenMode,
@@ -58,15 +60,18 @@ import EnvVarsSection from "./EnvVarsSection";
 import { isAdminRole } from "@/utils/roles";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { useMcpOAuthFlow, type McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
 import { useTestMCPConnection } from "@/hooks/useTestMCPConnection";
 import {
-  MountedFormField,
   MountedFormProvider,
   projectMountedValues,
   useMountRegistry,
   type MountedFormValues,
 } from "@/components/common_components/MountedFormField";
+import { McpFormField as MountedFormField, McpFormProvider } from "./McpFormField";
+import { CREATE_DEFAULTS } from "./mapper";
+import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
 import { allFieldsValue, mountedPaths, resetFields, setFieldsValue, singleBranchChange } from "./mcpFormStore";
 import { numberControl, notOnlyWhitespace, selectControl, selectTriggerControl, textControl } from "./mcpFieldRules";
@@ -99,13 +104,6 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
   }
 };
 
-const CREATE_DEFAULTS: MountedFormValues = {
-  allow_all_keys: false,
-  available_on_public_internet: true,
-  delegate_auth_to_upstream: false,
-  oauth_passthrough: false,
-};
-
 const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   userID,
   userRole,
@@ -120,7 +118,10 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
-  const form = useForm<MountedFormValues>({ mode: "onChange", defaultValues: CREATE_DEFAULTS });
+  const controlPlane = useControlPlane();
+  const authTypeItems = mcpAuthTypeItems(t);
+  const { schema, registerValidation } = useMcpFormSchema();
+  const form = useZodForm(schema, { mode: "onChange", defaultValues: CREATE_DEFAULTS });
   const registry = useMountRegistry();
   const [isLoading, setIsLoading] = useState(false);
   const [costConfig, setCostConfig] = useState<MCPServerCostInfo>({});
@@ -166,7 +167,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     accessToken,
     oauthAccessToken,
     formValues,
-    enabled: true,
+    enabled: !controlPlane,
   });
 
   const authSectionMounted = transportType !== "stdio" && transportType !== "";
@@ -328,6 +329,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       setModalVisible(true);
     }
     if (restored.transportType) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Restore the transport before applying the OAuth draft.
       setTransportType(restored.transportType);
     }
     if (restored.formValues) {
@@ -362,6 +364,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       return;
     }
     setFieldsValue(form, pendingRestoredValues.values);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Keep the mounted-field snapshot in sync with the restored draft.
     setFormValues(pendingRestoredValues.values);
     setPendingRestoredValues(null);
   }, [pendingRestoredValues, form, transportType]);
@@ -378,6 +381,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       .replace(/^_|_$/g, "");
 
     const transport = prefillData.transport || "";
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Apply the catalog draft when the dialog opens.
     setTransportType(transport);
 
     const prefillValues: Record<string, any> = {
@@ -401,8 +405,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       if (Object.keys(stdioObj).length > 0) {
         prefillValues.stdio_config = JSON.stringify(stdioObj, null, 2);
       }
-    } else if (prefillData.url) {
-      prefillValues.url = prefillData.url;
+    } else {
+      if (prefillData.url) prefillValues.url = prefillData.url;
+      prefillValues.auth_type = prefillData.auth_type || null;
     }
 
     setFieldsValue(form, prefillValues);
@@ -412,8 +417,13 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
+      return;
+    }
+    if (!isSameSession()) {
+      toast.error(t("controlPlane.dataplaneChanged"));
       return;
     }
     await handleCreate(projectMountedValues(registry, form.getValues));
@@ -446,6 +456,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     }
     const payload = built.payload;
 
+    const isSameSession = captureProxySession();
     setIsLoading(true);
     try {
       if (accessToken != null) {
@@ -458,6 +469,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
         // backend, so write it to the DB (has_credentials=True). Passthrough
         // forwards a browser-held token, so it stays in sessionStorage only.
         if (oauthTokenResponse?.access_token && response?.server_id) {
+          if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
           const oauthMode = getMcpOAuthMode({
             auth_type: values.auth_type as string | undefined,
             oauth2_flow: values.oauth_flow_type === OAUTH_FLOW.M2M ? MCP_OAUTH2_FLOW_M2M : null,
@@ -556,6 +568,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     if (!aliasManuallyEdited && formValues.server_name) {
       const normalized = formValues.server_name.replace(/\s+/g, "_");
       setFieldsValue(form, { alias: normalized });
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Keep the derived alias synchronized with the mounted fields.
       setFormValues((prev) => ({ ...prev, alias: normalized }));
     }
   }, [formValues.server_name]);
@@ -619,6 +632,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   };
 
   const valuesChangeRef = React.useRef(handleFormValuesChange);
+  // eslint-disable-next-line react-hooks/refs -- The RHF subscription needs the latest handler without resubscribing.
   valuesChangeRef.current = handleFormValuesChange;
 
   React.useEffect(() => {
@@ -655,7 +669,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
         </DialogHeader>
 
         <div className="mt-6">
-          <FormProvider {...form}>
+          <McpFormProvider form={form} registerValidation={registerValidation}>
             <MountedFormProvider value={{ control: form.control, registry }}>
               <form onSubmit={handleSubmit} className="space-y-6">
                 {!isAdmin && (
@@ -879,17 +893,14 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                           }}
                         >
                           {(control) => (
-                            <Select
-                              {...selectControl<string>(control)}
-                              items={AUTH_TYPE_ITEMS.map((item) => ({ ...item, label: t(item.label) }))}
-                            >
+                            <Select {...selectControl<string>(control)} items={authTypeItems}>
                               <SelectTrigger {...selectTriggerControl(control)} className="w-full rounded-lg">
                                 <SelectValue placeholder={t("mcpServers.createMcpServer.auth.typePlaceholder")} />
                               </SelectTrigger>
                               <SelectContent>
-                                {AUTH_TYPE_ITEMS.map((item) => (
+                                {authTypeItems.map((item) => (
                                   <SelectItem key={item.value} value={item.value}>
-                                    {t(item.label)}
+                                    {item.label}
                                   </SelectItem>
                                 ))}
                               </SelectContent>
@@ -959,7 +970,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                     </Collapsible>
                   )}
 
-                  {transportType !== "stdio" && transportType !== "" && isAwsSigV4AuthType && <AwsSigV4Fields />}
+                  {authSectionMounted && isAwsSigV4AuthType && <AwsSigV4Fields />}
 
                   {/* Stdio Configuration - only show for stdio transport */}
                   {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}
@@ -981,41 +992,45 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 </div>
 
                 {/* Connection Status Section */}
-                <div className="mt-8 pt-6 border-t border-border">
-                  <MCPConnectionStatus
-                    formValues={formValues}
-                    tools={tools}
-                    isLoadingTools={isLoadingTools}
-                    toolsError={toolsError}
-                    toolsErrorStatus={toolsErrorStatus}
-                    toolsErrorStackTrace={toolsErrorStackTrace}
-                    canFetchTools={canFetchTools}
-                    fetchTools={fetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-8 pt-6 border-t border-border">
+                    <MCPConnectionStatus
+                      formValues={formValues}
+                      tools={tools}
+                      isLoadingTools={isLoadingTools}
+                      toolsError={toolsError}
+                      toolsErrorStatus={toolsErrorStatus}
+                      toolsErrorStackTrace={toolsErrorStackTrace}
+                      canFetchTools={canFetchTools}
+                      fetchTools={fetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Tool Configuration Section */}
-                <div className="mt-6">
-                  <MCPToolConfiguration
-                    accessToken={accessToken}
-                    formValues={formValues}
-                    allowedTools={allowedTools}
-                    existingAllowedTools={null}
-                    onAllowedToolsChange={setAllowedTools}
-                    hasToolAllowlistInteraction={hasToolAllowlistInteraction}
-                    onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
-                    toolNameToDisplayName={toolNameToDisplayName}
-                    toolNameToDescription={toolNameToDescription}
-                    onToolNameToDisplayNameChange={setToolNameToDisplayName}
-                    onToolNameToDescriptionChange={setToolNameToDescription}
-                    keyTools={keyTools}
-                    externalTools={tools}
-                    externalIsLoading={isLoadingTools}
-                    externalError={toolsError}
-                    externalErrorStatus={toolsErrorStatus}
-                    externalCanFetch={canFetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-6">
+                    <MCPToolConfiguration
+                      accessToken={accessToken}
+                      formValues={formValues}
+                      allowedTools={allowedTools}
+                      existingAllowedTools={null}
+                      onAllowedToolsChange={setAllowedTools}
+                      hasToolAllowlistInteraction={hasToolAllowlistInteraction}
+                      onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
+                      toolNameToDisplayName={toolNameToDisplayName}
+                      toolNameToDescription={toolNameToDescription}
+                      onToolNameToDisplayNameChange={setToolNameToDisplayName}
+                      onToolNameToDescriptionChange={setToolNameToDescription}
+                      keyTools={keyTools}
+                      externalTools={tools}
+                      externalIsLoading={isLoadingTools}
+                      externalError={toolsError}
+                      externalErrorStatus={toolsErrorStatus}
+                      externalCanFetch={canFetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Cost Configuration Section */}
                 <div className="mt-6">
@@ -1040,7 +1055,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 </div>
               </form>
             </MountedFormProvider>
-          </FormProvider>
+          </McpFormProvider>
         </div>
       </DialogContent>
     </Dialog>

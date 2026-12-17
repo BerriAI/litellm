@@ -31,9 +31,14 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     inherited from the native Anthropic config.
     """
 
-    def __init__(self, cache_control_ttl: bool = False) -> None:
+    def __init__(self, cache_control_ttl: bool = False, *, thinking_capabilities: frozenset[str] = frozenset()) -> None:
         super().__init__()
         self._cache_control_ttl: Final = cache_control_ttl
+        self._thinking_capabilities: Final = thinking_capabilities
+
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return self._thinking_capabilities
 
     def is_native_messages_route(self) -> bool:
         return False
@@ -49,8 +54,8 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         headers: dict[str, str],
         model: str,
         messages: Sequence[object],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict[str, str], str | None]:
@@ -83,11 +88,11 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     def transform_anthropic_messages_request(
         self,
         model: str,
-        messages: list[dict],  # mutable-ok: matches dict-typed base signature
-        anthropic_messages_optional_request_params: dict,  # mutable-ok: matches dict-typed base signature
+        messages: list[dict[str, object]],  # mutable-ok: matches dict-typed base signature
+        anthropic_messages_optional_request_params: dict[str, object],  # mutable-ok: matches dict-typed base signature
         litellm_params: GenericLiteLLMParams,
-        headers: dict,  # mutable-ok: matches dict-typed base signature
-    ) -> dict:  # mutable-ok: matches dict-typed base signature
+        headers: dict[str, str],  # mutable-ok: matches dict-typed base signature
+    ) -> dict[str, object]:  # mutable-ok: matches dict-typed base signature
         """
         Anthropic ignores prompt-caching hints it cannot honor, but strict
         non-Anthropic implementations of the Messages API 400 the whole request
@@ -111,8 +116,8 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         if not api_base:
@@ -159,8 +164,8 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         headers: dict[str, str],
         model: str,
         messages: Sequence[object],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict[str, str], str | None]:
@@ -179,8 +184,8 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         return super().get_complete_url(

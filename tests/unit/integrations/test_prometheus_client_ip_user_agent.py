@@ -10,9 +10,11 @@ from litellm.types.integrations.prometheus import (
 
 
 @pytest.mark.asyncio
-async def test_async_post_call_failure_hook_includes_client_ip_user_agent():
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_async_post_call_failure_hook_includes_client_ip_user_agent(metadata_key):
     """
-    Test that async_post_call_failure_hook includes client_ip and user_agent in UserAPIKeyLabelValues
+    Test that async_post_call_failure_hook includes client_ip and user_agent in UserAPIKeyLabelValues,
+    read from `litellm_metadata` on the routes that keep the proxy's metadata there (/v1/messages)
     """
     # Mocking
     # Mocking
@@ -29,11 +31,13 @@ async def test_async_post_call_failure_hook_includes_client_ip_user_agent():
 
     request_data = {
         "model": "gpt-4",
-        "metadata": {
+        metadata_key: {
             "requester_ip_address": "127.0.0.1",
             "user_agent": "test-agent",
         },
     }
+    if metadata_key == "litellm_metadata":
+        request_data["metadata"] = {"user_id": "client-supplied"}
     user_api_key_dict = UserAPIKeyAuth(token="test_token")
     original_exception = Exception("Test exception")
 
@@ -231,7 +235,7 @@ def test_set_llm_deployment_failure_metrics_includes_client_ip_user_agent():
 if __name__ == "__main__":
     import asyncio
 
-    asyncio.run(test_async_post_call_failure_hook_includes_client_ip_user_agent())
+    asyncio.run(test_async_post_call_failure_hook_includes_client_ip_user_agent("metadata"))
     asyncio.run(test_async_post_call_success_hook_includes_client_ip_user_agent())
     test_set_llm_deployment_failure_metrics_includes_client_ip_user_agent()
     print("✅ All client_ip and user_agent tests passed!")
