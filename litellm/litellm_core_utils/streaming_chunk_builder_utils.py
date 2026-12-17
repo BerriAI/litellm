@@ -1750,6 +1750,31 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
     return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
 
 
+def _joined_gemini_replay_fields(provider_field_dicts: Iterable[object]) -> Mapping[str, object]:
+    """Gemini streams a server-side tool call, its response and each thought signature in separate chunks,
+    and the next turn is rejected unless all of them are replayed, so join them instead of keeping the last."""
+    fields: Final = tuple(filter(None, map(object_mapping, provider_field_dicts)))
+    signatures: Final = list(
+        chain.from_iterable(object_items(chunk_fields.get("thought_signatures")) for chunk_fields in fields)
+    )
+    invocations: Final = tuple(
+        invocation
+        for item in chain.from_iterable(
+            object_items(chunk_fields.get("server_side_tool_invocations")) for chunk_fields in fields
+        )
+        if (invocation := object_mapping(item))
+    )
+    invocation_ids: Final = tuple(dict.fromkeys(invocation.get("id") for invocation in invocations))
+    joined_invocations: Final = [
+        dict(chain.from_iterable(half.items() for half in invocations if half.get("id") == invocation_id))
+        for invocation_id in invocation_ids
+    ]
+    return {
+        **({"thought_signatures": signatures} if signatures else {}),
+        **({"server_side_tool_invocations": joined_invocations} if joined_invocations else {}),
+    }
+
+
 def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, object] | None:
     carried: Final = tuple(
         fields
@@ -2020,7 +2045,14 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
     combined_provider_fields: Final = {
         key: value
-        for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
+        for fields in (
+            provider_annotation_fields,
+            citation_fields,
+            *provider_field_dicts,
+            _joined_gemini_replay_fields(
+                provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
+            ),
+        )
         for key, value in fields.items()
         if key != "citation"
     }

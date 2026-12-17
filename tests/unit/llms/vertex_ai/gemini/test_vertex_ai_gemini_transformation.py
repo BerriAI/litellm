@@ -438,6 +438,53 @@ def test_video_url_content_layers_reach_gemini(url: str, media: dict[str, str]) 
     ]
 
 
+_YOUTUBE_URL: Final = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"type": "video_url", "video_url": {"url": _YOUTUBE_URL, "processing": "agentic"}},
+        {"type": "video_url", "video_url": _YOUTUBE_URL, "processing": "AGENTIC"},
+        {"type": "file", "file": {"file_id": _YOUTUBE_URL, "format": "video/mp4", "processing": "agentic"}},
+    ],
+    ids=["nested_video_url", "flat_video_url", "file"],
+)
+def test_video_processing_mode_reaches_gemini_as_media_processing(provider: str, content: dict[str, object]) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        cast(list[AllMessageValues], [{"role": "user", "content": [content]}]),
+        model="gemini-4-argon",
+        custom_llm_provider=provider,
+    )
+
+    assert result == [
+        {
+            "role": "user",
+            "parts": [
+                {"file_data": {"file_uri": _YOUTUBE_URL, "mime_type": "video/mp4"}, "media_processing": "AGENTIC"},
+                {"text": " "},
+            ],
+        }
+    ]
+
+
+def test_video_without_a_processing_mode_sends_no_media_processing() -> None:
+    messages: Final = cast(
+        list[AllMessageValues],
+        [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": _YOUTUBE_URL}}]}],
+    )
+
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+
+    assert result == [
+        {
+            "role": "user",
+            "parts": [{"file_data": {"file_uri": _YOUTUBE_URL, "mime_type": "video/mp4"}}, {"text": " "}],
+        }
+    ]
+
+
 _SOUND_DATA_URL: Final = "data:audio/mpeg;base64,c291bmQ="
 _CLIP_DATA_URL: Final = "data:video/mp4;base64,AAAAGGZ0eXA="
 _SHEET_MIME_TYPE: Final = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

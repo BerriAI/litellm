@@ -224,6 +224,7 @@ def vertex_supported_media_source(
         source,
         detail=None if in_tool_result else source.detail,
         video_metadata=None if in_tool_result else kept_video_metadata,
+        media_processing=None if in_tool_result else source.media_processing,
         document_metadata=None,
         spreadsheet_metadata=None,
         audio_metadata=None,
@@ -734,6 +735,7 @@ def encode_gemini_media_source(
     )
     return {
         **part,
+        **(PartType(media_processing=source.media_processing) if source.media_processing else PartType()),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,
