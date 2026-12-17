@@ -14,13 +14,13 @@ from typing import Final, TypeAlias
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a walked value to the containers the walk reads
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.routing_metrics import routing_metric_error
 
 # The whole numbers a deployment record holds (serde_json's i64 and u64).
 SMALLEST_NUMBER: Final = -(2**63)
 LARGEST_NUMBER: Final = 2**64 - 1
 # A pricing field: `input_cost_per_token`, `cache_read_input_token_cost`, ...
 _COST_FIELD: Final = re.compile(r"cost_per|_cost$")
-_ROUTING_METRICS: Final = ("weight", "rpm", "tpm")
 _Container: TypeAlias = Mapping[object, object] | list[object] | tuple[object, ...]
 
 
@@ -34,33 +34,6 @@ def _reads_as_non_finite(value: object) -> bool:
         return not math.isfinite(float(value))
     except ValueError:
         return False
-
-
-def _reads_as_negative_or_non_finite(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        return False
-    try:
-        number: Final = float(value)
-    except (ValueError, OverflowError):
-        return False
-    return not math.isfinite(number) or number < 0
-
-
-def invalid_routing_metrics(params: Mapping[str, object]) -> tuple[str, ...]:
-    """The ``weight``, ``rpm`` and ``tpm`` of these params the router cannot balance load with."""
-    return tuple(metric for metric in _ROUTING_METRICS if _reads_as_negative_or_non_finite(params.get(metric)))
-
-
-def routing_metric_error(params: Mapping[str, object]) -> str | None:
-    """Why the router cannot balance load with these params' ``weight``, ``rpm`` or ``tpm``, if it cannot."""
-    return next(
-        (
-            f"{metric} is {params[metric]!r}, and the router only balances load with finite values of 0 or more. "
-            "Set it to 0 or more, or remove it."
-            for metric in invalid_routing_metrics(params)
-        ),
-        None,
-    )
 
 
 def _is_cost(key: object) -> bool:

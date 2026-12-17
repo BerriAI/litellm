@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.ptu_pricing import (
     parsed_ptu_shares,
     ptu_config_error,
 )
+from litellm.litellm_core_utils.routing_metrics import routing_metric_error
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import (
@@ -194,7 +195,6 @@ from litellm.router_strategy.complexity_router import (
     normalize_classification_prompt,
 )
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
-from litellm.router_utils.deployment_numbers import routing_metric_error
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
 from litellm.types.proxy.control_plane.fleet_models import (

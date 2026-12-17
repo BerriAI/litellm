@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -122,7 +123,6 @@ from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 from litellm.router_utils.deployment_numbers import (
-    invalid_routing_metrics,
     refuse_unservable_numbers,
     refuse_wide_numbers,
 )
