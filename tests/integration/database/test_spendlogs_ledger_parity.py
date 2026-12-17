@@ -681,7 +681,7 @@ _BUDGETED_TABLES: Final = (
 )
 
 
-def _delivery_served_at(served: datetime, spend: float) -> DeliveryProjection:
+def _delivery_served_at(served: datetime, spend: float, window_start: datetime | None = None) -> DeliveryProjection:
     return DeliveryProjection(
         {
             "request_id": f"served-{served.isoformat()}",
@@ -714,7 +714,9 @@ def _delivery_served_at(served: datetime, spend: float) -> DeliveryProjection:
                         "entity_type": "key",
                         "entity_id": "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
                         "window_duration": "1d",
-                        "window_start": served.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+                        "window_start": (
+                            window_start or served.replace(hour=0, minute=0, second=0, microsecond=0)
+                        ).isoformat(),
                     }
                 ],
             },
@@ -870,7 +872,11 @@ async def _apply_deliveries_served_around_a_reset(
                 transaction,
                 (
                     _delivery_served_at(boundary - timedelta(hours=1), 0.25),
-                    _delivery_served_at(boundary + timedelta(hours=1), 0.5),
+                    _delivery_served_at(
+                        boundary + timedelta(hours=1),
+                        0.5,
+                        boundary - timedelta(days=1) if scenario == "stale_window_stamp" else None,
+                    ),
                 ),
                 prisma_client=client,
                 writer=DBSpendUpdateWriter(),
@@ -898,6 +904,7 @@ async def _apply_deliveries_served_around_a_reset(
         "user_rollover_ceiling_infinite",
         "user_rollover_ceiling_at_budget",
         "user_rollover_without_budget",
+        "stale_window_stamp",
     ],
 )
 @pytest.mark.asyncio
@@ -909,7 +916,8 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
     without a budget of its own follows the proxy's default customer budget or its key's. A customer member follows
     its unexpired override's clock, and customer rows the reset job never resets, with no finite limit, keep every
     charge. A user whose rollover settings earn no credit, with an infinite ceiling, one at its budget or no budget,
-    keeps an exact period too."""
+    keeps an exact period too. A request served after the budget window reset counts in the new window even when
+    the proxy's cached window, which can lag the reset, stamped it with the closed one."""
     await _apply_deliveries_served_around_a_reset(parity_database, monkeypatch, scenario)
 
     with psycopg.connect(parity_database) as connection:

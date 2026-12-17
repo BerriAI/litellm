@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -5,16 +6,22 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import TypeAdapter
 
 from litellm.accounting.budget_periods import (
     PeriodClock,
     ProjectedDelivery,
     current_period_starts,
+    current_window_starts,
+    open_window_charges,
     served_at,
     split_closed_periods,
 )
 from litellm.accounting.delivery_projection import sum_contributions
 from litellm.accounting.projection import Contribution, project
+from litellm.accounting.snapshot import build_accounting_payload
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.utils import ModelResponse, Usage
 
 _PERIOD_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
 _KEY: Final = ("LiteLLM_VerificationToken", (("token", "key"),))
@@ -31,6 +38,31 @@ def _delivery(served: datetime | None, spend: float, key: str = "key") -> Projec
         "team_id": "team",
         "spend": spend,
         "metadata": {"accounting_entities": {"api_key": key, "team_id": "team", "end_user": "customer"}},
+    }
+    return ProjectedDelivery(served, project(row))
+
+
+_WINDOW: Final = (("entity_type", "key"), ("entity_id", "key"), ("window_duration", "1d"))
+
+
+def _window_delivery(served: datetime | None, stamped: datetime) -> ProjectedDelivery:
+    row: Final = {
+        "request_id": f"request-{stamped.isoformat()}",
+        "startTime": _PERIOD_START.isoformat(),
+        "api_key": "key",
+        "spend": 0.25,
+        "metadata": {
+            "accounting_entities": {"api_key": "key"},
+            "accounting_windows": [
+                {
+                    "entity_type": "key",
+                    "entity_id": "key",
+                    "window_duration": "1d",
+                    "window_start": stamped.isoformat(),
+                    "reset_at": (stamped + timedelta(days=1)).isoformat(),
+                }
+            ],
+        },
     }
     return ProjectedDelivery(served, project(row))
 
@@ -130,6 +162,30 @@ def test_a_charge_is_served_when_its_request_ended(row: Mapping[str, object], ex
     assert served_at(row) == expected
 
 
+def test_a_stored_charge_whose_request_has_no_duration_is_served_when_its_request_ended() -> None:
+    ended: Final = _PERIOD_START + timedelta(seconds=10)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "served-model",
+            "custom_llm_provider": "openai",
+            "call_type": "acompletion",
+            "litellm_call_id": "served-request",
+            "litellm_params": {"metadata": {"user_api_key": "key", "status": "success"}},
+        },
+        response_obj=ModelResponse(
+            id="served-request", model="served-model", usage=Usage(prompt_tokens=10, completion_tokens=5)
+        ),
+        start_time=datetime(2026, 11, 1, 23, 59, 50),
+        end_time=ended,
+    )
+    accounting: Final = build_accounting_payload(
+        {**payload, "spend": 0.5}, entities={}, model_access_groups=(), windows=(), router=lambda: None
+    )
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(json.dumps(accounting, default=str))
+    assert payload["request_duration_ms"] is None
+    assert served_at(stored) == ended
+
+
 _EARLIER_RESET: Final = _PERIOD_START - timedelta(days=3)
 
 
@@ -209,3 +265,77 @@ async def test_a_customer_charged_through_keys_with_different_budgets_starts_at_
     )
 
     assert starts == {_CUSTOMER: _PERIOD_START}
+
+
+_CLOSED_WINDOW: Final = _PERIOD_START - timedelta(days=1)
+_NEXT_WINDOW: Final = _PERIOD_START + timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    ("served", "stamped", "counted_in"),
+    [
+        (_PERIOD_START - timedelta(microseconds=1), _CLOSED_WINDOW, None),
+        (_PERIOD_START - timedelta(microseconds=1), _PERIOD_START, None),
+        (_PERIOD_START, _CLOSED_WINDOW, (_PERIOD_START, None)),
+        (_PERIOD_START + timedelta(seconds=30), _CLOSED_WINDOW, (_PERIOD_START, None)),
+        (_PERIOD_START + timedelta(seconds=30), _PERIOD_START, (_PERIOD_START, _NEXT_WINDOW)),
+        (_NEXT_WINDOW + timedelta(seconds=30), _NEXT_WINDOW, (_NEXT_WINDOW, _NEXT_WINDOW + timedelta(days=1))),
+        (None, _CLOSED_WINDOW, (_CLOSED_WINDOW, _PERIOD_START)),
+    ],
+    ids=[
+        "served-before-the-window",
+        "served-before-the-window-stamped-with-it",
+        "served-at-its-start-stamped-with-the-closed-one",
+        "served-inside-it-stamped-with-the-closed-one",
+        "served-inside-it",
+        "served-in-a-window-the-row-has-not-rolled-to",
+        "unknown-time",
+    ],
+)
+def test_a_window_charge_counts_in_the_window_it_was_served_in(
+    served: datetime | None, stamped: datetime, counted_in: tuple[datetime, datetime | None] | None
+) -> None:
+    charges: Final = open_window_charges((_window_delivery(served, stamped),), {_WINDOW: _PERIOD_START})
+
+    assert [
+        (dict(item.values)["window_start"], dict(item.values)["reset_at"], dict(item.increments)["spend"])
+        for item in charges
+    ] == (
+        []
+        if counted_in is None
+        else [(counted_in[0].isoformat(), counted_in[1] and counted_in[1].isoformat(), 0.25)]
+    )
+
+
+def test_a_window_charge_without_a_row_keeps_its_stamp_and_entity_charges_are_left_out() -> None:
+    delivery: Final = _window_delivery(_PERIOD_START + timedelta(seconds=30), _CLOSED_WINDOW)
+
+    charges: Final = open_window_charges((delivery,), {})
+
+    assert charges == tuple(item for item in delivery.contributions if item.table == "LiteLLM_BudgetWindowSpend")
+    assert len(charges) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_starts_where_its_row_holds_it_now_read_as_utc() -> None:
+    transaction: Final = _transaction(
+        {
+            "LiteLLM_BudgetWindowSpend": (
+                {"entity_type": "key", "entity_id": "key", "window_duration": "1d", "window_start": datetime(2026, 11, 2)},
+            )
+        }
+    )
+
+    starts: Final = await current_window_starts(transaction, (_window_delivery(None, _CLOSED_WINDOW),))
+
+    assert starts == {_WINDOW: _PERIOD_START}
+
+
+@pytest.mark.asyncio
+async def test_a_batch_without_window_charges_reads_no_window_rows() -> None:
+    transaction: Final = _transaction({})
+
+    starts: Final = await current_window_starts(transaction, (_delivery(None, 0.25),))
+
+    assert starts == {}
+    transaction.query_raw.assert_not_awaited()

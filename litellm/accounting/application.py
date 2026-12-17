@@ -10,6 +10,8 @@ from litellm.accounting.budget_periods import (
     ProjectedDelivery,
     add_lifetime_spend,
     current_period_starts,
+    current_window_starts,
+    open_window_charges,
     served_at,
     split_closed_periods,
 )
@@ -98,15 +100,19 @@ async def apply_deliveries(
                 UsageUnitIncrement(int(counters["units"]), float(counters["cost"]), int(counters["untracked_units"])),
                 outer_transaction=transaction,
             )
-    windows: Final = tuple(_window(item) for item in contributions if item.table == "LiteLLM_BudgetWindowSpend")
+    windows: Final = sum_contributions(
+        open_window_charges(projected, await current_window_starts(transaction, projected))
+    )
     committed: Final = await commit_window_spend_updates(
         prisma_client,
-        windows,
+        tuple(_window(item) for item in windows),
         outer_transaction=transaction,
         capture_spend=bool(CustomerBudgetAlerting.callbacks()),
         carry_closed_windows=False,
     )
-    return AppliedDeliveries(contributions, committed)
+    return AppliedDeliveries(
+        (*(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend"), *windows), committed
+    )
 
 
 def _window(item: Contribution) -> WindowSpendTransaction:

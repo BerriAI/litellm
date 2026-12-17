@@ -211,6 +211,14 @@ _CLOCKED_TABLES: Final = (
     ),
 )
 
+_WINDOW_TABLE: Final = "LiteLLM_BudgetWindowSpend"
+_WINDOW_KEY_COLUMNS: Final = ("entity_type", "entity_id", "window_duration")
+_WINDOW_STARTS_SQL: Final = (
+    'SELECT entity_type, entity_id, window_duration, window_start FROM "LiteLLM_BudgetWindowSpend" '
+    "WHERE (entity_type, entity_id, window_duration) IN (SELECT * FROM unnest($1::text[], $2::text[], $3::text[])) "
+    'ORDER BY entity_type COLLATE "C", entity_id COLLATE "C", window_duration COLLATE "C" FOR NO KEY UPDATE'
+)
+
 _LIFETIME_KEY_SPEND_SQL: Final = """
 UPDATE "LiteLLM_VerificationToken" AS e
 SET total_spend = e.total_spend + charge.cost
@@ -237,6 +245,18 @@ class _Clock(BaseModel):
 
 
 _CLOCKS: Final = TypeAdapter(tuple[_Clock, ...])
+
+
+class _WindowStart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    entity_type: str
+    entity_id: str
+    window_duration: str
+    window_start: datetime
+
+
+_WINDOW_STARTS: Final = TypeAdapter(tuple[_WindowStart, ...])
 _SERVED_AT: Final = TypeAdapter(datetime)
 _DURATION_MS: Final = TypeAdapter(float)
 
@@ -275,8 +295,8 @@ def _elapsed(value: object) -> timedelta:
 
 
 def served_at(row: Mapping[str, object]) -> datetime | None:
-    """When the charge was incurred, the request's end, which is when the live spend path charges it. Accounting
-    rows carry the start and the duration rather than the end."""
+    """When the charge was incurred, the request's end, which is when the live spend path charges it. Rows queued
+    before accounting payloads carried the end have only the start and the duration."""
     end: Final = _moment(row.get("endTime"))
     if end is not None:
         return end
@@ -390,6 +410,64 @@ def split_closed_periods(projected: Iterable[ProjectedDelivery], starts: Mapping
         current=tuple(_without_spend(item) if closed else item for item, closed in flagged),
         closed=tuple(item for item, closed in flagged if closed),
     )
+
+
+async def current_window_starts(
+    transaction: LedgerTransaction, projected: Sequence[ProjectedDelivery]
+) -> Mapping[tuple[tuple[str, str], ...], datetime]:
+    """Locks every charged budget window row, in the order the window writer locks them, then reads the start of
+    the window each row holds now."""
+    keys: Final = tuple(
+        dict.fromkeys(
+            tuple(dict(item.key)[column] for column in _WINDOW_KEY_COLUMNS)
+            for item in chain.from_iterable(delivery.contributions for delivery in projected)
+            if item.table == _WINDOW_TABLE
+        )
+    )
+    if not keys:
+        return MappingProxyType({})
+    rows: Final = _WINDOW_STARTS.validate_python(
+        await transaction.query_raw(_WINDOW_STARTS_SQL, *(list(column) for column in zip(*keys)))
+    )
+    return MappingProxyType(
+        {
+            tuple(zip(_WINDOW_KEY_COLUMNS, (row.entity_type, row.entity_id, row.window_duration))): _as_utc(
+                row.window_start
+            )
+            for row in rows
+        }
+    )
+
+
+def _open_window_charge(
+    item: Contribution, served: datetime | None, starts: Mapping[tuple[tuple[str, str], ...], datetime]
+) -> tuple[Contribution, ...]:
+    start: Final = starts.get(item.key)
+    if start is None or served is None:
+        return (item,)
+    if served < start:
+        return ()
+    stamped: Final = _moment(dict(item.values).get("window_start"))
+    if stamped is None or stamped >= start:
+        return (item,)
+    values: Final = tuple(
+        (column, start.isoformat() if column == "window_start" else None if column == "reset_at" else value)
+        for column, value in item.values
+    )
+    return (replace(item, values=values),)
+
+
+def open_window_charges(
+    projected: Iterable[ProjectedDelivery], starts: Mapping[tuple[tuple[str, str], ...], datetime]
+) -> tuple[Contribution, ...]:
+    """Each budget window charge in the window its row holds now. A charge served before that window started is
+    dropped, since its own window already closed. One served since is moved into that window even when its request
+    was stamped with the window before, because a proxy reads the window from a cache that can lag the reset."""
+    charges: Final = chain.from_iterable(
+        ((item, delivery.served_at) for item in delivery.contributions if item.table == _WINDOW_TABLE)
+        for delivery in projected
+    )
+    return tuple(chain.from_iterable(_open_window_charge(item, served, starts) for item, served in charges))
 
 
 async def add_lifetime_spend(transaction: LedgerTransaction, closed: Sequence[Contribution]) -> None:
