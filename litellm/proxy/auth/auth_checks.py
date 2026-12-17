@@ -3835,9 +3835,20 @@ async def _upsert_team(team_id: str, prisma_client: PrismaClient) -> LiteLLM_Tea
             _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
         )
         if created_concurrently is None:
-            raise TeamUpsertFailedError(team_id, error.message, error_status_code(error, 500)) from error
+            raise TeamUpsertFailedError(
+                team_id, _creation_failure_reason(error), error_status_code(error, 500)
+            ) from error
         return created_concurrently
     return LiteLLM_TeamTableCachedObj.model_validate(created)
+
+
+def _creation_failure_reason(error: ProxyException) -> str:
+    from litellm.proxy.common_request_processing import serialize_http_exception_detail
+
+    refusal: Final = error.__cause__ or error.__context__
+    if not isinstance(refusal, HTTPException):
+        return error.message
+    return serialize_http_exception_detail(refusal.detail)[0]
 
 
 async def _get_team_object_from_user_api_key_cache(

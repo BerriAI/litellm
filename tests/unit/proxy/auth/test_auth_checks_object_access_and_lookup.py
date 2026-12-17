@@ -124,7 +124,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from tests.unit.proxy.rust_auth_stores import FakeBudgetStore, FakeEndUserStore, FakeUserStore
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
@@ -2285,12 +2285,16 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
 @patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
 async def test_a_team_upsert_the_organization_refuses_fails_with_the_organizations_reason(mock_new_team, monkeypatch):
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
-    mock_new_team.side_effect = ProxyException(
-        message="Model 'approved-model' not in organization's allowed models.",
-        type=ProxyErrorTypes.bad_request_error,
-        param=None,
-        code=400,
-    )
+
+    async def refuse_as_new_team_does(**kwargs: object) -> None:
+        try:
+            raise HTTPException(
+                status_code=400, detail={"error": "Model 'approved-model' not in organization's allowed models."}
+            )
+        except HTTPException as refusal:
+            raise handle_exception_on_proxy(refusal)
+
+    mock_new_team.side_effect = refuse_as_new_team_does
 
     with pytest.raises(HTTPException) as raised:
         await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
