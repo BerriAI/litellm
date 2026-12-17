@@ -50,6 +50,7 @@ import {
   testConnectionRequest,
 } from "./networking";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
+import { ModelEffectivePricing } from "@/components/molecules/models/ModelEffectivePricing";
 import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingSummary";
 import UpdateModelCredentialsModal from "./update_model_credentials_modal";
 import ModelInfoEditForm from "./ModelInfoEditForm";
@@ -648,6 +649,10 @@ export default function ModelInfoView({
                 <ModelPricingSummary model={modelData} />
               </Card>
             </div>
+
+            <Card className="mb-6 block p-6">
+              <ModelEffectivePricing modelInfo={modelData.model_info} />
+            </Card>
 
             {/* Audit info shown as a subtle banner below the overview */}
             <div className="mb-6 text-sm text-muted-foreground flex items-center gap-x-6">

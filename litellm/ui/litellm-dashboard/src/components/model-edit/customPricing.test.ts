@@ -98,19 +98,20 @@ describe("buildPricingPatch", () => {
   };
 
   it("removes every custom price and sets none when custom pricing is turned off", () => {
-    const patch = buildPricingPatch({
+    const edit = {
       customPricing: false,
       values: { ...blankValues, input_cost: 0.000009 },
       isFieldTouched: touched("input_cost"),
       stored,
-    });
+    };
+    const patch = buildPricingPatch(edit);
 
     expect(patch.set).toEqual({});
     expect(patch.remove.sort()).toEqual(["input_cost_per_token", "input_cost_per_token_above_272k_tokens"]);
   });
 
   it("sets only the prices the user changed and leaves the rest to the cost map", () => {
-    const patch = buildPricingPatch({
+    const edit = {
       customPricing: true,
       values: {
         ...blankValues,
@@ -123,7 +124,8 @@ describe("buildPricingPatch", () => {
       },
       isFieldTouched: touched("output_cost", "input_cost_per_token_above_272k_tokens"),
       stored,
-    });
+    };
+    const patch = buildPricingPatch(edit);
 
     expect(patch).toEqual({
       set: { output_cost_per_token: 0.00002, input_cost_per_token_above_272k_tokens: 0.000006 },
@@ -132,12 +134,13 @@ describe("buildPricingPatch", () => {
   });
 
   it("clears a blanked base price with null and removes a blanked long context price", () => {
-    const patch = buildPricingPatch({
+    const edit = {
       customPricing: true,
       values: { ...blankValues, long_context_costs: { input_cost_per_token_above_272k_tokens: null } },
       isFieldTouched: touched("output_cost", "input_cost_per_token_above_272k_tokens"),
       stored,
-    });
+    };
+    const patch = buildPricingPatch(edit);
 
     expect(patch).toEqual({
       set: { output_cost_per_token: null },
@@ -146,22 +149,24 @@ describe("buildPricingPatch", () => {
   });
 
   it("defaults an untouched blank cache read price to a changed input price", () => {
-    const patch = buildPricingPatch({
+    const edit = {
       customPricing: true,
       values: { ...blankValues, input_cost: 0.000003 },
       isFieldTouched: touched("input_cost"),
       stored,
-    });
+    };
+    const patch = buildPricingPatch(edit);
 
     expect(patch.set).toEqual({ input_cost_per_token: 0.000003, cache_read_input_token_cost: 0.000003 });
   });
   it("does not turn an untouched cost map cache read price into an override when the input price changes", () => {
-    const patch = buildPricingPatch({
+    const edit = {
       customPricing: true,
       values: { ...blankValues, input_cost: 0.000009, cache_read_cost: 0.00000025 },
       isFieldTouched: touched("input_cost"),
       stored,
-    });
+    };
+    const patch = buildPricingPatch(edit);
 
     expect(patch.set).toEqual({ input_cost_per_token: 0.000009 });
   });

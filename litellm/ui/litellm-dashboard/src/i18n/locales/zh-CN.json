@@ -21351,6 +21351,15 @@
       "schedule": "设置计划"
     }
   },
+  "modelEffectivePricing": {
+    "title": "生效价格",
+    "description": "代理为此模型跟踪支出时使用的所有价格。自定义价格来自“编辑设置”中的自定义定价，刷新成本映射时保持不变。",
+    "empty": "此模型未设置任何价格，因此其请求按 $0 跟踪。",
+    "columns": { "field": "价格字段", "price": "价格", "source": "来源" },
+    "perMillionTokens": "${{cost}} / 1M tokens",
+    "perUnit": "${{cost}}",
+    "source": { "custom": "自定义", "costMap": "成本映射" }
+  },
   "modelPricingSummary": {
     "followsCostMap": "沿用模型定价表",
     "customPricing": "自定义定价",
