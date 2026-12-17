@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
@@ -238,7 +239,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     registered_model_info,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.ptu_pricing import is_covered_by_ptu
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,

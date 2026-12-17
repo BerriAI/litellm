@@ -309,24 +309,6 @@ def ptu_terms(model_info: Mapping[str, object]) -> PTUTerms | None:
     )
 
 
-def is_covered_by_ptu(
-    model_info: Mapping[str, object],
-    response_headers: Mapping[str, object] | None,
-    additional_headers: Mapping[str, object] | None,
-) -> bool:
-    """Whether the reserved capacity's flat cost already pays for this request, so nothing is billed per token.
-
-    Both conditions hold or the request is priced per token. Without the flag no flat cost accrues, so
-    skipping the per-token cost would serve the deployment for free. A request Azure spilled onto
-    pay-as-you-go capacity is not served by the reservation, so it keeps its per-token price.
-    """
-    if ptu_terms(model_info) is None:
-        return False
-    if not is_ptu_cost_attribution_enabled():
-        return False
-    return azure_spillover(response_headers, additional_headers) is None
-
-
 def is_spilled_over_ptu_request(
     model_info: Mapping[str, object],
     response_headers: Mapping[str, object] | None,

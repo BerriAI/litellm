@@ -93,6 +93,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
+from litellm.cost.shared.ptu import additional_headers_of, call_is_covered_by_ptu, deployment_model_info
 from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
@@ -205,7 +206,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
-from litellm.litellm_core_utils.ptu_pricing import is_covered_by_ptu, is_spilled_over_ptu_request
+from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
@@ -3274,6 +3275,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def route_prices_call(self) -> bool:
         return self._route_prices
 
+    def _only_additional_response_cost(self) -> float:
+        self.cost_breakdown = None
+        additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
+        return additional_cost if isinstance(additional_cost, (int, float)) and additional_cost > 0 else 0.0
+
     def response_cost_calculator(
         self,
         result: object,
@@ -3297,13 +3303,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
         if claude_subscription_covers_cost(subscription_usage):
-            self.cost_breakdown = None
-            subscription_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
-            return (
-                subscription_additional_cost
-                if isinstance(subscription_additional_cost, (int, float)) and subscription_additional_cost > 0
-                else 0.0
-            )
+            return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
             return None
@@ -3313,14 +3313,8 @@ class Logging(LiteLLMLoggingBaseClass):
         ):
             return 0.0
 
-        if self.covered_by_ptu_for(result):
-            self.cost_breakdown = None
-            ptu_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
-            return (
-                ptu_additional_cost
-                if isinstance(ptu_additional_cost, (int, float)) and ptu_additional_cost > 0
-                else 0.0
-            )
+        if call_is_covered_by_ptu(self, result):
+            return self._only_additional_response_cost()
 
         transformed_result: Final = self._generate_content_result_as_model_response(result)
         response_result: Final[object] = (
@@ -3639,7 +3633,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
-        if self.covered_by_ptu_for(result):
+        if call_is_covered_by_ptu(self, result):
             return True
         return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
 
@@ -3674,16 +3668,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def spilled_over_ptu_for(self, result: object) -> bool:
         return is_spilled_over_ptu_request(
-            model_info=_deployment_model_info(getattr(self, "litellm_params", None)),
+            model_info=deployment_model_info(getattr(self, "litellm_params", None)),
             response_headers=self.model_call_details.get("response_headers"),
-            additional_headers=_additional_headers_of(result),
-        )
-
-    def covered_by_ptu_for(self, result: object) -> bool:
-        return is_covered_by_ptu(
-            model_info=_deployment_model_info(getattr(self, "litellm_params", None)),
-            response_headers=self.model_call_details.get("response_headers"),
-            additional_headers=_additional_headers_of(result),
+            additional_headers=additional_headers_of(result),
         )
 
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
@@ -8977,28 +8964,6 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     if litellm.callback_settings:
         return dict(litellm.callback_settings.get(callback_name, {}))
     return {}
-
-
-def _additional_headers_of(result: object) -> Mapping[str, object] | None:
-    hidden_params: Final[object] = getattr(result, HIDDEN_PARAMS_ATTR, None)
-    headers: Final[object] = (
-        hidden_params.get("additional_headers")
-        if isinstance(hidden_params, dict)
-        else getattr(hidden_params, "additional_headers", None)
-    )
-    return dict(headers) if isinstance(headers, Mapping) else None
-
-
-def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The router-stamped deployment model_info from whichever metadata field carries it."""
-    if litellm_params is None:
-        return MappingProxyType({})
-    for metadata_key in ("metadata", "litellm_metadata"):
-        if not isinstance(metadata := litellm_params.get(metadata_key), Mapping):
-            continue
-        if model_info := metadata.get("model_info"):
-            return model_info
-    return MappingProxyType({})
 
 
 def use_custom_pricing_for_model(litellm_params: object) -> bool:

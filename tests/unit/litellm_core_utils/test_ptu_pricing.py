@@ -8,7 +8,6 @@ import pytest
 
 from litellm.litellm_core_utils.ptu_pricing import (
     azure_spillover,
-    is_covered_by_ptu,
     is_spilled_over_ptu_request,
     ptu_config_error,
     ptu_identity_error,
@@ -22,11 +21,6 @@ _VALID = {
     "cost_per_ptu_per_hour": 0.02,
     "ptu_effective_from": "2026-01-01T00:00:00Z",
 }
-
-
-def _covered(model_info, enabled=True, response_headers=None, additional_headers=None):
-    with patch.dict(os.environ, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True" if enabled else ""}, clear=False):
-        return is_covered_by_ptu(model_info, response_headers, additional_headers)
 
 
 def test_a_complete_reservation_is_accepted():
@@ -80,7 +74,6 @@ def test_an_incomplete_reservation_accrues_nothing(override):
     """Anything the rollup declines to charge must also decline to be zeroed, or the
     deployment serves its traffic for free with nothing charged in its place."""
     assert ptu_terms({**_VALID, **override}) is None
-    assert _covered({**_VALID, **override}) is False
 
 
 def test_a_naive_start_is_read_as_utc():
@@ -97,27 +90,6 @@ def test_an_offset_start_is_converted_rather_than_relabelled():
 
     assert terms is not None
     assert terms.effective_from == datetime(2026, 5, 1, 17, 0, tzinfo=timezone.utc)
-
-
-def test_no_request_is_covered_while_the_feature_is_off():
-    assert _covered(_VALID, enabled=False) is False
-
-
-def test_a_request_the_reservation_serves_is_covered():
-    assert _covered(_VALID) is True
-    assert _covered(_VALID, response_headers={"x-ms-is-spilled-over": "false"}) is True
-
-
-@pytest.mark.parametrize(
-    "headers",
-    [
-        {"response_headers": {"x-ms-is-spilled-over": "True"}},
-        {"additional_headers": {"llm_provider-x-ms-is-spilled-over": "true"}},
-    ],
-    ids=["raw-headers", "processed-headers"],
-)
-def test_a_request_azure_spilled_onto_pay_as_you_go_is_not_covered(headers):
-    assert _covered(_VALID, **headers) is False
 
 
 def test_a_complete_reservation_has_no_error():
@@ -426,7 +398,3 @@ def test_the_split_is_named_after_the_deployment_when_the_caller_supplies_one():
     assert error is not None
     assert "'gpt-4.1-ptu'" in error
     assert "1 of 100 allocated" in error
-
-
-def test_a_split_reservation_covers_its_requests_like_a_single_team_one():
-    assert _covered(_SHARED) is True
