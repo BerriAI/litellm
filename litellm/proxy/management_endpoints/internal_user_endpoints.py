@@ -2701,7 +2701,7 @@ async def get_users(
     user_email: str | None = fastapi.Query(default=None, description="Filter users by partial email match"),
     search: str | None = fastapi.Query(
         default=None,
-        description="Combined search: matches users whose 'user_id' or 'user_email' contains the value (case-insensitive).",
+        description="Combined search: matches users whose 'user_id', 'user_email', or 'user_alias' contains the value (case-insensitive).",
     ),
     team: str | None = fastapi.Query(default=None, description="Filter users by team id"),
     page: int = fastapi.Query(default=1, ge=1, description="Page number"),
@@ -2734,7 +2734,7 @@ async def get_users(
         user_email: Optional[str]
             Filter users by partial email match
         search: Optional[str]
-            Combined search: matches users whose user_id or user_email contains the value (case-insensitive)
+            Combined search: matches users whose user_id, user_email, or user_alias contains the value (case-insensitive)
         team: Optional[str]
             Filter users by team id. Will match if user has this team in their teams array.
         page: int
@@ -2813,7 +2813,7 @@ async def get_users(
     ## Filter any none fastapi.Query params - e.g. where_conditions: {'user_email': {'contains': Query(None), 'mode': 'insensitive'}, 'teams': {'has': Query(None)}}
     where: Final[Mapping[str, object]] = {
         key: value
-        for key, value in (*where_conditions.items(), *_user_search_where(search).items())
+        for key, value in (*where_conditions.items(), *_user_search_where(search, include_alias=True).items())
         if value is not None
     }
 

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -13,6 +14,7 @@ from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -62,7 +64,7 @@ def get_provider_for_cost_calc(
     if model is None:
         return None
     try:
-        _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
+        _, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
     except Exception as e:
         verbose_logger.debug(
             "litellm.cost.dispatch.py::_get_provider_for_cost_calc() - Error inferring custom_llm_provider - %s", e
@@ -242,6 +244,46 @@ def pricing_provider_for_cost_candidate(
     return current_provider if isinstance(current_provider, str) else None
 
 
+_AZURE_SERVED_MODEL_HEADER: Final = "x-ms-served-model"
+_AZURE_DEPLOYMENT_ROUTES: Final = re.compile(r"^(?:(?:responses|o_series|gpt5_series)/)+")
+
+
+def _azure_deployment_name(requested_model: str) -> str:
+    return _AZURE_DEPLOYMENT_ROUTES.sub("", requested_model.removeprefix("azure/"), count=1)
+
+
+def _azure_served_model(
+    completion_response: object, requested_model: str | None, custom_llm_provider: str | None
+) -> str | None:
+    """Azure's Responses API answers with the deployment name as ``model`` and names the model that ran in a header."""
+    response_model: Final[object] = _get_response_model(completion_response)
+    if custom_llm_provider != "azure" or not isinstance(response_model, str) or requested_model is None:
+        return None
+    deployment: Final = _azure_deployment_name(requested_model)
+    if response_model != deployment or any(_resolves_to_rates(name, "azure") for name in {requested_model, deployment}):
+        return None
+    hidden_params: Final[object] = getattr(completion_response, "_hidden_params", None)
+    headers: Final = _str_keyed(_str_keyed(hidden_params).get("headers"))
+    return next(
+        (
+            value
+            for name, value in headers.items()
+            if name.lower() == _AZURE_SERVED_MODEL_HEADER and isinstance(value, str) and value
+        ),
+        None,
+    )
+
+
+_STR_KEYED: Final = TypeAdapter(dict[str, object])
+
+
+def _str_keyed(value: object) -> Mapping[str, object]:
+    try:
+        return _STR_KEYED.validate_python(value)
+    except ValidationError:
+        return {}
+
+
 def invoked_model_id_for_cost(
     optional_params: object,
     logging_obj: LitellmLoggingObject | None,
@@ -274,8 +316,10 @@ def select_model_name_for_cost_calc(
 
     completion_response_model: Final = _get_response_model(completion_response)
     hidden_params: Final[dict | None] = getattr(completion_response, "_hidden_params", None)
-    provider_response_model: Final = get_hidden_str_for_cost_calc(hidden_params, "provider_response_model")
     requested_model: Final = model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name")
+    provider_response_model: Final = get_hidden_str_for_cost_calc(
+        hidden_params, "provider_response_model"
+    ) or _azure_served_model(completion_response, requested_model, custom_llm_provider)
     priced_base_model: Final = base_model_for_pricing(base_model)
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
     configured_model: Final = model or (

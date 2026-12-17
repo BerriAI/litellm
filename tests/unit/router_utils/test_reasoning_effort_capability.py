@@ -212,6 +212,30 @@ class TestNoneLevelPolarity:
         assert refused is not None and "none" not in refused
         assert accepted is not None and "none" in accepted
 
+    def test_claude_on_google_cloud_advertises_the_reasoning_efforts_first_party_claude_does(
+        self, local_model_cost_map: None
+    ):
+        from litellm.utils import get_model_info_helper
+
+        route_models: Final = tuple(
+            key.split("/", 1)[1]
+            for key, row in litellm.model_cost.items()
+            if row.get("litellm_provider") == "anthropic_google_cloud"
+        )
+        shared_models: Final = tuple(
+            model for model in route_models if litellm.model_cost.get(model, {}).get("litellm_provider") == "anthropic"
+        )
+
+        def efforts(model: str, provider: str) -> list[str] | None:
+            return resolve_supported_reasoning_efforts(
+                dict(get_model_info_helper(model=model, custom_llm_provider=provider)), deployment_is_mapped=True
+            )
+
+        assert shared_models
+        assert {model: efforts(model, "anthropic_google_cloud") for model in shared_models} == {
+            model: efforts(model, "anthropic") for model in shared_models
+        }
+
     @pytest.mark.parametrize(
         ("provider", "model_key"),
         [("kyma", "kyma/claude-fable-5"), ("github_copilot", "github_copilot/claude-fable-5")],
