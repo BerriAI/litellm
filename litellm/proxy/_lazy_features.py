@@ -92,12 +92,14 @@ def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -
 
 
 def _include_skill_hub(app: "FastAPI", module: object) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import router as refresh_schedule_router
     from litellm.proxy.discovery_endpoints.skill_hub_submissions import router
     from litellm.proxy.discovery_endpoints.skill_scanning import router as scan_router
 
     _include_router()(app, module)
     app.include_router(router)
     app.include_router(scan_router)
+    app.include_router(refresh_schedule_router)
 
 
 @dataclass(frozen=True)
