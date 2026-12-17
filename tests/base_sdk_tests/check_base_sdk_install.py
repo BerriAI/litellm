@@ -49,7 +49,9 @@ def _base_closure(pending: frozenset[str], reached: frozenset[str] = frozenset()
     if not pending:
         return reached
     expanded: Final = reached | pending
-    return _base_closure(frozenset(chain.from_iterable(_base_requirements(name) for name in pending)) - expanded, expanded)
+    return _base_closure(
+        frozenset(chain.from_iterable(_base_requirements(name) for name in pending)) - expanded, expanded
+    )
 
 
 def check_environment_is_base_only() -> str:
@@ -92,12 +94,15 @@ def check_import() -> str:
 
 
 def check_native_extension() -> str:
-    import litellm
+    spec: Final = importlib.util.find_spec("litellm.rust_bridge._rust")
+    import litellm.rust_bridge._rust as bridge
+    import litellm_runtime._rust as native
     from litellm.rust_bridge import _rust
 
     native_path: Final = Path(_rust.__file__).resolve()
-    package_path: Final = Path(litellm.__file__).resolve().parent
-    _require(native_path.parent == package_path / "rust_bridge", "native extension is outside the SDK package")
+    _require(native_path.is_relative_to(Path(sys.prefix).resolve()), "native module is outside the installed environment")
+    _require(bridge is _rust is native, "the SDK and runtime loaded different native modules")
+    _require(spec is not None and spec.origin == _rust.__file__, "discovery failed to find the installed native module")
     _require(any(str(native_path).endswith(suffix) for suffix in EXTENSION_SUFFIXES), "native module is not compiled")
     _require(_rust.trace_encode_error("ping") == b"\x12\x04ping", "native OTLP error encoding failed")
     return f"loaded and exercised {native_path}"
@@ -220,8 +225,12 @@ def check_bedrock_credential_resolution() -> str:
     if importlib.util.find_spec("boto3") is None:
         try:
             BaseAWSLLM()._sign_request(
-                service_name="bedrock", headers={}, optional_params={"aws_region_name": "us-east-1"},
-                request_data={}, api_base="https://bedrock-runtime.us-east-1.amazonaws.com", api_key="",
+                service_name="bedrock",
+                headers={},
+                optional_params={"aws_region_name": "us-east-1"},
+                request_data={},
+                api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
+                api_key="",
             )
         except ImportError as error:
             _require("pip install boto3" in str(error), f"missing installation guidance: {error}")
@@ -243,8 +252,8 @@ def check_bedrock_credential_resolution() -> str:
 
 CHECKS: tuple[tuple[str, Callable[[], str]], ...] = (
     ("environment is base-only", check_environment_is_base_only),
-    ("import litellm", check_import),
     ("native extension", check_native_extension),
+    ("import litellm", check_import),
     ("optional MCP installation guidance", check_mcp_install_guidance),
     ("chat completion", check_completion),
     ("chat completion with a function tool", check_completion_with_function_tool),

@@ -15,6 +15,8 @@ from unittest import mock
 
 import pytest
 
+from litellm.proxy.ui_static import _packaged_ui_path
+
 
 class TestUIPathEnvironmentVariable:
     """Test LITELLM_UI_PATH environment variable handling."""
@@ -149,3 +151,15 @@ class TestUIDetectionLogic:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_packaged_dashboard_is_read_from_the_wheel_folder_and_falls_back_to_the_export(tmp_path: Path) -> None:
+    proxy = tmp_path / "proxy"
+    export = proxy / "_experimental" / "out"
+    export.mkdir(parents=True)
+
+    assert _packaged_ui_path(str(proxy)) == str(export)
+
+    (proxy / "_ui").mkdir()
+
+    assert _packaged_ui_path(str(proxy)) == str(proxy / "_ui")

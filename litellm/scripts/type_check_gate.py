@@ -187,6 +187,8 @@ def typecheck_env_commands(env_dir: Path = TYPECHECK_ENV_DIR) -> tuple[tuple[str
         "sync",
         "--frozen",
         "--no-install-project",
+        "--no-install-package",
+        "litellm-runtime",
         *(("--python", python_pin) if python_pin else ()),
         *(flag for group in TYPECHECK_DEP_GROUPS for flag in ("--group", group)),
     )

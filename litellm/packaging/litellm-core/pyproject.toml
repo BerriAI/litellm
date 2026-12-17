@@ -1,6 +1,6 @@
 [project]
 name = "litellm-core"
-version = "1.105.0"
+version = "1.115.0"
 description = "Library to easily interface with LLM API providers"
 readme = "README.md"
 requires-python = ">=3.10, <3.16"
@@ -10,6 +10,7 @@ authors = [
     { name = "BerriAI" },
 ]
 dependencies = [
+    "litellm-runtime==1.115.0",
     "fastuuid>=0.14.0,<1.0; python_version < '3.15'",
     "filelock>=3.16.1,<5",
     "httpx[http2]>=0.28.0,<1.0",
@@ -43,60 +44,40 @@ Repository = "https://github.com/BerriAI/litellm"
 Documentation = "https://docs.litellm.ai"
 
 [build-system]
-requires = ["maturin==1.15.0"]
-build-backend = "maturin"
+requires = ["uv_build==0.11.8"]
+build-backend = "uv_build"
 
-[tool.maturin]
-manifest-path = "litellm/rust/crates/python-bridge/Cargo.toml"
-module-name = "litellm.rust_bridge._rust"
-python-source = "."
-bindings = "pyo3"
-features = ["extension-module"]
-profile = "release"
-editable-profile = "dev"
-include = [
-    { path = "litellm/rust/rust-toolchain.toml", format = "sdist" },
-    { path = "litellm/rust/.cargo/config.toml", format = "sdist" },
-    { path = "model_prices_and_context_window.json", format = "sdist" },
-    "litellm/router_strategy/complexity_router/artifacts/*.json",
-    "litellm/router_strategy/complexity_router/fuse_presets.json",
-    "litellm/proxy/model_insights_tasks.json",
-    "litellm/proxy/common_utils/codex_base_instructions.md",
-    "litellm/proxy/common_utils/codex_bundled_models_0.166.0.json",
-    "litellm/proxy/common_utils/codex_bedrock_mantle_models_0.166.0.json",
-    "litellm/proxy/common_utils/codex_bedrock_runtime_models_0.166.0.json",
-]
-exclude = [
+[tool.uv.build-backend]
+module-root = ""
+module-name = "litellm"
+source-exclude = [
     "litellm/scripts",
-    "litellm/scripts/**",
     "litellm/runtime",
-    "litellm/runtime/**",
     "litellm/schema.prisma",
     "litellm/enterprise",
-    "litellm/enterprise/**",
     "litellm/proxy-extras",
-    "litellm/proxy-extras/**",
     "litellm/packaging",
-    "litellm/packaging/**",
-    { path = "litellm/rust", format = "wheel" },
-    { path = "litellm/rust/**", format = "wheel" },
-    "litellm/rust/target/**",
     "litellm/deploy",
-    "litellm/deploy/**",
     "litellm/ui",
-    "litellm/ui/**",
     "litellm/vscode-extension",
-    "litellm/vscode-extension/**",
     "litellm/proxy/_experimental/out",
-    "litellm/proxy/_experimental/out/**",
     "litellm/proxy/enterprise",
-    "litellm/proxy/enterprise/**",
     "litellm/proxy/guardrails/guardrail_hooks/litellm_content_filter/guardrail_benchmarks",
-    "litellm/proxy/guardrails/guardrail_hooks/litellm_content_filter/guardrail_benchmarks/**",
+    "litellm/rust",
+    "litellm/proxy/*secret_config.yaml",
+    "litellm/proxy/litellm_secrets.toml",
+    "litellm/proxy/secret_managers/credentials.json",
+    "litellm/proxy/vertex_key.json",
+    "**/.env",
+    "**/secrets.toml",
+    "**/config.yaml",
+    "**/litellm_config.yaml",
+    "**/.venv",
+    "**/.DS_Store",
+    "**/*.so",
+    "**/*.pyd",
+    "**/*.pyc",
     "**/__pycache__",
-    "**/__pycache__/**",
     "**/.pytest_cache",
-    "**/.pytest_cache/**",
     "**/.ruff_cache",
-    "**/.ruff_cache/**",
 ]
