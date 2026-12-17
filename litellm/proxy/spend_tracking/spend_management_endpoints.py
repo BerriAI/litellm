@@ -1,4 +1,5 @@
 #### SPEND MANAGEMENT #####
+import asyncio
 import collections
 import json
 import os
@@ -56,7 +57,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evict
 from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_keys
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -3745,11 +3746,21 @@ _RESET_COUNTERS: Final[Mapping[_ResetCounterEntity, Callable[[str], str]]] = Map
 )
 
 
+async def _zero_spend_counter(counter: str) -> None:
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    try:
+        await spend_counter_store.set(counter, 0.0, ttl=60)
+    except Exception as e:  # noqa: BLE001  # one counter Redis refused must not keep the rest of the page exhausted
+        verbose_proxy_logger.warning("spend counter %s kept its spend after a global reset: %s", counter, e)
+
+
 async def _reset_spend_counter_page(
     prisma_client: PrismaClient, entity: _ResetCounterEntity, after_id: str
 ) -> str | None:
-    """Drops each stale floor on every worker before its counter, so no worker can raise a
-    dropped counter back to the spend it cached before the reset."""
+    """Drops each stale floor on every worker before zeroing its counter, so no worker can raise the
+    counter back to the spend it cached before the reset. The counter is set to zero, not deleted,
+    so a reseed that read the row before the reset committed loses its SET NX."""
     from litellm.proxy.proxy_server import spend_counter_cache, spend_counter_store
 
     rows: Final = await _query_raw(
@@ -3761,8 +3772,8 @@ async def _reset_spend_counter_page(
     for floor in floors:
         spend_counter_cache.in_memory_cache.delete_cache(floor)
     await broadcast_evictions(floors)
-    if counters:
-        await spend_counter_store.delete((*counters, *committed_spend_keys(counters)))
+    _ = await asyncio.gather(*(_zero_spend_counter(counter) for counter in counters))
+    await drop_committed_spend(spend_counter_store, counters)
     await broadcast_evictions(counters)
     return entity_ids[-1] if len(rows) == _RESET_COUNTER_PAGE_SIZE else None
 

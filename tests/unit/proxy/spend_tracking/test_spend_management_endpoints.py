@@ -9396,7 +9396,7 @@ def _exhausted_floors() -> InMemoryCache:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered_callbacks", [[MagicMock(spec=PrometheusLogger)], []])
-async def test_global_spend_reset_drops_the_key_and_team_counters_and_every_workers_floor_enforcement_reads(
+async def test_global_spend_reset_zeroes_the_key_and_team_counters_and_drops_every_workers_floor(
     monkeypatch, registered_callbacks
 ):
     untouched: Final = ("spend:user:u1", "spend:key:hashed:window:1d")
@@ -9413,7 +9413,7 @@ async def test_global_spend_reset_drops_the_key_and_team_counters_and_every_work
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == dict.fromkeys(untouched, 7.0)
+    assert spend.memory == {**dict.fromkeys(_RESET_LIVE_COUNTERS, 0.0), **dict.fromkeys(untouched, 7.0)}
     assert [own_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
     assert [other_worker_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
 
@@ -9433,7 +9433,7 @@ class _PagedResetDb(_ResetDb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token_count", [999, 1000, 1001, 2500])
-async def test_global_spend_reset_drops_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
+async def test_global_spend_reset_zeroes_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
     db: Final = _PagedResetDb(token_count)
     live: Final = tuple(f"spend:key:token-{index}" for index in range(token_count))
     twins: Final = tuple(f"spend:committed:key:token-{index}" for index in range(token_count))
@@ -9444,7 +9444,7 @@ async def test_global_spend_reset_drops_every_key_counter_reading_the_keys_in_bo
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == {}
+    assert spend.memory == dict.fromkeys(live, 0.0)
     assert db.largest_page <= 1000
 
 
