@@ -162,6 +162,7 @@ async def test_discovery_finishes_before_execution(duplicate: bool, delete_statu
         assert {item.target for item in posts} == {"/prefix/mcp"}
         assert {item.headers["x-mcp-servers"] for item in posts} == {"a"}
         assert {item.headers["authorization"] for item in posts} == {"Bearer " + connection.key}
+        assert {item.headers.get("x-litellm-enable-message-redaction") for item in posts} == {"true"}
         bodies: Final = tuple(Rpc.model_validate_json(item.body) for item in posts)
         assert [body.params["cursor"] for body in bodies if "cursor" in body.params] == ["opaque / +"]
         calls: Final = [body.params for body in bodies if body.method == "tools/call"]

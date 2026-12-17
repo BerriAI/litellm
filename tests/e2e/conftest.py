@@ -115,7 +115,7 @@ def pytest_configure(config: pytest.Config) -> None:
     hosted: Final = os.environ.get("E2E_MCP_HOSTED")
     if hosted not in (None, "0", "1"):
         raise pytest.UsageError("E2E_MCP_HOSTED must be 0 or 1")
-    if hosted_mcp_enabled(os.environ) and FIXTURE_MODE_RAW != "live":
+    if hosted_mcp_enabled(os.environ, atlassian_read=True) and FIXTURE_MODE_RAW != "live":
         raise pytest.UsageError("Hosted MCP requires live mode")
     config.addinivalue_line("markers", "mcp_hosted: native sandbox read requiring E2E_MCP_HOSTED=1")
     config.addinivalue_line("markers", "mcp_atlassian_pagination: needs a fresh, paginated Rovo reference catalog")
@@ -226,7 +226,8 @@ def pytest_report_header(config: pytest.Config) -> list[str]:
 
 
 def _needs_unset_opt_in(item: pytest.Item) -> bool:
-    if item.get_closest_marker("mcp_hosted") and not hosted_mcp_enabled(os.environ):
+    hosted: Final = item.get_closest_marker("mcp_hosted")
+    if hosted and not hosted_mcp_enabled(os.environ, atlassian_read=hosted.args == ("atlassian_read",)):
         return True
     return any(
         item.get_closest_marker(marker) is not None and not os.environ.get(opt_in_env)
