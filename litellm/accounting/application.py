@@ -15,7 +15,6 @@ from litellm.accounting.budget_periods import (
 )
 from litellm.accounting.delivery_projection import entity_transactions, sum_contributions
 from litellm.accounting.projection import Contribution, project
-from litellm.proxy.common_utils.timezone_utils import get_budget_reset_settings
 from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend, commit_window_spend_updates
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 from litellm.proxy.db.db_span import db_span
@@ -40,9 +39,7 @@ def _utc_now() -> datetime:
 
 
 def live_period_clock() -> PeriodClock:
-    return PeriodClock(
-        get_budget_reset_settings(), litellm.max_end_user_budget_id, _utc_now, litellm.budget_rollover is True
-    )
+    return PeriodClock(litellm.max_end_user_budget_id, _utc_now, litellm.budget_rollover is True)
 
 
 @dataclass(frozen=True, slots=True)

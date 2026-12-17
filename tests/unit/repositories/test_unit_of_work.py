@@ -1,5 +1,5 @@
 from dataclasses import fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Tuple
 
 import pytest
@@ -54,6 +54,7 @@ class FakeBatch:
 async def test_updates_across_tables_share_one_batch_and_commit_once():
     batch = FakeBatch()
     reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
+    started = datetime.now(timezone.utc)
 
     async with spend_reset_unit_of_work(lambda: batch) as uow:
         uow.keys.queue_spend_reset(
@@ -91,13 +92,16 @@ async def test_updates_across_tables_share_one_batch_and_commit_once():
         ("tok-1", "2026-08-03T12:00:00.000000", "1.5", None, "50.0", "30d"),
         ("user-1", "2026-08-03T12:00:00.000000", "2.5", None, None, None),
     ]
-    assert [call for call in batch.calls if call[0] != "execute_raw"] == [
+    team_writes = [call for call in batch.calls if call[0] != "execute_raw"]
+    assert [(name, where, data["spend"], data["budget_reset_at"]) for name, where, data in team_writes] == [
         (
             "litellm_teamtable.update_many",
             {"team_id": "team-1", "budget_reset_at": None, "budget_duration": None},
-            {"spend": {"decrement": 0.0}, "budget_reset_at": None},
+            {"decrement": 0.0},
+            None,
         ),
     ]
+    assert started <= team_writes[0][2]["budget_period_start"] <= datetime.now(timezone.utc)
 
 
 async def test_raising_inside_block_skips_commit():
@@ -143,7 +147,9 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         uow.tags.queue_spend_zero(where=linked)
         uow.model_access_groups.queue_spend_zero(where=linked)
         uow.projects.queue_spend_zero(where=linked)
-        uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
+        uow.budgets.queue_window_advance(
+            budget_id="budget-1", budget_reset_at=reset_at + timedelta(days=1), expected_reset_at=reset_at
+        )
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
@@ -157,7 +163,11 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         (
             "litellm_budgettable.update_many",
             {"budget_id": "budget-1"},
-            {"budget_reset_at": reset_at, "budget_reset_count": {"increment": 1}},
+            {
+                "budget_reset_at": reset_at + timedelta(days=1),
+                "budget_period_start": reset_at,
+                "budget_reset_count": {"increment": 1},
+            },
         ),
     ]
 
@@ -200,7 +210,9 @@ async def test_budget_window_advance_tolerates_a_tier_deleted_mid_chunk():
     batch = FakeBatch()
 
     async with budget_cascade_unit_of_work(lambda: batch) as uow:
-        uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=datetime.now(timezone.utc))
+        uow.budgets.queue_window_advance(
+            budget_id="budget-1", budget_reset_at=datetime.now(timezone.utc), expected_reset_at=None
+        )
 
     assert [call[0] for call in batch.calls] == ["litellm_budgettable.update_many"]
 
@@ -230,7 +242,7 @@ async def test_every_cascade_dependent_writes_to_its_own_table_on_the_one_batch(
             if isinstance(write, SpendResetWrites):
                 write.queue_spend_zero(where={"budget_id": "budget-1"})
             else:
-                write.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
+                write.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at, expected_reset_at=None)
 
     assert len(batches) == 1, "the cascade must open exactly one transaction"
     batch = batches[0]

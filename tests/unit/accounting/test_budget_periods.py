@@ -15,13 +15,12 @@ from litellm.accounting.budget_periods import (
 )
 from litellm.accounting.delivery_projection import sum_contributions
 from litellm.accounting.projection import Contribution, project
-from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 
 _PERIOD_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
 _KEY: Final = ("LiteLLM_VerificationToken", (("token", "key"),))
 _TEAM: Final = ("LiteLLM_TeamTable", (("team_id", "team"),))
 _CUSTOMER: Final = ("LiteLLM_EndUserTable", (("user_id", "customer"),))
-_CLOCK: Final = PeriodClock(BudgetResetSettings(), None, lambda: _PERIOD_START + timedelta(hours=1), False)
+_CLOCK: Final = PeriodClock(None, lambda: _PERIOD_START + timedelta(hours=1), False)
 
 
 def _delivery(served: datetime | None, spend: float, key: str = "key") -> ProjectedDelivery:
@@ -97,41 +96,90 @@ def test_each_delivery_is_judged_by_its_own_served_time() -> None:
             {"startTime": "2026-11-01T23:59:50+00:00", "endTime": "2026-11-02T00:00:10+00:00"},
             datetime(2026, 11, 2, 0, 0, 10, tzinfo=timezone.utc),
         ),
+        (
+            {"startTime": "2026-11-01T23:57:00+00:00", "request_duration_ms": 300000},
+            datetime(2026, 11, 2, 0, 2, tzinfo=timezone.utc),
+        ),
         ({"startTime": "2026-11-01T23:59:50+00:00"}, datetime(2026, 11, 1, 23, 59, 50, tzinfo=timezone.utc)),
+        (
+            {"startTime": "2026-11-01T23:59:50+00:00", "request_duration_ms": "unknown"},
+            datetime(2026, 11, 1, 23, 59, 50, tzinfo=timezone.utc),
+        ),
+        (
+            {"startTime": "2026-11-01T23:59:50+00:00", "request_duration_ms": -5000},
+            datetime(2026, 11, 1, 23, 59, 50, tzinfo=timezone.utc),
+        ),
         ({"endTime": "2026-11-02T08:00:00+08:00"}, datetime(2026, 11, 2, tzinfo=timezone.utc)),
         ({"endTime": "2026-11-02T00:00:10"}, datetime(2026, 11, 2, 0, 0, 10, tzinfo=timezone.utc)),
         ({"endTime": "not a time"}, None),
         ({}, None),
     ],
-    ids=["request-end", "start-without-end", "other-offset", "naive-is-utc", "unparseable", "missing"],
+    ids=[
+        "request-end",
+        "start-plus-duration",
+        "start-without-duration",
+        "unparseable-duration",
+        "negative-duration",
+        "other-offset",
+        "naive-is-utc",
+        "unparseable",
+        "missing",
+    ],
 )
 def test_a_charge_is_served_when_its_request_ended(row: Mapping[str, object], expected: datetime | None) -> None:
     assert served_at(row) == expected
 
 
+_EARLIER_RESET: Final = _PERIOD_START - timedelta(days=3)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("duration", "reset_at", "team_start"),
+    ("duration", "reset_at", "recorded_start", "team_start"),
     [
-        ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START),
-        ("7d", _PERIOD_START + timedelta(days=7), _PERIOD_START),
-        ("7d", _PERIOD_START, _PERIOD_START),
-        ("7d", _PERIOD_START.replace(tzinfo=None), _PERIOD_START),
-        (None, _PERIOD_START + timedelta(days=1), None),
-        ("1d", None, None),
-        ("not-a-duration", _PERIOD_START + timedelta(days=1), None),
+        ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START, _PERIOD_START),
+        ("1d", _PERIOD_START + timedelta(days=1), _EARLIER_RESET, _EARLIER_RESET),
+        ("5d", _PERIOD_START + timedelta(days=5), None, None),
+        ("7d", _PERIOD_START, _EARLIER_RESET, _PERIOD_START),
+        ("7d", _PERIOD_START.replace(tzinfo=None), _EARLIER_RESET, _PERIOD_START),
+        ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START.replace(tzinfo=None), _PERIOD_START),
+        (None, _PERIOD_START, _EARLIER_RESET, _EARLIER_RESET),
+        ("not-a-duration", _PERIOD_START, _EARLIER_RESET, _EARLIER_RESET),
+        ("1d", None, None, None),
     ],
-    ids=["one-day", "one-week", "reset-due", "naive-reset-due", "no-duration", "no-reset", "unknown-duration"],
+    ids=[
+        "recorded-reset",
+        "edited-since-reset",
+        "never-reset",
+        "reset-due",
+        "naive-reset-due",
+        "naive-recorded-reset",
+        "due-without-duration",
+        "due-with-unknown-duration",
+        "no-clock",
+    ],
 )
-async def test_a_period_starts_one_duration_before_its_reset_or_at_a_due_reset_and_an_invalid_clock_has_none(
-    duration: str | None, reset_at: datetime | None, team_start: datetime | None
+async def test_a_period_starts_at_the_last_reset_or_at_a_due_one(
+    duration: str | None, reset_at: datetime | None, recorded_start: datetime | None, team_start: datetime | None
 ) -> None:
     transaction: Final = _transaction(
         {
             "LiteLLM_VerificationToken": (
-                {"k0": "key", "budget_duration": "1d", "budget_reset_at": _PERIOD_START + timedelta(days=1)},
+                {
+                    "k0": "key",
+                    "budget_duration": "1d",
+                    "budget_reset_at": _PERIOD_START + timedelta(days=1),
+                    "budget_period_start": _PERIOD_START,
+                },
             ),
-            "LiteLLM_TeamTable": ({"k0": "team", "budget_duration": duration, "budget_reset_at": reset_at},),
+            "LiteLLM_TeamTable": (
+                {
+                    "k0": "team",
+                    "budget_duration": duration,
+                    "budget_reset_at": reset_at,
+                    "budget_period_start": recorded_start,
+                },
+            ),
         }
     )
 
@@ -142,8 +190,18 @@ async def test_a_period_starts_one_duration_before_its_reset_or_at_a_due_reset_a
 
 @pytest.mark.asyncio
 async def test_a_customer_charged_through_keys_with_different_budgets_starts_at_the_latest_period() -> None:
-    weekly: Final = {"k0": "customer", "budget_duration": "7d", "budget_reset_at": _PERIOD_START + timedelta(days=6)}
-    daily: Final = {"k0": "customer", "budget_duration": "1d", "budget_reset_at": _PERIOD_START + timedelta(days=1)}
+    weekly: Final = {
+        "k0": "customer",
+        "budget_duration": "7d",
+        "budget_reset_at": _PERIOD_START + timedelta(days=6),
+        "budget_period_start": _PERIOD_START - timedelta(days=1),
+    }
+    daily: Final = {
+        "k0": "customer",
+        "budget_duration": "1d",
+        "budget_reset_at": _PERIOD_START + timedelta(days=1),
+        "budget_period_start": _PERIOD_START,
+    }
     transaction: Final = _transaction({"LiteLLM_EndUserTable": (daily, weekly)})
 
     starts: Final = await current_period_starts(

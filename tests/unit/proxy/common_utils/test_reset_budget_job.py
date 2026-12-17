@@ -566,7 +566,7 @@ def test_write_key_reset_updates_skips_none_token_and_still_writes_the_rest(rese
             "table": "key",
             "op": "update_many",
             "where": {"token": "tok-ok", "budget_reset_at": reset_at, "budget_duration": None},
-            "data": {"spend": {"decrement": 0.0}, "budget_reset_at": reset_at},
+            "data": {"spend": {"decrement": 0.0}, "budget_reset_at": reset_at, "budget_period_start": reset_at},
         }
     ]
 
@@ -750,7 +750,8 @@ def test_reset_budget_for_enduser(reset_budget_job, mock_prisma_client):
     assert budget_writes[0]["where"] == {"budget_id": "test-budget-1"}
     assert budget_writes[0]["data"]["budget_reset_at"] > now
     assert budget_writes[0]["data"]["budget_reset_count"] == {"increment": 1}
-    assert set(budget_writes[0]["data"].keys()) == {"budget_reset_at", "budget_reset_count"}
+    assert budget_writes[0]["data"]["budget_period_start"] == now
+    assert set(budget_writes[0]["data"].keys()) == {"budget_reset_at", "budget_period_start", "budget_reset_count"}
 
 
 def _unlinked_enduser(user_id: str) -> types.SimpleNamespace:

@@ -25,14 +25,29 @@ from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
 from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
 
 
-def _spend_reset_data(budget_reset_at: datetime | None, spend_decrement: float) -> Mapping[str, object]:
+def _closed_period_end(expected_reset_at: datetime | None) -> datetime:
+    return expected_reset_at if expected_reset_at is not None else datetime.now(timezone.utc)
+
+
+def _spend_reset_data(
+    budget_reset_at: datetime | None, spend_decrement: float, expected_reset_at: datetime | None
+) -> Mapping[str, object]:
     spend: Final[object] = {"decrement": spend_decrement}
-    return {"spend": spend, "budget_reset_at": budget_reset_at}
+    return {
+        "spend": spend,
+        "budget_reset_at": budget_reset_at,
+        "budget_period_start": _closed_period_end(expected_reset_at),
+    }
+
+
+_PERIOD_START_SET: Final = "budget_period_start = COALESCE(budget_reset_at, NOW() AT TIME ZONE 'UTC')"
 
 
 _SPEND_RESET_SET: Final = (
     " SET spend = CASE WHEN ABS(spend - $3::text::double precision) <= $5::text::double precision"
-    " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, budget_reset_at = $2::timestamp,"
+    " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, "
+    + _PERIOD_START_SET
+    + ", budget_reset_at = $2::timestamp,"
     " updated_at = (NOW() AT TIME ZONE 'UTC')"
 )
 _SPEND_RESET_WHERE: Final = (
@@ -57,10 +72,10 @@ _USER_CREDIT_RESET_SQL: Final = (
     " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
     " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
-_MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
+_MEMBER_CREDIT_WINDOW_RESET_SQL: Final = f"""
 WITH budget AS (
     UPDATE "LiteLLM_BudgetTable"
-    SET budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
+    SET {_PERIOD_START_SET}, budget_reset_at = $3::timestamp, budget_reset_count = budget_reset_count + 1,
         updated_at = (NOW() AT TIME ZONE 'UTC')
     WHERE budget_id = $1 AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp AND budget_duration = $5::text
     RETURNING budget_id, max_budget,
@@ -154,7 +169,7 @@ class KeySpendResetWrites:
             return
         self.table.update_many(
             where={"token": token, "budget_reset_at": expected_reset_at, "budget_duration": expected_budget_duration},
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+            data=_spend_reset_data(budget_reset_at, spend_decrement, expected_reset_at),
         )
 
 
@@ -214,7 +229,7 @@ class UserSpendResetWrites:
                 "budget_reset_at": expected_reset_at,
                 "budget_duration": expected_budget_duration,
             },
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+            data=_spend_reset_data(budget_reset_at, spend_decrement, expected_reset_at),
         )
 
 
@@ -252,7 +267,7 @@ class TeamSpendResetWrites:
                 "budget_reset_at": expected_reset_at,
                 "budget_duration": expected_budget_duration,
             },
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
+            data=_spend_reset_data(budget_reset_at, spend_decrement, expected_reset_at),
         )
 
 
@@ -390,13 +405,19 @@ class BudgetWindowWrites:
     table: BatchTable
     batch: PrismaBatch
 
-    def queue_window_advance(self, budget_id: str, budget_reset_at: datetime) -> None:
+    def queue_window_advance(
+        self, budget_id: str, budget_reset_at: datetime, expected_reset_at: datetime | None
+    ) -> None:
         """``update_many`` so a tier deleted between the read and the commit is a
         no-op row count instead of a P2025 that aborts the whole chunk. The
         count names the tier's windows for the end-user reset stamps."""
         self.table.update_many(
             where={"budget_id": budget_id},
-            data={"budget_reset_at": budget_reset_at, "budget_reset_count": {"increment": 1}},
+            data={
+                "budget_reset_at": budget_reset_at,
+                "budget_period_start": _closed_period_end(expected_reset_at),
+                "budget_reset_count": {"increment": 1},
+            },
         )
 
     def queue_member_credit_window_advance(

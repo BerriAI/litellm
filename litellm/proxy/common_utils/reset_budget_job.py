@@ -1542,7 +1542,11 @@ class ResetBudgetJob:
                         expected_duration=advance.duration,
                     )
                 else:
-                    uow.budgets.queue_window_advance(budget_id=advance.budget_id, budget_reset_at=advance.reset_at)
+                    uow.budgets.queue_window_advance(
+                        budget_id=advance.budget_id,
+                        budget_reset_at=advance.reset_at,
+                        expected_reset_at=advance.expected_reset_at,
+                    )
 
     async def _invalidate_budget_cascade_caches(self, cascade: _BudgetCascade) -> None:
         await self._invalidate_caches(
