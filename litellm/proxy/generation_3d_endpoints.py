@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import Receive, Scope, Send
 
 from litellm.cost.generation_3d import generation_3d_output_rate
-from litellm.exceptions import BadRequestError
 from litellm.generation_3d import (
     acreate_3d_generation,
     adelete_3d_generation,
@@ -48,7 +47,7 @@ from litellm.types.generation_3d import (
     Generation3DId,
     OutputFormat3D,
 )
-from litellm.types.router import Deployment, LiteLLM_Params, RouterRateLimitError
+from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.utils import dispatch_success_logging
 
 if TYPE_CHECKING:
@@ -182,33 +181,16 @@ def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
     return payload
 
 
-async def _healthy_deployment_ids(llm_router: "Router", job: _JobToken, data: Mapping[str, object]) -> frozenset[str]:
-    try:
-        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
-    except (BadRequestError, RouterRateLimitError):
-        return frozenset()
-    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
-    return frozenset(
-        deployment_id
-        for deployment_id in (Deployment.model_validate(candidate).model_info.id for candidate in candidates)
-        if deployment_id
-    )
-
-
-async def _serves_existing_jobs(
-    llm_router: "Router", job: _JobToken, active: Deployment, team_id: str | None, data: Mapping[str, object]
-) -> bool:
-    if job.deployment in await _healthy_deployment_ids(llm_router, job, data):
-        return True
+def _serves_existing_jobs(llm_router: "Router", active: Deployment, team_id: str | None) -> bool:
+    """Cooldowns, rate limits, and `order` only steer new submissions. A job already runs upstream on its deployment."""
     open_to_team: Final = filter_reserved_deployments(
         (active.model_dump(),), team_id, datetime.now(timezone.utc)
     ).deployments
-    if llm_router.health().is_blocked(active) or not open_to_team:
-        return False
-    if not team_may_use_deployment(active.model_info.team_id, team_id):
-        return False
-    # A cooldown only stops new submissions. The job already runs upstream, so its owner can still reach it.
-    return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
+    return (
+        not llm_router.health().is_blocked(active)
+        and bool(open_to_team)
+        and team_may_use_deployment(active.model_info.team_id, team_id)
+    )
 
 
 def _without_token_limits(deployment: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the router's type
@@ -227,6 +209,11 @@ def _secret(value: str | None) -> str | None:
     return value
 
 
+def _provider_options(params: Create3DRequest, settings: LiteLLM_Params) -> Mapping[str, object]:
+    configured: Final = as_str_mapping((settings.model_extra or {}).get("extra_body")) or {}
+    return {**configured, **(params.extra_body or {})}
+
+
 def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> float:
     settings: Final = deployment.litellm_params
     output_rate: Final = (
@@ -240,7 +227,8 @@ def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> f
             status_code=400,
             detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
         )
-    if (params.extra_body or {}).keys() & {
+    options: Final = _provider_options(params, settings)
+    if options.keys() & {
         "api_key",
         "api_base",
         "client",
@@ -258,7 +246,7 @@ def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> f
         prompt=params.prompt,
         output_format=params.output_format,
         detail=params.detail,
-        **(params.extra_body or {}),
+        **options,
     )
     return resolved_rate
 
@@ -308,7 +296,7 @@ async def _run_3d(
                 api_base=_secret(settings.api_base),
                 timeout=_timeout(settings),
                 client=None,
-                **(params.extra_body or {}),
+                **_provider_options(params, settings),
             )
         job_token: Final = _JobToken(
             aud=_AUDIENCE,
@@ -331,7 +319,7 @@ async def _run_3d(
     upstream: Final = Generation3DId.decode(job.id)
     if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
-    if not await _serves_existing_jobs(llm_router, job, active, auth.team_id if auth else None, data):
+    if not _serves_existing_jobs(llm_router, active, auth.team_id):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
@@ -356,7 +344,9 @@ async def _run_3d(
             return response_status
         case "adelete_3d_generation":
             cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base, timeout=timeout)
-            return cancelled.model_copy(update={"id": generation_id})
+            deleted: Final = cancelled.model_copy(update={"id": generation_id})
+            log_result(deleted, job)
+            return deleted
 
 
 def _settle_completed_job(logging: object) -> None:
@@ -417,7 +407,7 @@ async def dispatch_3d(
     except (Exception, asyncio.CancelledError):
         _settle_completed_job(data.get("litellm_logging_obj"))
         raise
-    if isinstance(result, Generation3D) and route != "aget_3d_generation":
+    if isinstance(result, Generation3D) and route == "acreate_3d_generation":
         log_result(result)
     return result
 

@@ -4,7 +4,7 @@ import time
 from asyncio import FIRST_COMPLETED, Event, Semaphore, create_task, gather, wait
 from base64 import urlsafe_b64decode
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from io import BytesIO
 from secrets import token_urlsafe
 from typing import Final, Literal
@@ -25,7 +25,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import ChargeOnceJob, charged_3d_generation_id, job_to_charge_once
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.volcengine import generation_3d
-from litellm.proxy import proxy_server
+from litellm.proxy import generation_3d_endpoints, proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.generation_3d_endpoints import dispatch_3d, get_generation_content
 from litellm.proxy.route_llm_request import request_logging_obj
@@ -515,7 +515,8 @@ def test_cost_uses_completion_tokens_when_poll_or_download_observes_completion(m
     )
     assert generation_3d_cost(result, "aget_3d_generation") == pytest.approx(23 * rate)
     assert generation_3d_cost(result, "aget_3d_generation_content") == 23 * rate
-    assert generation_3d_cost(result, "adelete_3d_generation") == 0
+    assert generation_3d_cost(result, "adelete_3d_generation") == 23 * rate
+    assert generation_3d_cost(result, "acreate_3d_generation") == 0
 
 
 @pytest.mark.parametrize("call_type", ["aget_3d_generation", "aget_3d_generation_content"])
@@ -1196,9 +1197,18 @@ async def test_logged_duration_is_not_skewed_by_the_host_utc_offset(monkeypatch:
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
         respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+        started_at: Final = 1_800_000_000
+
+        class _FrozenClock(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return datetime.fromtimestamp(started_at + 5, tz)
+
+        monkeypatch.setattr(generation_3d_endpoints, "datetime", _FrozenClock)
         request: Final = {"model": "seed3d", "image": _IMAGE}
         logging: Final = request_logging_obj(request, "acreate_3d_generation")
         logging.defer_async_logging = True
+        logging.start_time = datetime.fromtimestamp(started_at)
         await dispatch_3d(
             "acreate_3d_generation",
             {**request, "litellm_logging_obj": logging},
@@ -1207,7 +1217,7 @@ async def test_logged_duration_is_not_skewed_by_the_host_utc_offset(monkeypatch:
         )
         parked: Final = logging.deferred_success_result
         assert parked is not None
-        assert 0 <= (parked[2] - parked[1]).total_seconds() < 600
+        assert (parked[2] - parked[1]).total_seconds() == 5
     finally:
         monkeypatch.undo()
         time.tzset()
@@ -1250,3 +1260,112 @@ async def test_delivered_download_leaves_its_charge_for_the_response_hooks(monke
     assert delivered.body == b"model bytes"
     assert logging.enqueue_deferred_logging is not None
     assert logging.finalized_cost is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_job_on_a_lower_priority_deployment_stays_reachable_while_a_higher_priority_one_is_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    fallback: Final = {
+        "model_name": "seed3d",
+        "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "order": 2},
+        "model_info": {"id": "fallback", "output_cost_per_token": 0.001},
+    }
+    primary: Final = {
+        "model_name": "seed3d",
+        "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "order": 1},
+        "model_info": {"id": "primary", "output_cost_per_token": 0.001},
+    }
+    auth: Final = UserAPIKeyAuth(token="owner")
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(json={"id": "task-1", "status": "queued", "created_at": 100})
+    created: Final = await dispatch_3d(
+        "acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, Router(model_list=[fallback]), auth
+    )
+    assert isinstance(created, Generation3D)
+
+    polled: Final = await dispatch_3d(
+        "aget_3d_generation", {"generation_id": created.id}, Router(model_list=[primary, fallback]), auth
+    )
+
+    assert isinstance(polled, Generation3D)
+    assert polled.status == "queued"
+
+
+@pytest.mark.parametrize(
+    ("request_options", "sent_resolution"),
+    [
+        pytest.param({}, "1536pro", id="the deployment's option applies when the caller sets none"),
+        pytest.param({"extra_body": {"resolution": "1536"}}, "1536", id="the caller's option wins"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_create_sends_provider_options_configured_on_the_deployment(
+    monkeypatch: pytest.MonkeyPatch, request_options: dict[str, object], sent_resolution: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "hitem3d",
+                "litellm_params": {
+                    "model": f"volcengine/{_HITEM3D}",
+                    "api_key": "<API_KEY>",
+                    "extra_body": {"resolution": "1536pro"},
+                },
+                "model_info": {"id": "deployment", "output_cost_per_token": 0.001},
+            }
+        ]
+    )
+    create: Final = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+
+    await dispatch_3d(
+        "acreate_3d_generation",
+        {"model": "hitem3d", "image": _IMAGE, **request_options},
+        router,
+        UserAPIKeyAuth(token="owner"),
+    )
+
+    command: Final = json.loads(create.calls.last.request.content)["content"][0]["text"]
+    assert f"--resolution {sent_resolution} " in command
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_deleting_a_finished_job_that_was_never_polled_charges_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    rate: Final = 0.003
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {})
+    router: Final = _deployment_router(output_cost_per_token=rate)
+    auth: Final = UserAPIKeyAuth(token="owner")
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+        }
+    )
+    respx.delete(f"{_TASKS_URL}/task-1").respond(json={})
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+
+    delete: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(delete, "adelete_3d_generation")
+    logging.defer_async_logging = True
+    result: Final = await dispatch_3d("adelete_3d_generation", {**delete, "litellm_logging_obj": logging}, router, auth)
+
+    cost: Final = logging.prepare_response_cost(result, datetime.now(timezone.utc))
+    assert cost is not None
+    assert cost.amount == 10 * rate
+    assert logging.model_call_details[GENERATION_3D_SETTLEMENT_ID]
