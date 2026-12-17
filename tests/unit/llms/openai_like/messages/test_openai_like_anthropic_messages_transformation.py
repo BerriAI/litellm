@@ -485,6 +485,65 @@ def test_json_provider_constraint_opts_into_cache_control_ttl():
     assert transform(lenient)["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+_REJECTED_BETAS: Final = "context-management-2025-06-27,other-beta-2026-01-01,thinking-display-updates-2026-08-18"
+
+
+@pytest.mark.parametrize(
+    "constraints, expected_betas, expected_thinking",
+    [
+        ({}, _REJECTED_BETAS, {"type": "enabled", "budget_tokens": 1024, "display": "updates"}),
+        (
+            {"context_management": False, "thinking_display_updates": False},
+            "other-beta-2026-01-01",
+            {"type": "enabled", "budget_tokens": 1024},
+        ),
+    ],
+    ids=["provider-accepts-them", "provider-rejects-them"],
+)
+def test_json_provider_constraints_keep_rejected_betas_and_thinking_display_off_the_request(
+    constraints: dict[str, bool], expected_betas: str, expected_thinking: dict[str, object]
+):
+    from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+    from litellm.llms.openai_like.messages.transformation import (
+        JSONProviderAnthropicMessagesConfig,
+    )
+
+    provider_config: Final = JSONProviderAnthropicMessagesConfig(
+        SimpleProviderConfig(
+            slug="exampleprov",
+            data={
+                "base_url": "https://api.example.com/v1",
+                "api_key_env": "EXAMPLE_API_KEY",
+                "constraints": constraints,
+            },
+        )
+    )
+    optional_params: Final = {
+        "max_tokens": 2048,
+        "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "updates"},
+    }
+
+    headers, _ = provider_config.validate_anthropic_messages_environment(
+        headers={"anthropic-beta": "other-beta-2026-01-01"},
+        model="some-model",
+        messages=[],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        api_key="example-key",
+    )
+    request: Final = provider_config.transform_anthropic_messages_request(
+        model="some-model",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=dict(optional_params),
+        litellm_params=GenericLiteLLMParams(),
+        headers=headers,
+    )
+
+    assert headers["anthropic-beta"] == expected_betas
+    assert request["thinking"] == expected_thinking
+
+
 def test_request_strips_ttl_only_where_the_messages_api_defines_cache_control(config):
     """Regression: the sanitizer must only touch ``cache_control`` where the
     Messages API defines it (request, system, tools, content blocks, tool_result

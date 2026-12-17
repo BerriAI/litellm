@@ -415,6 +415,10 @@
       "supports_reasoning": true
     },
     "supported_endpoints": ["/v1/chat/completions"],
+    "constraints": {
+      "context_management": false,
+      "thinking_display_updates": false
+    },
     "model_supported_endpoints": {
       "0gm-1.0": ["/v1/messages"],
       "0gm-2.0": ["/v1/messages"],

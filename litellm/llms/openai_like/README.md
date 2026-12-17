@@ -62,7 +62,15 @@ That's it! The provider will be automatically loaded and available.
       "temperature_min_with_n_gt_1": 0.3,
       // /v1/messages providers only: keep Anthropic cache_control extensions
       // such as ttl instead of stripping them down to {"type": ...}
-      "cache_control_ttl": true
+      "cache_control_ttl": true,
+      // /v1/messages providers only: the provider rejects context_management,
+      // so LiteLLM applies its edits itself and sends neither the field nor
+      // its betas
+      "context_management": false,
+      // /v1/messages providers only: the provider rejects
+      // thinking.display "updates", so LiteLLM drops that display value and
+      // its beta and the provider uses its default display
+      "thinking_display_updates": false
     },
     
     // Optional: Special handling flags

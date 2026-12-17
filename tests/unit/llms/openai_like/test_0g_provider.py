@@ -243,10 +243,105 @@ async def test_0g_anthropic_messages_for_a_claude_model_reach_0g_messages_with_t
     assert response["usage"]["cache_read_input_tokens"] == 4096
 
 
+async def _sent_and_received(
+    stream: bool, **request: object
+) -> tuple[httpx.Request, Mapping[str, object] | tuple[Mapping[str, object], ...]]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_MESSAGES_URL).mock(return_value=_messages_reply(None, stream))
+        response: Final = await litellm.anthropic.messages.acreate(
+            model=_MESSAGES_MODEL, max_tokens=32, stream=stream, api_key="0g-test-key", **request
+        )
+        received: Final = b"".join([part async for part in response]) if stream else b""
+    events: Final = tuple(json.loads(line[6:]) for line in received.splitlines() if line.startswith(b"data: "))
+    return route.calls.last.request, events if stream else response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
+async def test_0g_claude_code_default_request_reaches_0g_without_the_fields_0g_rejects(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    request, _ = await _sent_and_received(
+        stream,
+        messages=[{"role": "user", "content": "Say hello"}],
+        thinking={"type": "adaptive", "display": "updates"},
+        context_management={"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        extra_headers={
+            "anthropic-beta": "claude-code-20250219,context-management-2025-06-27,thinking-display-updates-2026-08-18"
+        },
+    )
+
+    body: Final = json.loads(request.content)
+    assert "context_management" not in body
+    assert body["thinking"] == {"type": "adaptive"}
+    assert request.headers["anthropic-beta"] == "claude-code-20250219"
+
+
+def _tool_turn(tool_use_id: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "read", "input": {}}]},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": f"{tool_use_id} " + "x" * 200}],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
+async def test_0g_context_management_edits_run_in_the_gateway_and_are_reported_back(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    request, received = await _sent_and_received(
+        stream,
+        messages=[{"role": "user", "content": "Read both files"}, *_tool_turn("toolu_old"), *_tool_turn("toolu_new")],
+        tools=[{"name": "read", "description": "Read a file", "input_schema": {"type": "object"}}],
+        context_management={
+            "edits": [
+                {
+                    "type": "clear_tool_uses_20250919",
+                    "trigger": {"type": "tool_uses", "value": 1},
+                    "keep": {"type": "tool_uses", "value": 1},
+                }
+            ]
+        },
+    )
+
+    body: Final = json.loads(request.content)
+    results: Final = {
+        block["tool_use_id"]: block["content"]
+        for message in body["messages"][1:]
+        for block in message["content"]
+        if block["type"] == "tool_result"
+    }
+    reported: Final = (
+        next(event for event in received if event["type"] == "message_delta")
+        if isinstance(received, tuple)
+        else received
+    )
+    assert "context_management" not in body
+    assert results["toolu_old"] == "[Cleared by context management]"
+    assert results["toolu_new"].startswith("toolu_new ")
+    assert [(edit["type"], edit["cleared_tool_uses"]) for edit in reported["context_management"]["applied_edits"]] == [
+        ("clear_tool_uses_20250919", 1)
+    ]
+
+
 _MISSING_KEY_CALLS: Final = {
     "chat": lambda: litellm.completion(model="0g/glm-5.3-flash", messages=[{"role": "user", "content": "hi"}]),
     "text_completion": lambda: litellm.text_completion(model="0g/glm-5.3-flash", prompt="hi"),
     "responses": lambda: litellm.responses(model="0g/glm-5.3-flash", input="hi"),
+    "messages": lambda: asyncio.run(
+        litellm.anthropic.messages.acreate(
+            model=_MESSAGES_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=8
+        )
+    ),
 }
 
 
@@ -257,6 +352,8 @@ def test_0g_missing_key_never_falls_back_to_openai_key(
 ):
     monkeypatch.delenv("ZG_API_KEY", raising=False)
     monkeypatch.setenv("OG_API_KEY", "old-name-not-read")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     monkeypatch.setattr(litellm, "api_key", None)
     monkeypatch.setattr(litellm, "openai_key", None)
     if openai_key is None:
