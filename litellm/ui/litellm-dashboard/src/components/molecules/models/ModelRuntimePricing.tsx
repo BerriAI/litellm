@@ -10,16 +10,31 @@ import {
 } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
 import { ModelPricingSummary } from "./ModelPricingSummary";
 
-const PER_TOKEN_FIELD = /cost_per_(token|character)/;
+const TIER_SUFFIX = /_above_\d+k_tokens/;
+const PER_TOKEN_FIELD = /cost_per_(\w+_)?token|token_cost/;
+
+const perMillionUnit = (field: string): string | null => {
+  const rate = field.replace(TIER_SUFFIX, "");
+  if (rate.includes("cost_per_character")) return "1M characters";
+  if (rate.includes("per_1k_tokens")) return null;
+  return PER_TOKEN_FIELD.test(rate) ? "1M tokens" : null;
+};
 
 export function formatRuntimePrice({ field, value }: Pick<RuntimePrice, "field" | "value">): string {
   if (typeof value !== "number") return JSON.stringify(value);
-  if (PER_TOKEN_FIELD.test(field)) {
-    const unit = field.includes("character") ? "1M characters" : "1M tokens";
-    return `$${Number((value * 1_000_000).toPrecision(12))} / ${unit}`;
-  }
-  return `$${value}`;
+  const unit = perMillionUnit(field);
+  return unit ? `$${Number((value * 1_000_000).toPrecision(12))} / ${unit}` : `$${value}`;
 }
+
+const HEADLINE_FIELDS = ["input_cost_per_token", "output_cost_per_token"];
+
+const headlineRank = (field: string): number => {
+  const rank = HEADLINE_FIELDS.findIndex((headline) => field.startsWith(headline));
+  return rank === -1 ? HEADLINE_FIELDS.length : rank;
+};
+
+export const headlineFirst = (prices: RuntimePrice[]): RuntimePrice[] =>
+  prices.toSorted((a, b) => headlineRank(a.field) - headlineRank(b.field) || a.field.localeCompare(b.field));
 
 const perMillion = (pricing: RuntimePricing, field: string): string | null => {
   const value = pricing.prices.find((price) => price.field === field)?.value;
@@ -88,7 +103,7 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {pricing.prices.map((price) => (
+            {headlineFirst(pricing.prices).map((price) => (
               <TableRow key={price.field}>
                 <TableCell>
                   <code>{price.field}</code>

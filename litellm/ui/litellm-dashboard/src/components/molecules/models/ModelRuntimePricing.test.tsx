@@ -2,7 +2,7 @@ import React from "react";
 import { describe, it, expect } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import type { RuntimePricing } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
-import { ModelRuntimePricing, formatRuntimePrice, runtimePricingSummary } from "./ModelRuntimePricing";
+import { ModelRuntimePricing, formatRuntimePrice, headlineFirst, runtimePricingSummary } from "./ModelRuntimePricing";
 
 const deploymentPriced: RuntimePricing = {
   model_id: "mixed",
@@ -67,7 +67,12 @@ describe("ModelRuntimePricing", () => {
 describe("formatRuntimePrice", () => {
   it("shows per-token rates per million without float noise and other prices as stored", () => {
     expect(formatRuntimePrice({ field: "input_cost_per_token", value: 0.00000015 })).toBe("$0.15 / 1M tokens");
+    expect(formatRuntimePrice({ field: "cache_read_input_token_cost", value: 0.00000025 })).toBe("$0.25 / 1M tokens");
+    expect(formatRuntimePrice({ field: "output_cost_per_reasoning_token", value: 0.000002 })).toBe("$2 / 1M tokens");
+    expect(formatRuntimePrice({ field: "input_cost_per_character", value: 0.000001 })).toBe("$1 / 1M characters");
     expect(formatRuntimePrice({ field: "output_cost_per_second", value: 0.1 })).toBe("$0.1");
+    expect(formatRuntimePrice({ field: "input_cost_per_image_above_128k_tokens", value: 0.002 })).toBe("$0.002");
+    expect(formatRuntimePrice({ field: "computer_use_input_cost_per_1k_tokens", value: 0.003 })).toBe("$0.003");
     expect(formatRuntimePrice({ field: "tiered_pricing", value: [{ range: [0, 1] }] })).toBe('[{"range":[0,1]}]');
   });
 });
@@ -80,5 +85,23 @@ describe("runtimePricingSummary", () => {
         prices: [{ field: "input_cost_per_token", value: 0.001, source: "litellm_params" }],
       }),
     ).toEqual({ input_cost: "1000", output_cost: null, output_cost_per_second: null });
+  });
+});
+
+describe("headlineFirst", () => {
+  it("lists input rates, then output rates, then the rest by name", () => {
+    const fields = [
+      "cache_read_input_token_cost",
+      "output_cost_per_token",
+      "input_cost_per_token_above_272k_tokens",
+      "input_cost_per_token",
+    ];
+    const prices = fields.map((field) => ({ field, value: 1, source: "cost_map" as const }));
+    expect(headlineFirst(prices).map((price) => price.field)).toEqual([
+      "input_cost_per_token",
+      "input_cost_per_token_above_272k_tokens",
+      "output_cost_per_token",
+      "cache_read_input_token_cost",
+    ]);
   });
 });
