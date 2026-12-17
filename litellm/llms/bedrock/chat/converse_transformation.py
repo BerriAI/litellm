@@ -3596,7 +3596,10 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def is_web_grounding_search(tool_use: Mapping[str, object]) -> bool:
-        """A ``toolUse`` block reporting a Nova web grounding search AWS ran and bills, not a call to a caller's tool."""
+        """A ``toolUse`` block reporting a Nova web grounding search AWS ran, not a call to a caller's tool.
+
+        AWS bills one grounding request for a Converse call that ran any number of these.
+        """
         return tool_use.get("type") == "server_tool_use" and tool_use.get("name") == "nova_grounding"
 
     def get_tool_call_names(
@@ -3990,12 +3993,12 @@ class AmazonConverseConfig(BaseConfig):
             provider_reasoning_tokens=self.thinking_tokens_from_additional_fields(
                 completion_response.get("additionalModelResponseFields")
             ),
-            web_search_requests=0
-            if message is None
-            else sum(
-                1
-                for block in message["content"]
-                if "toolUse" in block and self.is_web_grounding_search(block["toolUse"])
+            web_search_requests=int(
+                message is not None
+                and any(
+                    "toolUse" in block and self.is_web_grounding_search(block["toolUse"])
+                    for block in message["content"]
+                )
             ),
         )
 

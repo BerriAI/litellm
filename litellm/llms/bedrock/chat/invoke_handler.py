@@ -767,7 +767,7 @@ class AWSEventStreamDecoder:
                 ## check tool name was formatted by litellm
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 if AmazonConverseConfig.is_web_grounding_search(start_obj["toolUse"]):
-                    self._web_search_requests += 1
+                    self._web_search_requests = 1
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
 

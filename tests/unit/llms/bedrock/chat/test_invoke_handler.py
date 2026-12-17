@@ -470,9 +470,10 @@ def _web_search_requests(usage: litellm.Usage) -> int | None:
     return None if server_tool_use is None else server_tool_use.web_search_requests
 
 
-def test_converse_usage_reports_each_nova_web_grounding_search_aws_ran():
-    """AWS bills Nova web grounding per search it ran, and Converse reports each one only as a ``toolUse`` block
-    typed ``server_tool_use``. The usage must carry that count, streamed or not, so the search fee is billed."""
+def test_converse_usage_reports_one_web_grounding_request_however_many_searches_aws_ran():
+    """AWS bills Nova web grounding once per Converse call that ran a search, however many it ran (Cost Explorer
+    billed 10 requests for 10 calls that ran 31 searches on 2026-12-17). Converse reports each search only as a
+    ``toolUse`` block typed ``server_tool_use``, so the usage must carry one request, streamed or not."""
     first_search: Final = {"toolUseId": "tooluse_1", "name": "nova_grounding", "type": "server_tool_use"}
     second_search: Final = {"toolUseId": "tooluse_2", "name": "nova_grounding", "type": "server_tool_use"}
     citation: Final = {"location": {"web": {"url": "https://a.example.com/x", "domain": "a.example.com"}}}
@@ -504,8 +505,8 @@ def test_converse_usage_reports_each_nova_web_grounding_search_aws_ran():
         ]
     )
 
-    assert _web_search_requests(usage) == 2
-    assert _web_search_requests(streamed_usage) == 2
+    assert _web_search_requests(usage) == 1
+    assert _web_search_requests(streamed_usage) == 1
 
 
 def test_converse_usage_reports_no_web_search_for_citations_or_caller_tools():
