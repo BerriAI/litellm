@@ -217,6 +217,35 @@ class TestPanwAirsInitialization:
         assert handler.api_key == "test_api_key_with_linked_profile"
         assert handler.profile_name is None  # Should be None, PANW API will use linked profile
 
+    @pytest.mark.parametrize(
+        ("mode", "masking", "warns"),
+        [
+            ("during_call", {"mask_request_content": True}, True),
+            ("during_call", {"mask_on_block": True}, True),
+            ("during_mcp_call", {"mask_request_content": True}, True),
+            (["pre_call", "during_call"], {"mask_request_content": True}, True),
+            ("pre_call", {"mask_request_content": True}, False),
+            ("pre_mcp_call", {"mask_on_block": True}, False),
+            ("during_call", {"mask_response_content": True}, False),
+            ("during_call", {}, False),
+        ],
+    )
+    def test_startup_warns_when_prompt_masking_is_set_on_a_mode_that_cannot_mask(self, mode, masking, warns):
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs", mode=mode, api_key="test_key", profile_name="test_profile", **masking
+        )
+
+        with (
+            patch("litellm.logging_callback_manager.add_litellm_callback"),
+            patch(
+                "litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs.panw_prisma_airs.verbose_proxy_logger.warning"
+            ) as mock_warning,
+        ):
+            initialize_guardrail(litellm_params, {"guardrail_name": "airs"})
+
+        warning_text: Final = " ".join(str(arg) for c in mock_warning.call_args_list for arg in c.args)
+        assert ("mask prompts only in mode pre_call or pre_mcp_call" in warning_text) is warns
+
 
 class TestPanwAirsPromptScanning:
     """Test prompt scanning functionality."""

@@ -308,6 +308,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                 guardrail_name,
             )
 
+        if _mask_request_content and self._scans_prompts_beside_the_call():
+            verbose_proxy_logger.warning(
+                "PANW Prisma AIRS Guardrail '%s': mask_request_content and mask_on_block mask prompts only in mode "
+                "pre_call or pre_mcp_call. In during_call and during_mcp_call the model or MCP tool gets the original prompt, so a "
+                "prompt AIRS blocks still gets 400 and a prompt AIRS allows is not masked.",
+                guardrail_name,
+            )
+
         verbose_proxy_logger.info(
             "Initialized PANW Prisma AIRS Guardrail: %s (profile=%s, mask_request=%s, mask_response=%s, fallback_on_error=%s, timeout=%s)",
             guardrail_name,
@@ -667,6 +675,12 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if masked_data and isinstance(masked_data, dict):
             return masked_data.get("data")
         return None
+
+    def _scans_prompts_beside_the_call(self) -> bool:
+        return self.event_hook is not None and any(
+            self._event_hook_is_event_type(event)
+            for event in (GuardrailEventHooks.during_call, GuardrailEventHooks.during_mcp_call)
+        )
 
     def _masks_instead_of_blocking(self, is_response: bool) -> bool:
         if is_response:
