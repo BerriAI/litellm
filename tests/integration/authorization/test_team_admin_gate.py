@@ -884,6 +884,4 @@ def test_non_team_admin_creating_a_blocked_model_gets_the_blocked_flag_refusal(
                 }
             },
         ), response.text
-        assert read_rows('SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_name = %s', (name,)) == [], (
-            response.text
-        )
+        assert _model_rows(name) == [], response.text
