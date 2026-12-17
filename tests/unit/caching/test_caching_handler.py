@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import threading
 import random
+import queue
 
 import pytest
 from pydantic import TypeAdapter
@@ -115,7 +116,7 @@ def test_sync_cache_hits_reach_sync_custom_logger(
         call(**request_kwargs)
 
     assert all_logged.wait(timeout=10)
-    assert Counter(logged_cache_hits) == Counter({None: 1, True: 2}), logged_cache_hits
+    assert Counter(logged_cache_hits) == Counter({False: 1, True: 2}), logged_cache_hits
 
 
 @pytest.fixture
@@ -352,7 +353,7 @@ async def test_cache_hit_logs_the_vertex_location_the_deployment_is_configured_w
         await asyncio.gather(*_PENDING_CACHE_WRITES)
 
     await asyncio.wait_for(both_logged.wait(), timeout=10)
-    assert sorted(logged_locations, key=str) == [(None, "global"), (True, "global")], logged_locations
+    assert sorted(logged_locations, key=str) == [(False, "global"), (True, "global")], logged_locations
 
 
 @pytest.mark.asyncio
@@ -437,7 +438,8 @@ async def test_async_cache_miss_clears_the_hit_an_earlier_lookup_left_on_the_cal
     )
 
     assert response is not None and response.cached_result is None
-    assert logging_obj.caching_details is None
+    assert logging_obj.caching_details is not None
+    assert logging_obj.caching_details["cache_hit"] is False
 
 
 def test_sync_cache_miss_clears_the_hit_an_earlier_lookup_left_on_the_call(copilot_response_cache: Cache) -> None:
@@ -455,7 +457,8 @@ def test_sync_cache_miss_clears_the_hit_an_earlier_lookup_left_on_the_call(copil
     )
 
     assert response.cached_result is None
-    assert logging_obj.caching_details is None
+    assert logging_obj.caching_details is not None
+    assert logging_obj.caching_details["cache_hit"] is False
 
 
 chat_completion_response = litellm.ModelResponse(
@@ -681,11 +684,11 @@ def test_a_sync_bridged_call_on_a_chat_only_provider_logs_once_with_and_without_
 
     send()
     logging_executor.run_queued_jobs_at_once()
-    assert logged_cache_hits == [None], logged_cache_hits
+    assert logged_cache_hits == [False], logged_cache_hits
 
     send()
     logging_executor.run_queued_jobs_at_once()
-    assert logged_cache_hits == [None, True], logged_cache_hits
+    assert logged_cache_hits == [False, True], logged_cache_hits
 
 
 @pytest.mark.parametrize(
@@ -3220,12 +3223,12 @@ async def test_sync_embedding_hit_on_a_per_input_entry_logs_success_once(
 ) -> None:
     logging_executor, recorder = queued_logging
     await _warm_per_input_entries_and_settle_logging(logging_executor)
-    assert recorder.cache_hits == [None], recorder.cache_hits
+    assert recorder.cache_hits == [False], recorder.cache_hits
 
     litellm.embedding(model=_EMBEDDER_MODEL, input="bbbb")
     logging_executor.drain()
 
-    assert recorder.cache_hits == [None, True], recorder.cache_hits
+    assert recorder.cache_hits == [False, True], recorder.cache_hits
 
 
 @pytest.mark.asyncio
@@ -3236,7 +3239,7 @@ async def test_sync_embedding_returns_a_cached_detail_entry_as_is_without_loggin
 ) -> None:
     logging_executor, recorder = queued_logging
     await _warm_per_input_entries_and_settle_logging(logging_executor)
-    assert recorder.cache_hits == [None], recorder.cache_hits
+    assert recorder.cache_hits == [False], recorder.cache_hits
     _rewrite_stored_embeddings(monkeypatch, lambda entry: {**entry, "detail": "stored error"})
 
     returned: Final = litellm.embedding(model=_EMBEDDER_MODEL, input="bbbb")
@@ -3245,7 +3248,7 @@ async def test_sync_embedding_returns_a_cached_detail_entry_as_is_without_loggin
     assert isinstance(returned, dict), returned
     assert (returned["detail"], returned["embedding"]) == ("stored error", [4.0])
     assert len(length_embedder.provider_calls) == 1, length_embedder.provider_calls
-    assert recorder.cache_hits == [None], recorder.cache_hits
+    assert recorder.cache_hits == [False], recorder.cache_hits
 
 
 @pytest.mark.asyncio
@@ -4534,3 +4537,32 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_a_response_cache_lookup_reports_its_own_outcome(monkeypatch: pytest.MonkeyPatch, stream: bool) -> None:
+    """A miss reports False, a replay reports True, and a bypassed lookup reports neither."""
+    outcomes: Final = queue.Queue()
+
+    def capture(kwargs: dict, response_obj: object, start_time: object, end_time: object) -> None:
+        outcomes.put_nowait(kwargs["standard_logging_object"]["cache_hit"])
+
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    for bypass, expected in ((False, False), (False, True), (True, None)):
+        response = litellm.completion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": f"response cache outcome {stream}"}],
+            mock_response="cached response fixture",
+            stream=stream,
+            cache={"no-cache": bypass},
+        )
+        if stream:
+            assert (
+                "".join(chunk.choices[0].delta.content or "" for chunk in response if chunk.choices)
+                == "cached response fixture"
+            )
+        else:
+            assert response.choices[0].message.content == "cached response fixture"
+        assert outcomes.get(timeout=10) is expected
