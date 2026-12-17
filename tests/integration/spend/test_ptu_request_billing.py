@@ -2,17 +2,19 @@ import json
 import re
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway, eventually, gateway_from_environment, string_value
+from integration._support.client import Gateway, eventually, gateway_from_environment, object_value, string_value
 from integration._support.database import read_rows
-from integration._support.process import graceful_stop_seconds, owned_proxy_process
+from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 
@@ -25,7 +27,13 @@ _PRICED_SPILLED: Final = "ptu-billing-priced-spilled"
 _OPEN: Final = "ptu-billing-open"
 _PRICED_OPEN: Final = "ptu-billing-priced-open"
 _UPSTREAM_URL_PLACEHOLDER: Final = "upstream-url-placeholder"
-_ATTRIBUTION_ON: Final = MappingProxyType({"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True"})
+_RELOAD_SECONDS: Final = 5
+_PROPAGATION_SECONDS: Final = 6 * _RELOAD_SECONDS
+_SAMPLES: Final = 16
+_PROBED_PTUS: Final = 1000
+_ATTRIBUTION_ON: Final = MappingProxyType(
+    {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True", "PROXY_CONFIG_RELOAD_INTERVAL_SECONDS": str(_RELOAD_SECONDS)}
+)
 _PROMPT_TOKENS: Final = 1000
 _COMPLETION_TOKENS: Final = 10
 _INPUT_RATE: Final = 0.001
@@ -42,6 +50,7 @@ _USAGE: Final = MappingProxyType(
 _CONFIG: Final = TypeAdapter(dict[str, JsonValue])
 _DEPLOYMENT_PATH: Final = re.compile(r"/openai/deployments/([^/]+)/")
 _STREAM_ID: Final = re.compile(r'"id": ?"([^"]+)"')
+_SERVED_BY: Final = re.compile(r'"id": ?"chatcmpl-([^"]+)-[0-9a-f]{32}"')
 
 
 def _data_frame(frame: Mapping[str, JsonValue]) -> bytes:
@@ -85,12 +94,12 @@ def _reply(request: Request) -> Reply:
     )
 
 
-def _ptu_terms(holder: str) -> dict[str, JsonValue]:
+def _ptu_terms(holder: str, count: int = 1) -> dict[str, JsonValue]:
     return {
-        "ptu_count": 1,
+        "ptu_count": count,
         "cost_per_ptu_per_hour": 2.0,
         "ptu_effective_from": "2026-01-01T00:00:00Z",
-        "ptu_shares": {holder: 1},
+        "ptu_shares": {holder: count},
     }
 
 
@@ -138,8 +147,14 @@ def _delete_team_once_unheld(proxy: Gateway, team_id: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class _Billing:
-    proxy: Gateway
+    owned: OwnedProxy
+    wire_url: str
+    holder: str
     holder_key: str
+
+    @property
+    def proxy(self) -> Gateway:
+        return self.owned.gateway
 
 
 @pytest.fixture(scope="module")
@@ -156,7 +171,29 @@ def billing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Billing]:
             )
         )
         owned.gateway.post("/team/new", {"team_id": holder, "team_alias": holder})
-        yield _Billing(owned.gateway, string_value(owned.gateway.post("/key/generate", {"team_id": holder})["key"]))
+        yield _Billing(
+            owned, wire.url, holder, string_value(owned.gateway.post("/key/generate", {"team_id": holder})["key"])
+        )
+
+
+def _serving_deployments(billing: _Billing, model: str) -> frozenset[str]:
+    def deployment(_index: int) -> str:
+        with httpx.Client(
+            base_url=str(billing.proxy.client.base_url),
+            timeout=30,
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as client:
+            response: Final = client.post(
+                "/v1/chat/completions",
+                json={"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": uuid.uuid4().hex}]},
+                headers={"Authorization": f"Bearer {billing.holder_key}"},
+            )
+        matched: Final = _SERVED_BY.search(response.text)
+        return matched.group(1) if matched else response.text
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return frozenset(pool.map(deployment, range(_SAMPLES)))
 
 
 def _charged(billing: _Billing, model: str, *, stream: bool) -> float:
@@ -228,3 +265,40 @@ def test_a_spilled_over_request_is_billed_at_the_model_rate_over_the_price_store
     assert open_cost != pytest.approx(_STORED_PRICE_COST), "the stored price must differ from the model rate"
 
     assert _charged(billing, _PRICED_SPILLED, stream=stream) == pytest.approx(open_cost)
+
+
+@_STREAMING
+def test_a_price_added_by_a_later_update_to_a_stored_ptu_deployment_does_not_bill_a_request_the_reservation_serves(
+    billing: _Billing, stream: bool
+) -> None:
+    name: Final = f"ptu-billing-updated-{uuid.uuid4().hex}"
+    repriced: Final = f"{name}-repriced"
+    created: Final = billing.proxy.post(
+        "/model/new",
+        yaml.safe_load(
+            yaml.safe_dump(_azure(name, {}, _ptu_terms(billing.holder, _PROBED_PTUS))).replace(
+                _UPSTREAM_URL_PLACEHOLDER, billing.wire_url
+            )
+        ),
+    )
+    identity: Final = string_value(object_value(created["model_info"])["id"])
+    try:
+        eventually(lambda: billing.owned.serves_only_on_every_worker(name, identity), bool, seconds=_PROPAGATION_SECONDS)
+
+        updated: Final = billing.proxy.request(
+            "POST",
+            "/model/update",
+            {"model_info": {"id": identity}, "litellm_params": {"model": f"azure/{repriced}", **_STORED_PRICE}},
+        )
+        assert updated.status_code == 200, updated.text
+        served_by: Final = eventually(
+            lambda: _serving_deployments(billing, name),
+            lambda deployments: deployments == {repriced},
+            seconds=_PROPAGATION_SECONDS,
+            return_last_on_timeout=True,
+        )
+        assert served_by == {repriced}, "every worker must serve the deployment with its updated price"
+
+        assert _charged(billing, name, stream=stream) == 0
+    finally:
+        billing.proxy.post("/model/delete", {"id": identity})
