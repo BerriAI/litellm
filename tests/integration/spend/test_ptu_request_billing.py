@@ -197,6 +197,10 @@ def _serving_deployments(billing: _Billing, model: str) -> frozenset[str]:
 
 
 def _charged(billing: _Billing, model: str, *, stream: bool) -> float:
+    return _served_and_charged(billing, model, stream=stream)[1]
+
+
+def _served_and_charged(billing: _Billing, model: str, *, stream: bool) -> tuple[str, float]:
     response: Final = billing.proxy.request(
         "POST",
         "/v1/chat/completions",
@@ -225,7 +229,9 @@ def _charged(billing: _Billing, model: str, *, stream: bool) -> float:
         assert float(response.headers.get("x-litellm-response-cost", "0")) == pytest.approx(spend), (
             f"{model} reported a cost in its response header that differs from the spend row"
         )
-    return spend
+    served: Final = _SERVED_BY.search(response.text)
+    assert served is not None, response.text
+    return served.group(1), spend
 
 
 _STREAMING: Final = pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
@@ -283,7 +289,9 @@ def test_a_price_added_by_a_later_update_to_a_stored_ptu_deployment_does_not_bil
     )
     identity: Final = string_value(object_value(created["model_info"])["id"])
     try:
-        eventually(lambda: billing.owned.serves_only_on_every_worker(name, identity), bool, seconds=_PROPAGATION_SECONDS)
+        eventually(
+            lambda: billing.owned.serves_only_on_every_worker(name, identity), bool, seconds=_PROPAGATION_SECONDS
+        )
 
         updated: Final = billing.proxy.request(
             "POST",
@@ -299,6 +307,8 @@ def test_a_price_added_by_a_later_update_to_a_stored_ptu_deployment_does_not_bil
         )
         assert served_by == {repriced}, "every worker must serve the deployment with its updated price"
 
-        assert _charged(billing, name, stream=stream) == 0
+        assert _served_and_charged(billing, name, stream=stream) == (repriced, 0), (
+            "the billed request must be the one the updated, priced deployment served"
+        )
     finally:
         billing.proxy.post("/model/delete", {"id": identity})
