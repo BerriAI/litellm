@@ -15583,6 +15583,7 @@
         "outcome": {
           "passed": "通过",
           "flagged": "已标记",
+          "blocked": "已拦截",
           "failed": "失败",
           "notRun": "未运行"
         },
