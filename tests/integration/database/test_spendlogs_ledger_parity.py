@@ -2216,6 +2216,63 @@ async def test_customer_budget_reset_keeps_charges_landing_after_the_reset_and_i
         await client.db.disconnect()
 
 
+_STAMPED_LINKED_TABLES: Final = (
+    "LiteLLM_VerificationToken",
+    "LiteLLM_OrganizationTable",
+    "LiteLLM_ProjectTable",
+    "LiteLLM_TagTable",
+    "LiteLLM_ModelAccessGroupBudgetTable",
+    "LiteLLM_CustomerOrganizationTable",
+)
+
+
+@pytest.mark.asyncio
+async def test_a_tier_reset_starts_the_period_of_rows_with_nothing_to_zero_without_marking_them_updated(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting a new period changes nothing anyone edited, so a row with no spend keeps the updated_at its last real
+    change left, which the key list sorts by. A key on its own budget clock is not the tier's to start at all."""
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+
+    monkeypatch.setenv("DATABASE_URL", parity_database)
+    _seed_customer_hierarchy(parity_database)
+    edited_at: Final = datetime(2026, 10, 1, 9, 30)
+    with psycopg.connect(parity_database) as connection:
+        for table in _STAMPED_LINKED_TABLES:
+            connection.execute(
+                sql.SQL("UPDATE {} SET budget_id='budget', spend=0, budget_period_start=NULL, updated_at=%s").format(
+                    sql.Identifier(table)
+                ),
+                (edited_at,),
+            )
+        connection.execute(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, budget_id, budget_duration, budget_reset_at, updated_at) '
+            "VALUES ('own-clock-key', 'budget', '30d', %s, %s)",
+            (datetime.now(timezone.utc) + timedelta(days=10), edited_at),
+        )
+    client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
+    await client.db.connect()
+    try:
+        job = ResetBudgetJob(proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client)
+        await job.reset_budget_for_litellm_budget_table()
+    finally:
+        await client.db.disconnect()
+
+    period_start: Final = _NOW.replace(tzinfo=None)
+    with psycopg.connect(parity_database) as connection:
+        stamped = {
+            table: connection.execute(
+                sql.SQL("SELECT budget_period_start, updated_at FROM {}").format(sql.Identifier(table))
+            ).fetchall()
+            for table in _STAMPED_LINKED_TABLES[1:]
+        }
+        keys = connection.execute(
+            'SELECT token, budget_period_start, updated_at FROM "LiteLLM_VerificationToken" ORDER BY token'
+        ).fetchall()
+    assert stamped == dict.fromkeys(_STAMPED_LINKED_TABLES[1:], [(period_start, edited_at)])
+    assert keys == [(_PARITY_KEY, period_start, edited_at), ("own-clock-key", None, edited_at)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expired", [True, False])
 async def test_customer_member_reset_follows_an_active_override_window_else_the_template(

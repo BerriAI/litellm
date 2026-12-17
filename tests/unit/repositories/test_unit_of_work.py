@@ -154,7 +154,7 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
     zeroed = {"spend": 0, "budget_period_start": reset_at}
     assert batch.calls == [
         ("litellm_teammembership.update_many", linked, zeroed),
-        ("litellm_verificationtoken.update_many", linked, zeroed),
+        ("litellm_verificationtoken.update_many", {**linked, "budget_duration": None}, zeroed),
         ("litellm_organizationtable.update_many", linked, zeroed),
         ("litellm_tagtable.update_many", linked, zeroed),
         ("litellm_modelaccessgroupbudgettable.update_many", linked, zeroed),

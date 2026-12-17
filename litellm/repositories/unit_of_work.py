@@ -17,9 +17,10 @@ carrying fields the update input type rejects (see #27730).
 
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isfinite, ulp
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
@@ -274,28 +275,46 @@ class TeamSpendResetWrites:
 
 @runtime_checkable
 class SpendResetWrites(Protocol):
-    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None: ...
+    def queue_period_start(self, budget_ids: Sequence[str], period_start: datetime) -> None: ...
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None: ...
 
     def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None: ...
 
 
+_TIER_KEY_ROWS: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None})
+
+
+def _period_start_sql(table: str, rows: str = "") -> str:
+    return (
+        f'UPDATE "{table}" SET budget_period_start = $2::timestamp'
+        f" WHERE budget_id = ANY($1::text[]) AND spend <= 0{rows}"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LinkedSpendResetWrites:
-    table: BatchTable
+    """The rows of one table a budget tier gates, narrowed by ``rows`` where the table holds rows another reset owns,
+    such as keys on their own ``budget_duration``."""
 
-    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None:
-        self.table.update_many(where=where, data={"budget_period_start": period_start})
+    table: BatchTable
+    batch: PrismaBatch
+    period_start_sql: str
+    rows: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
+
+    def queue_period_start(self, budget_ids: Sequence[str], period_start: datetime) -> None:
+        """Start the new period on the unspent rows. Raw SQL because ``update_many`` sets ``updated_at`` on every row
+        it touches, and these rows change in nothing but this stamp."""
+        self.batch.execute_raw(self.period_start_sql, list(budget_ids), _reset_timestamp(period_start))
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
-        self.table.update_many(where=where, data={"spend": 0, "budget_period_start": period_start})
+        self.table.update_many(where={**where, **self.rows}, data={"spend": 0, "budget_period_start": period_start})
 
     def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None:
         """``decrement`` rather than a read-then-set, so spend written between the
         cascade's read and its commit survives the reset instead of being erased."""
         self.table.update_many(
-            where=where,
+            where={**where, **self.rows},
             data={"spend": {"decrement": amount}, "budget_period_start": period_start},
         )
 
@@ -362,8 +381,8 @@ class TeamMembershipSpendResetWrites:
     resets: LinkedSpendResetWrites
     batch: PrismaBatch
 
-    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None:
-        self.resets.queue_period_start(where, period_start)
+    def queue_period_start(self, budget_ids: Sequence[str], period_start: datetime) -> None:
+        self.resets.queue_period_start(budget_ids, period_start)
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
         self.resets.queue_spend_zero(where, period_start)
@@ -501,14 +520,40 @@ async def budget_cascade_unit_of_work(
     yield BudgetCascadeUnitOfWork(
         row_locks=BudgetLinkedRowLocks(batch=batch),
         team_memberships=TeamMembershipSpendResetWrites(
-            resets=LinkedSpendResetWrites(table=batch.litellm_teammembership), batch=batch
+            resets=LinkedSpendResetWrites(
+                table=batch.litellm_teammembership,
+                batch=batch,
+                period_start_sql=_period_start_sql("LiteLLM_TeamMembership"),
+            ),
+            batch=batch,
         ),
-        keys=LinkedSpendResetWrites(table=batch.litellm_verificationtoken),
-        organizations=LinkedSpendResetWrites(table=batch.litellm_organizationtable),
-        tags=LinkedSpendResetWrites(table=batch.litellm_tagtable),
-        model_access_groups=LinkedSpendResetWrites(table=batch.litellm_modelaccessgroupbudgettable),
-        projects=LinkedSpendResetWrites(table=batch.litellm_projecttable),
-        customer_organizations=LinkedSpendResetWrites(table=batch.litellm_customerorganizationtable),
+        keys=LinkedSpendResetWrites(
+            table=batch.litellm_verificationtoken,
+            batch=batch,
+            period_start_sql=_period_start_sql("LiteLLM_VerificationToken", " AND budget_duration IS NULL"),
+            rows=_TIER_KEY_ROWS,
+        ),
+        organizations=LinkedSpendResetWrites(
+            table=batch.litellm_organizationtable,
+            batch=batch,
+            period_start_sql=_period_start_sql("LiteLLM_OrganizationTable"),
+        ),
+        tags=LinkedSpendResetWrites(
+            table=batch.litellm_tagtable, batch=batch, period_start_sql=_period_start_sql("LiteLLM_TagTable")
+        ),
+        model_access_groups=LinkedSpendResetWrites(
+            table=batch.litellm_modelaccessgroupbudgettable,
+            batch=batch,
+            period_start_sql=_period_start_sql("LiteLLM_ModelAccessGroupBudgetTable"),
+        ),
+        projects=LinkedSpendResetWrites(
+            table=batch.litellm_projecttable, batch=batch, period_start_sql=_period_start_sql("LiteLLM_ProjectTable")
+        ),
+        customer_organizations=LinkedSpendResetWrites(
+            table=batch.litellm_customerorganizationtable,
+            batch=batch,
+            period_start_sql=_period_start_sql("LiteLLM_CustomerOrganizationTable"),
+        ),
         budgets=BudgetWindowWrites(table=batch.litellm_budgettable, batch=batch),
     )
     await batch.commit()

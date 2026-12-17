@@ -2,7 +2,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -177,7 +177,6 @@ class _RowReset(Generic[_RowT]):
     expected_reset_at: datetime | None
 
 
-_TIER_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None})
 _SPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"gt": 0}})
 _UNSPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"lte": 0}})
 
@@ -251,18 +250,25 @@ class _RowEvictions:
     customer_org_ids: tuple[str, ...] = ()
 
 
-def _membership_evictions(row: _LinkedRow, cascade: "_BudgetCascade") -> _RowEvictions:
+def _membership_counter_evictions(row: _LinkedRow, cascade: "_BudgetCascade") -> _RowEvictions:
     user_id: Final = str(row["user_id"])
     team_id: Final = str(row["team_id"])
-    membership: Final = AuthObject.team_membership(team_id=team_id, user_id=user_id).key
     return _RowEvictions(
         counter_keys=(team_member_counter(user_id, team_id),),
-        cache_keys=(membership,),
         worker_keys=(
-            (membership, AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key)
+            (
+                AuthObject.team_membership(team_id=team_id, user_id=user_id).key,
+                AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key,
+            )
             if row["budget_id"] in cascade.member_credit_budget_ids
             else ()
         ),
+    )
+
+
+def _membership_cache_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(
+        cache_keys=(AuthObject.team_membership(team_id=str(row["team_id"]), user_id=str(row["user_id"])).key,)
     )
 
 
@@ -271,12 +277,13 @@ def _key_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions
     return _RowEvictions(counter_keys=(key_counter(token),), cache_keys=(AuthObject.virtual_key(token).key,))
 
 
-def _org_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+def _org_counter_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(counter_keys=(org_counter(str(row["organization_id"])),))
+
+
+def _org_cache_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
     org_id: Final = str(row["organization_id"])
-    return _RowEvictions(
-        counter_keys=(org_counter(org_id),),
-        cache_keys=(AuthObject.org(org_id).key, AuthObject.org_with_budget(org_id).key),
-    )
+    return _RowEvictions(cache_keys=(AuthObject.org(org_id).key, AuthObject.org_with_budget(org_id).key))
 
 
 def _tag_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
@@ -284,17 +291,20 @@ def _tag_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions
     return _RowEvictions(counter_keys=(tag_counter(tag_name),), cache_keys=(AuthObject.tag(tag_name).key,))
 
 
-def _model_access_group_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
-    name: Final = str(row["access_group_name"])
-    return _RowEvictions(
-        counter_keys=(_model_access_group_counter_key(name),),
-        cache_keys=(AuthObject.model_access_group(name).key,),
-    )
+def _model_access_group_counter_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(counter_keys=(_model_access_group_counter_key(str(row["access_group_name"])),))
 
 
-def _project_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
-    project_id: Final = str(row["project_id"])
-    return _RowEvictions(counter_keys=(project_counter(project_id),), cache_keys=(AuthObject.project(project_id).key,))
+def _model_access_group_cache_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(cache_keys=(AuthObject.model_access_group(str(row["access_group_name"])).key,))
+
+
+def _project_counter_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(counter_keys=(project_counter(str(row["project_id"])),))
+
+
+def _project_cache_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
+    return _RowEvictions(cache_keys=(AuthObject.project(str(row["project_id"])).key,))
 
 
 def _customer_org_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _RowEvictions:
@@ -306,65 +316,79 @@ def _customer_org_evictions(row: _LinkedRow, _cascade: "_BudgetCascade") -> _Row
 
 
 @dataclass(frozen=True, slots=True)
-class _LinkedCacheSource:
-    """A table whose rows a tier reset starts a new period on, read a keyset page at a time once the reset commits
-    so each row's counters and cached rows drop."""
+class _LinkedTable:
+    """A table whose rows a tier reset starts a new period on, read a keyset page at a time."""
 
     table: str
     keyset: tuple[str, ...]
     log_subject: str
-    evictions: Callable[[_LinkedRow, "_BudgetCascade"], _RowEvictions]
     columns: tuple[str, ...] = ()
     tier_keys_only: bool = False
 
-    def page_query(self) -> str:
+    def page_query(self, *, spent_only: bool) -> str:
         """Raw SQL so a page carries only the columns the evictions read. The table and column names are module
         constants, never input."""
         keyset: Final = ", ".join(self.keyset)
         cursor: Final = ", ".join(f"${position}" for position in range(2, 2 + len(self.keyset)))
         tier_keys: Final = " AND budget_duration IS NULL" if self.tier_keys_only else ""
+        spent: Final = " AND spend <> 0" if spent_only else ""
         return (
             f'SELECT {", ".join((*self.keyset, *self.columns))} FROM "{self.table}" '
-            f"WHERE budget_id = ANY($1::text[]){tier_keys} AND ({keyset}) > ({cursor}) "
+            f"WHERE budget_id = ANY($1::text[]){tier_keys}{spent} AND ({keyset}) > ({cursor}) "
             f"ORDER BY {keyset} LIMIT ${2 + len(self.keyset)}"
         )
 
 
-_LINKED_CACHE_SOURCES: Final[tuple[_LinkedCacheSource, ...]] = (
-    _LinkedCacheSource(
-        table="LiteLLM_TeamMembership",
-        keyset=("user_id", "team_id"),
-        log_subject="team memberships",
-        evictions=_membership_evictions,
-        columns=("budget_id",),
-    ),
-    _LinkedCacheSource(
-        table="LiteLLM_VerificationToken",
-        keyset=("token",),
-        log_subject="keys",
-        evictions=_key_evictions,
-        tier_keys_only=True,
-    ),
-    _LinkedCacheSource(
-        table="LiteLLM_OrganizationTable", keyset=("organization_id",), log_subject="orgs", evictions=_org_evictions
-    ),
-    _LinkedCacheSource(table="LiteLLM_TagTable", keyset=("tag_name",), log_subject="tags", evictions=_tag_evictions),
-    _LinkedCacheSource(
-        table="LiteLLM_ModelAccessGroupBudgetTable",
-        keyset=("access_group_name",),
-        log_subject="model access groups",
-        evictions=_model_access_group_evictions,
-    ),
-    _LinkedCacheSource(
-        table="LiteLLM_ProjectTable", keyset=("project_id",), log_subject="projects", evictions=_project_evictions
-    ),
-    _LinkedCacheSource(
-        table="LiteLLM_CustomerOrganizationTable",
-        keyset=("customer_org_id",),
-        log_subject="customer organizations",
-        evictions=_customer_org_evictions,
-        columns=("alias",),
-    ),
+@dataclass(frozen=True, slots=True)
+class _LinkedCacheSource:
+    """What a tier reset drops for each row of a linked table.
+
+    Every row it starts a new period on drops its spend counters, which hold charges still undelivered at the reset,
+    and its cached row where ``update_cache`` adds local spend the DB never held (keys and tags). Those are read once
+    the reset commits. The cached rows that only hold spend read from the DB go stale only where the reset changed
+    that spend, so they are read before the commit, while the spend still says which rows those are."""
+
+    rows: _LinkedTable
+    evictions: Callable[[_LinkedRow, "_BudgetCascade"], _RowEvictions]
+
+
+_TEAM_MEMBERSHIPS: Final = _LinkedTable(
+    table="LiteLLM_TeamMembership",
+    keyset=("user_id", "team_id"),
+    log_subject="team memberships",
+    columns=("budget_id",),
+)
+_TIER_KEYS: Final = _LinkedTable(
+    table="LiteLLM_VerificationToken", keyset=("token",), log_subject="keys", tier_keys_only=True
+)
+_ORGS: Final = _LinkedTable(table="LiteLLM_OrganizationTable", keyset=("organization_id",), log_subject="orgs")
+_TAGS: Final = _LinkedTable(table="LiteLLM_TagTable", keyset=("tag_name",), log_subject="tags")
+_MODEL_ACCESS_GROUPS: Final = _LinkedTable(
+    table="LiteLLM_ModelAccessGroupBudgetTable", keyset=("access_group_name",), log_subject="model access groups"
+)
+_PROJECTS: Final = _LinkedTable(table="LiteLLM_ProjectTable", keyset=("project_id",), log_subject="projects")
+_CUSTOMER_ORGS: Final = _LinkedTable(
+    table="LiteLLM_CustomerOrganizationTable",
+    keyset=("customer_org_id",),
+    log_subject="customer organizations",
+    columns=("alias",),
+)
+
+_STAMPED_ROW_EVICTIONS: Final[tuple[_LinkedCacheSource, ...]] = (
+    _LinkedCacheSource(_TEAM_MEMBERSHIPS, _membership_counter_evictions),
+    _LinkedCacheSource(_TIER_KEYS, _key_evictions),
+    _LinkedCacheSource(_ORGS, _org_counter_evictions),
+    _LinkedCacheSource(_TAGS, _tag_evictions),
+    _LinkedCacheSource(_MODEL_ACCESS_GROUPS, _model_access_group_counter_evictions),
+    _LinkedCacheSource(_PROJECTS, _project_counter_evictions),
+)
+
+_SPENT_ROW_EVICTIONS: Final[tuple[_LinkedCacheSource, ...]] = (
+    _LinkedCacheSource(_TEAM_MEMBERSHIPS, _membership_cache_evictions),
+    _LinkedCacheSource(_ORGS, _org_cache_evictions),
+    _LinkedCacheSource(_MODEL_ACCESS_GROUPS, _model_access_group_cache_evictions),
+    _LinkedCacheSource(_PROJECTS, _project_cache_evictions),
+    _LinkedCacheSource(_CUSTOMER_ORGS, _customer_org_evictions),
 )
 
 
@@ -527,8 +551,6 @@ def _enduser_candidates_where(cascade: "_BudgetCascade") -> dict[str, object]:
 def _queue_budget_linked_resets(
     writes: SpendResetWrites,
     cascade: "_BudgetCascade",
-    extra: Mapping[str, object] = MappingProxyType({}),
-    link: str = "budget_id",
     zero_without_spend: bool = False,
 ) -> None:
     """Reset one linked table's spend for every expiring tier: tiers with a
@@ -541,31 +563,23 @@ def _queue_budget_linked_resets(
     statements run sequentially in one transaction, so the reverse order lets
     the zero re-match a row the decrement just moved into the (0, cap] range
     and erase its carried spend."""
+    plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
+    stamped_ids: Final = (*cascade.rollover_caps, *(() if zero_without_spend else plain_ids))
+    for period_start, budget_ids in _budget_ids_by_period_start(cascade, stamped_ids).items():
+        writes.queue_period_start(budget_ids, period_start)
     for budget_id, cap in cascade.rollover_caps.items():
-        writes.queue_period_start(
-            where={link: budget_id, **extra, **_UNSPENT_ROWS_WHERE},
-            period_start=_tier_period_start(cascade, budget_id),
-        )
         writes.queue_spend_zero(
-            where={link: budget_id, **extra, "spend": {"gt": 0, "lte": cap}},
+            where={"budget_id": budget_id, "spend": {"gt": 0, "lte": cap}},
             period_start=_tier_period_start(cascade, budget_id),
         )
         writes.queue_spend_decrement(
-            where={link: budget_id, **extra, "spend": {"gt": cap}},
+            where={"budget_id": budget_id, "spend": {"gt": cap}},
             amount=cap,
             period_start=_tier_period_start(cascade, budget_id),
         )
-    plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
+    zeroed_rows: Final[Mapping[str, object]] = MappingProxyType({}) if zero_without_spend else _SPENT_ROWS_WHERE
     for period_start, budget_ids in _budget_ids_by_period_start(cascade, plain_ids).items():
-        if zero_without_spend:
-            writes.queue_spend_zero(where=_budget_link_where(budget_ids, extra, link), period_start=period_start)
-            continue
-        writes.queue_period_start(
-            where=_budget_link_where(budget_ids, {**extra, **_UNSPENT_ROWS_WHERE}, link), period_start=period_start
-        )
-        writes.queue_spend_zero(
-            where=_budget_link_where(budget_ids, {**extra, **_SPENT_ROWS_WHERE}, link), period_start=period_start
-        )
+        writes.queue_spend_zero(where=_budget_link_where(budget_ids, zeroed_rows), period_start=period_start)
 
 
 def _tier_period_start(cascade: "_BudgetCascade", budget_id: str) -> datetime:
@@ -865,11 +879,14 @@ class ResetBudgetJob:
         prisma_client: PrismaClient,
         reset_settings: BudgetResetSettings | None = None,
         pod_lock_manager: PodLockManager | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.proxy_logging_obj: ProxyLogging = proxy_logging_obj
         self.prisma_client: PrismaClient = prisma_client
         self.reset_settings: BudgetResetSettings = reset_settings or get_budget_reset_settings()
         self.pod_lock_manager: PodLockManager | None = pod_lock_manager
+        self._clock: Callable[[], float] = clock
+        self._lease_renewed_at: float | None = None
 
     @property
     def _new_batch(self) -> Callable[[], PrismaBatch]:
@@ -945,6 +962,7 @@ class ResetBudgetJob:
         if lease is _Lease.FOLLOWER:
             return
 
+        self._lease_renewed_at = self._clock() if lease is _Lease.LEADER else None
         try:
             await self.reset_budget_for_litellm_keys()
             await self.reset_budget_for_litellm_users()
@@ -952,8 +970,30 @@ class ResetBudgetJob:
             await self.reset_budget_for_litellm_budget_table()
             await self.reset_budget_windows()
         finally:
+            self._lease_renewed_at = None
             if lease is _Lease.LEADER and self.pod_lock_manager is not None:
                 await self.pod_lock_manager.release_lock(cronjob_id=RESET_BUDGET_JOB_NAME)
+
+    async def _keep_lease(self) -> None:
+        """Renew the reset lease once a third of its TTL has gone by, so a sweep that outruns the TTL still holds it.
+
+        A pod whose tick finds the lease expired reads the tiers this sweep has not committed yet as still due and
+        resets them again, zeroing the spend their new period has counted. Renewed on database progress rather than a
+        timer, so a hung sweep lets the lease lapse.
+        """
+        renewed_at: Final = self._lease_renewed_at
+        lock_manager: Final = self.pod_lock_manager
+        if renewed_at is None or lock_manager is None:
+            return
+        if self._clock() - renewed_at < RESET_BUDGET_JOB_LOCK_TTL_SECONDS / 3:
+            return
+        if await lock_manager.renew_lock(cronjob_id=RESET_BUDGET_JOB_NAME, ttl=RESET_BUDGET_JOB_LOCK_TTL_SECONDS):
+            self._lease_renewed_at = self._clock()
+            return
+        self._lease_renewed_at = None
+        verbose_proxy_logger.warning(
+            "Reset budget job: could not renew the reset lease, so another pod may start sweeping the same budgets"
+        )
 
     async def _evict_on_every_worker(self, keys: Sequence[str]) -> None:
         if not keys:
@@ -995,19 +1035,23 @@ class ResetBudgetJob:
         """Reconnect and retry once on a transport error, so a dropped connection
         costs one retry instead of the whole tick.
         """
-        return await call_with_db_reconnect_retry(self.prisma_client, operation, reason=reason)
+        result: Final = await call_with_db_reconnect_retry(self.prisma_client, operation, reason=reason)
+        await self._keep_lease()
+        return result
 
     async def _with_db_write_retry(self, operation: Callable[[], Awaitable[_RowT]], *, reason: str) -> _RowT:
         """Same, for writes: only replay when the statements provably never
         reached the database. A reset zeroes spend unconditionally, so replaying
         an ambiguous commit would erase spend accrued since it landed.
         """
-        return await call_with_db_reconnect_retry(
+        result: Final = await call_with_db_reconnect_retry(
             self.prisma_client,
             operation,
             reason=reason,
             retry_safe_error_types=DB_RETRY_SAFE_ERROR_TYPES,
         )
+        await self._keep_lease()
+        return result
 
     @staticmethod
     @with_service_target(SPEND_COUNTERS_TARGET)
@@ -1438,10 +1482,12 @@ class ResetBudgetJob:
                 lambda: self._commit_customer_page(batch_table, id_field, ids_by_reset),
                 reason=f"reset_budget_write_customer_{entity}s_failure",
             )
-            await self._evict_customer_page(entity, ids)
+            await self._evict_customer_page(entity, tuple(row_id(row) for row in rows if (row.spend or 0) > 0))
             cursor = ids[-1] if len(rows) == RESET_BUDGET_JOB_BATCH_SIZE else None
 
     async def _evict_customer_page(self, entity: CustomerSpendEntity, ids: Sequence[str]) -> None:
+        if not ids:
+            return
         try:
             await self._invalidate_customer_budget_caches(entity, ids)
         except Exception as e:  # noqa: BLE001  # the page is committed; a failed eviction must not stop the walk
@@ -1509,7 +1555,7 @@ class ResetBudgetJob:
                 ),
                 zero_without_spend=True,
             )
-            _queue_budget_linked_resets(uow.keys, cascade, extra=_TIER_KEYS_WHERE)
+            _queue_budget_linked_resets(uow.keys, cascade)
             _queue_budget_linked_resets(uow.projects, cascade)
             _queue_budget_linked_resets(uow.tags, cascade)
             _queue_budget_linked_resets(uow.model_access_groups, cascade)
@@ -1528,54 +1574,87 @@ class ResetBudgetJob:
                 else:
                     uow.budgets.queue_window_advance(budget_id=advance.budget_id, budget_reset_at=advance.reset_at)
 
-    async def _invalidate_budget_cascade_caches(self, cascade: _BudgetCascade) -> None:
-        """Drop the counters and cached rows of every row the committed tier reset started a new period on, whether
-        or not it had spend to zero: a charge still held at the reset sits in the counter, so a row left with it
-        would be admitted against the closed period. Paged like ``_invalidate_enduser_caches``, for its reason."""
+    async def _spent_linked_evictions(self, cascade: _BudgetCascade) -> tuple[tuple[_RowEvictions, ...], ...]:
+        """The cached rows of every linked row the tier reset is about to change the spend of, a page at a time."""
+        if not cascade.budget_ids:
+            return ()
+        pages: Final = [await self._spent_pages(source, cascade) for source in _SPENT_ROW_EVICTIONS]
+        return tuple(chain.from_iterable(pages))
+
+    async def _spent_pages(
+        self, source: _LinkedCacheSource, cascade: _BudgetCascade
+    ) -> tuple[tuple[_RowEvictions, ...], ...]:
+        return tuple([page async for page in self._linked_pages(source, cascade, spent_only=True)])
+
+    async def _invalidate_budget_cascade_caches(
+        self, cascade: _BudgetCascade, spent: Sequence[Sequence[_RowEvictions]]
+    ) -> None:
+        """Drop the counters of every row the committed tier reset started a new period on, whether or not it had
+        spend to zero: a charge still held at the reset sits in the counter, so a row left with it would be admitted
+        against the closed period. Paged like ``_invalidate_enduser_caches``, for its reason. Then drop the cached
+        rows of the ones whose spend it changed, as ``_spent_linked_evictions`` read them before the commit."""
         if not cascade.budget_ids:
             return
-        for source in _LINKED_CACHE_SOURCES:
-            cursor: tuple[str, ...] | None = ("",) * len(source.keyset)
-            while cursor is not None:
-                cursor = await self._invalidate_linked_page(source, cascade, cursor)
+        for source in _STAMPED_ROW_EVICTIONS:
+            async for page in self._linked_pages(source, cascade, spent_only=False):
+                await self._apply_evictions(page)
+        for page in spent:
+            await self._apply_evictions(page)
 
-    async def _invalidate_linked_page(
-        self, source: _LinkedCacheSource, cascade: _BudgetCascade, cursor: tuple[str, ...]
-    ) -> tuple[str, ...] | None:
-        """Invalidate one page of a linked table and say where its walk goes next, or None once it is done."""
+    async def _linked_pages(
+        self, source: _LinkedCacheSource, cascade: _BudgetCascade, *, spent_only: bool
+    ) -> AsyncIterator[tuple[_RowEvictions, ...]]:
+        """What each keyset page of a linked table's rows on the expiring tiers drops, until a page comes back short or
+        a read fails."""
+        cursor: tuple[str, ...] | None = ("",) * len(source.rows.keyset)  # rebind-ok: keyset cursor advances per page
+        while cursor is not None:
+            rows: Sequence[_LinkedRow] = await self._read_linked_page(
+                source.rows, cascade, cursor, spent_only=spent_only
+            )
+            yield tuple(source.evictions(row, cascade) for row in rows)
+            cursor = (
+                tuple(str(rows[-1][column]) for column in source.rows.keyset)
+                if len(rows) == RESET_BUDGET_JOB_BATCH_SIZE
+                else None
+            )
+
+    async def _read_linked_page(
+        self, table: _LinkedTable, cascade: _BudgetCascade, cursor: tuple[str, ...], *, spent_only: bool
+    ) -> Sequence[_LinkedRow]:
         database: Final = cast("BudgetLimitsTransaction", self.prisma_client.db)  # cast-ok: typed raw query boundary
         try:
-            rows: Final = await self._with_db_retry(
+            return await self._with_db_retry(
                 lambda: db_spanned(
                     "reset_budget_linked_caches",
-                    source.table,
+                    table.table,
                     lambda: database.query_raw(
-                        source.page_query(), list(cascade.budget_ids), *cursor, RESET_BUDGET_JOB_BATCH_SIZE
+                        table.page_query(spent_only=spent_only),
+                        list(cascade.budget_ids),
+                        *cursor,
+                        RESET_BUDGET_JOB_BATCH_SIZE,
                     ),
                 ),
                 reason="reset_budget_read_linked_caches_failure",
             )
-        except Exception as e:  # noqa: BLE001  # the reset is committed; a failed read must not fail the phase
+        except Exception as e:  # noqa: BLE001  # a failed read must not fail the reset, whose spend it only caches
             verbose_proxy_logger.warning(
                 "Failed to read %s for cache invalidation (cursor %r): %s. "
                 "The rows past that page keep their cached spend until it expires.",
-                source.log_subject,
+                table.log_subject,
                 cursor,
                 e,
             )
-            return None
-        evictions: Final = tuple(source.evictions(row, cascade) for row in rows)
+            return ()
+
+    async def _apply_evictions(self, evictions: Sequence[_RowEvictions]) -> None:
         await self._invalidate_caches(
             counter_keys=tuple(chain.from_iterable(evicted.counter_keys for evicted in evictions)),
             cache_keys=tuple(chain.from_iterable(evicted.cache_keys for evicted in evictions)),
         )
         await self._evict_on_every_worker(tuple(chain.from_iterable(evicted.worker_keys for evicted in evictions)))
-        customer_org_ids: Final = tuple(chain.from_iterable(evicted.customer_org_ids for evicted in evictions))
-        if customer_org_ids:
-            await self._evict_customer_page("org", customer_org_ids)
-        if len(rows) < RESET_BUDGET_JOB_BATCH_SIZE:
-            return None
-        return tuple(str(rows[-1][column]) for column in source.keyset)
+        await self._evict_customer_page(
+            "org", tuple(chain.from_iterable(evicted.customer_org_ids for evicted in evictions))
+        )
 
     async def _reset_expired_budget_cascade(self) -> _BudgetCascadeCommitted | _BudgetCascadeFailed:
         now: Final = datetime.now(timezone.utc)
@@ -1597,11 +1676,12 @@ class ResetBudgetJob:
             await self._reset_enduser_spend(cascade)
             await self._reset_customer_team_spend(cascade)
             await self._reset_customer_member_spend(cascade)
+            spent: Final = await self._spent_linked_evictions(cascade)
             await self._commit_budget_cascade(cascade)
         except Exception as e:
             return _BudgetCascadeFailed(cascade=cascade, error=e)
 
-        await self._invalidate_budget_cascade_caches(cascade)
+        await self._invalidate_budget_cascade_caches(cascade, spent)
         return _BudgetCascadeCommitted(
             cascade=cascade,
             advanced=_count_advanced(
