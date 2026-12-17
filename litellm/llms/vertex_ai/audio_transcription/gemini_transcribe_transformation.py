@@ -12,6 +12,8 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
+    requested_transcription_diarization,
+    requests_word_timestamps,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
@@ -159,6 +161,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
         litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
         processed_audio: Final = process_audio_file(audio_file)
+        word_timestamps: Final = requests_word_timestamps(optional_params.get("timestamp_granularities"))
         request_body: Final = VertexGeminiTranscriptionRequest(
             contents=(
                 VertexGeminiTranscriptionContent(
@@ -175,7 +178,11 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
-                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                    optional_params.get("language"),
+                    word_timestamps=word_timestamps,
+                    diarize=requested_transcription_diarization(
+                        optional_params, litellm_params, llm_provider="vertex_ai", word_timestamps=word_timestamps
+                    ),
                 )
             ),
         )
@@ -235,20 +242,23 @@ def _audio_mime_type(content_type: str) -> str:
 
 
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object
+    language: object, word_timestamps: bool, diarize: bool
 ) -> VertexGeminiTranscriptionAudioConfig:
     language_config: Final = (
         VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
         if isinstance(language, str) and language
         else VertexGeminiTranscriptionAudioConfig()
     )
-    if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
+    if not word_timestamps:
         return language_config
-    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **language_config,
-        "wordTimestamp": True,
-        "diarization": True,
-    }
+    if diarize:
+        diarized_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+            **language_config,
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+        return diarized_config
+    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {**language_config, "wordTimestamp": True}
     return word_timestamp_config
 
 
