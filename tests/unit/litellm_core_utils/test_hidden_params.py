@@ -256,7 +256,7 @@ def test_only_the_firerouter_headers_are_kept_for_a_translated_route():
     from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
     from litellm.types.utils import ModelResponse
 
-    fireworks_reply = ModelResponse()
+    fireworks_reply: Final = ModelResponse()
     fireworks_reply._hidden_params = {
         "additional_headers": {
             "llm_provider-x-firerouter-served-model": "served-model-1",
@@ -267,7 +267,7 @@ def test_only_the_firerouter_headers_are_kept_for_a_translated_route():
             "request-id": "request-1",
         }
     }
-    other_reply = ModelResponse()
+    other_reply: Final = ModelResponse()
     other_reply._hidden_params = {
         "additional_headers": {"llm_provider-x-request-id": "request-2", "x-ratelimit-remaining-requests": "9"}
     }

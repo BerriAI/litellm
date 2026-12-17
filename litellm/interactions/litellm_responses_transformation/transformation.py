@@ -276,5 +276,5 @@ class LiteLLMResponsesInteractionsConfig:
         interactions_response_dict["updated"] = created
 
         interactions_response: Final = InteractionsAPIResponse.model_validate(interactions_response_dict)
-        interactions_response.hidden_params.update(fireworks_provider_headers_hidden_params(responses_response))
+        interactions_response.hidden_params = dict(fireworks_provider_headers_hidden_params(responses_response))
         return interactions_response

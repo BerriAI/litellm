@@ -13603,7 +13603,7 @@ def test_messages_bridged_to_chat_completions_answers_only_the_firerouter_header
     import litellm.proxy.common_request_processing as crp
     from litellm.litellm_core_utils.litellm_logging import Logging
 
-    logging_obj = Logging(
+    logging_obj: Final = Logging(
         model="fw-auto",
         messages=[{"role": "user", "content": "hi"}],
         stream=False,
@@ -13612,7 +13612,7 @@ def test_messages_bridged_to_chat_completions_answers_only_the_firerouter_header
         litellm_call_id="bridged-request",
         function_id="bridged-request",
     )
-    chat_completion = litellm.ModelResponse()
+    chat_completion: Final = litellm.ModelResponse()
     chat_completion._hidden_params["additional_headers"] = {
         "llm_provider-x-firerouter-served-model": "served-model-1",
         "llm_provider-x-request-id": "provider-request-1",
