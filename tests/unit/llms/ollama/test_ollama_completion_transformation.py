@@ -994,6 +994,32 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
     )
 
 
+@pytest.mark.parametrize(
+    "sampling_params",
+    [
+        {"frequency_penalty": 0},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+    ],
+)
+def test_penalties_reach_ollama_generate_under_their_own_names(sampling_params: dict[str, float]):
+    optional_params: Final = litellm.utils.get_optional_params(
+        model="test-model",
+        custom_llm_provider="ollama",
+        **sampling_params,
+    )
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["options"] == sampling_params
+
+
 _DEEPWIKI_MCP_TOOL: Final = {
     "type": "mcp",
     "server_label": "deepwiki",

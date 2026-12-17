@@ -448,6 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
+    workspace_id: str | None = None
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -1145,11 +1146,6 @@ class ModelGroupInfo(LiteLLMBaseModel):
             if field_type is bool and data.get(field_name) is None:
                 data[field_name] = False
         super().__init__(**data)
-
-
-class AssistantsTypedDict(TypedDict):
-    custom_llm_provider: Literal["azure", "openai"]
-    litellm_params: LiteLLMParamsTypedDict
 
 
 class SearchToolLiteLLMParams(TypedDict, total=False):
