@@ -103,6 +103,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     set_object_permission,
 )
 from litellm.proxy.management_helpers.team_roster_sync import user_tx_db
+from litellm.proxy.management_helpers.user_alias import check_duplicate_user_alias, validate_user_alias
 from litellm.proxy.management_helpers.utils import (
     BUDGET_WINDOWS_ADAPTER,
     budget_windows_json,
@@ -659,9 +660,11 @@ async def new_user(
 
         validate_budget_duration(data.budget_duration)
 
-        # Check for duplicate user_id or email
+        # Check for duplicate user_id, email, or alias
+        normalized_alias: Final = validate_user_alias(data.user_alias)
         await _check_duplicate_user_id(data.user_id, prisma_client)
         await _check_duplicate_user_email(data.user_email, prisma_client)
+        await check_duplicate_user_alias(normalized_alias, prisma_client)
 
         # Check if license is over limit
         billable_users: Final = await UserRepository(prisma_client).count_billable_users()
@@ -1578,6 +1581,7 @@ def _update_internal_user_params(
             "max_parallel_requests",
             "budget_limits",
             "rollover_max_budget",
+            "user_alias",
         ):
             if k in fields_set:
                 non_default_values[k] = v
@@ -1887,6 +1891,7 @@ async def _update_single_user_helper(
             "soft_budget",
             "spend",
             "object_permission",
+            "user_alias",
             *(
                 ("budget_duration",)
                 if isinstance(existing_user_row, LiteLLM_UserTable)
@@ -1902,6 +1907,16 @@ async def _update_single_user_helper(
                         "error": f"Non-admin users cannot modify '{_field}' on their own record. Contact your proxy admin."
                     },
                 )
+
+    if "user_alias" in non_default_values:
+        raw_alias: Final = non_default_values["user_alias"]
+        existing_alias: Final = (
+            getattr(existing_user_row, "user_alias", None) if existing_user_row is not None else None
+        )
+        if raw_alias != existing_alias:
+            normalized_alias: Final = validate_user_alias(raw_alias if isinstance(raw_alias, str) else None)
+            non_default_values["user_alias"] = normalized_alias
+            await check_duplicate_user_alias(normalized_alias, prisma_client, exclude_user_id=_target_user_id)
 
     existing_metadata: Final = (
         cast(dict, getattr(existing_user_row, "metadata", {}) or {}) if existing_user_row is not None else {}

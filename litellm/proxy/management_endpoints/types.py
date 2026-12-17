@@ -99,6 +99,7 @@ class CustomOpenID(OpenID):
     user_role: LitellmUserRoles | None = None
     extra_fields: dict[str, object] | None = None
     email_verified: bool | None = None
+    user_alias: str | None = None
 
 
 class _EmailValidator(Protocol):

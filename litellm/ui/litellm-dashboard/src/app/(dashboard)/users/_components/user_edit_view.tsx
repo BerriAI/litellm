@@ -68,10 +68,22 @@ const MCP_SELECTION_SHAPE = z.object({
 // The proxy stores unset user fields as null rather than leaving them out, and
 // antd forwarded whatever it was handed, so nullish is what keeps a loaded user
 // editable at all.
-const userEditShape = (t: TFunction) => ({
+const USER_ALIAS_PATTERN = /^[A-Za-z0-9.]+$/;
+
+const userEditShape = (t: TFunction, storedUserAlias: string | null | undefined) => ({
   user_id: z.string().nullish(),
   user_email: z.string().nullish(),
-  user_alias: z.string().nullish(),
+  user_alias: z
+    .string()
+    .nullish()
+    .refine(
+      (value) => {
+        if (value === null || value === undefined || value === storedUserAlias) return true;
+        const trimmed = value.trim();
+        return trimmed === "" || USER_ALIAS_PATTERN.test(trimmed);
+      },
+      { error: t("users.editView.errors.userAliasInvalid") },
+    ),
   user_role: z.string().nullish(),
   models: z.array(z.string()),
   budget_duration: z.string().nullish(),
@@ -87,9 +99,9 @@ const userEditShape = (t: TFunction) => ({
   skills: z.array(z.string()).optional(),
 });
 
-const userEditSchema = (unlimitedBudget: boolean, t: TFunction) =>
+const userEditSchema = (unlimitedBudget: boolean, t: TFunction, storedUserAlias: string | null | undefined) =>
   z.object({
-    ...userEditShape(t),
+    ...userEditShape(t, storedUserAlias),
     max_budget: z
       .union([z.string(), z.number()])
       .nullish()
@@ -134,9 +146,9 @@ const toFormValues = (
       : {
           user_id: userData.user_id,
           user_email: userData.user_info?.user_email,
+          user_alias: userData.user_info?.user_alias,
           ...limitFormValues(userData.user_info),
         }),
-    user_alias: userData.user_info?.user_alias,
     user_role: userData.user_info?.user_role,
     models: userData.user_info?.models || [],
     max_budget: isUnlimited ? "" : maxBudget,
@@ -224,7 +236,11 @@ export function UserEditView({
     userData.user_id,
     () => userData.user_info?.model_max_budget ?? {},
   );
-  const schema = useMemo(() => userEditSchema(unlimitedBudget, t), [unlimitedBudget, t]);
+  const storedUserAlias = userData.user_info?.user_alias;
+  const schema = useMemo(
+    () => userEditSchema(unlimitedBudget, t, storedUserAlias),
+    [unlimitedBudget, t, storedUserAlias],
+  );
   const form = useZodForm(schema, {
     defaultValues: toFormValues(userData, objectPermission, isBulkEdit, canEditPermissions),
   });
@@ -267,8 +283,11 @@ export function UserEditView({
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
     const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
+    const normalizedUserAlias =
+      typeof formValues.user_alias === "string" ? formValues.user_alias.trim() || null : formValues.user_alias;
     const payload = {
       ...formValues,
+      ...(!isBulkEdit && "user_alias" in values ? { user_alias: normalizedUserAlias } : {}),
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(budgetLimitsPayload !== undefined && { budget_limits: budgetLimitsPayload }),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
@@ -310,9 +329,16 @@ export function UserEditView({
             </FormField>
           )}
 
-          <FormField control={form.control} name="user_alias" label={t("users.editView.fields.userAlias")}>
-            {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
-          </FormField>
+          {!isBulkEdit && (
+            <FormField
+              control={form.control}
+              name="user_alias"
+              label={t("users.editView.fields.userAlias")}
+              description={t("users.editView.fields.userAliasDescription")}
+            >
+              {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
+            </FormField>
+          )}
 
           <FormField
             control={form.control}

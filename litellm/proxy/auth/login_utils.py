@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UpdateUserRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import escape_ilike
 from litellm.proxy.auth.auth_utils import async_is_sso_provider_fully_configured, is_sso_provider_fully_configured
 from litellm.proxy.auth.login_throttle import LoginAttempt, LoginThrottle
 from litellm.proxy.auth.password_policy import is_breach_check_enabled, is_password_breached
@@ -314,6 +315,31 @@ async def authenticate_user(
     return await _sign_in(username, password, master_key, prisma_client, attempt, general_settings)
 
 
+async def _find_user_for_sign_in(
+    prisma_client: PrismaClient,
+    username: str,
+) -> LiteLLM_UserTable | None:
+    user_table: Final = UserRepository(prisma_client).table
+    trimmed_username: Final = username.strip()
+    by_email: Final = await user_table.find_first(
+        where={"user_email": {"equals": trimmed_username, "mode": "insensitive"}}
+    )
+    if by_email is not None or not trimmed_username:
+        return cast(LiteLLM_UserTable | None, by_email)  # cast-ok: Prisma user row matches LiteLLM_UserTable
+    alias_matches: Final = await user_table.find_many(
+        where={"user_alias": {"equals": escape_ilike(trimmed_username), "mode": "insensitive"}},
+        take=2,
+    )
+    if len(alias_matches) == 1:
+        return cast(LiteLLM_UserTable, alias_matches[0])  # cast-ok: Prisma user row matches LiteLLM_UserTable
+    if len(alias_matches) > 1:
+        verbose_proxy_logger.warning(
+            "Ambiguous user_alias login rejected: multiple users match alias '%s'",
+            trimmed_username,
+        )
+    return None
+
+
 async def _sign_in(
     username: str,
     password: str,
@@ -323,8 +349,10 @@ async def _sign_in(
     general_settings: Mapping[str, object],
 ) -> LoginResult:
     admin_credentials_match: Final = _admin_credentials_match(username, password, master_key, general_settings)
-    # Check if we can find the `username` in the db. On the UI, users can enter username=their email
-    _user_row: LiteLLM_UserTable | None = None
+    # Check if we can find the `username` in the db. On the UI, users can enter their email or unique user_alias.
+    _user_row: Final[LiteLLM_UserTable | None] = (
+        await _find_user_for_sign_in(prisma_client, username) if prisma_client is not None else None
+    )
     user_role: (
         Literal[
             LitellmUserRoles.PROXY_ADMIN,
@@ -334,14 +362,6 @@ async def _sign_in(
         ]
         | None
     ) = None
-
-    if prisma_client is not None:
-        _user_row = cast(
-            LiteLLM_UserTable | None,
-            await UserRepository(prisma_client).table.find_first(
-                where={"user_email": {"equals": username, "mode": "insensitive"}}
-            ),
-        )
 
     """
     To login to Admin UI, we support the following

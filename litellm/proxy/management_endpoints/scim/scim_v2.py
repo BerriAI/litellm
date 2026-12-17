@@ -100,6 +100,7 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     team_tx_db,
     user_tx_db,
 )
+from litellm.proxy.management_helpers.user_alias import allocate_unique_user_alias
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     PrismaClient,
     _premium_user_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -255,11 +256,14 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
+        resolved_alias: Final = await allocate_unique_user_alias(
+            new_user_request.user_alias, prisma_client, exclude_user_id=existing_user.user_id
+        )
         updated_user: Final = await _table(UserRepository(prisma_client)).update(
             where={"user_id": existing_user.user_id},
             data={
                 "user_email": new_user_request.user_email,
-                "user_alias": new_user_request.user_alias,
+                "user_alias": resolved_alias,
                 "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
@@ -1926,10 +1930,11 @@ async def create_user(
         admin_group: Final = await _get_scim_admin_group()
         resolved_role: Final = _resolve_scim_user_role(user.groups or [], admin_group, default_role)
 
+        allocated_alias: Final = await allocate_unique_user_alias(user_data["user_alias"], prisma_client)
         new_user_request: Final = SCIMNewUserRequest(
             user_id=user_id,
             user_email=user_data["user_email"],
-            user_alias=user_data["user_alias"],
+            user_alias=allocated_alias,
             teams=user_data["teams"] or None,
             metadata=metadata,
             auto_create_key=False,
@@ -2017,9 +2022,12 @@ async def update_user(
             requested_teams=target_teams,
         )
 
+        allocated_alias: Final = await allocate_unique_user_alias(
+            user_data["user_alias"], prisma_client, exclude_user_id=user_id
+        )
         update_data: Final = {
             "user_email": user_data["user_email"],
-            "user_alias": user_data["user_alias"],
+            "user_alias": allocated_alias,
             "sso_user_id": user_data["sso_user_id"],
             "metadata": safe_dumps(metadata),
         }
@@ -2874,6 +2882,11 @@ async def patch_user(
                 await _scim_groups_from_team_ids(prisma_client, list(synced_teams)),
                 admin_group,
                 _default_scim_user_role(),
+            )
+
+        if "user_alias" in update_data and isinstance(update_data["user_alias"], str):
+            update_data["user_alias"] = await allocate_unique_user_alias(
+                update_data["user_alias"], prisma_client, exclude_user_id=user_id
             )
 
         # Serialize metadata to JSON string for Prisma to avoid GraphQL parsing issues

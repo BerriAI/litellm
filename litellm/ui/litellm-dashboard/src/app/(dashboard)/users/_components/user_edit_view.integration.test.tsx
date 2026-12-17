@@ -790,7 +790,7 @@ describe("UserEditView", () => {
       expect(typeof payload.max_budget).toBe("number");
     });
 
-    it("should drop user_id, user_email and both mcp keys in bulk edit mode", async () => {
+    it("should drop user_id, user_email, user_alias and both mcp keys in bulk edit mode", async () => {
       const payload = await submittedPayload({ isBulkEdit: true });
 
       expect(Object.keys(payload).sort()).toEqual([
@@ -798,7 +798,6 @@ describe("UserEditView", () => {
         "max_budget",
         "metadata",
         "models",
-        "user_alias",
         "user_role",
       ]);
     });
