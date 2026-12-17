@@ -1,6 +1,6 @@
 import base64
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
 from pathlib import Path
@@ -24,8 +24,13 @@ from litellm.llms.vertex_ai.gemini.transformation import (
     transform_request_body,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolMessage
-from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionFileObject,
+    ChatCompletionToolMessage,
+    ChatCompletionVideoObject,
+)
+from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType, RequestBody
 from litellm.types.utils import Message
 
 
@@ -205,6 +210,127 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
     ]
 
 
+_VIEW_IMAGE_CALL: Final = {"type": "function", "function": {"name": "view_image", "arguments": "{}"}}
+
+
+def _tool_image_message(call_id: str, detail: str | None) -> AllMessageValues:
+    image_url: Final = {"url": "data:image/png;base64,iVBORw0KGgo="} | ({"detail": detail} if detail else {})
+    return {"role": "tool", "tool_call_id": call_id, "content": [{"type": "image_url", "image_url": image_url}]}
+
+
+@pytest.mark.parametrize("detail", ["original", None])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["tool-last", "user-follows"])
+def test_vertex_tool_result_images_stay_nested_with_or_without_explicit_detail(
+    detail: str | None, follow_up: bool
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-3.1-pro-preview"
+    follow_up_messages: Final[list[AllMessageValues]] = (
+        [{"role": "assistant", "content": "Two screenshots."}, {"role": "user", "content": "Which is darker?"}]
+        if follow_up
+        else []
+    )
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open both screenshots"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_a", **_VIEW_IMAGE_CALL}, {"id": "call_b", **_VIEW_IMAGE_CALL}],
+        },
+        _tool_image_message("call_a", detail),
+        _tool_image_message("call_b", detail),
+        *follow_up_messages,
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    image_part: Final = {"inline_data": {"data": "iVBORw0KGgo=", "mime_type": "image/png"}} | (
+        {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}} if detail else {}
+    )
+    parts: Final = [
+        {
+            "function_response": {
+                "id": call_id,
+                "name": "view_image",
+                "response": {"content": ""},
+                "parts": [image_part],
+            }
+        }
+        for call_id in ("call_a", "call_b")
+    ]
+    follow_up_turns: Final = (
+        [
+            {"role": "model", "parts": [{"text": "Two screenshots."}]},
+            {"role": "user", "parts": [{"text": "Which is darker?"}]},
+        ]
+        if follow_up
+        else []
+    )
+    assert result[2:] == [{"role": "user", "parts": parts}, *follow_up_turns]
+
+
+_CALL_IMAGE_DATA: Final = {"call_a": "QUFB", "call_b": "QkJC"}
+
+
+def _tool_images_message(call_id: str, count: int) -> AllMessageValues:
+    image: Final = {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{_CALL_IMAGE_DATA[call_id]}", "detail": "original"},
+    }
+    return {"role": "tool", "tool_call_id": call_id, "content": [image] * count if count else "done"}
+
+
+def _ultra_high_image(call_id: str) -> PartType:
+    return {
+        "inline_data": {"data": _CALL_IMAGE_DATA[call_id], "mime_type": "image/png"},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    }
+
+
+@pytest.mark.parametrize(
+    "image_counts",
+    [(2, 1), (1, 0), (0, 1), (2, 2), (2,)],
+    ids=["uneven", "second-without-images", "first-without-images", "two-each", "single-call"],
+)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-cyber",
+        "gemini-4-neon",
+    ],
+)
+def test_vertex_tool_result_images_keep_resolution_in_their_function_response(
+    model: str, image_counts: tuple[int, ...]
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    calls: Final = tuple(zip(_CALL_IMAGE_DATA, image_counts))
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open the screenshots"},
+        {"role": "assistant", "tool_calls": [{"id": call_id, **_VIEW_IMAGE_CALL} for call_id, _ in calls]},
+        *(_tool_images_message(call_id, count) for call_id, count in calls),
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    parts: Final = [
+        {
+            "function_response": {
+                "id": call_id,
+                "name": "view_image",
+                "response": {"content": "" if count else "done"},
+                **({"parts": [_ultra_high_image(call_id)] * count} if count else {}),
+            }
+        }
+        for call_id, count in calls
+    ]
+    assert result[2:] == [{"role": "user", "parts": parts}]
+
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize(
@@ -337,6 +463,347 @@ def test_responses_media_reaches_each_gemini_role(role: str) -> None:
         if role == "tool"
         else {"role": "model" if role == "assistant" else "user", "parts": [{"text": '{"ok":true}'}, *media]}
     )
+
+
+def _original_detail_messages(surface: str, role: str) -> list[AllMessageValues]:
+    if surface == "chat":
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "original"}}
+                ],
+            }
+        ]
+    image: Final = {"type": "input_image", "image_url": "aW1hZ2U=", "format": "image/png", "detail": "original"}
+    input_items: Final = (
+        [
+            {"type": "function_call", "call_id": "call_view", "name": "view_image", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_view", "output": [image]},
+        ]
+        if role == "tool"
+        else [{"role": role, "content": [image]}]
+    )
+    return LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(input_items, {})
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "surface", "role"),
+    [
+        ("gemini", "chat", "user"),
+        ("vertex_ai", "chat", "user"),
+        ("gemini", "responses", "user"),
+        ("vertex_ai", "responses", "user"),
+        ("gemini", "responses", "tool"),
+        ("vertex_ai", "responses", "tool"),
+    ],
+)
+def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str, surface: str, role: str) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        _original_detail_messages(surface, role), model="gemini-4-argon", custom_llm_provider=custom_llm_provider
+    )
+    last_parts: Final = result[-1]["parts"]
+    image_parts: Final = last_parts[0]["function_response"]["parts"] if role == "tool" else last_parts
+    assert {
+        "inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    } in image_parts
+
+
+_FILES_API_FILE: Final = "https://generativelanguage.googleapis.com/v1beta/files/upload"
+_UNTYPED_IMAGE_URL: Final = {"url": _FILES_API_FILE, "detail": "original"}
+_TYPED_IMAGE_URL: Final = {**_UNTYPED_IMAGE_URL, "format": "image/png"}
+
+
+def _assistant_image_messages(image_url: Mapping[str, str]) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "Draw it"},
+        {
+            "role": "assistant",
+            "content": "Here it is",
+            "images": [{"type": "image_url", "image_url": image_url, "index": 0}],
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": [{"type": "image_url", "image_url": _TYPED_IMAGE_URL}]}],
+        [{"role": "user", "content": [{"type": "file", "file": {**_TYPED_IMAGE_URL, "file_id": _FILES_API_FILE}}]}],
+        _assistant_image_messages(_TYPED_IMAGE_URL),
+    ],
+)
+def test_original_detail_on_a_typed_files_api_image_requests_ultra_high_resolution(
+    messages: list[AllMessageValues],
+) -> None:
+    result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
+
+    assert {
+        "file_data": {"file_uri": _FILES_API_FILE, "mime_type": "image/png"},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    } in result[-1]["parts"]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": [{"type": "image_url", "image_url": _UNTYPED_IMAGE_URL}]}],
+        [{"role": "user", "content": [{"type": "file", "file": {"file_id": _FILES_API_FILE, "detail": "original"}}]}],
+        [{"role": "user", "content": [{"type": "video_url", "video_url": _UNTYPED_IMAGE_URL}]}],
+        _assistant_image_messages(_UNTYPED_IMAGE_URL),
+    ],
+)
+def test_original_detail_leaves_untyped_files_api_media_unset(messages: list[AllMessageValues]) -> None:
+    result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
+
+    assert {"file_data": {"file_uri": _FILES_API_FILE}} in result[-1]["parts"]
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    [
+        (
+            {"type": "image_url", "image_url": _TYPED_IMAGE_URL},
+            {
+                "file_data": {"file_uri": _FILES_API_FILE, "mime_type": "image/png"},
+                "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+            },
+        ),
+        ({"type": "image_url", "image_url": _UNTYPED_IMAGE_URL}, {"file_data": {"file_uri": _FILES_API_FILE}}),
+        (
+            {"type": "file", "file": {"file_id": _FILES_API_FILE, "detail": "original"}},
+            {"file_data": {"file_uri": _FILES_API_FILE}},
+        ),
+    ],
+)
+def test_original_detail_sizes_a_files_api_tool_result_only_when_typed_as_an_image(
+    media: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        _responses_tool_media_history(media), model="gemini-4-argon", custom_llm_provider="gemini"
+    )
+
+    assert result[-1]["parts"][0]["function_response"]["parts"] == [expected]
+
+
+def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "gemini-4-argon"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U=", "detail": "original"}
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}]
+
+    result: Final = gemini_convert_messages_with_history(messages, model=model, custom_llm_provider="gemini")
+
+    assert {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}} in result[-1]["parts"]
+
+
+def _image_request(detail: str | None) -> list[AllMessageValues]:
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U="} | ({} if detail is None else {"detail": detail})
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}]
+
+
+def _assistant_image_request(detail: str | None) -> list[AllMessageValues]:
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U="} | ({} if detail is None else {"detail": detail})
+    assistant: Final = {"role": "assistant", "content": "", "images": [{"type": "image_url", "image_url": image}]}
+    return [
+        {"role": "user", "content": "Draw a pelican"},
+        cast(AllMessageValues, assistant),
+        {"role": "user", "content": "Make it bigger"},
+    ]
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-4-argon"])
+@pytest.mark.parametrize("supports_global_resolution", [True, False])
+def test_cost_map_controls_request_wide_media_resolution(
+    monkeypatch: pytest.MonkeyPatch, model: str, supports_global_resolution: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{model}",
+        {
+            "supports_part_media_resolution": False,
+            "supports_global_media_resolution": supports_global_resolution,
+        },
+    )
+
+    def request() -> RequestBody:
+        return transform_request_body(
+            messages=_image_request("high"),
+            model=model,
+            optional_params={},
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+
+    if not supports_global_resolution:
+        with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+            request()
+        return
+
+    body: Final = request()
+    assert body["generationConfig"] == {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}
+    assert body["contents"][-1]["parts"] == [
+        {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}},
+        {"text": " "},
+    ]
+
+
+_NO_MEDIA_RESOLUTION_ROWS: Final = pytest.mark.parametrize(
+    "cost_map_row",
+    [{"supports_part_media_resolution": False}, {"supports_media_resolution": False}],
+    ids=["no_part_or_global_resolution", "no_media_resolution"],
+)
+
+
+@_NO_MEDIA_RESOLUTION_ROWS
+@pytest.mark.parametrize("request_messages", [_image_request, _assistant_image_request], ids=["content", "images"])
+@pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
+def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    detail: str,
+    request_messages: Callable[[str | None], list[AllMessageValues]],
+    cost_map_row: Mapping[str, bool],
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", cost_map_row)
+
+    with pytest.raises(litellm.BadRequestError, match=f"detail='{detail}'"):
+        transform_request_body(
+            messages=request_messages(detail),
+            model=model,
+            optional_params={},
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+    dropped: Final = transform_request_body(
+        messages=request_messages(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={"drop_params": True},
+        cached_content=None,
+    )
+
+    image_parts: Final = [
+        part for part in chain.from_iterable(content["parts"] for content in dropped["contents"]) if "inline_data" in part
+    ]
+    assert [part["inline_data"] for part in image_parts] == [{"data": "aW1hZ2U=", "mime_type": "image/png"}]
+    assert not any("media_resolution" in part for part in image_parts)
+
+
+@_NO_MEDIA_RESOLUTION_ROWS
+@pytest.mark.parametrize("detail", ["original", "auto", None])
+def test_a_model_without_media_resolution_gets_the_image_with_no_resolution_set(
+    monkeypatch: pytest.MonkeyPatch, detail: str | None, cost_map_row: Mapping[str, bool]
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", cost_map_row)
+
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+    assert "mediaResolution" not in (result.get("generationConfig") or {})
+
+
+_UNSIZED_IMAGE: Final = {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+_ULTRA_HIGH_IMAGE: Final = _UNSIZED_IMAGE | {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}}
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("cost_map_row", "sent_image"),
+    [
+        ({"mode": "image_generation"}, _UNSIZED_IMAGE),
+        ({"mode": "image_generation", "supports_media_resolution": True}, _ULTRA_HIGH_IMAGE),
+        ({"mode": "chat"}, _ULTRA_HIGH_IMAGE),
+    ],
+    ids=["image_model_missing_the_flag", "image_model_with_the_flag", "chat_model_missing_the_flag"],
+)
+def test_original_detail_reaches_an_image_model_as_ultra_high_only_when_its_cost_map_row_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_llm_provider: str,
+    cost_map_row: Mapping[str, object],
+    sent_image: PartType,
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{model}", cost_map_row)
+
+    result: Final = transform_request_body(
+        messages=_image_request("original"),
+        model=model,
+        optional_params={},
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0] == sent_image
+
+
+@pytest.mark.parametrize(
+    ("model", "part_resolution", "detail", "request_wide_resolution"),
+    [
+        ("gemini-4-argon-image", False, "original", None),
+        ("gemini-4-argon-image", False, "auto", None),
+        ("gemini-4-argon-image", False, None, None),
+        ("gemini-2.9-flash", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-2.5-computer-use-preview-12-2026", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-2.0-flash-new", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-4-argon", True, "high", None),
+        ("gemini-1.9-pro", None, "high", None),
+    ],
+)
+def test_detail_a_model_can_take_needs_no_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    part_resolution: bool | None,
+    detail: str | None,
+    request_wide_resolution: str | None,
+) -> None:
+    if part_resolution is not None:
+        monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": part_resolution})
+
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0]["inline_data"] == {"data": "aW1hZ2U=", "mime_type": "image/png"}
+    assert (result.get("generationConfig") or {}).get("mediaResolution") == request_wide_resolution
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    "video",
+    [
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA", "detail": "original"}},
+        {"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA", "detail": "original"}},
+    ],
+)
+def test_original_detail_leaves_video_resolution_unset(
+    custom_llm_provider: str, video: ChatCompletionVideoObject | ChatCompletionFileObject
+) -> None:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [video]}]
+
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-4-argon", custom_llm_provider=custom_llm_provider
+    )
+
+    assert result[-1]["parts"][0] == {"inline_data": {"data": "AAAA", "mime_type": "video/mp4"}}
 
 
 _AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
@@ -2326,6 +2793,26 @@ class TestMediaResolution:
         assert "mediaResolution" in result["generationConfig"]
         assert result["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
 
+    def test_transform_request_body_gemini_2x_original_images_set_no_global_resolution(self) -> None:
+        image: Final = {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"}
+        messages: Final[list[AllMessageValues]] = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": image}, {"type": "image_url", "image_url": image}],
+            }
+        ]
+
+        result: Final = transform_request_body(
+            messages=messages,
+            model="gemini-2.5-flash",
+            optional_params={},
+            custom_llm_provider="vertex_ai",
+            litellm_params={},
+            cached_content=None,
+        )
+
+        assert "mediaResolution" not in result.get("generationConfig", {})
+
     def test_transform_request_body_gemini_3_no_global_media_resolution(self):
         """Test that Gemini 3 models don't add media_resolution to generationConfig (they use per-part)"""
         messages = [
@@ -3751,10 +4238,14 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
         custom_llm_provider="vertex_ai", model="gemini-3.8-flash",
     )
     inline: Final = {"inline_data": {"data": base64.b64encode(WHITE_PNG).decode(), "mime_type": "image/png"}}
+    sent: Final = (
+        {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}
+        if content_type in ("input_image", "image_url")
+        else inline
+    )
     response: Final = {"name": "type_text_at", "response": {"url": "https://example.com"}}
     assert result == (
-        [{"function_response": {**response, "parts": [inline]}}] if nested else
-        [{"function_response": response}, {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}]
+        [{"function_response": {**response, "parts": [sent]}}] if nested else [{"function_response": response}, sent]
     )
 
 
