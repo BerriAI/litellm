@@ -292,6 +292,11 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
   },
+  "iteracompute": {
+    "base_url": "https://api.iteracompute.com/v1",
+    "api_key_env": "ITERACOMPUTE_API_KEY",
+    "api_base_env": "ITERACOMPUTE_API_BASE"
+  },
   "perplexity_orchestrator": {
     "base_url": "https://api.perplexity.ai/orchestrator/v1",
     "api_key_env": ["PERPLEXITYAI_API_KEY", "PERPLEXITY_API_KEY"],
