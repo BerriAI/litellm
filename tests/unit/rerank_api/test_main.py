@@ -868,6 +868,8 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "session_id": "thread-1",
         "cache_key": "search-results",
         "token_count": "7",
+        "token_limit": "256",
+        "return_token_count": "false",
         **proxy_identity,
         "headers": {"authorization": credential},
     }
@@ -893,6 +895,9 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         model_info={"access_groups": ["search-team"]},
         sort_key="score",
         partition_key="region",
+        token_count=13,
+        token_limit=128,
+        return_token_count=True,
         metadata=metadata,
         proxy_server_request=proxy_server_request,
         extra_headers={"x-gateway-auth": credential},
@@ -909,6 +914,9 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "model_info": {"access_groups": ["search-team"]},
         "sort_key": "score",
         "partition_key": "region",
+        "token_count": 13,
+        "token_limit": 128,
+        "return_token_count": True,
         "metadata": {**metadata, "headers": {"authorization": masked}},
         "proxy_server_request": {
             "method": "POST",

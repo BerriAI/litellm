@@ -37,8 +37,10 @@ _NON_CREDENTIAL_FIELDS: Final = {
     "access_groups",
     "cache_key",
     "partition_key",
+    "return_token_count",
     "sort_key",
     "token_count",
+    "token_limit",
 }
 
 
