@@ -523,7 +523,7 @@ def test_response_schema_normalization_parity_across_chat_and_native_paths():
         ("gemini-1.5-pro", "responseSchema", "response_schema"),
     ):
         native_dict = {"responseSchema": deepcopy(schema)}
-        native_config._normalize_response_schema(native_dict, model)
+        native_config._normalize_response_schema(native_dict, model, "gemini")
 
         chat_optional_params: dict = {}
         chat_config.apply_response_schema_transformation(

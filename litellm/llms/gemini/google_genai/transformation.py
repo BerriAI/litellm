@@ -313,7 +313,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
 
     @staticmethod
     def _normalize_response_schema(
-        generate_content_config_dict: dict[str, object], model: str, custom_llm_provider: str | None = None
+        generate_content_config_dict: dict[str, object], model: str, custom_llm_provider: str
     ) -> None:
         schema_key: Final = next(
             (k for k in ("responseSchema", "response_schema") if k in generate_content_config_dict),

@@ -276,9 +276,40 @@ def test_normalize_response_schema_sends_integer_enums_to_gemini_3(
         "responseSchema": {"type": "object", "properties": {"level": {"type": "integer", "enum": [1, 2, 5]}}}
     }
 
-    GoogleGenAIConfig._normalize_response_schema(config_dict, model)
+    GoogleGenAIConfig._normalize_response_schema(config_dict, model, "gemini")
 
     assert config_dict["responseSchema"]["properties"]["level"] == expected_level
+
+
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("takes_json_schema", "sent_key"), [(True, "responseJsonSchema"), (False, "responseSchema")]
+)
+def test_native_generate_content_sends_the_schema_field_the_called_provider_row_declares(
+    monkeypatch: pytest.MonkeyPatch, route: str, takes_json_schema: bool, sent_key: str
+) -> None:
+    from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
+
+    model: Final = "gemini-1.5-custom" if takes_json_schema else "gemini-3-custom"
+    other_route: Final = "gemini" if route == "vertex_ai" else "vertex_ai"
+    monkeypatch.setitem(
+        litellm.model_cost, f"{route}/{model}", {"gemini_supports_response_json_schema": takes_json_schema}
+    )
+    monkeypatch.setitem(
+        litellm.model_cost, f"{other_route}/{model}", {"gemini_supports_response_json_schema": not takes_json_schema}
+    )
+    config: Final = VertexAIGoogleGenAIConfig() if route == "vertex_ai" else GoogleGenAIConfig()
+
+    request: Final = config.transform_generate_content_request(
+        model=model,
+        contents=_CONTENTS,
+        tools=None,
+        generate_content_config_dict={"responseSchema": {"type": "object", "properties": {"a": {"type": "string"}}}},
+    )
+
+    assert {"responseJsonSchema", "responseSchema"} & set(_JSON_OBJECT.validate_python(request)["generationConfig"]) == {
+        sent_key
+    }
 
 
 @pytest.mark.parametrize(
@@ -293,7 +324,7 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
         "responseSchema": {"type": "object", "properties": {"level": {"type": "integer", "enum": values}}}
     }
 
-    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-flash-latest")
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-flash-latest", "gemini")
 
     assert config_dict["responseSchema"]["properties"]["level"] == (
         {"type": "integer", "enum": [str(value) for value in values]}
