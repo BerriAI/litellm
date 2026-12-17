@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
+import yaml
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
@@ -46,9 +47,11 @@ from litellm.integrations.lens.config import is_lens_tracing_enabled
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.config_resolvers.settings_store import SettingsStore
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
 from litellm.proxy.proxy_server import (
+    BucketConfigReader,
     ProxyConfig,
     _is_remote_module_url,
     _reload_settings_store,
@@ -1901,7 +1904,7 @@ async def test_ProxyConfig_get_config_from_a_bucket_merges_includes(monkeypatch)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
     monkeypatch.setattr(
         "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
-        lambda bucket_name: objects.get,
+        lambda bucket_name, log_error: objects.get,
     )
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "lit6982/config.yaml")
@@ -1941,7 +1944,7 @@ class _FakeBucket:
         self.reading: Final = asyncio.Event()
 
     async def __call__(
-        self, *, bucket_type: str | None, bucket_name: str, object_key: str
+        self, *, bucket_type: str | None, bucket_name: str, object_key: str, log_error: object = None
     ) -> Mapping[str, object] | None:
         self.reading.set()
         if self.hold is not None:
@@ -1982,7 +1985,9 @@ def _reload_warnings(caplog: pytest.LogCaptureFixture, phrase: str) -> tuple[str
     )
 
 
-async def _boot_from_bucket(monkeypatch: pytest.MonkeyPatch, bucket: _FakeBucket) -> tuple[ProxyConfig, litellm.Router]:
+async def _boot_from_bucket(
+    monkeypatch: pytest.MonkeyPatch, bucket: BucketConfigReader
+) -> tuple[ProxyConfig, litellm.Router]:
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "luna-configs")
@@ -2106,6 +2111,64 @@ async def test_bucket_config_reload_warns_once_per_outage_reason_and_once_when_t
     assert len([record for record in caplog.records if "readable again" in record.getMessage()]) == 1
 
 
+
+class _LunaS3Object:
+    def __init__(self, body: bytes) -> None:
+        self.body: bytes = body
+
+
+@contextmanager
+def _luna_s3(monkeypatch: pytest.MonkeyPatch, s3_object: _LunaS3Object) -> Iterator[None]:
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body: Final = s3_object.body
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            _ = self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002  # the base class's name
+            del format, args
+
+    for name in tuple(name for name in os.environ if name.startswith("AWS_")):
+        monkeypatch.delenv(name)
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "luna-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "luna-secret-key")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_logs_an_unreadable_file_once_while_a_starting_worker_still_logs_the_read_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    s3_object: Final = _LunaS3Object(yaml.safe_dump({"model_list": list(_LUNA_V1["model_list"])}).encode())
+
+    with _luna_s3(monkeypatch, s3_object), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        proxy_config, router = await _boot_from_bucket(monkeypatch, get_config_from_bucket)
+        s3_object.body = b"model_list: [\n"
+        for _ in range(3):
+            await proxy_config.reload_bucket_config_models()
+        reload_errors: Final = tuple(record for record in caplog.records if record.levelno >= logging.ERROR)
+        with pytest.raises(Exception, match="Unable to load config from given source"):
+            _ = await ProxyConfig().get_config(config_file_path="config.yaml")
+
+    assert _model_names(router) == {"luna-fast", "luna-old"}
+    assert reload_errors == ()
+    (unreadable,) = _reload_warnings(caplog, "could not read")
+    assert "proxy/config.yaml is not valid YAML" in unreadable
+    (startup_error,) = tuple(record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR)
+    assert "proxy/config.yaml is not valid YAML" in startup_error
+
 class _RouterThatRejectsChanges:
     def __init__(self, router: litellm.Router) -> None:
         self._router: Final = router
@@ -2218,9 +2281,8 @@ async def test_bucket_config_reload_keeps_a_model_until_its_replacement_installs
         luna_fast_at_boot.model_info.id
     ]
     assert _model_names(router) == {"luna-fast", "luna-old"}
-    rejected: Final = _reload_warnings(caplog, "the router rejected")
-    assert len(rejected) == 2
-    assert all("luna-fast" in message and "luna-new" not in message for message in rejected)
+    (rejected,) = _reload_warnings(caplog, "the router rejected")
+    assert "luna-fast" in rejected and "luna-new" not in rejected
 
     bucket.config = {"model_list": [_luna_entry("luna-fast", {"temperature": 0.2}), _luna_entry("luna-new")]}
     await proxy_config.reload_bucket_config_models()
@@ -2351,9 +2413,8 @@ async def test_bucket_config_reload_keeps_a_model_the_router_refused_to_replace_
     assert luna_fast_served is not None
     assert luna_fast_served.litellm_params.model == "openai/gpt-6-luna"
     assert _model_names(router) == {"luna-fast", "luna-old"}
-    rejected: Final = _reload_warnings(caplog, "the router rejected")
-    assert len(rejected) == 2
-    assert all("luna-fast" in message and "luna-new" not in message for message in rejected)
+    (rejected,) = _reload_warnings(caplog, "the router rejected")
+    assert "luna-fast" in rejected and "luna-new" not in rejected
 
     bucket.config = {"model_list": [luna_fast("openai/gpt-6-luna-mini"), _luna_entry("luna-new")]}
     await proxy_config.reload_bucket_config_models()
@@ -2392,6 +2453,61 @@ async def test_bucket_config_reload_keeps_serving_the_whole_last_good_config_whe
     (refused,) = _reload_warnings(caplog, "the router rejected")
     assert "['luna-typo']" in refused
 
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_warns_once_about_an_unchanged_refused_upload_and_installs_it_once_the_router_can(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    luna_next: Final = {
+        "model_name": "luna-next",
+        "litellm_params": {"model": "gpt-6-luna-next", "api_key": "fake-luna-key"},
+    }
+    bucket.config = {"model_list": [*_LUNA_V1["model_list"], luna_next]}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            await proxy_config.reload_bucket_config_models()
+        served_while_refused: Final = _model_names(router)
+        litellm.register_model(
+            {"gpt-6-luna-next": {"litellm_provider": "openai", "mode": "chat"}}, persist_across_reloads=False
+        )
+        await proxy_config.reload_bucket_config_models()
+
+    assert served_while_refused == {"luna-fast", "luna-old"}
+    (refused,) = _reload_warnings(caplog, "the router rejected")
+    assert "['luna-next']" in refused
+    assert _model_names(router) == {"luna-fast", "luna-old", "luna-next"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_restores_the_environment_and_logs_one_error_when_the_rollback_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+
+    def luna_fast(temperature: float) -> Mapping[str, object]:
+        return {**_luna_entry("luna-fast", {"temperature": temperature}), "model_info": {"id": "luna-fast-id"}}
+
+    monkeypatch.setenv("LUNA_REGION", "luna-region-unset")
+    monkeypatch.delenv("LUNA_REGION")
+    bucket: Final = _FakeBucket({"model_list": [luna_fast(0.1), _luna_entry("luna-old")]})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        "model_list": [luna_fast(0.2), _luna_entry("luna-old")],
+        "environment_variables": {"LUNA_REGION": "luna-region-eu"},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", _RouterThatRejectsChanges(router))
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+        await proxy_config.reload_bucket_config_models()
+
+    assert "LUNA_REGION" not in os.environ
+    (could_not_restore,) = tuple(record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR)
+    assert "could not restore ['luna-fast']" in could_not_restore
 
 @contextmanager
 def _luna_upstream() -> Iterator[tuple[str, Sequence[str]]]:
@@ -2532,6 +2648,27 @@ async def test_bucket_config_reload_sends_the_key_of_a_credential_added_or_chang
     assert authorizations == ["Bearer luna-vault-key", "Bearer luna-vault-rotated-key"]
 
 
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_sends_the_new_key_when_only_the_variable_a_credential_reads_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LUNA_VAULT_KEY", "luna-vault-unset")
+    monkeypatch.delenv("LUNA_VAULT_KEY")
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+
+    with _luna_upstream() as (api_base, authorizations):
+        for vault_key in ("luna-vault-key", "luna-vault-rotated-key"):
+            bucket.config = {
+                **_vault_upload(api_base, "os.environ/LUNA_VAULT_KEY", *_LUNA_V1["model_list"]),
+                "environment_variables": {"LUNA_VAULT_KEY": vault_key},
+            }
+            await proxy_config.reload_bucket_config_models()
+            await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer luna-vault-key", "Bearer luna-vault-rotated-key"]
+
 @pytest.mark.asyncio
 async def test_bucket_config_reload_warns_once_about_settings_that_need_a_restart(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -2573,6 +2710,29 @@ async def test_bucket_config_reload_applies_a_db_safe_litellm_setting_and_only_w
     assert litellm.drop_params is False
     (needing_restart,) = _reload_warnings(caplog, "proxy restart")
     assert "['litellm_settings.drop_params']" in needing_restart
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_with_a_db_adds_a_callback_without_a_restart_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    db: Final = MagicMock()
+    db.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    bucket.config = {**_LUNA_V1, "litellm_settings": {"callbacks": ["luna_audit"]}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+        await sync_db_models()
+
+    assert "luna_audit" in litellm.callbacks
+    assert _reload_warnings(caplog, "proxy restart") == ()
 
 
 @pytest.mark.asyncio
@@ -2764,6 +2924,39 @@ async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upload", "premium_after"),
+    [
+        (
+            {"router_settings": {"num_retries": "three"}, "environment_variables": {"LITELLM_LICENSE": "luna-bogus"}},
+            True,
+        ),
+        ({"environment_variables": {}}, False),
+    ],
+    ids=["refused-upload-changing-the-license", "accepted-upload-dropping-the-license"],
+)
+async def test_bucket_config_reload_switches_the_license_only_for_an_accepted_upload(
+    monkeypatch: pytest.MonkeyPatch, upload: Mapping[str, object], premium_after: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _boot_proxy(monkeypatch, private_key.public_key(), env_license=None, license_server_urls=[])
+    monkeypatch.setenv("LITELLM_LICENSE", "luna-unset")
+    monkeypatch.delenv("LITELLM_LICENSE")
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "environment_variables": {"LITELLM_LICENSE": _signed_test_license(private_key, max_users=10)}}
+    )
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    assert proxy_server.premium_user is True
+    bucket.config = {**_LUNA_V1, **upload}
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert proxy_server.premium_user is premium_after
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_keeps_a_models_key_until_this_worker_has_the_rotated_variable(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2798,6 +2991,53 @@ async def test_bucket_config_reload_keeps_a_models_key_until_this_worker_has_the
     (luna_fast_rotated,) = _deployments_named(router, "luna-fast")
     assert luna_fast_rotated.litellm_params.api_key == "luna-new-secret"
 
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_warns_again_about_an_unset_variable_after_a_good_file_was_accepted(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LUNA_NEW_KEY", "luna-new-unset")
+    monkeypatch.delenv("LUNA_NEW_KEY")
+    unresolved: Final = {
+        "model_list": [_luna_entry("luna-fast", {"api_key": "os.environ/LUNA_NEW_KEY"}), _luna_entry("luna-old")]
+    }
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for config in (unresolved, _LUNA_V2, unresolved):
+            bucket.config = config
+            await proxy_config.reload_bucket_config_models()
+            await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+    assert len(_reload_warnings(caplog, "not set on this worker")) == 2
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_refuses_an_upload_that_drops_a_variable_a_model_still_reads(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("LUNA_FILE_KEY", "LUNA_OPTIONAL_BASE"):
+        monkeypatch.setenv(name, "luna-unset")
+        monkeypatch.delenv(name)
+    optional_base: Final = _luna_entry("luna-old", {"api_base": "os.environ/LUNA_OPTIONAL_BASE"})
+    file_key: Final = {"model_list": [_luna_entry("luna-fast", {"api_key": "os.environ/LUNA_FILE_KEY"}), optional_base]}
+    bucket: Final = _FakeBucket({"model_list": [_luna_entry("luna-fast"), optional_base]})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        bucket.config = {**file_key, "environment_variables": {"LUNA_FILE_KEY": "luna-file-secret"}}
+        await proxy_config.reload_bucket_config_models()
+        bucket.config = file_key
+        await proxy_config.reload_bucket_config_models()
+
+    (luna_fast,) = _deployments_named(router, "luna-fast")
+    assert luna_fast.litellm_params.api_key == "luna-file-secret"
+    assert os.environ.get("LUNA_FILE_KEY") == "luna-file-secret"
+    (unset,) = _reload_warnings(caplog, "not set on this worker")
+    assert "['LUNA_FILE_KEY']" in unset
 
 def _router_setting(router: litellm.Router, name: str) -> object:
     return router.settings().as_dict().get(name)
@@ -2898,6 +3138,37 @@ async def test_bucket_config_reload_keeps_a_startup_only_general_setting_in_use_
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_with_a_db_serves_an_edited_per_request_general_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import _enforce_user_param_check
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "general_settings": {"enforce_user_param": False, "user_header_name": "x-luna-user-v1"}}
+    )
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {"enforce_user_param": True, "user_header_name": "x-luna-user-v2"},
+    }
+
+    await proxy_config.reload_bucket_config_models()
+    await sync_db_models()
+
+    in_use: Final = proxy_server.general_settings
+    headers: Final = {"x-luna-user-v1": "luna-old-user", "x-luna-user-v2": "luna-new-user"}
+    assert LiteLLMProxyRequestSetup.get_user_from_headers(headers, in_use) == "luna-new-user"
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions"})
+    with pytest.raises(Exception, match="'user' param not passed"):
+        _enforce_user_param_check(in_use, request, {}, "/v1/chat/completions")
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_warns_that_a_router_redis_change_needs_a_restart(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2911,6 +3182,45 @@ async def test_bucket_config_reload_warns_that_a_router_redis_change_needs_a_res
     (needing_restart,) = _reload_warnings(caplog, "proxy restart")
     assert "['router_settings.redis_host', 'router_settings.redis_port']" in needing_restart
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("running", "changed"),
+    [
+        (
+            {"general_settings": {"master_key": "sk-luna-old-1234"}},
+            {"general_settings": {"master_key": "sk-luna-new-5678"}},
+        ),
+        ({}, {"litellm_settings": {"drop_params": True}}),
+        ({}, {"router_settings": {"redis_host": "luna-cache.internal", "redis_port": 6380}}),
+        ({}, {"router_settings": {"content_policy_fallbacks": [{"luna-fast": ["luna-old"]}]}}),
+        (
+            _LUNA_ORGS,
+            {"model_list": [*_LUNA_ORGS["model_list"][:1], _luna_entry("luna-orgs", {"organization": ["org-a"]})]},
+        ),
+    ],
+    ids=["master-key", "litellm-setting", "router-redis", "content-policy-fallbacks", "organization-list"],
+)
+async def test_bucket_config_reload_stops_warning_about_a_restart_once_the_running_value_is_back(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    running: Mapping[str, object],
+    changed: Mapping[str, object],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    bucket: Final = _FakeBucket({**_LUNA_V1, **running})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for config in (changed, running, running):
+            bucket.config = {**_LUNA_V1, **config}
+            await proxy_config.reload_bucket_config_models()
+
+    assert len(_reload_warnings(caplog, "proxy restart")) == 1
 
 @pytest.mark.asyncio
 async def test_bucket_config_reload_lets_other_reconciles_run_while_the_bucket_read_is_slow(
@@ -6700,7 +7010,8 @@ async def test_ProxyConfig__update_config_from_db_does_not_log_general_settings_
     from litellm._logging import verbose_proxy_logger
 
     monkeypatch.setattr(_logging_module, "_ENABLE_SECRET_REDACTION", False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.delenv("DATABASE_URL")
 
     def _fake_decrypt_value_helper(value, key, **_kwargs):
         return value
