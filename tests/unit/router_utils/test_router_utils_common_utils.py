@@ -1021,3 +1021,23 @@ def test_router_warns_once_for_nested_model_info_on_a_deployment_synced_from_the
     warnings: Final = _nested_model_info_warnings(caplog)
     assert len(warnings) == 1, warnings
     assert "'db-model'" in warnings[0]
+
+
+def test_router_registers_a_deployment_whose_nested_model_info_has_mixed_key_types(caplog):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mixed-keys",
+                    "litellm_params": {
+                        "model": "deepinfra/example-org/house-model",
+                        "model_info": {1: "one", "mode": "chat"},
+                    },
+                }
+            ]
+        )
+
+    assert router.get_model_names() == ["mixed-keys"]
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "['1', 'mode']" in warnings[0]
