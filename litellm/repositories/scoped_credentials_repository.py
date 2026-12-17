@@ -97,7 +97,8 @@ class ScopedCredentialsRepository:
             FROM unnest($3::text[], $4::text[]) AS granted(id, resource)
             JOIN "LiteLLM_ScopedCredentials" c ON c.id = granted.id
             ON CONFLICT (sandbox_id, credential_id) DO UPDATE
-                SET user_id = EXCLUDED.user_id, resource = EXCLUDED.resource, expires_at = EXCLUDED.expires_at
+                SET resource = EXCLUDED.resource, expires_at = EXCLUDED.expires_at
+                WHERE "LiteLLM_CredentialGrant".user_id = EXCLUDED.user_id
             """,
             sandbox,
             user,

@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
-from litellm.proxy.credential_endpoints.scoped import MemberLoader, members, repository, router, usable
+from litellm.proxy.credential_endpoints.scoped import load_member, repository, router, usable
 from litellm.proxy.credential_endpoints.targets import PLACEHOLDER, Target, resolver_endpoint
 from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
 
@@ -37,10 +37,9 @@ class Outbound(BaseModel):
 
 
 class Exchange(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(strict=True, frozen=True)
     subject: str = Field(min_length=1, max_length=256)
     credential: str = Field(pattern=r"^cred-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
-    binding: str = Field(min_length=1, max_length=256)
     destination: Destination
     request: Outbound
 
@@ -80,10 +79,8 @@ def check_destination(target: Target, resource: str | None, exchange: Exchange) 
 
 
 def caller(endpoint: str, jwks: str, credential: str, subject: str) -> str:
-    try:
-        from opensandbox.resolver_auth import VerifyError
-    except ImportError:
-        raise HTTPException(503, "Resolver authentication unavailable") from None
+    from opensandbox.resolver_auth import VerifyError
+
     try:
         return verifier(endpoint, jwks).verify_caller(credential, document_subject=subject)
     except (ValueError, OSError):
@@ -92,7 +89,7 @@ def caller(endpoint: str, jwks: str, credential: str, subject: str) -> str:
         verbose_proxy_logger.warning("Credential caller rejected: %s", exc.code)
         if exc.code == "unknown_kid" and exc.__cause__ is not None:
             raise HTTPException(503, "Egress caller verification unavailable") from None
-        raise HTTPException(403, "Invalid egress caller") from None
+        raise HTTPException(401, "Invalid egress caller") from None
 
 
 async def verified(request: Request) -> Exchange:
@@ -114,12 +111,11 @@ async def verified(request: Request) -> Exchange:
 async def exchange_headers(
     exchange: Annotated[Exchange, Depends(verified)],
     store: Annotated[ScopedCredentialsRepository, Depends(repository)],
-    load: Annotated[MemberLoader, Depends(members)],
 ) -> JSONResponse:
     row: Final = await store.granted(exchange.subject, exchange.credential.removeprefix("cred-"))
     if row is None:
         raise HTTPException(403, "Credential unavailable")
-    grantee: Final = await load(str(row["grantee"]), False)
+    grantee: Final = await load_member(str(row["grantee"]), False)
     target: Final = usable(row, grantee)
     resource: Final = row["resource"]
     if target is None or not isinstance(row["encrypted"], str) or not (resource is None or isinstance(resource, str)):

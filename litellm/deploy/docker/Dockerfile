@@ -151,6 +151,7 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
+    --extra credential-exchange \
     --python python3.13
 
 FROM builder-deps AS builder-deps-fips
@@ -165,6 +166,7 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
+    --extra credential-exchange \
     --python python3.13
 
 FROM builder-deps-${FLAVOR} AS builder-source
@@ -190,6 +192,7 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
+    --extra credential-exchange \
     --python python3.13
 
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
@@ -209,6 +212,7 @@ RUN if [ "$TARGETARCH" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
     --extra semantic-router \
     --extra saml \
     --extra bedrock-realtime \
+    --extra credential-exchange \
     --python python3.13
 
 FROM builder-app-${FLAVOR} AS builder

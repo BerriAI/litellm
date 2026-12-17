@@ -1,7 +1,7 @@
 """Credentials a signed-in user saves for a registered HTTPS operation, and the sandboxes that may use them."""
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Final, TypeAlias
 
@@ -32,7 +32,7 @@ class Value(_Body):
 class NewCredential(Value):
     name: str = Field(min_length=1, max_length=100)
     target: str
-    team_id: str | None = None
+    team_id: str | None = Field(default=None, min_length=1, max_length=128)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -53,9 +53,6 @@ class Member:
     managed: Sequence[str] = ()
 
 
-MemberLoader: TypeAlias = Callable[[str | None, bool], Awaitable[Member]]
-
-
 async def load_member(user_id: str | None, admin: bool) -> Member:
     user: Final = await load_active_user_by_id(user_id) if user_id else None
     if user is None or isinstance(user, str):
@@ -63,14 +60,8 @@ async def load_member(user_id: str | None, admin: bool) -> Member:
     return Member(user.user_id, tuple(user.teams), tuple(user.teams) if admin else ())
 
 
-def members() -> MemberLoader:
-    return load_member
-
-
-async def member(
-    auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)], load: Annotated[MemberLoader, Depends(members)]
-) -> Member:
-    return await load(auth.user_id, auth.user_role == LitellmUserRoles.PROXY_ADMIN)
+async def member(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> Member:
+    return await load_member(auth.user_id, auth.user_role == LitellmUserRoles.PROXY_ADMIN)
 
 
 async def repository() -> ScopedCredentialsRepository:
@@ -157,7 +148,7 @@ async def delete_scoped_credential(credential_id: _CredentialId, caller: _Member
 
 @router.put("/scoped-credentials/sandboxes/{sandbox_id}", include_in_schema=False)
 async def grant_sandbox(
-    sandbox_id: Annotated[str, Path(min_length=1, max_length=256)], body: SandboxGrants, caller: _Member, store: _Store
+    sandbox_id: Annotated[str, Path(pattern=r"^[a-z0-9-]{1,128}$")], body: SandboxGrants, caller: _Member, store: _Store
 ) -> Mapping[str, object]:
     rows: Final = await store.eligible(caller.user, caller.teams, body.session_id)
     targets: Final = {row["id"]: usable(row, caller) for row in rows}

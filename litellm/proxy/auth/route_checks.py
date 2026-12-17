@@ -123,7 +123,6 @@ _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
     ("DELETE", "/v1/mcp/server/{server_id}/user-credential"),
     ("POST", "/v1/mcp/server/{server_id}/user-env-vars"),
     ("DELETE", "/v1/mcp/server/{server_id}/user-env-vars"),
-    *_SCOPED_CREDENTIAL_ROUTES,
 )
 
 
@@ -457,6 +456,8 @@ class RouteChecks:
             pass
         elif route == "/lens" or route.startswith("/lens/"):
             pass  # Lens authorizes the delegated role, including its POST-based read endpoints.
+        elif RouteChecks._is_method_scoped_route(route, request, _SCOPED_CREDENTIAL_ROUTES):
+            pass  # Open to every role, like MCP user credentials. Each handler reaches only what the caller may use.
         elif _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
             RouteChecks._check_proxy_admin_viewer_access(
                 route=route,

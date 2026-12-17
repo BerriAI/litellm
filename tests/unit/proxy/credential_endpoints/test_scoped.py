@@ -5,20 +5,16 @@ from typing import Final
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from opensandbox.resolver_auth import VerifyError
 from pydantic import ValidationError
 
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.credential_endpoints.exchange import (
-    Destination,
-    Exchange,
-    Outbound,
-    check_destination,
-    router,
-    verified,
-)
-from litellm.proxy.credential_endpoints.scoped import Member, members, repository
+from litellm.proxy.credential_endpoints import exchange, scoped, targets
+from litellm.proxy.credential_endpoints.exchange import Destination, Exchange, Outbound, check_destination, router
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets, resolver_endpoint
+from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
 
 _ORDERS: Final = Target(id="orders", host="staging.example.com", path="/orders/{id}")
 _SAVED: Final = "saved-value-" + "a" * 8
@@ -28,59 +24,78 @@ _CAROL: Final = {"x-user": "carol"}
 _ADMIN: Final = {"x-user": "alice", "x-role": LitellmUserRoles.PROXY_ADMIN.value}
 
 
-class Database:
+def _listed(value: object) -> list[object]:
+    assert isinstance(value, list)
+    return value
+
+
+class Postgres:
+    """Stands in for the database client. It answers the repository's statements from two in-memory tables."""
+
     def __init__(self) -> None:
-        self.rows: Final[dict[str, dict[str, object]]] = {}
-        self.grants: Final[dict[tuple[str, str], tuple[str, str | None]]] = {}
+        self.rows: Final[dict[object, dict[str, object]]] = {}
+        self.grants: Final[dict[tuple[object, object], dict[str, object]]] = {}
 
-    async def create(
-        self, credential_id: str, name: str, target: str, policy: str, encrypted: str, user: str, team: str | None,
-        session: str | None,
-    ) -> None:  # fmt: skip
-        owner: Final = {"user_id": None if team else user, "team_id": team, "session_id": session}
-        row: Final = {"id": credential_id, "name": name, "target": target, "policy": policy, "encrypted": encrypted}
-        self.rows[credential_id] = {**row, **owner, "expires": "2030-01-01" if session else None}
+    def owned(self, credential: object, user: object, managed: object) -> bool:
+        row: Final = self.rows.get(credential)
+        return row is not None and (row["user_id"] == user or row["team_id"] in _listed(managed))
 
-    async def eligible(self, user: str, teams: Sequence[str], session: str | None) -> Sequence[Mapping[str, object]]:
-        mine: Final = [row for row in self.rows.values() if row["user_id"] == user or row["team_id"] in teams]
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        if '"LiteLLM_CredentialGrant" g' in query:
+            held: Final = self.grants.get((args[0], args[1]))
+            row: Final = self.rows.get(args[1])
+            return [{**row, "grantee": held["user_id"], "resource": held["resource"]}] if held and row else []
+        user, teams, session = args
+        mine: Final = [row for row in self.rows.values() if row["user_id"] == user or row["team_id"] in _listed(teams)]
         return [row for row in mine if row["session_id"] in (None, session)]
 
-    def owned(self, credential_id: str, user: str, managed: Sequence[str]) -> bool:
-        row: Final = self.rows.get(credential_id)
-        return row is not None and (row["user_id"] == user or row["team_id"] in managed)
+    async def execute_raw(self, query: str, *args: object) -> int:
+        statement: Final = " ".join(query.split())
+        if statement.startswith('INSERT INTO "LiteLLM_ScopedCredentials"'):
+            credential, name, target, policy, encrypted, user, team, session = args
+            owner: Final = {"user_id": user if team is None else None, "team_id": team, "session_id": session}
+            row: Final = {"id": credential, "name": name, "target": target, "policy": policy, "encrypted": encrypted}
+            self.rows[credential] = {**row, **owner, "expires": "2030-01-01" if session else None}
+            return 1
+        if statement.startswith('UPDATE "LiteLLM_ScopedCredentials" SET credential_b64'):
+            if self.owned(*args[:3]):
+                self.rows[args[0]]["encrypted"] = args[3]
+            return int(self.owned(*args[:3]))
+        if statement.startswith('DELETE FROM "LiteLLM_ScopedCredentials" WHERE id'):
+            return int(self.owned(*args) and bool(self.rows.pop(args[0])))
+        sandbox, user, *granted = args
+        if statement.startswith('DELETE FROM "LiteLLM_CredentialGrant" WHERE sandbox_id'):
+            for key in [key for key, held in self.grants.items() if (key[0], held["user_id"]) == (sandbox, user)]:
+                del self.grants[key]
+            return 1
+        kept_by_holder: Final = 'WHERE "LiteLLM_CredentialGrant".user_id = EXCLUDED.user_id' in statement
+        for credential, resource in zip(_listed(granted[0]), _listed(granted[1]), strict=True):
+            holder = self.grants.get((sandbox, credential), {"user_id": user})["user_id"]
+            if credential in self.rows and (holder == user or not kept_by_holder):
+                self.grants[(sandbox, credential)] = {"user_id": user, "resource": resource or None}
+        return 1
 
-    async def rotate(self, credential_id: str, user: str, managed: Sequence[str], encrypted: str) -> bool:
-        if self.owned(credential_id, user, managed):
-            self.rows[credential_id]["encrypted"] = encrypted
-            return True
-        return False
 
-    async def delete(self, credential_id: str, user: str, managed: Sequence[str]) -> bool:
-        return self.owned(credential_id, user, managed) and bool(self.rows.pop(credential_id))
+class Sandboxes:
+    """Stands in for OpenSandbox's caller check. A test token is the id of the sandbox it was issued to."""
 
-    async def grant(self, sandbox: str, user: str, credentials: Sequence[str], resources: Sequence[str]) -> None:
-        for key in [key for key, held in self.grants.items() if (key[0], held[0]) == (sandbox, user)]:
-            del self.grants[key]
-        self.grants.update(
-            {(sandbox, credential): (user, resource or None) for credential, resource in zip(credentials, resources)}
-        )
-
-    async def granted(self, sandbox: str, credential_id: str) -> Mapping[str, object] | None:
-        held: Final = self.grants.get((sandbox, credential_id))
-        row: Final = self.rows.get(credential_id)
-        return {**row, "grantee": held[0], "resource": held[1]} if held and row else None
+    @staticmethod
+    def verify_caller(credential: str, *, document_subject: str) -> str:
+        if not credential:
+            raise VerifyError("missing_credential")
+        return credential
 
 
 class Gateway:
-    def __init__(self) -> None:
-        self.teams: Final[dict[str, tuple[str, ...]]] = {"alice": ("red",), "bob": ("red",), "carol": ()}
-        database: Final = Database()
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.teams: Final[dict[str, list[str]]] = {"alice": ["red"], "bob": ["red"], "carol": []}
+        self.database: Final = Postgres()
         app: Final = FastAPI()
         app.include_router(router)
-        app.dependency_overrides.update(
-            {user_api_key_auth: self.signed_in, members: lambda: self.member, repository: lambda: database}
-        )
-        app.dependency_overrides[verified] = self.sandbox_request
+        store: Final = ScopedCredentialsRepository(self.database)
+        app.dependency_overrides.update({user_api_key_auth: self.signed_in, scoped.repository: lambda: store})
+        monkeypatch.setattr(scoped, "load_active_user_by_id", self.user)
+        monkeypatch.setattr(exchange, "verifier", lambda endpoint, jwks: Sandboxes())
         self.http: Final = TestClient(app)
 
     @staticmethod
@@ -88,14 +103,10 @@ class Gateway:
         role: Final = request.headers.get("x-role", LitellmUserRoles.INTERNAL_USER.value)
         return UserAPIKeyAuth(user_id=request.headers["x-user"], user_role=LitellmUserRoles(role))
 
-    async def member(self, user_id: str | None, admin: bool) -> Member:
-        if user_id not in self.teams:
-            raise HTTPException(403, "Sign in with a LiteLLM account to use credentials.")
-        return Member(user_id, self.teams[user_id], self.teams[user_id] if admin else ())
-
-    @staticmethod
-    async def sandbox_request(request: Request) -> Exchange:
-        return Exchange.model_validate_json(await request.body())
+    async def user(self, user_id: str) -> LiteLLM_UserTable | str:
+        return (
+            LiteLLM_UserTable(user_id=user_id, teams=self.teams[user_id]) if user_id in self.teams else "no_active_key"
+        )
 
     def save(self, headers: Mapping[str, str], **fields: str) -> str:
         body: Final = {"name": "Orders", "target": "orders", "value": _SAVED, **fields}
@@ -107,7 +118,9 @@ class Gateway:
         body: Final = self.http.get(f"/scoped-credentials{query}", headers=headers).json()
         return [(item["id"], item["manage"]) for item in body["credentials"]]
 
-    def grant(self, headers: Mapping[str, str], sandbox: str, *credentials: str, session: str | None = None) -> object:
+    def grant(
+        self, headers: Mapping[str, str], sandbox: str, *credentials: str, session: str | None = None
+    ) -> list[object]:
         wanted: Final = [{"id": credential, "resource": "42"} for credential in credentials]
         body: Final = {"session_id": session, "credentials": wanted}
         response: Final = self.http.put(f"/scoped-credentials/sandboxes/{sandbox}", json=body, headers=headers)
@@ -115,11 +128,14 @@ class Gateway:
         return response.json()["rules"]
 
     def resolve(
-        self, sandbox: str, credential: str, path: str = "/orders/42", sent: Mapping[str, str] | None = None
-    ) -> tuple[int, object]:
+        self, sandbox: str, credential: str, path: str = "/orders/42", sent: Mapping[str, str] | None = None,
+        token: str | None = None,
+    ) -> tuple[int, object]:  # fmt: skip
         request: Final = _exchange(path).request.model_copy(update={"headers": sent or {}})
         update: Final = {"subject": sandbox, "credential": f"cred-{credential}", "request": request}
-        response: Final = self.http.post("/resolve", content=_exchange().model_copy(update=update).model_dump_json())
+        body: Final = {**_exchange().model_copy(update=update).model_dump(), "binding": "orders"}
+        caller: Final = {"OpenSandbox-Egress-Credential": sandbox if token is None else token}
+        response: Final = self.http.post("/resolve", json=body, headers=caller)
         return response.status_code, response.json().get("headers")
 
 
@@ -127,7 +143,6 @@ def _exchange(path: str = "/orders/42") -> Exchange:
     return Exchange(
         subject="sandbox",
         credential=f"cred-{_MISSING}",
-        binding="binding",
         destination=Destination(scheme="https", authority="staging.example.com:443", sni="staging.example.com"),
         request=Outbound(method="GET", host="staging.example.com", path=path, headers={}),
     )
@@ -137,7 +152,9 @@ def _exchange(path: str = "/orders/42") -> Exchange:
 def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
     monkeypatch.setenv("LITELLM_SALT_KEY", "unit-test-salt")
     monkeypatch.setenv("LITELLM_CREDENTIAL_TARGETS", json.dumps([_ORDERS.model_dump()]))
-    yield Gateway()
+    monkeypatch.setenv("LITELLM_CREDENTIAL_JWKS", "https://sandbox.example.com/v1/credential-vault")
+    monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "https://gateway.example.com")
+    yield Gateway(monkeypatch)
 
 
 def test_granted_sandbox_gets_the_saved_header_for_the_approved_request_only(gateway: Gateway) -> None:
@@ -149,8 +166,22 @@ def test_granted_sandbox_gets_the_saved_header_for_the_approved_request_only(gat
     assert gateway.resolve("box", saved, sent={"Authorization": "Bearer moyai-placeholder"}) == (200, header)
     assert gateway.resolve("box", saved, "/orders/43") == (403, None)
     assert gateway.resolve("another-box", saved) == (403, None)
+    assert gateway.resolve("box", saved, token="another-box") == (403, None)
+    assert gateway.resolve("box", saved, token="") == (401, None)
     assert gateway.grant(_BOB, "box") == []
     assert gateway.resolve("box", saved) == (403, None)
+
+
+def test_resolve_is_absent_until_the_sandbox_key_service_is_configured(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: Final = gateway.save(_BOB)
+    gateway.grant(_BOB, "box", saved)
+    caller: Final = {"OpenSandbox-Egress-Credential": "box"}
+    assert gateway.http.post("/resolve", content="{}", headers=caller).status_code == 400
+    monkeypatch.delenv("LITELLM_CREDENTIAL_JWKS")
+    assert gateway.resolve("box", saved) == (404, None)
+    assert gateway.http.get("/scoped-credentials", headers=_BOB).json()["resolver"] is None
 
 
 def test_team_credential_is_used_by_teammates_and_managed_only_by_its_admin(gateway: Gateway) -> None:
@@ -160,6 +191,9 @@ def test_team_credential_is_used_by_teammates_and_managed_only_by_its_admin(gate
     assert gateway.listed(_CAROL) == []
     assert gateway.http.delete(f"/scoped-credentials/{shared}", headers=_BOB).status_code == 404
     assert gateway.grant(_CAROL, "box", shared) == []
+    gateway.grant(_BOB, "box", shared)
+    gateway.grant(_ADMIN, "box", shared)
+    assert gateway.database.grants[("box", shared)]["user_id"] == "bob"
     assert gateway.http.delete(f"/scoped-credentials/{shared}", headers=_ADMIN).status_code == 200
     assert gateway.listed(_BOB) == []
 
@@ -173,6 +207,8 @@ def test_team_credential_needs_an_admin_on_that_team_and_is_never_session_only(
 ) -> None:
     body: Final = {"name": "Orders", "target": "orders", "value": _SAVED, **fields}
     assert gateway.http.post("/scoped-credentials", json=body, headers=headers).status_code == 403
+    assert gateway.http.post("/scoped-credentials", json={**body, "team_id": ""}, headers=headers).status_code == 422
+    assert gateway.database.rows == {}
 
 
 def test_session_credential_is_offered_and_granted_only_in_its_session(gateway: Gateway) -> None:
@@ -182,13 +218,15 @@ def test_session_credential_is_offered_and_granted_only_in_its_session(gateway: 
     assert gateway.listed(_BOB) == []
     assert gateway.grant(_BOB, "box", temporary, session="s2") == []
     assert gateway.resolve("box", temporary) == (403, None)
+    assert len(gateway.grant(_BOB, "box", temporary, session="s1")) == 1
+    assert gateway.resolve("box", temporary)[0] == 200
 
 
 def test_resolve_stops_once_the_grantee_leaves_the_team(gateway: Gateway) -> None:
     shared: Final = gateway.save(_ADMIN, team_id="red")
     gateway.grant(_BOB, "box", shared)
     assert gateway.resolve("box", shared)[0] == 200
-    gateway.teams["bob"] = ()
+    gateway.teams["bob"] = []
     assert gateway.resolve("box", shared) == (403, None)
 
 
@@ -216,6 +254,40 @@ def test_only_the_owner_rotates_and_the_sandbox_gets_the_new_value(gateway: Gate
 
 def test_user_without_a_gateway_account_is_refused(gateway: Gateway) -> None:
     assert gateway.http.get("/scoped-credentials", headers={"x-user": "stranger"}).status_code == 403
+    forged: Final = "/scoped-credentials/sandboxes/Box%0Aforged"
+    assert gateway.http.put(forged, json={"credentials": []}, headers=_BOB).status_code == 422
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+@pytest.mark.parametrize(
+    ("method", "route", "allowed"),
+    [
+        ("GET", "/scoped-credentials", True),
+        ("POST", "/scoped-credentials", True),
+        ("PATCH", f"/scoped-credentials/{_MISSING}", True),
+        ("DELETE", f"/scoped-credentials/{_MISSING}", True),
+        ("PUT", "/scoped-credentials/sandboxes/box", True),
+        ("DELETE", "/scoped-credentials", False),
+        ("GET", "/credentials", False),
+    ],
+)
+def test_every_signed_in_role_reaches_its_own_credentials_and_nothing_else(
+    role: LitellmUserRoles, method: str, route: str, allowed: bool
+) -> None:
+    assert _reaches(role, method, route) is allowed
+
+
+def _reaches(role: LitellmUserRoles, method: str, route: str) -> bool:
+    request: Final = Request({"type": "http", "method": method, "path": route, "headers": [], "query_string": b""})
+    token: Final = UserAPIKeyAuth(user_id="bob", user_role=role)
+    user: Final = LiteLLM_UserTable(user_id="bob", user_role=role.value)
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=user, _user_role=role.value, route=route, request=request, valid_token=token, request_data={}
+        )
+    except ProxyException:
+        return False
+    return True
 
 
 @pytest.mark.parametrize(
@@ -241,11 +313,13 @@ def test_exchange_refuses_unapproved_operations(field: str, change: Mapping[str,
     assert failure.value.status_code == 403
 
 
-@pytest.mark.parametrize("path", ["/orders/{id}", "/orders/42"])
-def test_reject_duplicate_or_overlapping_targets(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "path"), [("other", "/orders/{id}"), ("other", "/orders/42"), ("orders", "/invoices")]
+)
+def test_reject_duplicate_or_overlapping_targets(monkeypatch: pytest.MonkeyPatch, name: str, path: str) -> None:
     with pytest.raises(ValidationError):
         Target(id="orders", host="staging.example.com", path="/orders/../tokens")
-    other: Final = Target(id="other", host=_ORDERS.host, path=path)
+    other: Final = Target(id=name, host=_ORDERS.host, path=path)
     monkeypatch.setenv("LITELLM_CREDENTIAL_TARGETS", json.dumps([_ORDERS.model_dump(), other.model_dump()]))
     with pytest.raises(HTTPException) as failure:
         registered_targets()
@@ -262,4 +336,7 @@ def test_exchange_uses_the_gateway_base_by_default(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "https://exchange.example.com")
     assert resolver_endpoint() == "https://exchange.example.com"
     monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "http://exchange.example.com")
+    assert resolver_endpoint() is None
+    monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "https://exchange.example.com")
+    monkeypatch.setattr(targets, "find_spec", lambda name: None)
     assert resolver_endpoint() is None

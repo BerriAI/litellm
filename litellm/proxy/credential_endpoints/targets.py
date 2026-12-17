@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Mapping
 from functools import lru_cache
+from importlib.util import find_spec
 from itertools import combinations
 from types import MappingProxyType
 from typing import Final, Literal
@@ -76,7 +77,7 @@ def registered_targets() -> Mapping[str, Target]:
 
 
 def resolver_endpoint() -> str | None:
-    if not os.getenv("LITELLM_CREDENTIAL_JWKS"):
+    if not os.getenv("LITELLM_CREDENTIAL_JWKS") or find_spec("opensandbox") is None:
         return None
     endpoint: Final = os.getenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT") or os.getenv("PROXY_BASE_URL", "")
     return endpoint.rstrip("/") if endpoint.startswith("https://") else None
