@@ -245,6 +245,28 @@ def get_key_models(
     return all_models
 
 
+def team_visible_model_access_groups(
+    llm_router: Router, team_id: str | None
+) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
+    """
+    Each model access group with the member names `team_id` may see: the models that belong to
+    no team, then that team's own models under their public names
+    """
+    registry: Final = llm_router.registry()
+    shared_names: Final = frozenset(registry.names())
+    own_team_names: Final = (
+        [name for name in registry.names(team_id=team_id) if name not in shared_names] if team_id is not None else []
+    )
+    own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    return {
+        group: [
+            *(member for member in members if member in shared_names),
+            *(name for name in own_team_names if group in own_team_groups[name]),
+        ]
+        for group, members in registry.access_groups().items()
+    }
+
+
 def get_team_models(
     team_models: list[str],
     proxy_model_list: list[str],

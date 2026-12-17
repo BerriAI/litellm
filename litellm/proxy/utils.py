@@ -11945,7 +11945,10 @@ async def get_available_models_for_user(
         get_key_models,
         get_team_models,
         run_model_listing,
+        team_visible_model_access_groups,
     )
+
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
 
     # Get proxy model list and access groups
     if llm_router is None:
@@ -11953,7 +11956,7 @@ async def get_available_models_for_user(
         model_access_groups = {}
     else:
         proxy_model_list = llm_router.registry().names()
-        model_access_groups = llm_router.registry().access_groups()
+        model_access_groups = team_visible_model_access_groups(llm_router, effective_team_id)
 
     requested_team_object: Final = (
         await _get_validated_team_object(
@@ -11986,8 +11989,6 @@ async def get_available_models_for_user(
         model_access_groups=model_access_groups,
         include_model_access_groups=include_model_access_groups,
     )
-
-    effective_team_id: Final = team_id or user_api_key_dict.team_id
 
     access_group_models: Final = (
         await _get_access_group_models(

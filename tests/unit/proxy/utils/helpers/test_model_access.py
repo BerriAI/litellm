@@ -659,6 +659,96 @@ async def test_get_available_models_for_user_lists_the_models_of_a_tag_inside_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_models", "team_access_group_ids", "key_access_group_ids"),
+    [
+        pytest.param(["no-default-models"], ["ag-1"], [], id="tag_in_team_access_group"),
+        pytest.param(["no-default-models"], [], ["ag-1"], id="tag_in_key_access_group"),
+        pytest.param(["my-tag"], [], [], id="tag_on_team"),
+    ],
+)
+async def test_get_available_models_for_user_lists_no_model_of_another_team_behind_a_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    team_models: list[str],
+    team_access_group_ids: list[str],
+    key_access_group_ids: list[str],
+) -> None:
+    from litellm.models.access_group import LiteLLM_AccessGroupTable
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy.auth.auth_checks import cache_access_object, cache_team_object
+    from litellm.proxy.utils import ProxyLogging, UserApiKeyCache
+
+    user_api_key_cache: Final = UserApiKeyCache()
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=user_api_key_cache)
+    await cache_team_object(
+        team_id="team-1",
+        team_table=LiteLLM_TeamTableCachedObj(
+            team_id="team-1", models=team_models, access_group_ids=team_access_group_ids
+        ),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    await cache_access_object(
+        access_group_id="ag-1",
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id="ag-1",
+            access_group_name="tag-group",
+            access_model_names=["my-tag"],
+            assigned_team_ids=["team-1"] if team_access_group_ids else [],
+            assigned_key_ids=[hash_token("test-key")] if key_access_group_ids else [],
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tagged-model",
+                "litellm_params": {"model": "openai/tagged", "mock_response": "pong"},
+                "model_info": {"access_groups": ["my-tag"]},
+            },
+            {
+                "model_name": "model_name_team-1_internal",
+                "litellm_params": {"model": "openai/own", "mock_response": "pong"},
+                "model_info": {
+                    "access_groups": ["my-tag"],
+                    "team_id": "team-1",
+                    "team_public_model_name": "own-team-model",
+                },
+            },
+            {
+                "model_name": "model_name_team-2_internal",
+                "litellm_params": {"model": "openai/other", "mock_response": "pong"},
+                "model_info": {
+                    "access_groups": ["my-tag"],
+                    "team_id": "team-2",
+                    "team_public_model_name": "other-team-model",
+                },
+            },
+        ]
+    )
+
+    result: Final = await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key=hash_token("test-key"),
+            user_id="user-1",
+            team_id="team-1",
+            models=[],
+            team_models=team_models,
+            access_group_ids=key_access_group_ids,
+        ),
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=proxy_logging_obj,
+        user_api_key_cache=user_api_key_cache,
+    )
+    assert result == ["tagged-model", "own-team-model"]
+
+
+@pytest.mark.asyncio
 async def test_get_available_models_for_user_lists_nothing_for_all_team_models_in_the_access_group_of_a_key_without_a_team(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
