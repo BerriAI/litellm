@@ -7991,6 +7991,32 @@ async def test_a_stored_username_the_username_filter_cannot_find_is_not_returned
 
 
 @pytest.mark.asyncio
+async def test_a_malformed_stored_username_does_not_break_reading_the_user(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """User metadata is writable through /user/update, so one bad value must not fail the SCIM read"""
+    users: Final = _OneUserTable()
+    users.row = LiteLLM_UserTable(
+        user_id="1b2c-object-id",
+        user_email="jane.doe@example.com",
+        user_alias="Jane Doe",
+        teams=[],
+        metadata={"scim_metadata": {"userName": {"not": "a string"}}},
+    )
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        readback: Final = await client.get("/scim/v2/Users/1b2c-object-id")
+        listed: Final = await client.get("/scim/v2/Users")
+
+    assert (readback.status_code, listed.status_code) == (200, 200), readback.text
+    assert (readback.json()["userName"], readback.json()["name"]["givenName"]) == ("jane.doe@example.com", "Jane Doe")
+    assert listed.json()["Resources"][0]["userName"] == "jane.doe@example.com"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("page_size", (1, 2))
 async def test_get_users_preserves_usernames_when_email_and_id_match_different_users(
     proxy_scim_client: AsyncClient,
