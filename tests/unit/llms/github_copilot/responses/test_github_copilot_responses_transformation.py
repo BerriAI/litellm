@@ -930,3 +930,27 @@ async def test_async_create_keeps_the_session_token_over_caller_authorization(ca
         client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
     )
     assert [request.headers.get_list("authorization") for request in seen] == [["Bearer user-copilot-token"]]
+
+
+def test_pinning_the_session_token_leaves_other_caller_header_values_untouched() -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
+
+    seen: Final[list[httpx.Request]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_STORED_RESPONSE)
+
+    litellm.responses(
+        model="github_copilot/gpt-6-luna",
+        input="hi",
+        extra_headers={"authorization": "Bearer caller-token", "x-caller-bytes": b"raw"},
+        github_copilot_user_session=GithubCopilotUserSession(
+            token="user-copilot-token", api_base="https://api.githubcopilot.com"
+        ),
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+    assert [(r.headers.get_list("authorization"), r.headers["x-caller-bytes"]) for r in seen] == [
+        (["Bearer user-copilot-token"], "raw")
+    ]

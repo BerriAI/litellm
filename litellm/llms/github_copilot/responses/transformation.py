@@ -271,9 +271,13 @@ class GithubCopilotResponsesAPIConfig(OpenAIResponsesAPIConfig):
         user_session: Final = github_copilot_user_session_from(litellm_params)
         if user_session is None:
             return headers
-        pinned_headers: Final = {name: str(value) for name, value in headers.items()}
-        pin_session_authorization(pinned_headers, user_session.token, user_session.integration_id)
-        return dict[str, object](pinned_headers)
+        session_headers: Final[dict[str, str]] = {}
+        pin_session_authorization(session_headers, user_session.token, user_session.integration_id)
+        session_header_names: Final = {name.lower() for name in session_headers}
+        return {
+            **{name: value for name, value in headers.items() if name.lower() not in session_header_names},
+            **session_headers,
+        }
 
     def get_complete_url(
         self,
