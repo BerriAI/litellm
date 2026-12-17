@@ -245,9 +245,15 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         try:
             with suppress(StopAsyncIteration):
                 self._prefetched_chunk = await self._next_chunk()
-        except BaseException:
+        except BaseException as error:
             with suppress(Exception):
                 await self.aclose()
+            if isinstance(error, httpx.TimeoutException):
+                raise litellm.Timeout(
+                    message=f"The stream timed out before its first event. {error}",
+                    model=self.model,
+                    llm_provider=self.custom_llm_provider,
+                ) from error
             raise
 
     async def _next_chunk(self) -> bytes:

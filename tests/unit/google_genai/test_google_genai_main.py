@@ -36,7 +36,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.google_genai.main import GenerateContentResponse
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, RetryPolicy
 
 
 @pytest.mark.asyncio
@@ -616,16 +616,17 @@ async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_
 
 
 class _DroppedStream(httpx.AsyncByteStream):
-    def __init__(self, sent_before_the_drop: bytes = b"") -> None:
+    def __init__(self, sent_before_the_drop: bytes = b"", error: httpx.TransportError | None = None) -> None:
         self._sent_before_the_drop: Final = sent_before_the_drop
+        self._error: Final = error or httpx.ReadError("Connection closed.")
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._sent_before_the_drop:
             yield self._sent_before_the_drop
-        raise httpx.ReadError("Connection closed.")
+        raise self._error
 
 
-def _gemini_stream_router() -> litellm.Router:
+def _gemini_stream_router(retry_policy: RetryPolicy | None = None) -> litellm.Router:
     return litellm.Router(
         model_list=[
             {
@@ -635,6 +636,7 @@ def _gemini_stream_router() -> litellm.Router:
         ],
         num_retries=2,
         retry_after=0,
+        retry_policy=retry_policy,
     )
 
 
@@ -660,6 +662,27 @@ async def test_router_retries_a_gemini_stream_dropped_before_its_first_event(_ht
         frames: Final = [frame async for frame in stream]
 
     assert (route.call_count, frames) == (2, [_gemini_stream_event()])
+
+
+@pytest.mark.asyncio
+async def test_timeout_retry_policy_governs_a_gemini_stream_that_times_out_before_its_first_event(
+    _httpx_transport: None
+) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(
+                200,
+                stream=_DroppedStream(error=httpx.ReadTimeout("")),
+                headers=dict(_GEMINI_STREAM_HEADERS),
+            )
+        )
+        router: Final = _gemini_stream_router(RetryPolicy(TimeoutErrorRetries=0, InternalServerErrorRetries=2))
+        with pytest.raises(litellm.Timeout):
+            _ = await router.agenerate_content_stream(
+                model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+            )
+
+    assert route.call_count == 1
 
 
 @pytest.mark.asyncio
