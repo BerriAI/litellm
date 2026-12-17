@@ -17,7 +17,8 @@ interface PricedModel {
   model_info?: (Params & { pricing_overrides?: readonly string[] }) | null;
 }
 
-const LONG_CONTEXT_PARAM = /^(input|output)_cost_per_token_above_(\d+)k_tokens$/;
+// Only the thresholds the proxy bills as a deployment's custom price (CustomPricingLiteLLMParams); a box for any other would save a rate that never bills.
+const LONG_CONTEXT_PARAM = /^(input|output)_cost_per_token_above_(100|128|200|272|512)k_tokens$/;
 
 export const isLongContextPricingParam = (key: string): key is LongContextPricingParam => LONG_CONTEXT_PARAM.test(key);
 

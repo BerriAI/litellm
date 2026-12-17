@@ -52,6 +52,18 @@ describe("longContextTiers", () => {
     ]);
   });
 
+  it("offers no box for a threshold the proxy does not bill as a custom price", () => {
+    const model = {
+      litellm_params: { model: "kyma/qwen-3.6-plus" },
+      model_info: {
+        input_cost_per_token_above_256k_tokens: 0.000002,
+        output_cost_per_token_above_256k_tokens: 0.000006,
+      },
+    };
+
+    expect(longContextTiers(model)).toEqual([]);
+  });
+
   it("offers nothing for a model with no long context price", () => {
     expect(longContextTiers({ litellm_params: { model: "gpt-4o" }, model_info: { input_cost_per_token: 1 } })).toEqual(
       [],
