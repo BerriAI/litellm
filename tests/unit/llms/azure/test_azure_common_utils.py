@@ -31,6 +31,7 @@ from litellm.llms.azure.common_utils import (
     get_azure_ad_token_from_entra_id,
     get_azure_ad_token_from_oidc,
     get_azure_ad_token_from_username_password,
+    select_azure_base_url_or_endpoint,
     uses_azure_entra_id_auth,
 )
 from litellm.secret_managers.get_azure_ad_token_provider import (
@@ -3597,3 +3598,95 @@ def test_base_validate_azure_environment_explicit_api_key_wins_over_deployment_e
     )
 
     assert headers == {"api-key": "explicit-deployment-key"}
+
+
+@pytest.mark.parametrize(
+    "operation_suffix",
+    [
+        "/chat/completions",
+        "/completions",
+        "/embeddings",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "/images/generations",
+    ],
+)
+@pytest.mark.parametrize("trailing_slash", ["", "/"], ids=["no-trailing-slash", "trailing-slash"])
+@pytest.mark.parametrize("query", ["", "?api-version=2024-06-01"], ids=["no-query", "with-api-version"])
+def test_select_azure_base_url_strips_deployment_operation_suffix(
+    operation_suffix: str, trailing_slash: str, query: str
+) -> None:
+    deployment_base: Final = "https://example.openai.azure.com/openai/deployments/gpt-4o"
+    params: Final = {
+        "azure_endpoint": f"{deployment_base}{operation_suffix}{trailing_slash}{query}",
+        "api_version": "2024-06-01",
+    }
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {"base_url": f"{deployment_base}{query}", "api_version": "2024-06-01"}
+
+
+@pytest.mark.parametrize(
+    ("azure_endpoint", "expected_base_url"),
+    [
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/gpt-4o",
+            "https://example.openai.azure.com/openai/deployments/gpt-4o",
+            id="plain-deployment-base",
+        ),
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/gpt-4o/",
+            "https://example.openai.azure.com/openai/deployments/gpt-4o/",
+            id="plain-deployment-base-trailing-slash",
+        ),
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01",
+            "https://example.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01",
+            id="plain-deployment-base-with-query",
+        ),
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/completions",
+            "https://example.openai.azure.com/openai/deployments/completions",
+            id="deployment-named-completions",
+        ),
+        pytest.param(
+            "https://example.openai.azure.com/openai/deployments/completions/completions",
+            "https://example.openai.azure.com/openai/deployments/completions",
+            id="deployment-named-completions-with-suffix",
+        ),
+        pytest.param(
+            "https://apim.example.com/team%2Fa/openai/deployments/gpt-4o/chat/completions"
+            "?api-version=2024-06-01&tier=1",
+            "https://apim.example.com/team%2Fa/openai/deployments/gpt-4o?api-version=2024-06-01&tier=1",
+            id="apim-percent-encoded-prefix-and-multiple-query-params",
+        ),
+    ],
+)
+def test_select_azure_base_url_preserves_deployment_base_and_removes_azure_endpoint(
+    azure_endpoint: str, expected_base_url: str
+) -> None:
+    params: Final = {"azure_endpoint": azure_endpoint, "api_version": "2024-06-01"}
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {"base_url": expected_base_url, "api_version": "2024-06-01"}
+
+
+@pytest.mark.parametrize(
+    "azure_endpoint",
+    [
+        pytest.param("https://example.openai.azure.com", id="resource-root"),
+        pytest.param("https://example.openai.azure.com/openai/v1", id="v1-base"),
+        pytest.param(None, id="none-endpoint"),
+    ],
+)
+def test_select_azure_base_url_leaves_non_deployment_endpoint_untouched(azure_endpoint: str | None) -> None:
+    params: Final = {"azure_endpoint": azure_endpoint, "api_version": "2024-06-01"}
+
+    result: Final = select_azure_base_url_or_endpoint(params)
+
+    assert result is params
+    assert result == {"azure_endpoint": azure_endpoint, "api_version": "2024-06-01"}

@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import closing
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from aiohttp import ClientSession
@@ -608,14 +609,45 @@ def default_azure_api_version(api_base: str | None, env_api_version: str | None)
     return env_api_version or litellm.AZURE_DEFAULT_API_VERSION
 
 
+_AZURE_DEPLOYMENT_OPERATION_SUFFIXES: Final[tuple[str, ...]] = (
+    "/chat/completions",
+    "/completions",
+    "/embeddings",
+    "/audio/speech",
+    "/audio/transcriptions",
+    "/images/generations",
+)
+
+
+def _deployment_base_path(trimmed_path: str, suffix: str) -> str | None:
+    if not trimmed_path.endswith(suffix):
+        return None
+    candidate: Final = trimmed_path.removesuffix(suffix).rstrip("/")
+    _, deployments_sep, deployment = candidate.rpartition("/openai/deployments/")
+    return candidate if deployments_sep and deployment else None
+
+
+def _strip_azure_deployment_operation_suffix(url: str) -> str:
+    parsed: Final = urlsplit(url)
+    trimmed_path: Final = parsed.path.rstrip("/")
+    stripped_path: Final = next(
+        (
+            base_path
+            for suffix in _AZURE_DEPLOYMENT_OPERATION_SUFFIXES
+            if (base_path := _deployment_base_path(trimmed_path, suffix)) is not None
+        ),
+        None,
+    )
+    if stripped_path is None:
+        return url
+    return urlunsplit((parsed.scheme, parsed.netloc, stripped_path, parsed.query, parsed.fragment))
+
+
 def select_azure_base_url_or_endpoint(azure_client_params: dict):
-    azure_endpoint: Final = azure_client_params.get("azure_endpoint", None)
-    if azure_endpoint is not None:
-        # see : https://github.com/openai/openai-python/blob/3d61ed42aba652b547029095a7eb269ad4e1e957/src/openai/lib/azure.py#L192
-        if "/openai/deployments" in azure_endpoint:
-            # this is base_url, not an azure_endpoint
-            azure_client_params["base_url"] = azure_endpoint
-            azure_client_params.pop("azure_endpoint")
+    azure_endpoint: Final = azure_client_params.get("azure_endpoint")
+    if isinstance(azure_endpoint, str) and "/openai/deployments" in azure_endpoint:
+        azure_client_params["base_url"] = _strip_azure_deployment_operation_suffix(azure_endpoint)
+        azure_client_params.pop("azure_endpoint")
 
     return azure_client_params
 
