@@ -5099,6 +5099,49 @@ class TestModelInfoServerDerivedPricingFilter:
         assert stored_info["output_cost_per_token"] == 0.75
         assert stored_info.get("input_cost_per_token") != 0.5
 
+    def test_patch_edits_a_price_already_stored_on_litellm_params_when_the_new_value_is_sent_in_model_info(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model", output_cost_per_token=2e-06),
+            model_info=ModelInfo(id="dep-typed-2"),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate(
+                    {"id": "dep-typed-2", "input_cost_per_token": 0.5, "output_cost_per_token": 0.75}
+                )
+            ),
+        )
+
+        params = json.loads(result["litellm_params"])
+        stored_info = json.loads(result["model_info"])
+        assert params["output_cost_per_token"] == 0.75, "the stored litellm_params price still wins over the edit"
+        assert "input_cost_per_token" not in params
+        assert stored_info["input_cost_per_token"] == 0.5
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token_above_200k_tokens", "input_cost_per_second"])
+    def test_patch_clears_a_stored_model_info_price_sent_as_null(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo.model_validate({"id": "dep-typed-3", "access_groups": ["prod"], field: 0.5}),
+        )
+
+        result = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-typed-3", field: None})),
+        )
+
+        stored_info = json.loads(result["model_info"])
+        assert field not in stored_info, "the price sent as null is still stored"
+        assert stored_info["access_groups"] == ["prod"]
+
     def test_a_model_info_price_survives_a_model_info_response_sent_back_and_the_save_after_it(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 

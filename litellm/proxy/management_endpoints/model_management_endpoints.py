@@ -1568,7 +1568,7 @@ def _prices_typed_on_model_info(
     sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
     same display value from a client that dropped the markers. Storing either would freeze the deployment at
     that day's price. A field the request also sets on ``litellm_params`` is left to that price, which wins
-    at runtime.
+    at runtime, so the caller writes an edit to a field already priced on ``litellm_params`` there.
     """
     if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
         return MappingProxyType({})
@@ -1646,18 +1646,18 @@ def update_db_model(
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
                 del merged_model_info[k]
-        merged_model_info.update(
-            _prices_typed_on_model_info(
-                incoming_model_info,
-                (
-                    *cost_map_entries,
-                    _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
-                    *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
-                    _requested_model_entry(updated_patch.litellm_params),
-                ),
-                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
-            )
+        typed_prices: Final = _prices_typed_on_model_info(
+            incoming_model_info,
+            (
+                *cost_map_entries,
+                _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
+                *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+                _requested_model_entry(updated_patch.litellm_params),
+            ),
+            updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
         )
+        for k, v in typed_prices.items():
+            (merged_litellm_params if k in merged_litellm_params else merged_model_info)[k] = v
         if any(is_server_derived_pricing_key(k) for k in merged_model_info):
             merged_model_info.pop(COST_MAP_LOOKUP_KEY, None)
 
@@ -1685,7 +1685,9 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
     if updated_patch.model_info:
         for field in updated_patch.model_info.model_fields_set:
-            if field not in SPECIAL_MODEL_INFO_PARAMS or getattr(updated_patch.model_info, field) is not None:
+            if getattr(updated_patch.model_info, field) is not None or not (
+                field in SPECIAL_MODEL_INFO_PARAMS or is_server_derived_pricing_key(field)
+            ):
                 continue
             merged_model_info.pop(field, None)
             if updated_patch.litellm_params is None or field not in updated_patch.litellm_params.model_fields_set:
