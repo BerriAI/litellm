@@ -4939,12 +4939,16 @@ def _ptu_router(model_info=None, litellm_params=None, ptu_enabled=True):
 
 
 @pytest.mark.parametrize(
-    ("ptu_enabled", "expected_cost"),
-    [(True, 0.0), (False, 1000 * 5e-06)],
-    ids=["reserved-capacity-covers-it", "attribution-off-bills-per-token"],
+    ("ptu_enabled", "response_headers", "expected_cost"),
+    [
+        (True, {}, 0.0),
+        (True, {"x-ms-is-spilled-over": "true"}, 1000 * 5e-06),
+        (False, {}, 1000 * 5e-06),
+    ],
+    ids=["reserved-capacity-covers-it", "spillover-bills-per-token", "attribution-off-bills-per-token"],
 )
-def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_without_attribution(
-    monkeypatch, ptu_enabled, expected_cost
+def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_outside_its_reservation(
+    monkeypatch, ptu_enabled, response_headers, expected_cost
 ):
     monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True" if ptu_enabled else "")
     router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=ptu_enabled)
@@ -4955,6 +4959,7 @@ def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_wi
             "model": "gpt-4o-ptu",
             "call_type": "acompletion",
             "litellm_params": {"metadata": {"model_group": "gpt-4o-ptu"}},
+            "response_headers": response_headers,
         },
         1000,
         deployment_id=_PTU_MODEL_INFO["id"],
