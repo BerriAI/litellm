@@ -43,6 +43,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
     openai_input_to_ir,
@@ -912,7 +913,7 @@ def _with_data_urls(call: DecisionsCall, data_urls: Mapping[str, str]) -> Decisi
 
 def _remaining_image_bytes(call: DecisionsCall) -> int | None:
     total: Final = call.provider_config.max_total_image_bytes
-    if call.custom_llm_provider != "gemini" or total is None:
+    if not isinstance(call.provider_config, GeminiDecisionsConfig) or total is None:
         return None
     _checked_image_sizes(call)
     return total - sum(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
@@ -1069,7 +1070,7 @@ def _request_body(call: DecisionsCall) -> Mapping[str, object]:
 
 
 def _logged_request_body(call: DecisionsCall) -> Mapping[str, object]:
-    if call.custom_llm_provider == "gemini":
+    if isinstance(call.provider_config, GeminiDecisionsConfig):
         return ir_to_systemone_request(call.model, call.ir_request)
     return _request_body(call)
 

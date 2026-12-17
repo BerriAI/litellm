@@ -4,10 +4,12 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vertex_ai.decisions import transformation
 from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -275,3 +277,90 @@ async def test_a_proxy_logged_call_bills_the_uplift_of_the_deployment_location(r
     assert float(response._hidden_params["response_cost"]) == pytest.approx(
         200 * float(row["input_cost_per_token"]) * float(row["regional_endpoint_uplift_multiplier"])
     )
+
+
+@pytest.mark.asyncio
+async def test_a_caller_api_base_needs_the_callers_own_token_so_the_deployment_token_stays_home(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    caller_host: Final = respx_mock.post(
+        "https://caller.example/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "decision",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-decision-2",
+                    "vertex_project": "my-project",
+                    "vertex_credentials": _CREDENTIALS,
+                },
+            }
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="your own Google access token"):
+        await router.adecisions(
+            model="decision", input="cracked mug", questions=_QUESTIONS, api_base="https://caller.example"
+        )
+    assert caller_host.call_count == 0
+
+    await router.adecisions(
+        model="decision",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_base="https://caller.example",
+        api_key="caller-token",
+    )
+    assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_api_base_uses_the_callers_vertex_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    route: Final = respx_mock.post(
+        "https://psc.example.internal/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_base="https://psc.example.internal",
+        vertex_project="my-project",
+        vertex_credentials=_CREDENTIALS,
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer async-minted-token"
+
+
+@pytest.mark.asyncio
+async def test_remote_image_downloads_stop_at_the_gemini_request_budget(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()))
+    half_budget: Final = b"x" * (20 * 1024 * 1024 // 2 + 1)
+    images: Final = [
+        respx_mock.get(f"https://images.example/{name}.png").respond(
+            content=half_budget, headers={"content-type": "image/png"}
+        )
+        for name in ("first", "second", "last")
+    ]
+    provider: Final = respx_mock.post(url__startswith="https://aiplatform.googleapis.com/").respond(json=_ANSWER)
+
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await litellm.asystemone(
+            model="vertex_ai/gemini-decision-2",
+            state="Inspect",
+            questions={"damaged": {"type": "noul", "instructions": "Damaged?"}},
+            images=[f"https://images.example/{name}.png" for name in ("first", "second", "last")],
+            api_key="caller-minted-token",
+            vertex_project="my-project",
+        )
+
+    assert [image.call_count for image in images] == [1, 1, 0]
+    assert provider.call_count == 0

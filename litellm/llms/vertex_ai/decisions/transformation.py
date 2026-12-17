@@ -42,7 +42,14 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         return None
 
     def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
-        return
+        if api_base and not api_key:
+            raise ValueError(
+                "When sending api_base to Vertex AI Decisions, also send your own Google access token as api_key "
+                "so the deployment's Google credentials never reach a custom host"
+            )
+
+    def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
+        return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
 
     def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
         return validate_vertex_location(
