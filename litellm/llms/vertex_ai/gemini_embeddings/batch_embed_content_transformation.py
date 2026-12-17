@@ -1137,32 +1137,40 @@ def _per_item_usage(
     )
 
 
-def _merged_usage_metadata(raw_usage_metadata: Sequence[object]) -> Mapping[str, object] | None:
-    usage_metadata: Final = tuple(
-        parsed for raw in raw_usage_metadata if (parsed := _parse_usage_metadata(raw)) is not None
+def _summed(counts: Sequence[int | None]) -> int | None:
+    known: Final = tuple(count for count in counts if count is not None)
+    return sum(known) if known else None
+
+
+def _summed_usage(usages: Sequence[Usage]) -> Usage:
+    details: Final = tuple(usage.prompt_tokens_details for usage in usages if usage.prompt_tokens_details is not None)
+    return Usage(
+        prompt_tokens=sum(usage.prompt_tokens for usage in usages),
+        total_tokens=sum(usage.total_tokens for usage in usages),
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            text_tokens=_summed(tuple(detail.text_tokens for detail in details)),
+            audio_tokens=_summed(tuple(detail.audio_tokens for detail in details)),
+            image_tokens=_summed(tuple(detail.image_tokens for detail in details)),
+            video_tokens=_summed(tuple(detail.video_tokens for detail in details)),
+        )
+        if details
+        else None,
     )
-    if not usage_metadata:
-        return None
-    return {
-        "promptTokenCount": sum(entry.get("promptTokenCount", 0) for entry in usage_metadata),
-        "totalTokenCount": sum(entry.get("totalTokenCount", 0) for entry in usage_metadata),
-        "promptTokensDetails": tuple(
-            itertools.chain.from_iterable(entry.get("promptTokensDetails") or () for entry in usage_metadata)
-        ),
-    }
 
 
-def _merged_batch_embed_contents_response(response_jsons: Sequence[object]) -> object:
-    if len(response_jsons) == 1:
-        return response_jsons[0]
-    return {
-        "embeddings": tuple(
-            itertools.chain.from_iterable(iter_items(subscript(response, "embeddings")) for response in response_jsons)
-        ),
-        "usageMetadata": _merged_usage_metadata(
-            tuple(require_get(response).get("usageMetadata") for response in response_jsons)
-        ),
-    }
+def _chunk_item_usage(chunk: EmbeddingResponse) -> tuple[Usage, ...]:
+    if chunk.item_usage or chunk.usage is None:
+        return chunk.item_usage
+    return (chunk.usage,)
+
+
+def _chunk_inputs(input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    if not isinstance(input, list):
+        return (input,)
+    return tuple(
+        input[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(input), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
 
 
 def process_batch_embed_contents_responses(
@@ -1174,17 +1182,36 @@ def process_batch_embed_contents_responses(
     audio_track_extraction: bool = False,
 ) -> EmbeddingResponse:
     """
-    Process the Vertex batchEmbedContents responses to `batch_embed_contents_chunks` of the input, in order.
+    Process the Vertex batchEmbedContents responses to the leading `batch_embed_contents_chunks` of the input, in order.
 
-    The chunks' embeddings and usage add up to one batch response, read the way the Gemini API's is.
+    Each chunk's usage is read against the inputs of that chunk, and the chunks' embeddings and usage add up.
     """
-    return process_response(
-        input=input,
-        model_response=model_response,
+    chunks: Final = tuple(
+        process_response(
+            input=chunk_input,
+            model_response=model_response,
+            model=model,
+            _predictions=response_json,
+            resolved_files=resolved_files,
+            audio_track_extraction=audio_track_extraction,
+        )
+        for chunk_input, response_json in zip(_chunk_inputs(input), response_jsons, strict=False)
+    )
+    if len(chunks) == 1:
+        return chunks[0]
+    return EmbeddingResponse(
         model=model,
-        _predictions=_merged_batch_embed_contents_response(response_jsons),
-        resolved_files=resolved_files,
-        audio_track_extraction=audio_track_extraction,
+        data=[
+            Embedding.model_validate({"embedding": subscript(embedding, "values"), "index": idx, "object": "embedding"})
+            for idx, embedding in enumerate(
+                itertools.chain.from_iterable(
+                    iter_items(subscript(response, "embeddings")) for response in response_jsons[: len(chunks)]
+                )
+            )
+        ],
+        usage=_summed_usage(tuple(chunk.usage for chunk in chunks if chunk.usage is not None)),
+        hidden_params={**(get_hidden_params(model_response) or {})},
+        item_usage=tuple(itertools.chain.from_iterable(_chunk_item_usage(chunk) for chunk in chunks)),
     )
 
 

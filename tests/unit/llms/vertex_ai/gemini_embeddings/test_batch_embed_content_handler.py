@@ -1,3 +1,4 @@
+import asyncio
 import itertools
 import json
 from typing import Final
@@ -9,6 +10,7 @@ from google.oauth2.credentials import Credentials
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_handler import GoogleBatchEmbeddings
@@ -513,3 +515,90 @@ async def test_vertex_empty_list_answers_400_before_any_request(
     with pytest.raises(litellm.BadRequestError, match="must not be empty"):
         await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, [])
     assert not respx_mock.calls
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_list_input_keeps_the_api_base_query_string_after_batch_embed_contents(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = respx_mock.post(url__regex=r"^https://gateway\.example/").mock(side_effect=_embed_each_request)
+    params: Final = {
+        "model": "vertex_ai/gemini-embedding-2",
+        "input": list(FAN_OUT_TEXTS),
+        "api_base": "https://gateway.example/v1?tenant=embedding-tests",
+        **_vertex_params("vertex_ai/gemini-embedding-2"),
+    }
+
+    response: Final = litellm.embedding(**params) if sync_mode else await litellm.aembedding(**params)
+
+    assert [str(call.request.url) for call in route.calls] == [
+        f"https://gateway.example/v1/projects/{ERROR_TEST_PROJECT}/locations/us-central1"
+        "/publishers/google/models/gemini-embedding-2:batchEmbedContents?tenant=embedding-tests"
+    ]
+    assert len(response.data) == len(FAN_OUT_TEXTS)
+
+
+IMAGE_DATA_URL: Final = "data:image/png;base64,aW1hZ2U="
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_image_in_a_later_chunk_is_counted_as_image_tokens_when_vertex_gives_no_token_details(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    texts: Final = [f"chunk text {position}" for position in range(250)]
+    response, calls = await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, [*texts, IMAGE_DATA_URL])
+
+    assert [len(call) for call in calls] == [250, 1]
+    assert (response.usage.prompt_tokens, response.usage.total_tokens) == (251, 251)
+    assert response.usage.prompt_tokens_details.image_tokens == 1
+    assert [usage.prompt_tokens for usage in response.item_usage] == [1] * 251
+    assert response.item_usage[250].prompt_tokens_details.image_tokens == 1
+
+
+class _FailureSpend(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final[list[tuple[int, float]]] = []
+
+    def _record(self, kwargs: dict[str, object]) -> None:
+        self.billed.append((kwargs["combined_usage_object"].prompt_tokens, kwargs["response_cost"]))
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self._record(kwargs)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self._record(kwargs)
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_chunks_answered_before_a_failed_chunk_are_billed_on_the_failure_log(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    spend: Final = _FailureSpend()
+    monkeypatch.setattr(litellm, "callbacks", [spend])
+    respx_mock.post(VERTEX_BATCH_EMBED_CONTENTS_URL).mock(side_effect=_embed_each_request)
+    params: Final = {
+        "model": "vertex_ai/gemini-embedding-2",
+        "input": [*(f"chunk text {position}" for position in range(250)), "unembeddable"],
+        "input_cost_per_token": 0.001,
+        **_vertex_params("vertex_ai/gemini-embedding-2"),
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="this input cannot be embedded"):
+        _ = litellm.embedding(**params) if sync_mode else await litellm.aembedding(**params)
+
+    for _ in range(50):
+        if spend.billed:
+            break
+        await asyncio.sleep(0.05)
+    assert spend.billed[0] == (250, pytest.approx(250 * 0.001))

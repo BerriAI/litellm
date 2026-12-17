@@ -2,10 +2,12 @@
 Google AI Studio /batchEmbedContents Embeddings Endpoint
 """
 
+import functools
 import json
-from collections.abc import Generator, Mapping
+from asyncio import CancelledError
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -81,8 +83,50 @@ def _embed_content_json(response: httpx.Response) -> object:
     return _DECODED_JSON.validate_python(response.json())
 
 
+def _bill_answered_chunks(logging_obj: "LiteLLMLoggingObj | None", answered_chunks: EmbeddingResponse) -> None:
+    """Bill the chunks Vertex answered when a later chunk of the same input failed."""
+    if logging_obj is None or answered_chunks.usage is None:
+        return
+    logging_obj.record_partial_usage_for_failure(
+        answered_chunks.usage, logging_obj.response_cost_calculator(result=answered_chunks) or 0.0
+    )
+
+
+class _ChunksAnswer(Protocol):
+    def __call__(self, *, response_jsons: Sequence[object]) -> EmbeddingResponse: ...
+
+
+def _post_chunks(
+    logging_obj: "LiteLLMLoggingObj | None", answer: _ChunksAnswer, posts: Iterable[Callable[[], object]]
+) -> EmbeddingResponse:
+    answered: Final[list[object]] = []
+    try:
+        for post in posts:
+            answered.append(post())
+    except Exception:
+        if answered:
+            _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
+        raise
+    return answer(response_jsons=answered)
+
+
+async def _async_post_chunks(
+    logging_obj: "LiteLLMLoggingObj | None", answer: _ChunksAnswer, posts: Iterable[Callable[[], Awaitable[object]]]
+) -> EmbeddingResponse:
+    answered: Final[list[object]] = []
+    try:
+        for post in posts:
+            answered.append(await post())
+    except (Exception, CancelledError):
+        if answered:
+            _bill_answered_chunks(logging_obj, answer(response_jsons=answered))
+        raise
+    return answer(response_jsons=answered)
+
+
 def _batch_embed_contents_url(embed_content_url: str) -> str:
-    return f"{embed_content_url.removesuffix(':embedContent')}:batchEmbedContents"
+    before_method, _, after_method = embed_content_url.rpartition(":embedContent")
+    return f"{before_method}:batchEmbedContents{after_method}"
 
 
 def _log_request(
@@ -321,17 +365,22 @@ class GoogleBatchEmbeddings(VertexLLM):
                 )
             batch_url: Final = _batch_embed_contents_url(url)
             _log_request(logging_obj, input, {"requests": embed_content_requests}, batch_url, headers)
-            return process_batch_embed_contents_responses(
+            answer: Final = functools.partial(
+                process_batch_embed_contents_responses,
                 input=input,
                 model_response=model_response,
                 model=model,
-                response_jsons=tuple(
-                    _post_json(sync_handler, batch_url, headers, {"requests": chunk})
-                    for chunk in batch_embed_contents_chunks(embed_content_requests)
-                ),
                 resolved_files=embedded_files,
                 audio_track_extraction=audio_track_extraction_enabled(
                     _OPTIONAL_PARAMS.validate_python(optional_params)
+                ),
+            )
+            return _post_chunks(
+                logging_obj,
+                answer,
+                (
+                    functools.partial(_post_json, sync_handler, batch_url, headers, {"requests": chunk})
+                    for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
             )
 
@@ -443,19 +492,22 @@ class GoogleBatchEmbeddings(VertexLLM):
             batch_url: Final = _batch_embed_contents_url(url)
             if logging_obj is not None:
                 _log_request(logging_obj, input, {"requests": embed_content_requests}, batch_url, headers)
-            return process_batch_embed_contents_responses(
+            answer: Final = functools.partial(
+                process_batch_embed_contents_responses,
                 input=input,
                 model_response=model_response,
                 model=model,
-                response_jsons=tuple(
-                    [
-                        await _async_post_json(async_handler, batch_url, headers, {"requests": chunk})
-                        for chunk in batch_embed_contents_chunks(embed_content_requests)
-                    ]
-                ),
                 resolved_files=embedded_files,
                 audio_track_extraction=audio_track_extraction_enabled(
                     _OPTIONAL_PARAMS.validate_python(optional_params or {})
+                ),
+            )
+            return await _async_post_chunks(
+                logging_obj,
+                answer,
+                (
+                    functools.partial(_async_post_json, async_handler, batch_url, headers, {"requests": chunk})
+                    for chunk in batch_embed_contents_chunks(embed_content_requests)
                 ),
             )
 
