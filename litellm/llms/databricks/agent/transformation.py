@@ -448,6 +448,5 @@ class DatabricksAgentConfig(BaseConfig):
             target,
             api_base=api_base,
             api_key=api_key,
-            headers=target.headers or litellm.headers,
             litellm_params={**target.litellm_params, "api_base": api_base},
         )

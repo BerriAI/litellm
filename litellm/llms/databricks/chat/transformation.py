@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
@@ -1046,7 +1045,6 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             target,
             api_base=self.resolve_api_base(target.api_base),
             api_key=self.resolve_api_key(target.api_key),
-            headers=target.headers or litellm.headers,
         )
 
 

@@ -9,6 +9,7 @@ import httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, subscript, sum_of
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -397,10 +398,12 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
             or get_secret_str("WATSONX_APIKEY")
             or get_secret_str("WATSONX_API_KEY")
             or get_secret_str("WX_API_KEY")
+            or litellm.api_key
         )
         api_base: Final = (
             target.api_base
             or params.pop("url", params.pop("api_base", params.pop("base_url", None)))
+            or litellm.api_base
             or get_secret_str("WATSONX_API_BASE")
             or get_secret_str("WATSONX_URL")
             or get_secret_str("WX_URL")

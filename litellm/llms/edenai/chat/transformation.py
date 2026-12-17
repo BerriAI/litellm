@@ -148,7 +148,6 @@ class EdenAIChatConfig(OpenAIGPTConfig):
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return replace(
             target,
-            api_base=self.get_api_base(target.api_base),
-            api_key=self.get_api_key(target.api_key or litellm.api_key),
-            headers=target.headers or litellm.headers,
+            api_base=self.get_api_base(target.api_base or litellm.api_base),
+            api_key=self.get_api_key(target.api_key) or litellm.api_key,
         )

@@ -85,5 +85,4 @@ class NadirConfig(OpenAIGPTConfig):
         return replace(
             target,
             api_base=target.api_base or litellm.api_base or get_secret_str("NADIR_API_BASE") or NADIR_DEFAULT_API_BASE,
-            headers=target.headers or litellm.headers,
         )

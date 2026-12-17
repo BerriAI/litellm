@@ -2103,31 +2103,12 @@ def _complete_gdc(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     )
 
 
-_PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
-    {
-        "oci",
-        "datarobot",
-        "sagemaker_chat",
-        "sagemaker_nova",
-        "huggingface",
-        "compactifai",
-        "databricks",
-        "bytez",
-    }
-)
 _PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
-    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai"}
-)
-_PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
-    {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
-)
-_PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
-    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "fal_ai", "openrouter"}
+    {"anthropic_text", "cohere_chat", "cohere", "triton", "cloudflare", "gradient_ai"}
 )
 
 
 def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    provider: Final = "cohere_chat" if ctx.custom_llm_provider == "cohere" else ctx.custom_llm_provider
     requested: Final = ChatCallTarget(
         model=ctx.model,
         api_key=ctx.api_key,
@@ -2141,49 +2122,25 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
     target: Final = (
         requested if ctx.provider_config is None else ctx.provider_config.resolve_chat_call_target(requested)
     )
-    try:
-        response: Final = base_llm_http_handler.completion(
-            model=target.model,
-            messages=ctx.messages,
-            headers=target.headers,
-            model_response=ctx.model_response,
-            api_key=target.api_key,
-            api_base=target.api_base,
-            acompletion=ctx.acompletion,
-            logging_obj=ctx.logging,
-            optional_params=target.optional_params,
-            litellm_params=target.litellm_params,
-            shared_session=None if provider in _PROVIDERS_WITHOUT_SHARED_SESSION else ctx.shared_session,
-            timeout=ctx.timeout,
-            client=None if provider in _PROVIDERS_WITHOUT_CALLER_CLIENT else _dispatch_client_http(ctx),
-            custom_llm_provider=provider,
-            encoding=_get_encoding(),
-            stream=ctx.stream,
-            provider_config=ctx.provider_config,
-        )
-    except Exception as error:
-        if provider in _PROVIDERS_LOGGING_FAILED_CALLS:
-            ctx.logging.post_call(
-                input=ctx.messages,
-                api_key=target.api_key,
-                original_response=str(error),
-                additional_args={"headers": target.headers},
-            )
-        raise
-    if provider in _PROVIDERS_LOGGING_RESPONSES:
-        ctx.logging.post_call(
-            input=ctx.messages,
-            api_key=openai.api_key if provider == "openrouter" else target.api_key,
-            original_response=response,
-        )
-    elif provider == "databricks" and target.optional_params.get("stream", False):
-        ctx.logging.post_call(
-            input=ctx.messages,
-            api_key=target.api_key,
-            original_response=response,
-            additional_args={"headers": target.headers},
-        )
-    return response
+    return base_llm_http_handler.completion(
+        model=target.model,
+        messages=ctx.messages,
+        headers=target.headers,
+        model_response=ctx.model_response,
+        api_key=target.api_key,
+        api_base=target.api_base,
+        acompletion=ctx.acompletion,
+        logging_obj=ctx.logging,
+        optional_params=target.optional_params,
+        litellm_params=target.litellm_params,
+        shared_session=ctx.shared_session,
+        timeout=ctx.timeout,
+        client=None if ctx.custom_llm_provider in _PROVIDERS_WITHOUT_CALLER_CLIENT else _dispatch_client_http(ctx),
+        custom_llm_provider=ctx.custom_llm_provider,
+        encoding=_get_encoding(),
+        stream=ctx.stream,
+        provider_config=ctx.provider_config,
+    )
 
 
 def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:

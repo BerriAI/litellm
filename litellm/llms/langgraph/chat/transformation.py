@@ -522,6 +522,6 @@ class LangGraphConfig(BaseConfig):
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         api_base, api_key = self.get_openai_compatible_provider_info(
             api_base=target.api_base or litellm.api_base,
-            api_key=target.api_key or litellm.api_key,
+            api_key=target.api_key,
         )
-        return replace(target, api_base=api_base, api_key=api_key, headers=target.headers or litellm.headers)
+        return replace(target, api_base=api_base, api_key=api_key or litellm.api_key)

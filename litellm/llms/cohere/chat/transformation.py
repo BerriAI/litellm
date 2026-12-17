@@ -412,5 +412,4 @@ class CohereChatConfig(BaseConfig):
             or litellm.api_base
             or get_secret_str("COHERE_API_BASE")
             or "https://api.cohere.ai/v1/chat",
-            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
         )

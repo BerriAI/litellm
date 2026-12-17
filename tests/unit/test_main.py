@@ -16478,19 +16478,6 @@ def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) 
         "xai/grok-3",
         "fireworks_ai/some-model",
         "databricks/some-model",
-    ],
-)
-def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
-    monkeypatch: pytest.MonkeyPatch, model: str
-) -> None:
-    api_key: Final = "-".join(["caller", "key"])
-
-    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, '{"error":"upstream failed"}'),)
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
         "opencode_go/some-model",
         "oci/some-model",
         "datarobot/azure/gpt-4o",
@@ -16502,7 +16489,7 @@ def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
         "compactifai/some-model",
     ],
 )
-def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged_it(
+def test_failure_callbacks_see_the_callers_api_key_and_no_upstream_error_logged_by_the_dispatch(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     api_key: Final = "-".join(["caller", "key"])
@@ -16649,16 +16636,12 @@ def _response_and_what_the_logger_saw(model: str) -> tuple[object, tuple[object,
         "nadir/some-model",
         "edenai/openai/some-model",
         "openrouter/openai/some-model",
+        "groq/some-model",
+        "mistral/some-model",
+        "deepseek/some-model",
     ],
 )
-def test_the_parsed_response_is_logged_for_providers_that_always_logged_it(model: str) -> None:
-    response, seen = _response_and_what_the_logger_saw(model)
-
-    assert [logged for logged in seen if logged is response] == [response]
-
-
-@pytest.mark.parametrize("model", ["groq/some-model", "mistral/some-model", "deepseek/some-model"])
-def test_the_parsed_response_is_not_logged_for_providers_that_never_logged_it(model: str) -> None:
+def test_the_parsed_response_is_not_logged_a_second_time_by_the_dispatch(model: str) -> None:
     response, seen = _response_and_what_the_logger_saw(model)
 
     assert len(seen) > 0
@@ -16724,19 +16707,155 @@ def test_ollama_chat_global_api_base_wins_over_the_callers_api_base(monkeypatch:
     )
 
 
-def test_openrouter_sends_its_attribution_headers_under_the_global_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_openrouter_sends_its_attribution_headers_under_the_callers_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OR_SITE_URL", raising=False)
     monkeypatch.setenv("OR_APP_NAME", "my-app")
-    monkeypatch.setattr(litellm, "headers", {"X-Title": "from-global", "x-team": "sdk"})
 
-    request: Final = _sent_request(monkeypatch, "openrouter/openai/gpt-4o-mini", api_key="-".join(["or", "key"]))
+    request: Final = _sent_request(
+        monkeypatch,
+        "openrouter/openai/gpt-4o-mini",
+        api_key="-".join(["or", "key"]),
+        headers={"X-Title": "from-caller", "x-team": "sdk"},
+    )
 
     assert (
         str(request.url),
         request.headers["http-referer"],
         request.headers["x-title"],
         request.headers["x-team"],
-    ) == ("https://openrouter.ai/api/v1/chat/completions", "https://litellm.ai", "from-global", "sdk")
+    ) == ("https://openrouter.ai/api/v1/chat/completions", "https://litellm.ai", "from-caller", "sdk")
+
+
+_API_BASE_FOR_A_HEADERS_CALL: Final[Mapping[str, str]] = {
+    "cohere": "http://provider.invalid/v1/chat",
+    "cohere_chat": "http://provider.invalid/v1/chat",
+}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "groq/some-model",
+        "a2a/some-agent",
+        "huggingface/together/some-model",
+        "databricks/some-model",
+        "databricks_agent/some-agent",
+        "nadir/some-model",
+        "edenai/openai/some-model",
+        "langgraph/agent",
+        "langflow/flow",
+        "cohere/command-r",
+        "cohere_chat/command-r",
+        "openrouter/openai/some-model",
+        "deepseek/deepseek-chat",
+        "mistral/some-model",
+    ],
+)
+def test_headers_set_on_litellm_are_not_sent_and_the_callers_headers_are(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"x-global": "from-litellm"})
+
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch,
+        model,
+        api_key="-".join(["caller", "key"]),
+        api_base=_API_BASE_FOR_A_HEADERS_CALL.get(model.partition("/")[0], "http://provider.invalid/v1"),
+        headers={"x-call": "from-caller"},
+        extra_headers={"x-extra": "from-caller"},
+        num_retries=0,
+    )
+
+    assert [
+        (request.headers.get("x-global"), request.headers.get("x-call"), request.headers.get("x-extra"))
+        for request in (*on_callers_client, *on_default_client)
+    ] == [(None, "from-caller", "from-caller")]
+
+
+@pytest.mark.parametrize(
+    ("model", "global_key", "env_var", "header", "scheme"),
+    [
+        ("groq/some-model", "groq_key", "GROQ_API_KEY", "authorization", "Bearer "),
+        ("openrouter/openai/some-model", "openrouter_key", "OPENROUTER_API_KEY", "authorization", "Bearer "),
+        ("openrouter/openai/some-model", None, "OPENROUTER_API_KEY", "authorization", "Bearer "),
+        ("anthropic_text/claude-2", "anthropic_key", "ANTHROPIC_API_KEY", "x-api-key", ""),
+        ("anthropic_text/claude-2", None, "ANTHROPIC_API_KEY", "x-api-key", ""),
+        ("cloudflare/some-model", "cloudflare_api_key", "CLOUDFLARE_API_KEY", "authorization", "Bearer "),
+        ("cloudflare/some-model", None, "CLOUDFLARE_API_KEY", "authorization", "Bearer "),
+        ("langflow/flow", None, "LANGFLOW_API_KEY", "x-api-key", ""),
+        ("minimax/some-model", None, "MINIMAX_API_KEY", "authorization", "Bearer "),
+        ("cometapi/some-model", "cometapi_key", "COMETAPI_KEY", "authorization", "Bearer "),
+    ],
+)
+def test_the_key_set_on_litellm_for_every_provider_is_the_last_one_tried(
+    monkeypatch: pytest.MonkeyPatch, model: str, global_key: str | None, env_var: str, header: str, scheme: str
+) -> None:
+    expected: Final = "-".join(["provider", "specific", "key"])
+    for name in ("GROQ_API_KEY", "ANTHROPIC_API_KEY", "CLOUDFLARE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("LANGFLOW_API_KEY", "MINIMAX_API_KEY", "COMETAPI_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", "-".join(["generic", "key"]))
+    if global_key is None:
+        monkeypatch.setenv(env_var, expected)
+    else:
+        monkeypatch.setattr(litellm, global_key, expected)
+
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_base="http://provider.invalid/v1", num_retries=0
+    )
+
+    assert [request.headers[header] for request in (*on_callers_client, *on_default_client)] == [f"{scheme}{expected}"]
+
+
+@pytest.mark.parametrize(
+    ("model", "path"),
+    [
+        ("compactifai/some-model", "/v1/chat/completions"),
+        ("watsonx_text/ibm/some-model", "/v1/ml/v1/text/generation"),
+    ],
+)
+def test_the_api_base_set_on_litellm_is_used_when_the_call_has_none(
+    monkeypatch: pytest.MonkeyPatch, model: str, path: str
+) -> None:
+    for name in ("WATSONX_API_BASE", "WATSONX_URL", "WX_URL", "WML_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", "http://global.invalid/v1")
+
+    request: Final = _sent_request(
+        monkeypatch, model, api_key="-".join(["caller", "key"]), project_id="a-project", token="a-token"
+    )
+
+    assert (request.url.host, request.url.path) == ("global.invalid", path)
+
+
+def test_watsonx_text_falls_back_to_the_key_set_on_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("WATSONX_APIKEY", "WATSONX_API_KEY", "WX_API_KEY", "WATSONX_TOKEN", "WATSONX_ZENAPIKEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", "-".join(["generic", "key"]))
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    iam_requests: Final[list[httpx.Request]] = []  # mutable-ok: filled by the mock transport
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        iam_requests.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer)))
+    )
+
+    with pytest.raises((litellm.APIError, litellm.InternalServerError)):
+        litellm.completion(
+            model="watsonx_text/ibm/some-model",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="http://provider.invalid",
+            project_id="a-project",
+            num_retries=0,
+        )
+
+    assert [request.content.decode() for request in iam_requests] == [
+        "grant_type=urn%3Aibm%3Aparams%3Aoauth%3Agrant-type%3Aapikey&apikey=generic-key"
+    ]
 
 
 def test_mistral_falls_back_to_the_key_set_on_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16816,18 +16935,6 @@ async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.Monke
         "opencode_go/some-model",
         "groq/some-model",
         "mistral/some-model",
-    ],
-)
-async def test_async_calls_send_the_request_on_the_callers_shared_session(
-    monkeypatch: pytest.MonkeyPatch, model: str
-) -> None:
-    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "oci/some-model",
         "datarobot/azure/gpt-4o",
         "sagemaker_chat/some-endpoint",
@@ -16837,7 +16944,7 @@ async def test_async_calls_send_the_request_on_the_callers_shared_session(
         "databricks/some-model",
     ],
 )
-async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_never_used_it(
+async def test_async_calls_send_the_request_on_the_callers_shared_session(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 1

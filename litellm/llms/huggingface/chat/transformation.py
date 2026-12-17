@@ -9,6 +9,7 @@ import httpx
 import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -173,8 +174,7 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
             target,
             api_key=target.api_key
             or litellm.huggingface_key
-            or os.environ.get("HF_TOKEN")
-            or os.environ.get("HUGGINGFACE_API_KEY")
+            or get_secret_str("HF_TOKEN")
+            or get_secret_str("HUGGINGFACE_API_KEY")
             or litellm.api_key,
-            headers=target.headers or litellm.headers,
         )

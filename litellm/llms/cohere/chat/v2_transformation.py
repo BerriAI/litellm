@@ -939,6 +939,5 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             or litellm.api_base
             or get_secret_str("COHERE_API_BASE")
             or "https://api.cohere.com/v2/chat",
-            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
             optional_params=self.with_extra_body_strict_tools(target.optional_params),
         )

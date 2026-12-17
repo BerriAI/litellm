@@ -577,9 +577,9 @@ class GigaChatConfig(BaseConfig):
         return replace(
             target,
             api_key=target.api_key
-            or litellm.api_key
             or litellm.gigachat_key
             or get_secret_str("GIGACHAT_API_KEY")
-            or get_secret_str("GIGACHAT_CREDENTIALS"),
-            headers=target.headers or litellm.headers or {},
+            or get_secret_str("GIGACHAT_CREDENTIALS")
+            or litellm.api_key,
+            headers=target.headers or {},
         )
