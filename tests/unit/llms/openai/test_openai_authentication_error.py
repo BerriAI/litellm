@@ -77,3 +77,29 @@ async def test_openai_invalid_role_error_preserves_provider_fields(
     assert error.value.param == "messages[0].role"
     assert error.value.type == "invalid_request_error"
     assert error.value.response.status_code == 400
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_openai_non_ascii_api_key_maps_to_authentication_error(
+    sync_mode: bool, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    api_key: Final = "pasted-text-with-\u00f6-in-it"
+
+    with pytest.raises(litellm.AuthenticationError) as error:
+        await _complete(
+            sync_mode,
+            {
+                "model": "openai/non-ascii-key-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "api_key": api_key,
+                "max_retries": 0,
+            },
+        )
+
+    assert error.value.status_code == 401
+    assert "api_key contains a non-ASCII character at position 17" in str(error.value)
+    assert api_key not in str(error.value)
+    assert not route.called

@@ -451,6 +451,19 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
+
+
+def _non_ascii_api_key_error(api_key: str) -> OpenAIError:
+    position: Final = next(index for index, char in enumerate(api_key) if not char.isascii())
+    return OpenAIError(
+        status_code=401,
+        message=(
+            f"api_key contains a non-ASCII character at position {position}, so it cannot be sent in the "
+            "Authorization header. Check the configured key for text that is not part of it."
+        ),
+    )
+
+
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
     types.MappingProxyType({"security": types.MappingProxyType({"bearer_auth": True})})
     if "security" in inspect.signature(make_request_options).parameters
@@ -583,6 +596,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if cached_client:
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
                     return cached_client
+            static_api_key: Final = None if workload_identity_config is not None else openai_static_api_key(api_key)
+            if static_api_key is not None and not static_api_key.isascii():
+                raise _non_ascii_api_key_error(static_api_key)
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
