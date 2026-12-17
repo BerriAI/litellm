@@ -343,9 +343,13 @@ async def _run_3d(
             log_result(response_status, job)
             return response_status
         case "adelete_3d_generation":
+            before: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base, timeout=timeout)
+            if before.status == "completed":
+                log_result(before.model_copy(update={"id": generation_id}), job)
             cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base, timeout=timeout)
             deleted: Final = cancelled.model_copy(update={"id": generation_id})
-            log_result(deleted, job)
+            if before.status != "completed":
+                log_result(deleted, job)
             return deleted
 
 

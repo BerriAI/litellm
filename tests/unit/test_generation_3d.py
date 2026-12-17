@@ -581,6 +581,31 @@ async def test_create_guardrail_scans_and_can_rewrite_the_image(prompt: str | No
     assert await handler.process_input_messages(data, RewriteImage()) == {**data, "image": safe_image}
 
 
+@pytest.mark.asyncio
+async def test_create_guardrail_scans_and_can_rewrite_provider_option_text() -> None:
+    class Redact(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            return {**inputs, "texts": [text.replace("secret", "[redacted]") for text in inputs.get("texts", [])]}
+
+    handler: Final = get_guardrail_translation_mapping(CallTypes.acreate_3d_generation)()
+    data: Final[dict[str, object]] = {
+        "model": _MODEL,
+        "prompt": "a secret prompt",
+        "extra_body": {"material": "secret metal", "addons": ["plain", "secret pack"], "hd_texture": True},
+    }
+    assert await handler.process_input_messages(data, Redact()) == {
+        **data,
+        "prompt": "a [redacted] prompt",
+        "extra_body": {"material": "[redacted] metal", "addons": ["plain", "[redacted] pack"], "hd_texture": True},
+    }
+
+
 def _deployment_router(**model_info: object) -> Router:
     return Router(
         model_list=[
@@ -1151,6 +1176,43 @@ async def test_completed_job_is_charged_once_when_its_download_fails(
     assert len(settled) == 1
     assert logging.enqueue_deferred_logging is None
     assert logging.finalized_cost is None
+    cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
+    assert cost is not None
+    assert cost.amount == 10 * rate
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_completed_job_is_charged_when_its_delete_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    rate: Final = 0.003
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {})
+    router: Final = _deployment_router(output_cost_per_token=rate)
+    auth: Final = UserAPIKeyAuth(token="owner")
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+        }
+    )
+    respx.delete(f"{_TASKS_URL}/task-1").respond(500)
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+
+    delete: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(delete, "adelete_3d_generation")
+    logging.defer_async_logging = True
+    settled: Final[list[object]] = []
+    monkeypatch.setattr(logging, "mark_async_success_log_enqueued", lambda: settled.append(logging.prepared_cost))
+    with pytest.raises(APIError):
+        await dispatch_3d("adelete_3d_generation", {**delete, "litellm_logging_obj": logging}, router, auth)
+
+    assert len(settled) == 1
     cost: Final = logging.prepare_response_cost(None, datetime.now(timezone.utc))
     assert cost is not None
     assert cost.amount == 10 * rate
