@@ -308,6 +308,38 @@ def test_system_text_blocks_flatten_without_losing_cache_control(
     assert messages == original
 
 
+def test_tool_text_blocks_flatten_without_losing_cache_control() -> None:
+    block_marker: Final = {"type": "ephemeral"}
+    message_marker: Final = {"type": "ephemeral", "ttl": "1h"}
+    text: Final = [{"type": "text", "text": "Matches:"}, {"type": "text", "text": "zebra-4417"}]
+    cached: Final = [{"type": "text", "text": "Matches: zebra-4417", "cache_control": block_marker}]
+    mixed: Final = [*text, {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]
+    user: Final = {"role": "user", "content": text}
+    messages: Final = [
+        {"role": "tool", "tool_call_id": "call_1", "content": text},
+        {"role": "tool", "tool_call_id": "call_2", "content": cached},
+        {"role": "tool", "tool_call_id": "call_3", "content": cached, "cache_control": message_marker},
+        {"role": "tool", "tool_call_id": "call_4", "content": mixed},
+        {"role": "tool", "tool_call_id": "call_5", "content": "Matches: zebra-4417"},
+        user,
+    ]
+    original: Final = json.loads(json.dumps(messages))
+
+    transformed: Final = GithubCopilotConfig().transform_messages(
+        cast(list[AllMessageValues], messages), model="github_copilot/gpt-4.1"
+    )
+
+    assert transformed == [
+        {"role": "tool", "tool_call_id": "call_1", "content": "Matches:\nzebra-4417"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "Matches: zebra-4417", "cache_control": block_marker},
+        {"role": "tool", "tool_call_id": "call_3", "content": "Matches: zebra-4417", "cache_control": message_marker},
+        {"role": "tool", "tool_call_id": "call_4", "content": mixed},
+        {"role": "tool", "tool_call_id": "call_5", "content": "Matches: zebra-4417"},
+        user,
+    ]
+    assert messages == original
+
+
 def test_x_initiator_header_user_request():
     """Test that user-only messages result in X-Initiator: user header"""
     config = GithubCopilotConfig()
