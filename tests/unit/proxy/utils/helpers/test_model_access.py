@@ -13,6 +13,7 @@ from fastapi import HTTPException
 import litellm
 from litellm import ModelResponse, Router
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver
 from litellm.proxy.utils import (
     create_model_info_response,
     get_available_models_for_user,
@@ -933,7 +934,7 @@ def _team_tagged_deployment(team_id: str, public_name: str) -> dict[str, object]
 
 
 async def _models_listed_for_a_team_key_granted_my_tag(
-    router: Router, user_api_key_dict: UserAPIKeyAuth, resolve_agent_ceiling=None
+    router: Router, user_api_key_dict: UserAPIKeyAuth, resolve_agent_ceiling: CeilingResolver | None = None
 ) -> list[str]:
     from litellm.proxy.utils import ProxyLogging, UserApiKeyCache
 
