@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -252,6 +253,16 @@ def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> None:
     )
 
 
+def compile_command(prefix: Path, environ: Mapping[str, str]) -> tuple[str, ...] | None:
+    """Writes the bytecode Python would otherwise write on the first import after an upgrade, which can make that first
+    proxy boot outlast `lite autoroute start`'s health wait. uv's own compile option is not used, since uv saves it in
+    the install's receipt, where it overrides the user's `UV_COMPILE_BYTECODE` on every later upgrade"""
+    if environ.get("PYTHONDONTWRITEBYTECODE"):
+        return None
+    site_packages: Final = sysconfig.get_path("purelib", vars={"base": str(prefix)})
+    return (sys.executable, "-m", "compileall", "-q", "-j", "0", site_packages)
+
+
 def claim_daily_check(state_path: Path, now: float) -> bool:
     """Record this launch as the day's check unless another launch already has, so only one updater starts"""
     ensure_private_dir(state_path.parent)
@@ -349,6 +360,9 @@ def background_update(
         if proxy_running():
             return
         run(command, package_manager_env(environ, prefix))
+        compile_files: Final = compile_command(prefix, environ)
+        if compile_files is not None:
+            run(compile_files, _without_proxy_credentials(environ))
 
 
 @click.command()
@@ -363,6 +377,9 @@ def update() -> None:
             returncode: Final = subprocess.run(
                 command, env=package_manager_env(os.environ, prefix), check=False
             ).returncode
+            compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
+            if compile_files is not None:
+                _run_quietly(compile_files, _without_proxy_credentials(os.environ))
     except Timeout:
         raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
     sys.exit(returncode)

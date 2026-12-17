@@ -1,9 +1,13 @@
+import importlib.util
 import os
+import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -35,6 +39,7 @@ EDITABLE: Final = '[tool]\nrequirements = [{ name = "litellm", editable = "/src/
 PROXY: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
+NO_BYTECODE: Final[Mapping[str, str]] = MappingProxyType({"PYTHONDONTWRITEBYTECODE": "1"})
 
 
 def _receipt_linking_lite_into(executable_dir: Path) -> str:
@@ -84,6 +89,7 @@ def _background(
     latest: str | None = "1.111.0",
     auto_update=True,
     proxy_running: Callable[[], bool] = lambda: False,
+    environ: Mapping[str, str] = NO_BYTECODE,
 ):
     ran: Final[list[tuple[str, ...]]] = []
     state_path: Final = tmp_path / "state" / "update_check.json"
@@ -92,6 +98,7 @@ def _background(
         prefix=_tool_env(tmp_path, receipt),
         auto_update=auto_update,
         proxy_running=proxy_running,
+        environ=environ,
         installed="1.110.0",
         fetch_latest=lambda: latest,
         run=lambda command, env: ran.append(command),
@@ -134,6 +141,30 @@ def test_background_update_upgrades_an_unpinned_uv_tool_to_a_newer_release(tmp_p
     assert state.latest_version == "1.111.0"
 
 
+def _installed_module(prefix: Path) -> Path:
+    module: Final = Path(sysconfig.get_path("purelib", vars={"base": str(prefix)})) / "litellm" / "proxy_server.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("VALUE = 1\n", encoding="utf-8")
+    return module
+
+
+def _bytecode_after_upgrade(tmp_path: Path, environ: Mapping[str, str]) -> bool:
+    module: Final = _installed_module(tmp_path)
+    ran, _state = _background(tmp_path, environ=environ)
+    assert ran[0] == UPGRADE
+    for command in ran[1:]:
+        subprocess.run(command, check=True)
+    return Path(importlib.util.cache_from_source(str(module))).exists()
+
+
+def test_the_upgrade_writes_the_bytecode_of_the_upgraded_files_before_any_proxy_boots_from_them(tmp_path: Path):
+    assert _bytecode_after_upgrade(tmp_path, environ={}) is True
+
+
+def test_the_upgrade_writes_no_bytecode_for_a_user_who_turned_bytecode_off(tmp_path: Path):
+    assert _bytecode_after_upgrade(tmp_path, environ={"PYTHONDONTWRITEBYTECODE": "1"}) is False
+
+
 @pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version"])
 def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_path: Path, latest: str):
     assert _background(tmp_path, latest=latest)[0] == []
@@ -145,7 +176,9 @@ def test_background_update_lets_uv_decide_when_pypi_cannot_be_reached(tmp_path: 
     assert state.latest_version is None
 
 
-def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_path: Path):
+def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs_and_the_bytecode_is_written(
+    tmp_path: Path,
+):
     home_lock: Final = tmp_path / UPGRADE_LOCK
     held_while_running: Final[list[bool]] = []
 
@@ -161,12 +194,13 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_p
         prefix=_tool_env(tmp_path, UNPINNED),
         auto_update=True,
         proxy_running=lambda: False,
+        environ={},
         installed="1.110.0",
         fetch_latest=lambda: "1.111.0",
         run=run,
         which=_which_uv,
     )
-    assert held_while_running == [True]
+    assert held_while_running == [True, True]
     with FileLock(str(home_lock), timeout=0):
         pass
 
@@ -407,4 +441,5 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
         run=lambda command, env: envs.append(env),
         which=_which_uv,
     )
-    assert envs == [{"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir), "UV_TOOL_BIN_DIR": str(tmp_path / "bin")}]
+    assert envs[0] == {"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir), "UV_TOOL_BIN_DIR": str(tmp_path / "bin")}
+    assert [env for env in envs if "LITELLM_PROXY_API_KEY" in env] == []
