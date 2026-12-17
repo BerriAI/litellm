@@ -3261,6 +3261,7 @@ def _complete_custom_openai(
         from litellm.llms.github_copilot.common_utils import (
             get_copilot_default_headers,
             pin_session_authorization,
+            with_caller_headers,
         )
         from litellm.llms.github_copilot.per_user_auth import (
             require_github_copilot_user_session,
@@ -3270,18 +3271,13 @@ def _complete_custom_openai(
         copilot_defaults: Final = get_copilot_default_headers(
             user_session.token if user_session is not None else Authenticator().get_api_key()
         )
-        copilot_headers: Final = dict(
-            {
-                name.lower(): (name, str(value))
-                for name, value in itertools.chain(
-                    copilot_defaults.items(), (headers or {}).items(), (extra_headers or {}).items()
-                )
-            }.values()
-        )
+        copilot_headers: Final = with_caller_headers(copilot_defaults, headers, extra_headers)
         if user_session is not None:
             pin_session_authorization(copilot_headers, user_session.token, user_session.integration_id)
         extra_headers = copilot_headers
-        headers = dict[str, object](copilot_headers)  # rebind-ok: both transports send the merged Copilot headers
+        headers = {  # rebind-ok: both transports send the merged Copilot headers
+            name: value for name, value in copilot_headers.items() if not isinstance(value, openai.Omit)
+        }
 
     use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers

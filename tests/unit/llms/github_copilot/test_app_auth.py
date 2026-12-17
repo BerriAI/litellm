@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import litellm
+import openai
 from litellm.exceptions import AuthenticationError, BadRequestError, RateLimitError, ServiceUnavailableError
 from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
 from litellm.llms.github_copilot import app_auth
@@ -545,14 +546,17 @@ def test_app_session_is_deployment_owned_and_shares_the_response_cache() -> None
 
 @pytest.mark.parametrize("async_call", [False, True])
 @pytest.mark.parametrize("app", [False, True])
+@pytest.mark.parametrize("base_llm_http_handler", [False, True])
 async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_app_identity(
     private_key: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     tmp_path: Path,
+    base_llm_http_handler: bool,
     app: bool,
     async_call: bool,
 ) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(app_auth, "APP_TOKEN_MANAGER", AppTokenManager())
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
@@ -571,13 +575,14 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
         "model": "github_copilot/claude-sonnet-5.5",
         "messages": [{"role": "user", "content": "hi"}],
         "headers": {"x-forwarded": "client", "Copilot-Integration-ID": "client-integration", "x-trace": "headers"},
-        "extra_headers": {"X-Trace": "extra-headers"},
+        "extra_headers": {"X-Trace": "extra-headers", "x-omitted": openai.Omit()},
         **(app_fields if app else {}),
     }
     _ = await litellm.acompletion(**args) if async_call else litellm.completion(**args)
     sent: Final = upstream.calls.last.request.headers
     assert sent["x-forwarded"] == "client"
     assert sent.get_list("x-trace") == ["extra-headers"]
+    assert "x-omitted" not in sent
     if app:
         assert sent["authorization"] == "Bearer installation-token"
         assert sent.get_list("copilot-integration-id") == ["copilot-developer-cli"]
