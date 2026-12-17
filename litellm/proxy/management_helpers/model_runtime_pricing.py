@@ -131,6 +131,32 @@ def _serving_provider(model: str | None, provider: object) -> str | None:
     return prefix if prefix in litellm.provider_list else None
 
 
+def _own_model_cost_map_row(model: str | None, provider: str | None) -> tuple[str, Mapping[str, object]] | None:
+    return pricing_entry_for_cost_calc(
+        model=model,
+        completion_response=None,
+        custom_llm_provider=provider,
+        custom_pricing=False,
+        base_model=None,
+        router_model_id=None,
+        region_name=None,
+        litellm_logging_obj=None,
+    )
+
+
+def _set_fields(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: value for field, value in row.items() if value is not None}
+
+
+_VIDEO_INPUT_IMAGE_RATE_FIELD: Final = "input_cost_per_image"
+
+
+def _video_input_image_rate(model: str | None, provider: str | None) -> Mapping[str, object]:
+    row: Final = _own_model_cost_map_row(model, provider)
+    rate: Final = row[1].get(_VIDEO_INPUT_IMAGE_RATE_FIELD) if row is not None else None
+    return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
+
+
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -155,34 +181,43 @@ def runtime_pricing(
     )
     invoked_model_id: Final = litellm_params.get("model_id")
 
-    def resolve(priced_by_deployment: bool) -> tuple[str, Mapping[str, object]] | None:
-        return pricing_entry_for_cost_calc(
-            model=model_name,
-            completion_response=None,
-            custom_llm_provider=base_model_provider or pricing_provider or provider,
-            custom_pricing=priced_by_deployment,
-            base_model=priced_base_model,
-            router_model_id=model_id,
-            region_name=None,
-            litellm_logging_obj=None,
-            invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
-        )
-
-    resolved: Final = resolve(custom_pricing)
+    resolved: Final = pricing_entry_for_cost_calc(
+        model=model_name,
+        completion_response=None,
+        custom_llm_provider=base_model_provider or pricing_provider or provider,
+        custom_pricing=custom_pricing,
+        base_model=priced_base_model,
+        router_model_id=model_id,
+        region_name=None,
+        litellm_logging_obj=None,
+        invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
+    )
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    from_deployment: Final = is_deployment_row and resolved is not None and cost_map_entry_prices_anything(resolved[1])
+    serving_call_type: Final = _MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
+    from_deployment: Final = (
+        is_deployment_row
+        and resolved is not None
+        and (serving_call_type == CallTypes.create_video.value or cost_map_entry_prices_anything(resolved[1]))
+    )
     falls_to_cost_map: Final = is_deployment_row and not from_deployment
     billed: Final = (
-        resolve(False)
+        _own_model_cost_map_row(model_name, pricing_provider or provider)
         if falls_to_cost_map
         else resolved
         if resolved is not None and (from_deployment or not custom_pricing)
         else None
     )
     key: Final = billed[0] if billed is not None else None
-    entry: Final[Mapping[str, object]] = billed[1] if billed is not None else {}
+    is_video_deployment: Final = from_deployment and serving_call_type == CallTypes.create_video.value
+    entry: Final[Mapping[str, object]] = (
+        {}
+        if billed is None
+        else {**_video_input_image_rate(model_name, pricing_provider or provider), **_set_fields(billed[1])}
+        if is_video_deployment
+        else billed[1]
+    )
     deployment: Final = (
         find_deployment(model_id) if from_deployment and model_id is not None and find_deployment is not None else None
     )
@@ -199,7 +234,7 @@ def runtime_pricing(
         inherits_from=cost_map_backend_model(deployment) if deployment is not None else None,
         base_model=base_model,
         pricing_provider=pricing_provider,
-        request_dependent=(not custom_pricing or falls_to_cost_map) and base_model is None,
+        request_dependent=not custom_pricing and base_model is None,
         provider_cost_beats_custom_price=custom_pricing
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
@@ -207,7 +242,7 @@ def runtime_pricing(
             custom_cost_per_second=None,
             requested_model_info_override=None,
             router_model_id=model_id,
-            call_type=_MODE_CALL_TYPES.get(_served_mode(model, provider, model_info)),
+            call_type=serving_call_type,
         ),
         prices=prices,
         ptu=_runtime_ptu(model_info),
