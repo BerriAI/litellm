@@ -1094,6 +1094,10 @@ def _has_writable_field(part: object, field: str) -> bool:
     return isinstance(part, dict) or hasattr(part, field)
 
 
+def _with_part_replaced(parts: Sequence[object], index: int, replacement: str) -> Sequence[object]:
+    return [replacement if position == index else part for position, part in enumerate(parts)]
+
+
 def _tool_output_part_text(part: object) -> str | None:
     if not isinstance(part, dict):
         return None
@@ -1663,7 +1667,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         elif isinstance(content, list):
             # List content (e.g., multimodal with text and images)
             for content_idx, content_item in enumerate(content):
-                if isinstance(content_item, dict):
+                if isinstance(content_item, str):
+                    texts_to_check.append(content_item)
+                    task_mappings.append((msg_idx, content_idx))
+                elif isinstance(content_item, dict):
                     # Extract text
                     text_str = content_item.get(_content_part_text_field(content_item), None)
                     if text_str is not None:
@@ -1712,6 +1719,9 @@ class OpenAIResponsesHandler(BaseTranslation):
                 rewritten = _rewritten_whole_text(item, field, guardrail_response)
                 if rewritten is not None:
                     _assignable(item)[field] = rewritten
+
+            elif content_parts is not None and isinstance(content_parts[content_idx_optional], str):
+                _assignable(item)[field] = _with_part_replaced(content_parts, content_idx_optional, guardrail_response)
 
             elif content_parts is not None:
                 # Replace specific text item in list content
