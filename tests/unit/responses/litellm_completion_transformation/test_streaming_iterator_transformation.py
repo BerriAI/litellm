@@ -108,6 +108,38 @@ def _build_iterator(
     )
 
 
+@pytest.mark.asyncio
+async def test_async_bridge_finishes_the_stream_off_the_event_loop() -> None:
+    import sys
+    from threading import Event
+    from types import FrameType
+
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    stream: Final = _build_iterator([_chunk("Thurs"), _chunk("day", finish_reason="stop")])
+    on_loop: Final = Event()
+    builder: Final = LiteLLMCompletionStreamingIterator.create_litellm_model_response.__code__
+    transform: Final = LiteLLMCompletionStreamingIterator._emit_terminal_response_event.__code__
+
+    def observe(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code in (builder, transform):
+            on_loop.set()
+
+    previous: Final = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        events: Final = [event async for event in stream]
+    finally:
+        sys.setprofile(previous)
+
+    (completed,) = [event for event in events if isinstance(event, ResponseCompletedEvent)]
+    assert completed is events[-1]
+    assert stream.completed_response is not None
+    assert completed.response.id == stream.completed_response.response.id
+    assert completed.response.output_text == "Thursday"
+    assert not on_loop.is_set(), "the async bridge assembled or converted the final response on the event loop"
+
+
 def _response_ids(events) -> list[str]:
     return [
         event.response.id
