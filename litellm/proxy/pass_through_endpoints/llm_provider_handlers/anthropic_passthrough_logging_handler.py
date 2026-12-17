@@ -43,6 +43,7 @@ from litellm.llms.bedrock_mantle.common_utils import MANTLE_HOST_RE
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
+    end_user_id_from_metadata,
     is_collection_route,
     log_batch_registration_result,
     optional_str,
@@ -944,6 +945,7 @@ class AnthropicPassthroughLoggingHandler:
                     api_key=optional_str(_request_metadata.get("user_api_key")),
                     team_id=optional_str(_request_metadata.get("user_api_key_team_id")),
                     project_id=optional_str(_request_metadata.get("user_api_key_project_id")),
+                    end_user_id=end_user_id_from_metadata(_request_metadata),
                     team_alias=None,
                     user_role=LitellmUserRoles.CUSTOMER,  # Use proper enum value
                     user_email=None,

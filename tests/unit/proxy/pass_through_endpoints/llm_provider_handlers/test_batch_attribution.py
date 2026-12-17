@@ -238,6 +238,7 @@ def test_register_passthrough_batch_stores_the_calling_key_team_and_tags():
         "user_api_key_user_id": "user-7",
         "user_api_key_team_id": "team-3",
         "user_api_key_project_id": "project-5",
+        "user_api_key_end_user_id": "customer-9",
         "tags": ["pipeline:nightly"],
     }
 
@@ -261,6 +262,7 @@ def test_register_passthrough_batch_stores_the_calling_key_team_and_tags():
     assert stored["user_api_key_dict"].user_id == "user-7"
     assert stored["user_api_key_dict"].team_id == "team-3"
     assert stored["user_api_key_dict"].project_id == "project-5"
+    assert stored["user_api_key_dict"].end_user_id == "customer-9"
 
 
 def test_register_passthrough_batch_leaves_the_user_unset_for_a_key_without_one():
@@ -283,6 +285,7 @@ def test_register_passthrough_batch_leaves_the_user_unset_for_a_key_without_one(
     asyncio.run(run())
     stored = hook.store_unified_object_id.await_args.kwargs
     assert stored["user_api_key_dict"].user_id is None
+    assert stored["user_api_key_dict"].end_user_id is None
     assert stored["user_api_key_dict"].api_key == "hashed-key"
 
 

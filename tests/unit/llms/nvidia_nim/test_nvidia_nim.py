@@ -486,3 +486,41 @@ def test_embedding_nvidia_nim_sends_extra_body_fields_without_an_extra_body_key(
     request_body: Final = transport.request_bodies[0]
     assert "extra_body" not in request_body
     assert (request_body["input_type"], request_body["truncate"]) == ("query", "END")
+
+
+class _UnavailableTransport(httpx.BaseTransport):
+    def __init__(self) -> None:
+        self.request_count = 0
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.request_count += 1
+        return httpx.Response(503, json={"error": {"message": "unavailable", "type": "server_error"}})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-2-9b-it",
+        "nvidia/nemotron-4-340b-instruct",
+        "nvidia/nemotron-4-340b-reward",
+        "google/codegemma-1.1-7b",
+        "meta/llama3-70b-instruct",
+    ],
+)
+def test_completion_nvidia_nim_sends_a_failing_call_once_when_max_retries_is_zero(model: str, stream: bool):
+    from openai import OpenAI
+
+    transport: Final = _UnavailableTransport()
+    client: Final = OpenAI(api_key="fake-api-key", http_client=httpx.Client(transport=transport))
+
+    with pytest.raises(litellm.ServiceUnavailableError):
+        completion(
+            model=f"nvidia_nim/{model}",
+            messages=[{"role": "user", "content": "hi"}],
+            max_retries=0,
+            stream=stream,
+            client=client,
+        )
+
+    assert transport.request_count == 1, f"upstream saw {transport.request_count} requests for {model}"

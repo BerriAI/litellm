@@ -351,6 +351,39 @@ def test_audio_transcription_happy_path(client, auth_as, patched_transcription, 
     }
 
 
+def _transcription_form_with(monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, str]) -> None:
+    async def _form_data(request: Request) -> FormData:
+        upload: Final = UploadFile(filename="audio.mp3", file=io.BytesIO(b"\x00\x01\x02"))
+        return FormData([("file", upload), ("model", "whisper-1"), *fields.items()])
+
+    monkeypatch.setattr(proxy_server, "get_form_data", _form_data)
+
+
+@pytest.mark.parametrize("field", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [('[{"whisper-1": ["backup"]}]', [{"whisper-1": ["backup"]}]), ("backup", "backup")],
+)
+def test_audio_transcription_routes_json_array_form_fallbacks_as_a_list(
+    client, auth_as, patched_transcription, monkeypatch, field, raw, expected
+):
+    routed: Final[list[Mapping[str, object]]] = []
+
+    async def _llm_call() -> Mapping[str, str]:
+        return {"text": "hello world"}
+
+    async def _capture_route_request(*, data: Mapping[str, object], **_: object) -> Awaitable[Mapping[str, str]]:
+        routed.append(data)
+        return _llm_call()
+
+    monkeypatch.setattr(proxy_server, "route_request", _capture_route_request)
+    _transcription_form_with(monkeypatch, {field: raw})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 200, response.text
+    assert [data[field] for data in routed] == [expected]
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request(
     client, auth_as, patched_transcription, monkeypatch, path
@@ -374,7 +407,6 @@ def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request
     assert error["param"] == "file"
 
 
-
 def test_audio_speech_answers_only_its_own_call_id_when_the_raised_error_carries_one(
     client, auth_as, patched_speech_error, monkeypatch
 ):
@@ -393,6 +425,7 @@ def test_audio_speech_answers_only_its_own_call_id_when_the_raised_error_carries
     assert response.status_code == 429, response.text
     assert response.headers.get_list("x-litellm-call-id") == ["speech-call-1"]
     assert response.headers.get("retry-after") == "3"
+
 
 def test_audio_speech_tag_routing_denial_is_typed_as_a_proxy_auth_error(
     client, auth_as, patched_speech_error, monkeypatch
