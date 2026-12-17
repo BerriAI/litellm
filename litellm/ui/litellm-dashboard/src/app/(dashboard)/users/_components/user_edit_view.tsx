@@ -212,7 +212,7 @@ function UserBudgetWindowsField({
 }
 
 function normalizeEditedUserAlias(
-  rawAlias: string | undefined,
+  rawAlias: string | null | undefined,
   storedAlias: string | null | undefined,
 ): string | null | undefined {
   if (typeof rawAlias !== "string") {
@@ -227,7 +227,7 @@ function normalizeEditedUserAlias(
 
 function buildUserEditPayload(params: {
   values: UserEditFormValues;
-  metadataValue: Record<string, unknown> | undefined;
+  metadataValue: unknown;
   budgetLimits: BudgetWindowEntry[];
   modelMaxBudget: ModelMaxBudget;
   userData: UserEditViewProps["userData"];
@@ -285,7 +285,7 @@ function buildRoleOptions(possibleUIRoles: UserEditViewProps["possibleUIRoles"])
   }));
 }
 
-function canEditUserPermissions(isBulkEdit: boolean, userRole: string | undefined): boolean {
+function canEditUserPermissions(isBulkEdit: boolean, userRole: string | null | undefined): boolean {
   return !isBulkEdit && isProxyAdminRole(userRole || "");
 }
 
