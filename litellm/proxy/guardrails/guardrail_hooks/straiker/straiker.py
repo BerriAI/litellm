@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -71,6 +72,19 @@ WEBHOOK_PATH: Final = "/api/v1/detect/webhook"
 V3_DETECT_PATH: Final = "/api/v3/detect"
 V3_KEY_PREFIX: Final = "sk_agt_"
 V3_SESSION_HEADER: Final = "x-claude-code-session-id"
+V3_PARENT_SESSION_HEADER: Final = "x-parent-session-id"
+V3_SESSION_AFFINITY_HEADER: Final = "x-session-affinity"
+V3_CLIENT_SESSION_HEADER: Final = "x-opencode-session-id"
+V3_SESSION_ID_MAX: Final = 200
+V3_SESSION_ID_MIN: Final = 8
+V3_USER_AGENT_MAX: Final = 200
+_V3_SESSION_TOKEN: Final = re.compile(r"[A-Za-z0-9_.:\-]+")
+_V3_CHECKED_SESSION_HEADERS: Final = (
+    (V3_SESSION_HEADER, 1),
+    (V3_PARENT_SESSION_HEADER, V3_SESSION_ID_MIN),
+    (V3_CLIENT_SESSION_HEADER, V3_SESSION_ID_MIN),
+)
+V3_GATEWAY_TYPE: Final = "litellm"
 V3_CLIENT_HEADER: Final = "x-s6r-client"
 V3_FORMAT_HEADER: Final = "x-s6r-format"
 # (User-Agent prefix, entrypoints, Straiker client value, display name). Claude's clients send
@@ -713,6 +727,59 @@ def _v3_answer_json(
     return json.dumps(_frozen((("object", "chat.completion"), ("choices", (choice,)))), default=_json_default)
 
 
+def _v3_session_header(request_data: Mapping[str, object], name: str, minimum: int = 1) -> str | None:
+    """A session id the client states in the header `name`, when it is a plain token.
+
+    Any other value is ignored, not repaired: a repaired id could collide with another
+    conversation's, and a byte outside ASCII cannot be forwarded as a header. `minimum` keeps a
+    client that sends one short fixed word for every user from filing them all in one session.
+    """
+    value: Final = _request_header(request_data, name)
+    if not value or not minimum <= len(value) <= V3_SESSION_ID_MAX or not _V3_SESSION_TOKEN.fullmatch(value):
+        return None
+    return value
+
+
+def _v3_ignored_session_headers(request_data: Mapping[str, object]) -> frozenset[str]:
+    """The session header values the client sent that `_v3_session_header` does not accept."""
+    sent: Final = (
+        (name, minimum, _request_header(request_data, name)) for name, minimum in _V3_CHECKED_SESSION_HEADERS
+    )
+    return frozenset(
+        value for name, minimum, value in sent if value and _v3_session_header(request_data, name, minimum) is None
+    )
+
+
+def _v3_user_agent(request_data: Mapping[str, object]) -> str | None:
+    """The client's User-Agent as relayed: its first 200 characters, printable ASCII only."""
+    value: Final = _request_header(request_data, "user-agent")
+    if not value:
+        return None
+    return "".join(char if " " <= char <= "~" else "?" for char in value[:V3_USER_AGENT_MAX])
+
+
+def _v3_network(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """What the client's own headers say about it, relayed as sent and not interpreted here.
+
+    The same `network` block Straiker's other gateway integrations send. Which client a
+    User-Agent names is Straiker's decision, so a new client needs no new release of this
+    guardrail. The values are the caller's own: they describe and group traffic and prove
+    nothing about who the caller is.
+    """
+    fields: Final = (
+        ("user_agent", _v3_user_agent(request_data)),
+        ("session_affinity", _v3_session_header(request_data, V3_SESSION_AFFINITY_HEADER, V3_SESSION_ID_MIN)),
+        ("parent_session_id", _v3_session_header(request_data, V3_PARENT_SESSION_HEADER, V3_SESSION_ID_MIN)),
+        ("client_session_id", _v3_session_header(request_data, V3_CLIENT_SESSION_HEADER, V3_SESSION_ID_MIN)),
+    )
+    return _frozen((key, value) for key, value in fields if value)
+
+
+def _v3_gateway() -> Mapping[str, object]:
+    """What is relaying the request, so the release a deployment runs can be read from its traffic."""
+    return _frozen((("type", V3_GATEWAY_TYPE), ("version", litellm_version)))
+
+
 def _v3_payload(
     envelope: StraikerWebhookRequest,
     inputs: GenericGuardrailAPIInputs,
@@ -726,17 +793,26 @@ def _v3_payload(
     it answers, `{straiker_phase, sse, model, request}`, which is how Straiker classifies a
     tool call the model just made. Straiker parses either and derives prompt, answer, agent
     and archetype from the traffic; nothing is pre-digested here. Identity and session ride
-    on both phases the way Kong sends them.
+    on both phases the way Kong sends them. So do `network` and `gateway`, on the request
+    itself: at the top level of the request phase, inside `request` on the response phase.
     """
     context: Final = envelope.context
     answer_json: Final = _v3_answer_json(inputs, request_data, context.model) if input_type == "response" else None
+    network: Final = _v3_network(request_data)
+    relayed: Final = _frozen(
+        (
+            *request_body.items(),
+            *((("network", network),) if network else ()),
+            ("gateway", _v3_gateway()),
+        )
+    )
     phase: Final = (
-        tuple(request_body.items())
+        tuple(relayed.items())
         if input_type == "request"
         else (
             ("straiker_phase", V3_RESPONSE_PHASE),
             ("model", context.model),
-            ("request", request_body),
+            ("request", relayed),
             *((("sse", answer_json),) if answer_json is not None else ()),
         )
     )
@@ -783,10 +859,23 @@ def _v3_session_id(
     request_data: Mapping[str, object],
     request_body: Mapping[str, object],
 ) -> str | None:
-    """A stable id for the conversation, in Kong's order of precedence.
+    """A stable id for the conversation.
 
-    Claude Code names its session on the wire and that wins. Then the session LiteLLM
-    resolved from its own metadata. Then, for a conversation that states none, a hash of
+    Claude Code names its session on the wire and that wins. Then the conversation that
+    launched a subagent (`x-parent-session-id`), so the subagent's turns join it instead of
+    starting a session of their own. Then the session LiteLLM resolved, then the client's id
+    for the conversation (`x-session-affinity`).
+
+    The parent header comes before LiteLLM's session because LiteLLM takes the first request
+    header shaped like `x-<name>-session-id`, and that shape matches both the parent header and
+    OpenCode's `x-opencode-session-id`, the subagent's own id. Which one LiteLLM picks then
+    depends on the order the client sent them in. It comes before the affinity header because
+    a subagent's affinity header is its own id in some client versions and its parent's in
+    others, while its parent header means the parent in both. One cost: a session the caller
+    set for LiteLLM itself (`x-litellm-session-id`) also yields to the parent header. LiteLLM's
+    session is skipped when it is a header value ignored here, since LiteLLM accepts longer ids.
+
+    Then, for a conversation that states none, a hash of
     the principal, the system prompt and the first message: a chat client replays the
     whole conversation on every turn, so that triple is constant for its lifetime and
     groups the turns. A fresh synthetic id per request would group nothing.
@@ -796,11 +885,18 @@ def _v3_session_id(
     words alone they shared one session, and the second user's copy of an attack came
     back as a replay, unscored and allowed (measured 2026-09-20).
     """
-    supplied: Final = _request_header(request_data, V3_SESSION_HEADER)
+    supplied: Final = _v3_session_header(request_data, V3_SESSION_HEADER)
     if supplied:
         return supplied
-    if envelope.context.session_id:
-        return envelope.context.session_id
+    parent: Final = _v3_session_header(request_data, V3_PARENT_SESSION_HEADER, V3_SESSION_ID_MIN)
+    if parent:
+        return parent
+    resolved: Final = envelope.context.session_id
+    if resolved and resolved not in _v3_ignored_session_headers(request_data):
+        return resolved
+    affinity: Final = _v3_session_header(request_data, V3_SESSION_AFFINITY_HEADER, V3_SESSION_ID_MIN)
+    if affinity:
+        return affinity
     conversation: Final = f"{_v3_system_text(request_body) or ''}\0{_v3_first_message_text(request_body)}"
     if conversation == "\0":
         return None
@@ -919,7 +1015,7 @@ def _v3_headers(
     session header is forwarded when the client sent it, which is how a coding session groups
     the way the native hook would.
     """
-    session: Final = _request_header(request_data, V3_SESSION_HEADER)
+    session: Final = _v3_session_header(request_data, V3_SESSION_HEADER)
     recognised: Final = _v3_client_from_user_agent(request_data)
     agent: Final = (
         agent_ref or _request_header(request_data, V3_AGENT_HEADER) or (recognised[1] if recognised else None)

@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,7 +24,7 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException
-from mcp.types import ListToolsResult, Tool
+from mcp.types import CallToolResult, ListToolsResult, Tool
 from pydantic import JsonValue
 
 import litellm
@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.tool_search import (
     MCP_TOOL_CALL_TOOL_NAME,
     MCP_TOOL_SEARCH_TOOL_NAME,
     SKILL_SEARCH_TOOL_NAME,
+    SearchSettingsRefused,
     SemanticToolRanker,
     ToolSearchResult,
     coerce_top_k,
@@ -48,6 +49,7 @@ from litellm.proxy.mcp_server.tool_search import (
     handle_mcp_proxy_tool,
     handle_mcp_tool_search,
     rank_mcp_tools,
+    resolved_mcp_tool_search_settings,
     search_mcp_tools,
     search_tools,
     with_mcp_proxy_identity,
@@ -1797,3 +1799,460 @@ async def test_cold_concurrent_schema_validation_accepts_valid_arguments() -> No
             os.sched_setaffinity(0, original_affinity)
 
 
+_PROXY_KEYWORD: Final = MCPToolSearchSettings()
+_PROXY_EMBEDDING: Final = MCPToolSearchSettings(embedding_model="proxy-emb", top_k=10, similarity_threshold=0.5)
+
+
+def _ranking(ranking: str | None = None, model: str | None = None) -> LiteLLM_ObjectPermissionTable:
+    return _make_perm(
+        mcp_tool_search_enabled=True, mcp_tool_search_ranking=ranking, mcp_tool_search_embedding_model=model
+    )
+
+
+def _caller(
+    key: LiteLLM_ObjectPermissionTable | None = None, team: LiteLLM_ObjectPermissionTable | None = None
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="k", object_permission=key, team_object_permission=team)
+
+
+@pytest.mark.parametrize(
+    ("proxy", "key", "team", "embedding_model"),
+    [
+        pytest.param(_PROXY_KEYWORD, None, None, None, id="no_override_keeps_proxy_keyword"),
+        pytest.param(_PROXY_EMBEDDING, None, None, "proxy-emb", id="no_override_keeps_proxy_embedding"),
+        pytest.param(_PROXY_EMBEDDING, _ranking("keyword"), None, None, id="key_keyword_beats_proxy_embedding"),
+        pytest.param(_PROXY_KEYWORD, _ranking("embedding", "key-emb"), None, "key-emb", id="key_embedding_own_model"),
+        pytest.param(_PROXY_EMBEDDING, _ranking("embedding"), None, "proxy-emb", id="key_embedding_proxy_model"),
+        pytest.param(
+            _PROXY_KEYWORD, _ranking(), _ranking("embedding", "team-emb"), "team-emb", id="key_inherits_team_embedding"
+        ),
+        pytest.param(
+            _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
+        ),
+        pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
+        pytest.param(_PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"),
+        pytest.param(
+            _PROXY_KEYWORD,
+            _ranking(model="key-emb"),
+            _ranking("embedding", "team-emb"),
+            "key-emb",
+            id="key_model_beats_team_model",
+        ),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), _ranking("keyword"), None, id="team_keyword_beats_proxy"
+        ),
+    ],
+)
+def test_ranking_resolves_key_then_team_then_proxy(
+    proxy: MCPToolSearchSettings,
+    key: LiteLLM_ObjectPermissionTable | None,
+    team: LiteLLM_ObjectPermissionTable | None,
+    embedding_model: str | None,
+) -> None:
+    assert resolved_mcp_tool_search_settings(_caller(key, team), proxy) == proxy.model_copy(
+        update={"embedding_model": embedding_model}
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        pytest.param(
+            _ranking("embedding"),
+            "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
+            "on the key, its team or litellm_settings.mcp_tool_search",
+            id="embedding_without_any_model",
+        ),
+        pytest.param(
+            _ranking("Keyword"),
+            "mcp_tool_search_ranking 'Keyword' is not 'keyword' or 'embedding'",
+            id="stored_value_outside_the_literal",
+        ),
+    ],
+)
+def test_an_unresolvable_ranking_is_reported_instead_of_picking_a_mode(
+    key: LiteLLM_ObjectPermissionTable, reason: str
+) -> None:
+    assert resolved_mcp_tool_search_settings(_caller(key), _PROXY_KEYWORD) == SearchSettingsRefused(reason)
+
+
+async def _native_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+    return await handle_mcp_tool_search(query=query, top_k=5, user_api_key_dict=caller)
+
+
+async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+    return await handle_mcp_proxy_tool(
+        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller
+    )
+
+
+def _catalog_for(**kwargs: object) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+    tools: Final = (
+        [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
+    )
+    return AggregateToolListing(tools=list(tools), outcomes={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_a_key_set_to_keyword_never_embeds_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "proxy-emb"})
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock()
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(_caller(_ranking("keyword")), "foreign")
+
+    router.aembedding.assert_not_awaited()
+    assert (result.is_error, [hit["name"] for hit in json.loads(result.content[0].text)]) == (False, [FX_TOOL.name])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+@pytest.mark.parametrize(
+    ("key_permission", "key_models", "expected", "rerank_calls"),
+    [
+        pytest.param(
+            _ranking("keyword"),
+            [],
+            (False, [CALENDAR_TOOL.name, WEATHER_TOOL.name, FX_TOOL.name]),
+            1,
+            id="keyword_override_is_reranked",
+        ),
+        pytest.param(
+            _ranking("embedding", "other-emb"),
+            ["rr"],
+            (True, "mcp_tool_search_embedding_model 'other-emb' is not a model this key can call"),
+            0,
+            id="refused_override_makes_no_rerank_call",
+        ),
+    ],
+)
+async def test_a_key_override_keeps_the_proxy_rerank_model(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]],
+    key_permission: LiteLLM_ObjectPermissionTable,
+    key_models: Sequence[str],
+    expected: tuple[bool, object],
+    rerank_calls: int,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "proxy-emb", "rerank_model": "rr"})
+    router, provider = TestCallToolRestApiVirtualTools._rerank_router(monkeypatch, respx_mock)
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the rerank call runs them like /rerank does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(
+            UserAPIKeyAuth(api_key="k", models=list(key_models), object_permission=key_permission), "get"
+        )
+
+    text: Final = result.content[0].text
+    assert (result.is_error, text if result.is_error else [hit["name"] for hit in json.loads(text)]) == expected
+    assert provider.call_count == rerank_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {})
+    async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
+        raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
+
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock(side_effect=refuse)
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(_caller(_ranking("embedding", "key-emb"), _ranking("keyword")), "FX")
+
+    assert (result.is_error, "no healthy deployments for key-emb" in result.content[0].text) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+@pytest.mark.parametrize(
+    "proxy_setting, key_permission, team_permission, key_models, agent_models, end_user_models, owner_models, expected",
+    [
+        pytest.param(
+            {"embedding_model": "proxy-emb"},
+            _ranking(),
+            None,
+            ["gpt-4o"],
+            None,
+            None,
+            None,
+            (False, FX_TOOL.name),
+            id="proxy_model_is_not_checked",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["gpt-4o"],
+            None,
+            None,
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_key_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            None,
+            None,
+            (False, FX_TOOL.name),
+            id="override_inside_the_key_models",
+        ),
+        pytest.param(
+            {"embedding_model": "proxy-emb"},
+            _ranking("keyword", "key-emb"),
+            None,
+            ["gpt-4o"],
+            None,
+            None,
+            None,
+            (False, FX_TOOL.name),
+            id="override_model_under_keyword_ranking_is_not_checked",
+        ),
+        pytest.param(
+            {},
+            _ranking(),
+            _ranking("embedding", "key-emb"),
+            ["gpt-4o"],
+            None,
+            None,
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="team_override_outside_the_key_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking(),
+            _ranking("embedding", "key-emb"),
+            ["key-emb"],
+            None,
+            None,
+            None,
+            (False, FX_TOOL.name),
+            id="team_override_inside_the_key_models",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            ["gpt-4o"],
+            None,
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_managed_agents_model_grants_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            ["key-emb"],
+            None,
+            None,
+            (False, FX_TOOL.name),
+            id="override_inside_the_managed_agents_model_grants",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            ["gpt-4o"],
+            None,
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_end_users_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            ["key-emb"],
+            None,
+            (False, FX_TOOL.name),
+            id="override_inside_the_end_users_models",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            None,
+            ["gpt-4o"],
+            (True, "mcp_tool_search_embedding_model 'key-emb' is not a model this key can call"),
+            id="override_outside_the_personal_key_owners_models_is_refused",
+        ),
+        pytest.param(
+            {},
+            _ranking("embedding", "key-emb"),
+            None,
+            ["key-emb"],
+            None,
+            None,
+            ["key-emb"],
+            (False, FX_TOOL.name),
+            id="override_inside_the_personal_key_owners_models",
+        ),
+    ],
+)
+async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_models(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]],
+    proxy_setting: Mapping[str, str],
+    key_permission: LiteLLM_ObjectPermissionTable,
+    team_permission: LiteLLM_ObjectPermissionTable | None,
+    key_models: Sequence[str],
+    agent_models: Sequence[str] | None,
+    end_user_models: Sequence[str] | None,
+    owner_models: Sequence[str] | None,
+    expected: tuple[bool, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_EndUserTable, LiteLLM_UserTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.types.agents import AgentResponse
+
+    monkeypatch.setattr(litellm, "mcp_tool_search", dict(proxy_setting))
+
+    async def embed(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> MagicMock:
+        response: Final = MagicMock()
+        response.model_dump.return_value = {
+            "data": [{"embedding": [1.0, 0.0] if "foreign" in t.lower() or t == "FX" else [0.0, 1.0]} for t in input]
+        }
+        return response
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "stub"}}
+            for name in ("proxy-emb", "key-emb", "gpt-4o")
+        ]
+    )
+    key_limits: Final = MagicMock()
+    key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    key: Final = UserAPIKeyAuth(
+        api_key="k",
+        models=list(key_models),
+        object_permission=key_permission,
+        team_object_permission=team_permission,
+        end_user_id=None if end_user_models is None else "customer-1",
+        user_id=None if owner_models is None else "owner-1",
+    )
+    key_cache: Final = UserApiKeyCache()
+    if end_user_models is not None:
+        await key_cache.async_set_cache(
+            key=AuthObject.end_user("customer-1"),
+            value=LiteLLM_EndUserTable(user_id="customer-1", blocked=False, models=list(end_user_models)).model_dump(),
+        )
+    if owner_models is not None:
+        await key_cache.async_set_cache(
+            key=AuthObject.user("owner-1"),
+            value=LiteLLM_UserTable(
+                user_id="owner-1", user_email="owner@example.com", models=list(owner_models)
+            ).model_dump(),
+        )
+    agent: Final = (
+        None
+        if agent_models is None
+        else AgentResponse(
+            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(agent_models)}
+        )
+    )
+    caller: Final = key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    with (
+        patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+            "litellm.proxy.proxy_server.llm_router", router
+        ),
+        patch.object(  # test-quality-ok: the embedding provider is not ours; the router's model access lookups stay real
+            router, "aembedding", new_callable=AsyncMock, side_effect=embed
+        ),
+        patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the embedding call runs them like /embeddings does
+            "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+        ),
+        patch(  # test-quality-ok: the proxy's auth cache is a module global; end user and owner rows are read from it as in production
+            "litellm.proxy.proxy_server.user_api_key_cache", key_cache
+        ),
+        patch(  # test-quality-ok: the end-user lookup needs a connected database; with the row cached it is never queried
+            "litellm.proxy.proxy_server.prisma_client", None if end_user_models is None else MagicMock()
+        ),
+        patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+            "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+        ),
+    ):
+        result: Final = await search(caller, "FX" if key_permission.mcp_tool_search_ranking != "keyword" else "foreign")
+
+    text: Final = result.content[0].text
+    assert (result.is_error, text if result.is_error else json.loads(text)[0]["name"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_invalid_proxy_settings_are_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"top_k": 0})
+    with patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the settings check under test stays real
+        "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+    ):
+        result: Final = await search(_caller(_ranking("keyword")), "FX")
+
+    assert (result.is_error, "top_k" in result.content[0].text) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [_native_search, _proxy_search], ids=["mcp_tool_search", "mcp_proxy_search_tools"])
+async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
+    search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", {})
+    with patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+        "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+    ):
+        result: Final = await search(_caller(_ranking("embedding")), "FX")
+
+    assert (result.is_error, result.content[0].text) == (
+        True,
+        "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
+        "on the key, its team or litellm_settings.mcp_tool_search",
+    )

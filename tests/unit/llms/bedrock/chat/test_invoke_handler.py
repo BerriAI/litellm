@@ -8,14 +8,16 @@ import re
 import struct
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
+from botocore.credentials import Credentials
 
 import litellm
 from litellm import AmazonInvokeConfig
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -264,6 +266,166 @@ def test_bedrock_converse_streaming_consistent_id():
 
     for response in parsed_responses:
         assert response.id == expected_id, "All chunk IDs must match the one captured from the messageStart event"
+
+
+def test_converse_stream_citation_annotations_match_non_streaming_response():
+    """Regression LIT-11832: ConverseStream sends a cited block as a citation delta followed by
+    text deltas. The streamed content and annotations must equal the non-streaming translation."""
+    first_citation: Final = {
+        "title": "About XX",
+        "source": "https://www.xx.com/about",
+        "sourceContent": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+        "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 0, "end": 1}},
+    }
+    second_citation: Final = {
+        "title": "About XX",
+        "source": "https://www.xx.com/about",
+        "sourceContent": [{"text": "It uses passthrough APIs."}],
+        "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 1, "end": 2}},
+    }
+    stream_events: Final = [
+        {"delta": {"text": "Based on the documentation"}, "contentBlockIndex": 0},
+        {"delta": {"text": ": "}, "contentBlockIndex": 0},
+        {"contentBlockIndex": 0},
+        {"delta": {"citation": first_citation}, "contentBlockIndex": 1},
+        {"delta": {"text": "XX makes calls to Bedrock via"}, "contentBlockIndex": 1},
+        {"delta": {"text": " LiteLLM"}, "contentBlockIndex": 1},
+        {"contentBlockIndex": 1},
+        {"delta": {"text": ", and "}, "contentBlockIndex": 2},
+        {"contentBlockIndex": 2},
+        {"delta": {"citation": second_citation}, "contentBlockIndex": 3},
+        {"delta": {"text": "it uses passthrough"}, "contentBlockIndex": 3},
+        {"delta": {"text": " APIs"}, "contentBlockIndex": 3},
+        {"contentBlockIndex": 3},
+        {"delta": {"text": "."}, "contentBlockIndex": 4},
+        {"contentBlockIndex": 4},
+        {"stopReason": "end_turn"},
+    ]
+    non_streaming_content: Final = [
+        {"text": "Based on the documentation: "},
+        {
+            "citationsContent": {
+                "content": [{"text": "XX makes calls to Bedrock via LiteLLM"}],
+                "citations": [first_citation],
+            }
+        },
+        {"text": ", and "},
+        {"citationsContent": {"content": [{"text": "it uses passthrough APIs"}], "citations": [second_citation]}},
+        {"text": "."},
+    ]
+
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    deltas: Final = [decoder.converse_chunk_parser(event).choices[0].delta for event in stream_events]
+    streamed_content: Final = "".join(delta.content or "" for delta in deltas)
+    streamed_annotations: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or [] for delta in deltas)
+    )
+
+    non_streaming: Final = (
+        litellm.AmazonConverseConfig()
+        ._transform_response(
+            model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            response=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": non_streaming_content}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            ),
+            model_response=litellm.ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={},
+            api_key=None,
+            data=None,
+            messages=[],
+            encoding=None,
+        )
+        .choices[0]
+        .message
+    )
+
+    assert streamed_content == non_streaming.content
+    assert streamed_annotations == non_streaming.annotations
+    assert [
+        streamed_content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]]
+        for a in streamed_annotations
+    ] == ["XX makes calls to Bedrock via LiteLLM", "it uses passthrough APIs"]
+
+
+def test_converse_stream_text_less_web_citations_span_the_text_before_them():
+    """Regression LIT-11833: Nova web grounding streams each citation in its own content block with no
+    text, right after the text block it supports. Streamed annotations must span that text and match
+    the non-streaming translation."""
+    first_url: Final = {"location": {"web": {"url": "https://a.example.com/x", "domain": "a.example.com"}}}
+    second_url: Final = {"location": {"web": {"url": "https://b.example.com/y", "domain": "b.example.com"}}}
+    stream_events: Final = [
+        {"delta": {"text": "The latest stable"}, "contentBlockIndex": 0},
+        {"delta": {"text": " version is 3.15.3"}, "contentBlockIndex": 0},
+        {"contentBlockIndex": 0},
+        {"delta": {"citation": first_url}, "contentBlockIndex": 1},
+        {"delta": {"citation": second_url}, "contentBlockIndex": 1},
+        {"contentBlockIndex": 1},
+        {"delta": {"text": ". It adds"}, "contentBlockIndex": 2},
+        {"delta": {"text": " lazy imports"}, "contentBlockIndex": 2},
+        {"contentBlockIndex": 2},
+        {"delta": {"citation": second_url}, "contentBlockIndex": 3},
+        {"contentBlockIndex": 3},
+        {"delta": {"text": "."}, "contentBlockIndex": 4},
+        {"contentBlockIndex": 4},
+        {"stopReason": "end_turn"},
+    ]
+    non_streaming_content: Final = [
+        {"text": "The latest stable version is 3.15.3"},
+        {"citationsContent": {"citations": [first_url, second_url]}},
+        {"text": ". It adds lazy imports"},
+        {"citationsContent": {"citations": [second_url]}},
+        {"text": "."},
+    ]
+
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/us.amazon.nova-2-lite-v1:0")
+    deltas: Final = [decoder.converse_chunk_parser(event).choices[0].delta for event in stream_events]
+    streamed_content: Final = "".join(delta.content or "" for delta in deltas)
+    streamed_annotations: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or [] for delta in deltas)
+    )
+
+    non_streaming: Final = (
+        litellm.AmazonConverseConfig()
+        ._transform_response(
+            model="bedrock/us.amazon.nova-2-lite-v1:0",
+            response=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": non_streaming_content}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            ),
+            model_response=litellm.ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={},
+            api_key=None,
+            data=None,
+            messages=[],
+            encoding=None,
+        )
+        .choices[0]
+        .message
+    )
+
+    assert streamed_content == non_streaming.content
+    assert streamed_annotations == non_streaming.annotations
+    assert [
+        (streamed_content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]], a["url_citation"]["url"])
+        for a in streamed_annotations
+    ] == [
+        ("The latest stable version is 3.15.3", "https://a.example.com/x"),
+        ("The latest stable version is 3.15.3", "https://b.example.com/y"),
+        (". It adds lazy imports", "https://b.example.com/y"),
+    ]
 
 
 def test_converse_streaming_usage_uses_provider_thinking_tokens():
@@ -1071,9 +1233,7 @@ def test_openai_chat_body_invoke_stream_gives_each_call_its_own_tool_call_id(
 ) -> None:
     client: Final = HTTPHandler(
         client=httpx.Client(
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, content=_positional_tool_call_stream(model_id))
-            )
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=_positional_tool_call_stream(model_id)))
         )
     )
 
@@ -1621,9 +1781,7 @@ def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usa
     assert "".join(choice.delta.content or "" for choice in choices) == expected_text
     assert [choice.finish_reason for choice in choices if choice.finish_reason] == [expected_finish_reason]
     usages: Final = tuple(chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None)
-    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [
-        expected_usage
-    ]
+    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [expected_usage]
 
 
 @pytest.mark.parametrize(
@@ -1633,7 +1791,9 @@ def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usa
             (
                 {
                     "object": "chat.completion",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}],
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}
+                    ],
                     "usage": {"prompt_tokens": 17, "completion_tokens": 2},
                 },
             ),
@@ -2370,34 +2530,22 @@ def test_transform_request_invalid_provider(bedrock_transformer):
     assert "Unknown provider" in str(exc_info.value)
 
 
-@patch("botocore.auth.SigV4Auth")
-@patch("botocore.awsrequest.AWSRequest")
-def test_sign_request_basic(mock_aws_request, mock_sigv4_auth, bedrock_transformer):
-    """Test basic request signing without extra headers"""
-    mock_credentials = Mock()
-    bedrock_transformer.get_credentials = Mock(return_value=mock_credentials)
-    mock_auth_instance = Mock()
-    mock_sigv4_auth.return_value = mock_auth_instance
-    mock_request = Mock()
-    mock_request.headers = {
-        "Authorization": "AWS4-HMAC-SHA256 Credential=...",
-        "X-Amz-Date": "20240101T000000Z",
-        "Content-Type": "application/json",
-    }
-    mock_aws_request.return_value = mock_request
-    headers = {}
-    optional_params = {"aws_region_name": "us-east-1"}
-    request_data = {"prompt": "Hello"}
-    api_base = "https://bedrock-runtime.us-east-1.amazonaws.com"
-    result, _ = bedrock_transformer.sign_request(
-        headers=headers, optional_params=optional_params, request_data=request_data, api_base=api_base
+def test_sign_request_basic(bedrock_transformer):
+    bedrock_transformer.get_credentials = Mock(
+        return_value=Credentials("<AWS_ACCESS_KEY_ID>", "<AWS_SECRET_ACCESS_KEY>")
     )
-    mock_sigv4_auth.assert_called_once_with(mock_credentials, "bedrock", "us-east-1")
-    mock_aws_request.assert_called_once_with(
-        method="POST", url=api_base, data='{"prompt": "Hello"}', headers={"Content-Type": "application/json"}
+
+    result, body = bedrock_transformer.sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-east-1"},
+        request_data={"prompt": "Hello"},
+        api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
     )
-    mock_auth_instance.add_auth.assert_called_once_with(mock_request)
-    assert result == mock_request.headers
+
+    assert result["Content-Type"] == "application/json"
+    assert result["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=<AWS_ACCESS_KEY_ID>/")
+    assert "/us-east-1/bedrock/aws4_request" in result["Authorization"]
+    assert json.loads(body) == {"prompt": "Hello"}
 
 
 def test_transform_request_cohere_command(bedrock_transformer):
@@ -2885,3 +3033,82 @@ async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose(
     await anext(stream)
     await aclose_if_supported(stream)
     assert source_closed.is_set()
+
+
+class _LoggedCall(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Future[Mapping[str, object]]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.logged.done():
+            self.logged.set_result(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "served_url"),
+    [
+        pytest.param(
+            {
+                "model": "bedrock/amazon.nova-pro-v1:0",
+                "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/amazon\.nova-pro-v1%3A0/converse-stream",
+            id="aws-host-over-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us-east-1/amazon.nova-pro-v1:0",
+                "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/arn[^/]+/converse-stream",
+            id="model-id-arn-region-over-the-model-path-region",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
+    deployment: Mapping[str, str], served_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    callback: Final = _LoggedCall()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    served: Final[list[str]] = []
+    events: Final = b"".join(
+        (
+            _converse_event_frame("messageStart", {"role": "assistant"}),
+            _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            _converse_event_frame(
+                "metadata", {"usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}, "metrics": {}}
+            ),
+        )
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        served.append(str(request.url))
+        return httpx.Response(200, content=events, headers=_event_stream_headers())
+
+    stream: Final = await litellm.acompletion(
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        **deployment,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+    logged: Final = await asyncio.wait_for(callback.logged, timeout=10)
+    price: Final = litellm.model_cost["bedrock/eu-west-2/amazon.nova-pro-v1:0"]
+
+    assert text == "hi"
+    assert [url for url in served if re.fullmatch(served_url, url)] == served
+    assert logged["response_cost"] == pytest.approx(
+        1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
+    )
