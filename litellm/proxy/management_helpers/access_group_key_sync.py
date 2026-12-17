@@ -36,9 +36,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    delete_cache_access_object,  # pyright: ignore[reportPrivateUsage]  # the access-group endpoints reach for this same cache primitive
+    delete_cache_access_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
+from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -96,25 +97,10 @@ def _raw_executor(prisma_client: object) -> _RawExecutor:
     return writer_wrapper(db)  # pyright: ignore[reportReturnType]  # untyped Prisma client behind the pin
 
 
-async def _invalidate_access_group_cache(access_group_id: str) -> None:
-    """
-    Drop an access group entry from both the in-memory and Redis caches.
-
-    Uses a lazy import of user_api_key_cache and proxy_logging_obj from proxy_server
-    to avoid circular imports, following the same pattern as key_management_endpoints.
-    """
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
-    await delete_cache_access_object(
-        access_group_id=access_group_id,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-
-
 async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
-    for row in moved_rows:
-        await _invalidate_access_group_cache(_MovedGroupRow.model_validate(row).access_group_id)
+    await invalidate_access_group_caches(
+        tuple(_MovedGroupRow.model_validate(row).access_group_id for row in moved_rows)
+    )
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:

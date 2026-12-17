@@ -1139,7 +1139,7 @@ class PrometheusLogger(CustomLogger):
 
             self.litellm_overhead_latency_metric = self._histogram_factory(
                 "litellm_overhead_latency_metric",
-                "Latency overhead (milliseconds) added by LiteLLM processing",
+                "Latency overhead (seconds) added by LiteLLM processing",
                 labelnames=self.get_labels_for_metric("litellm_overhead_latency_metric"),
                 buckets=self.latency_buckets,
             )
@@ -4847,7 +4847,6 @@ class PrometheusLogger(CustomLogger):
         """
         Initialize API key budget metrics by reusing the generic pagination logic.
         """
-        from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
         from litellm.proxy.management_endpoints.key_management_endpoints import (
             list_key_helper,
         )
@@ -4871,7 +4870,6 @@ class PrometheusLogger(CustomLogger):
                 team_id=None,
                 key_alias=None,
                 key_hash=None,
-                exclude_team_id=UI_SESSION_TOKEN_TEAM_ID,
                 return_full_object=True,
                 organization_id=None,
             )
@@ -5698,7 +5696,7 @@ class PrometheusLogger(CustomLogger):
         otherwise returns None.
         """
         if isinstance(start_time, datetime) and isinstance(end_time, datetime):
-            return (end_time - start_time).total_seconds()
+            return end_time.timestamp() - start_time.timestamp()
         return None
 
     @staticmethod
@@ -5742,21 +5740,18 @@ class PrometheusLogger(CustomLogger):
         from prometheus_client import REGISTRY
 
         from litellm._logging import verbose_proxy_logger
-        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
+        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
         from litellm.proxy.proxy_server import app
 
-        # Create metrics ASGI app
         if "PROMETHEUS_MULTIPROC_DIR" in os.environ:
             from prometheus_client import CollectorRegistry, multiprocess
 
             registry: Final = CollectorRegistry()
             multiprocess.MultiProcessCollector(registry)
-            metrics_app = make_metrics_asgi_app(registry)
+            mount_metrics_app(app, make_metrics_asgi_app(registry))
         else:
-            metrics_app = make_metrics_asgi_app(REGISTRY)
+            mount_metrics_app(app, make_metrics_asgi_app(REGISTRY))
 
-        # Mount the metrics app to the app
-        app.mount("/metrics", metrics_app)
         verbose_proxy_logger.debug("Starting Prometheus Metrics on /metrics (no authentication)")
 
 
