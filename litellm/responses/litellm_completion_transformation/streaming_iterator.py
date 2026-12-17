@@ -51,7 +51,6 @@ from litellm.responses.litellm_completion_transformation.tool_search import (
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
     build_tool_search_output,
-    holds_tool_search_items,
     tool_search_results_by_call_id,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -323,9 +322,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._web_search_calls: dict[str, object] = {}  # mutable-ok: latest call by provider id
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
-        self._tool_search = tool_search_routing(
-            request_tools, input_holds_tool_searches=holds_tool_search_items(request_input)
-        )
+        self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()

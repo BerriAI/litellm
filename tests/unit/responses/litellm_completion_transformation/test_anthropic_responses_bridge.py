@@ -2112,6 +2112,35 @@ async def test_previous_response_id_keeps_a_stored_search_and_offers_its_search_
     assert body["tools"][0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_previous_response_id_returns_the_search_claude_runs_with_the_search_tool_litellm_offered(
+    stream: bool,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_STATELESS_SEARCH_TURN])):
+        response: Final = await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="And the air quality?",
+            tools=[loaded_weather_tool],
+            stream=stream,
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _new_search_reply(stream))),
+        )
+        output: Final = (
+            response.output
+            if isinstance(response, ResponsesAPIResponse)
+            else [event async for event in response][-1].response.output
+        )
+
+    assert [(item.type, getattr(item, "call_id", None)) for item in output if item.type != "message"] == [
+        ("tool_search_call", "srvtoolu_02Search"),
+        ("tool_search_output", "srvtoolu_02Search"),
+    ]
+
 _SERVER_HELD_SEARCH_TURN: Final = {
     **_search_turn([]),
     "proxy_server_request": {"model": _MODEL, "input": list(_WEATHER_QUESTION)},

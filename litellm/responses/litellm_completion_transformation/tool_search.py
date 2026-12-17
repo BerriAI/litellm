@@ -104,23 +104,18 @@ def has_client_tool_search(tools: Sequence[object] | None) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ToolSearchRouting:
-    server: bool
     client: bool
 
     def execution_of(self, tool_id: str, tool_name: str) -> ToolSearchExecution | None:
-        if self.server and is_anthropic_tool_search_use(tool_id, tool_name):
+        if is_anthropic_tool_search_use(tool_id, tool_name):
             return "server"
         if self.client and tool_name == CLIENT_TOOL_SEARCH_FUNCTION_NAME:
             return "client"
         return None
 
 
-def tool_search_routing(
-    tools: Sequence[object] | None, *, input_holds_tool_searches: bool = False
-) -> ToolSearchRouting:
-    return ToolSearchRouting(
-        server=input_holds_tool_searches or has_server_tool_search(tools), client=has_client_tool_search(tools)
-    )
+def tool_search_routing(tools: Sequence[object] | None) -> ToolSearchRouting:
+    return ToolSearchRouting(client=has_client_tool_search(tools))
 
 
 def anthropic_tool_search_chat_tool() -> AnthropicToolSearchToolRegex:

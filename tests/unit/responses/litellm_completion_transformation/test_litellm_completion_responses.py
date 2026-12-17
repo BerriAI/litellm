@@ -2678,7 +2678,7 @@ class TestToolTransformation:
         assert search_call.execution == "server"
         assert search_call.status == "completed"
         assert with_tool_search[1].name == "get_weather"
-        assert [item.type for item in without_tool_search] == ["function_call", "function_call"]
+        assert without_tool_search == with_tool_search
 
         full_response: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(

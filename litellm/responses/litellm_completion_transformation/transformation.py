@@ -3777,10 +3777,7 @@ class LiteLLMCompletionResponsesConfig:
         namespace_tool_names: Final = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(
             request_tools, request_input
         )
-        tool_search: Final = tool_search_routing(
-            request_tools,
-            input_holds_tool_searches=request_input is not None and holds_tool_search_items(request_input),
-        )
+        tool_search: Final = tool_search_routing(request_tools)
 
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
