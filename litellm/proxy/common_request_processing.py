@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -2882,13 +2883,10 @@ def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) 
     if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
         return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
     recorded: Final = logging_obj.model_call_details.get("response_headers")
-    bridged: Final = get_hidden_params_dict(logging_obj.bridged_model_response).get("additional_headers")
-    if not isinstance(recorded, Mapping) and not isinstance(bridged, Mapping):
-        return {}
     return _sendable_provider_headers(
         process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
         if isinstance(recorded, Mapping)
-        else _RESPONSE_HEADERS.validate_python(bridged)
+        else fireworks_provider_headers(logging_obj.bridged_model_response)
     )
 
 
@@ -4736,11 +4734,11 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat or image stream's first chunk before create_response watches
-                        # for a disconnect (#51393).
-                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
-                            "cancel_on_disconnect", False
-                        ):
+                        # The router reads a chat, image, or generateContent stream's first chunk before
+                        # create_response watches for a disconnect (#51393).
+                        if (
+                            streams and route_type in ("acompletion", "aimage_edit", "agenerate_content_stream")
+                        ) or general_settings.get("cancel_on_disconnect", False):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses

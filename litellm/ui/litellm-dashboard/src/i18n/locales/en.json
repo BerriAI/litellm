@@ -7662,6 +7662,7 @@
       "empty": {
         "models": "No models assigned to this group",
         "mcpServers": "No MCP servers assigned to this group",
+        "mcpServersBlocked": "Every MCP server this group granted was deleted, so the group grants none until you add one",
         "agents": "No agents assigned to this group",
         "skills": "No skills assigned to this group",
         "vectorStores": "No vector stores assigned to this group"
@@ -16941,6 +16942,7 @@
         "claudeCode": "Anthropic's coding agent",
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
+        "moyai": "Agent workspace and orchestration",
         "opencode": "Open-source terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
