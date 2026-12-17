@@ -470,6 +470,16 @@ pub fn resolve_request(
     let routing_group = registry
         .routing_group_named(model)
         .map(|group| routing_group_rows(registry, group, team_id));
+    let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
+        let allowed = filter_by_access_groups(
+            model,
+            deployments,
+            caller.key_models,
+            caller.allowed_models,
+            || model_access_groups(registry, model, team_id),
+        );
+        filter_reserved_deployments(model, allowed, caller, now)
+    };
     if routing_group.is_none() && !registry.has_name(model) {
         let early = match team_id {
             Some(team) => Some(all_deployments(registry, model, Some(team))?),
@@ -478,7 +488,7 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
+            let kept = narrow(model, deployments)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
         }
@@ -532,16 +542,6 @@ pub fn resolve_request(
             ResolveKind::Group,
             all_deployments(registry, model, team_id)?,
         ),
-    };
-    let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
-        let allowed = filter_by_access_groups(
-            model,
-            deployments,
-            caller.key_models,
-            caller.allowed_models,
-            || model_access_groups(registry, model, team_id),
-        );
-        filter_reserved_deployments(model, allowed, caller, now)
     };
     let listed_any = !listed.is_empty();
     let deployments = narrow(model, listed)?;
@@ -642,6 +642,8 @@ mod tests {
     #[case::a_key_naming_the_model_keeps_the_whole_group(&["shared"], &["public", "shared"], "shared", &["pub", "priv"])]
     #[case::a_key_allowing_every_model_keeps_the_whole_group(&["*"], &["*", "public"], "shared", &["pub", "priv"])]
     #[case::a_key_that_does_not_reach_the_model_stays_kept_to_its_teams_group(&["other"], &["other", "public"], "shared", &["pub"])]
+    #[case::a_key_pattern_matching_the_model_keeps_the_whole_group(&["public", "sha*"], &["public", "sha*", "shared"], "shared", &["pub", "priv"])]
+    #[case::a_key_pattern_missing_the_model_stays_kept_to_its_group(&["public", "other/*"], &["other/*", "private", "public"], "shared", &["pub"])]
     fn a_keys_own_access_groups_narrow_before_its_teams(
         shared_group: Registry,
         #[case] key: &[&str],
@@ -771,6 +773,37 @@ mod tests {
             Timestamp::now(),
         );
         assert!(matches!(refused, Err(Error::MultipleTeams { model }) if model == "pub"));
+    }
+
+    #[rstest]
+    #[case::a_key_kept_to_one_group(&["grpA"], &["x"])]
+    #[case::a_key_with_no_list(&[], &["x", "y"])]
+    fn a_teams_public_name_is_narrowed_by_the_keys_own_access_group(
+        #[case] key: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let registry = registry(json!([
+            {"model_name": "x", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "team_id": "t", "team_public_model_name": "pub", "access_groups": ["grpA"]}},
+            {"model_name": "y", "litellm_params": {"model": "openai/y"}, "model_info": {"id": "y", "team_id": "t", "team_public_model_name": "pub", "access_groups": ["grpB"]}},
+        ]));
+        let key_models: Vec<String> = key.iter().map(|m| (*m).to_owned()).collect();
+        let allowed_models: Vec<String> = ["grpA", "grpB"].map(str::to_owned).to_vec();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &allowed_models,
+            team_id: Some("t"),
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &registry,
+            "pub",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
     }
 
     fn wildcard_group() -> Value {
