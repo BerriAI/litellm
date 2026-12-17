@@ -481,6 +481,163 @@ def test_transform_messages_drops_the_prefill_prefix_flag():
     assert messages[-1]["prefix"] is True
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-5-5", id="claude"),
+        pytest.param("databricks-meta-llama-3-3-70b-instruct", id="non-claude"),
+    ],
+)
+@pytest.mark.parametrize(
+    "function_payload",
+    [
+        pytest.param({"name": "get_time", "arguments": ""}, id="empty-string"),
+        pytest.param({"name": "get_time", "arguments": None}, id="none"),
+        pytest.param({"name": "get_time"}, id="omitted"),
+    ],
+)
+def test_transform_messages_normalizes_empty_tool_call_arguments(
+    model: str,
+    function_payload: dict[str, object],
+) -> None:
+    messages = [
+        {"role": "user", "content": "What time is it?"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": copy.deepcopy(function_payload)},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+    original = copy.deepcopy(messages)
+
+    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == [
+        {"role": "user", "content": "What time is it?"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
+    ]
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-5-5", id="claude"),
+        pytest.param("databricks-meta-llama-3-3-70b-instruct", id="non-claude"),
+    ],
+)
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"city": "Madrid"}', id="json-object"),
+        pytest.param("{}", id="empty-json-object"),
+    ],
+)
+def test_transform_messages_preserves_non_empty_tool_call_arguments_and_plain_messages(
+    model: str,
+    arguments: str,
+) -> None:
+    messages = [
+        {"role": "user", "content": "What is the weather in Madrid?"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": arguments}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        {"role": "assistant", "content": "It is sunny in Madrid."},
+    ]
+    original = copy.deepcopy(messages)
+
+    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == original
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        pytest.param(
+            "databricks-claude-sonnet-5-5",
+            [
+                {"role": "user", "content": "Run both tools"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "call_empty", "type": "function", "function": {"name": "ping", "arguments": "{}"}},
+                        {
+                            "id": "call_param",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"x": 1}'},
+                        },
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_empty", "content": "pong"},
+                {"role": "tool", "tool_call_id": "call_param", "content": "found"},
+            ],
+            id="claude",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            [
+                {"role": "user", "content": "Run both tools"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "call_empty", "type": "function", "function": {"name": "ping", "arguments": "{}"}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_empty", "content": "pong"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_param",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"x": 1}'},
+                        },
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_param", "content": "found"},
+            ],
+            id="non-claude",
+        ),
+    ],
+)
+def test_transform_messages_normalizes_only_empty_arguments_in_mixed_parallel_tool_calls(
+    model: str,
+    expected: list[dict[str, object]],
+) -> None:
+    messages = [
+        {"role": "user", "content": "Run both tools"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_empty", "type": "function", "function": {"name": "ping", "arguments": ""}},
+                {"id": "call_param", "type": "function", "function": {"name": "lookup", "arguments": '{"x": 1}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_empty", "content": "pong"},
+        {"role": "tool", "tool_call_id": "call_param", "content": "found"},
+    ]
+    original = copy.deepcopy(messages)
+
+    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+
+    assert result == expected
+    assert messages == original
+
+
 def test_transform_request_preserves_unity_model_service_name():
     config = DatabricksConfig()
     result = config.transform_request(

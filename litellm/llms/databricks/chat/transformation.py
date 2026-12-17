@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -121,6 +121,29 @@ def _collapse_single_text_block(message: Mapping[str, object]) -> Mapping[str, o
             return {**message, "content": text}
         case _:
             return message
+
+
+def _tool_call_with_non_empty_arguments(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    if fields is None:
+        return tool_call
+    function: Final = as_str_mapping(fields.get("function"))
+    if function is None:
+        return tool_call
+    arguments: Final = function.get("arguments")
+    if arguments is not None and arguments != "":
+        return tool_call
+    return {**fields, "function": {**function, "arguments": "{}"}}
+
+
+def _normalize_empty_tool_call_arguments(message: Mapping[str, object]) -> Mapping[str, object]:
+    tool_calls: Final = as_object_list(message.get("tool_calls"))
+    if not tool_calls:
+        return message
+    normalized: Final = tuple(_tool_call_with_non_empty_arguments(tool_call) for tool_call in tool_calls)
+    if all(updated is original for updated, original in zip(normalized, tool_calls, strict=True)):
+        return message
+    return {**message, "tool_calls": list(normalized)}
 
 
 def _without_text_cache_control(block: object) -> object:
@@ -756,6 +779,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         - litellm's internal `thinking_blocks` / `reasoning_content` on assistant messages.
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
+        - empty or missing `function.arguments` on replayed `tool_calls`, which must be a valid JSON string (`"{}"`).
         """
         new_messages = []
         for idx, message in enumerate(messages):
@@ -771,7 +795,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             _sanitize_empty_content(cast(dict[str, object], _message))
             if _is_bare_assistant_message(_message):
                 continue
-            new_messages.append(_collapse_single_text_block(_message) if "claude" not in model else _message)
+            normalized_message = _normalize_empty_tool_call_arguments(_message)
+            new_messages.append(
+                _collapse_single_text_block(normalized_message) if "claude" not in model else normalized_message
+            )
 
         if "claude" not in model:
             new_messages = _split_parallel_tool_calls(
