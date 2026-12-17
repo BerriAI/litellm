@@ -223,6 +223,7 @@ async def langfuse_proxy_route(
         target=target_url,
         custom_headers=target_headers,
         query_params=dict(request.query_params),
+        validate_redirects=dynamic_host_supplied,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,

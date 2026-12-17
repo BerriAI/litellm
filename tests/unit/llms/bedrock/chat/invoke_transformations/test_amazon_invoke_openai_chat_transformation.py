@@ -18,8 +18,6 @@ OPENAI_CHAT_BODY_MODELS: Final = (
 PROMPT_BODY_MODELS: Final = (
     "invoke/mistral.mistral-7b-instruct-v0:2",
     "invoke/mistral.mixtral-8x7b-instruct-v0:1",
-    "invoke/mistral.mistral-large-2407-v1:0",
-    "invoke/us.mistral.pixtral-large-2502-v1:0",
     "qwen3/arn:aws:bedrock:us-east-1:123456789012:imported-model/abc123",
 )
 MESSAGES: Final = ({"role": "user", "content": "Say hi in one word"},)

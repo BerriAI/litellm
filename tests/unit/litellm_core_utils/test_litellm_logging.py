@@ -12857,3 +12857,101 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+def test_standard_logging_and_spend_logs_record_fireworks_served_model():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-auto-1",
+        model="auto",
+        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+    )
+    response.hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-firerouter-served-model": "glm-5p3-flash",
+        }
+    }
+    logging_obj: Final = LitellmLogging(
+        model="accounts/fireworks/routers/auto",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    kwargs: Final = {
+        "model": "accounts/fireworks/routers/auto",
+        "custom_llm_provider": "fireworks_ai",
+        "call_type": "completion",
+        "response_cost": 0.0042,
+        "litellm_call_id": "call-1",
+        "litellm_params": {
+            "metadata": {
+                "model_group": "auto",
+                "user_api_key_hash": "key-hash-1",
+                "user_api_key_user_id": "dev-1",
+                "user_api_key_team_id": "team-1",
+            }
+        },
+    }
+
+    slp: Final = get_standard_logging_object_payload(
+        kwargs=kwargs,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "glm-5p3-flash"
+    assert slp["model_group"] == "auto"
+    assert slp["response_cost"] == 0.0042
+
+    spend_payload: Final = get_logging_payload(
+        kwargs={**kwargs, "standard_logging_object": slp},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+    assert spend_payload["model"] == "glm-5p3-flash"
+    assert spend_payload["model_group"] == "auto"
+    assert spend_payload["spend"] == 0.0042
+
+
+def test_non_fireworks_provider_ignores_firerouter_served_model_header():
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-openai-1",
+        model="gpt-4o",
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    response.hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-2",
+        function_id="fn-2",
+    )
+    slp: Final = get_standard_logging_object_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+            "call_type": "completion",
+            "litellm_call_id": "call-2",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o"}},
+        },
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "gpt-4o"

@@ -1,10 +1,16 @@
 from collections.abc import Mapping
-from typing import Final, Literal, TypeVar
+from typing import Final, Literal, TypeVar, cast  # noqa: TID251  # Preserves _MarkedT message type across dict rebuild
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    with_prompt_cache_breakpoint,
+    without_prompt_cache_breakpoints,
+)
+
+_MarkedT: Final = TypeVar("_MarkedT", bound=Mapping[str, object])
 
 
 class _OpenAIPromptCacheBreakpoint(TypedDict):
@@ -12,7 +18,13 @@ class _OpenAIPromptCacheBreakpoint(TypedDict):
     ttl: NotRequired[ReadOnly[Literal["30m", "12h"]]]
 
 
+class _ChatCompletionPromptCacheBreakpoint(TypedDict):
+    mode: ReadOnly[Literal["explicit"]]
+
+
 _PROMPT_CACHE_BREAKPOINT: Final = TypeAdapter(_OpenAIPromptCacheBreakpoint)
+_CHAT_COMPLETION_PROMPT_CACHE_BREAKPOINT: Final = TypeAdapter(_ChatCompletionPromptCacheBreakpoint)
+_BREAKPOINT_BLOCKS: Final = TypeAdapter(list[object])
 
 
 _AcceptedBreakpointT: Final = TypeVar("_AcceptedBreakpointT", bound=Mapping[str, object])
@@ -64,3 +76,41 @@ def prompt_cache_breakpoint_for_wire(marker: object, drop_params: bool) -> objec
     if marker is None or not drop_params:
         return marker
     return prompt_cache_breakpoint_within(_PROMPT_CACHE_BREAKPOINT, marker)
+
+
+def chat_completion_prompt_cache_breakpoint_for_wire(marker: object, drop_params: bool) -> object:
+    if marker is None or not drop_params:
+        return marker
+    return prompt_cache_breakpoint_within(_CHAT_COMPLETION_PROMPT_CACHE_BREAKPOINT, marker)
+
+
+def _part_with_chat_completion_prompt_cache_breakpoint(part: object) -> object:
+    if not isinstance(part, Mapping):
+        return part
+    fields: Final = _BREAKPOINT_FIELDS.validate_python(part)
+    marker: Final = fields.get("prompt_cache_breakpoint")
+    if marker is None:
+        return fields
+    unmarked: Final = {key: item for key, item in fields.items() if key != "prompt_cache_breakpoint"}
+    return with_prompt_cache_breakpoint(unmarked, chat_completion_prompt_cache_breakpoint_for_wire(marker, True))
+
+
+def chat_completion_prompt_cache_breakpoints_for_wire(message: _MarkedT, drop_params: bool) -> _MarkedT:
+    content: Final = message.get("content")
+    if not drop_params or not isinstance(content, list):
+        return message
+    parts: Final = [
+        _part_with_chat_completion_prompt_cache_breakpoint(part) for part in _BREAKPOINT_BLOCKS.validate_python(content)
+    ]
+    return cast(_MarkedT, {**message, "content": parts})  # cast-ok: same message shape with its parts' markers trimmed
+
+
+def with_only_content_part_prompt_cache_breakpoints(message: _MarkedT) -> _MarkedT:
+    """A message keeping only its content parts' ``prompt_cache_breakpoint``, cut down to what chat completions
+    accepts. The message's own marker, its tool calls' and a tool result's parts' are removed."""
+    stripped: Final = without_prompt_cache_breakpoints(message)
+    content: Final = message.get("content")
+    if message.get("role") == "tool" or not isinstance(content, list):
+        return stripped
+    marked: Final = cast(_MarkedT, {**stripped, "content": content})  # cast-ok: same message shape, parts restored
+    return chat_completion_prompt_cache_breakpoints_for_wire(marked, True)
