@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
@@ -140,6 +141,8 @@ def rewritten_item(client_event: Mapping[str, object], texts: tuple[str, ...]) -
 
 
 def _violation_text(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPError):
+        return _DEFAULT_VIOLATION_MESSAGE
     detail: Final[object] = getattr(error, "detail", None)
     detail_object: Final = _json_object(detail)
     if detail_object is not None:
@@ -182,22 +185,37 @@ def _session_auth(request_data: Mapping[str, object]) -> "UserAPIKeyAuth | None"
     return auth if isinstance(auth, UserAPIKeyAuth) else None
 
 
+def _block(guardrail: "CustomGuardrail", reason: str) -> RealtimeGuardrailBlock:
+    return RealtimeGuardrailBlock(
+        message=guardrail.realtime_violation_message or reason,
+        ends_session_on_violation=guardrail.on_violation == "end_session",
+        end_session_after_n_fails=guardrail.end_session_after_n_fails,
+    )
+
+
 async def _pre_call_hook_texts(
     guardrail: "CustomGuardrail",
     texts: tuple[str, ...],
     request_data: Mapping[str, object],
     role: str,
     tool_call_id: str,
-) -> tuple[str, ...]:
+) -> RealtimeGuardrailBlock | tuple[str, ...]:
     from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 
+    messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
     screened: Final = await guardrail.async_pre_call_hook_on_messages(
-        request_data={key: value for key, value in request_data.items() if key != _SESSION_AUTH_KEY},
-        messages=tuple(_chat_message(text, role, tool_call_id) for text in texts),
+        request_data={
+            **{key: value for key, value in request_data.items() if key != _SESSION_AUTH_KEY},
+            "stream": True,
+        },
+        messages=messages,
         user_api_key_dict=_session_auth(request_data),
     )
-    returned: Final = tuple(map(convert_content_list_to_str, screened))
-    return returned if len(returned) == len(texts) else texts
+    sent_roles: Final = frozenset(message["role"] for message in messages)
+    kept: Final = tuple(convert_content_list_to_str(message) for message in screened if message["role"] in sent_roles)
+    if len(kept) == len(texts):
+        return kept
+    return ("\n".join(kept),) if kept else _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
 
 
 async def _screened_by(
@@ -206,7 +224,7 @@ async def _screened_by(
     request_data: Mapping[str, object],
     role: str,
     tool_call_id: str,
-) -> tuple[str, ...]:
+) -> RealtimeGuardrailBlock | tuple[str, ...]:
     if guardrail.use_native_lifecycle_hooks or not guardrail.uses_apply_guardrail_interface():
         return await _pre_call_hook_texts(guardrail, texts, request_data, role, tool_call_id)
     screened: Final = await guardrail.apply_guardrail(
@@ -230,11 +248,7 @@ async def _guardrail_outcome(
         if not _is_guardrail_block(error):
             verbose_logger.exception("[realtime guardrail] unexpected error in %s: %s", guardrail.guardrail_name, error)
             raise
-        return RealtimeGuardrailBlock(
-            message=guardrail.realtime_violation_message or _violation_text(error),
-            ends_session_on_violation=guardrail.on_violation == "end_session",
-            end_session_after_n_fails=guardrail.end_session_after_n_fails,
-        )
+        return _block(guardrail, _violation_text(error))
     return screened
 
 

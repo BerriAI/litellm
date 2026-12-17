@@ -1437,10 +1437,8 @@ class CustomGuardrail(CustomLogger):
         except Exception as e:
             enrich_http_exception_with_guardrail_context(e, self)
             raise
-        if result is None:
-            return tuple(messages)
-        if isinstance(result, dict):
-            scanned: Final = result.get("messages")
+        if result is None or isinstance(result, dict):
+            scanned: Final = (scan_request if result is None else result).get("messages")
             return tuple(scanned) if isinstance(scanned, list) else tuple(messages)
         if isinstance(result, str):
             rejection: Final = pre_call_rejection(result, self.guardrail_name)

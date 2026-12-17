@@ -43,6 +43,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.realtime_api import main as realtime_main
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     CallTypesLiteral,
     GenericGuardrailAPIInputs,
@@ -1902,11 +1903,11 @@ class HookMaskingGuardrail(CustomGuardrail):
     def __init__(self, masked_word: str) -> None:
         super().__init__(guardrail_name="hook_mask", event_hook=GuardrailEventHooks.pre_call, default_on=True)
         self.masked_word = masked_word
-        self.seen_messages: list[list[dict]] = []
+        self.seen_messages: list[list[AllMessageValues]] = []
 
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+    ) -> dict[str, object]:
         self.seen_messages.append(data["messages"])
         return {
             **data,

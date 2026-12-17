@@ -49,6 +49,7 @@ from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, Re
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
+from litellm.types.llms.openai import AllMessageValues
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 
@@ -2471,11 +2472,11 @@ class _KeywordHookGuardrail(CustomGuardrail):
     def __init__(self, keyword: str) -> None:
         super().__init__(guardrail_name="keyword-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
         self.keyword = keyword
-        self.seen_messages: list[list[dict]] = []
+        self.seen_messages: list[list[AllMessageValues]] = []
 
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+    ) -> dict[str, object]:
         self.seen_messages.append(data["messages"])
         if any(self.keyword in message["content"] for message in data["messages"]):
             raise HTTPException(status_code=400, detail="blocked by keyword-hook")
@@ -2499,7 +2500,7 @@ class _KeywordHookGuardrail(CustomGuardrail):
     ],
 )
 async def test_a_guardrail_that_screens_only_in_its_pre_call_hook_keeps_client_text_from_the_model(
-    item: dict, hook_message: dict, monkeypatch: pytest.MonkeyPatch
+    item: Mapping[str, object], hook_message: AllMessageValues, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     guardrail: Final = _KeywordHookGuardrail("test@example.com")
     monkeypatch.setattr(litellm, "callbacks", [guardrail])

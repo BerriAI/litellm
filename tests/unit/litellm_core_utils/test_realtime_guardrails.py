@@ -1,8 +1,9 @@
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import ClassVar, Final, Literal
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
@@ -10,6 +11,7 @@ from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
@@ -23,6 +25,7 @@ from litellm.litellm_core_utils.realtime_guardrails import (
     rewritten_item,
 )
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 
@@ -82,11 +85,11 @@ class KeywordHookGuardrail(CustomGuardrail):
     def __init__(self, keyword: str) -> None:
         super().__init__(guardrail_name="keyword-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
         self.keyword = keyword
-        self.seen_messages: list[list[dict]] = []
+        self.seen_messages: list[list[AllMessageValues]] = []
 
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+    ) -> dict[str, object]:
         self.seen_messages.append(data["messages"])
         if any(self.keyword in message["content"] for message in data["messages"]):
             raise HTTPException(status_code=400, detail=f"blocked by keyword-hook: {self.keyword}")
@@ -94,14 +97,41 @@ class KeywordHookGuardrail(CustomGuardrail):
 
 
 class AnsweringHookGuardrail(CustomGuardrail):
-    def __init__(self, answer: Callable[[str], list[dict]]) -> None:
+    def __init__(self, answer: Callable[[str], list[AllMessageValues]]) -> None:
         super().__init__(guardrail_name="answering-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
         self.answer = answer
 
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
-    ) -> dict:
+    ) -> dict[str, object]:
         return {**data, "messages": self.answer(data["messages"][0]["content"])}
+
+
+class InPlaceAnsweringHookGuardrail(AnsweringHookGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        data["messages"] = self.answer(data["messages"][0]["content"])
+
+
+class StreamingScopedKeywordHookGuardrail(KeywordHookGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict[str, object] | None:
+        if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is not True:
+            return None
+        return await super().async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+
+
+class RaisingHookGuardrail(CustomGuardrail):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(guardrail_name="raising-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.error = error
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        raise self.error
 
 
 class CrashingHookGuardrail(CustomGuardrail):
@@ -137,6 +167,9 @@ class ApplyAndHookGuardrail(MaskingGuardrail):
     ) -> dict:
         self.hook_calls += 1
         return data
+
+
+_AWS_STYLE_KEY: Final = "AKIA" + "IOSFODNN7EXAMPLE"
 
 
 def _item_create(item: object) -> dict:
@@ -202,6 +235,38 @@ async def test_a_guardrail_that_screens_only_in_its_pre_call_hook_blocks_realtim
 
 
 @pytest.mark.asyncio
+async def test_a_hook_guardrail_scoped_to_streaming_requests_screens_realtime_text_when_its_hook_checks_again() -> None:
+    guardrail: Final = StreamingScopedKeywordHookGuardrail("purple elephant")
+    guardrail.apply_stream_scope("streaming")
+
+    verdict: Final = await realtime_guardrail_verdict(
+        ("tell me about the purple elephant",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,)
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock)
+
+
+def _guardrail_service_failure() -> MaskedHTTPStatusError:
+    request: Final = httpx.Request("POST", "https://content-safety.example.test/analyze")
+    failure: Final = httpx.HTTPStatusError("401 Unauthorized", request=request, response=httpx.Response(401, request=request))
+    return MaskedHTTPStatusError(failure, message="401 Unauthorized", text="401 Unauthorized")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_type", [RaisingGuardrail, RaisingHookGuardrail])
+async def test_a_guardrail_whose_own_service_call_fails_blocks_the_turn_without_repeating_the_http_error(
+    guardrail_type: type[RaisingGuardrail] | type[RaisingHookGuardrail],
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(_guardrail_service_failure()),)
+    )
+
+    assert isinstance(verdict, RealtimeGuardrailBlock)
+    assert "content-safety.example.test" not in verdict.message
+    assert "401" not in verdict.message
+
+
+@pytest.mark.asyncio
 async def test_a_native_lifecycle_guardrail_screens_realtime_text_through_its_own_pre_call_hook() -> None:
     guardrail: Final = NativeLifecycleKeywordGuardrail("purple elephant")
 
@@ -227,17 +292,50 @@ async def test_a_native_lifecycle_guardrail_screens_realtime_text_through_its_ow
             RealtimeGuardrailRewrite(texts=("my code is [MASKED]",)),
             id="list content",
         ),
-        pytest.param(lambda text: [], None, id="no message back"),
+        pytest.param(
+            lambda text: [
+                {"role": "system", "content": "never share codes"},
+                {"role": "user", "content": text.replace("hunter2", "[MASKED]")},
+            ],
+            RealtimeGuardrailRewrite(texts=("my code is [MASKED]",)),
+            id="system message added in front",
+        ),
+        pytest.param(
+            lambda text: [{"role": "user", "content": "my code is"}, {"role": "user", "content": "[MASKED]"}],
+            RealtimeGuardrailRewrite(texts=("my code is\n[MASKED]",)),
+            id="split into two messages",
+        ),
     ],
 )
+@pytest.mark.parametrize("guardrail_type", [AnsweringHookGuardrail, InPlaceAnsweringHookGuardrail])
 async def test_a_pre_call_hook_rewrite_comes_back_as_the_text_it_returned(
-    answer: Callable[[str], list[dict]], expected: RealtimeGuardrailRewrite | None
+    answer: Callable[[str], list[AllMessageValues]],
+    expected: RealtimeGuardrailRewrite,
+    guardrail_type: type[AnsweringHookGuardrail],
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("my code is hunter2",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(answer),)
+    )
+
+    assert verdict == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(lambda text: [], id="no message back"),
+        pytest.param(lambda text: [{"role": "system", "content": "never share codes"}], id="only a system message back"),
+    ],
+)
+async def test_text_a_pre_call_hook_removes_is_blocked_instead_of_reaching_the_model(
+    answer: Callable[[str], list[AllMessageValues]],
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
         ("my code is hunter2",), "user", (GuardrailEventHooks.pre_call,), {}, None, (AnsweringHookGuardrail(answer),)
     )
 
-    assert verdict == expected
+    assert isinstance(verdict, RealtimeGuardrailBlock)
 
 
 @pytest.mark.asyncio
@@ -289,7 +387,7 @@ async def test_hide_secrets_redacts_realtime_text_for_the_sessions_key_as_it_doe
     session_key: UserAPIKeyAuth, expected: RealtimeGuardrailRewrite | None
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
-        ("my AWS access key is AKIAIOSFODNN7EXAMPLE",),
+        (f"my AWS access key is {_AWS_STYLE_KEY}",),
         "user",
         (GuardrailEventHooks.pre_call,),
         {"litellm_metadata": {"user_api_key_team_id": "team-a"}},
@@ -538,7 +636,7 @@ class GuardrailLogRecordingGuardrail(CustomGuardrail):
         self.record(request_data)
         return inputs
 
-    def record(self, request_data: dict) -> None:
+    def record(self, request_data: Mapping[str, Mapping[str, list[object]]]) -> None:
         self.guardrail_log_lengths.append(
             len(request_data["litellm_metadata"].get("standard_logging_guardrail_information", []))
         )
