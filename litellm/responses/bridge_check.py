@@ -790,17 +790,22 @@ def _with_nested_mappings(fields: Mapping[str, object]) -> tuple[Mapping[str, ob
     return (fields, *(nested for nested in map(str_keyed_mapping, fields.values()) if nested is not None))
 
 
+def _message_carries_a_media_slice(message: object) -> bool:
+    parts: Final = (
+        str_keyed_mapping(part) or {}
+        for part in as_object_list((str_keyed_mapping(message) or {}).get("content")) or ()
+    )
+    return any(_part_carries_a_media_slice(part) for part in parts)
+
+
+def _part_carries_a_media_slice(part: Mapping[str, object]) -> bool:
+    return any(not _GEMINI_MEDIA_SLICE_KEYS.isdisjoint(fields) for fields in _with_nested_mappings(part))
+
+
 def carries_a_media_slice(messages: object) -> bool:
     """Whether a content part asks Gemini to read only part of a file, a clip, or a sheet. Interactions has no
     field for these, so sending the request there reads and bills the whole file."""
-    parts: Final = (
-        str_keyed_mapping(part) or {}
-        for message in as_object_list(messages) or ()
-        for part in as_object_list((str_keyed_mapping(message) or {}).get("content")) or ()
-    )
-    return any(
-        not _GEMINI_MEDIA_SLICE_KEYS.isdisjoint(fields) for part in parts for fields in _with_nested_mappings(part)
-    )
+    return any(_message_carries_a_media_slice(message) for message in as_object_list(messages) or ())
 
 
 def _is_gemini_4_or_newer(model: str) -> bool:
