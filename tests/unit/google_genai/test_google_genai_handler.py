@@ -687,6 +687,7 @@ async def test_stream_generate_content_bridged_to_chat_completions_carries_the_p
 
     assert get_hidden_params_dict(stream) == {"additional_headers": provider_headers}
     assert [frame async for frame in stream] == []
+    await stream.aclose()
 
 
 @pytest.mark.asyncio
