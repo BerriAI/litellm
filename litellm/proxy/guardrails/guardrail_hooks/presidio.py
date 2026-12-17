@@ -674,6 +674,25 @@ def _token_holding(pii_tokens: Mapping[str, str], entity_type: str, original: st
     )
 
 
+def _token_for(
+    pii_tokens: Mapping[str, str], entity_type: str, seq: int, original: str, spare_numbers: Iterator[int]
+) -> str:
+    """
+    The token that masks ``original`` given the tokens ``pii_tokens`` already holds.
+
+    A value the map already holds keeps its token. Otherwise it takes ``<{entity_type}_{seq}>``,
+    or the next spare number no token holds yet when that one masks a different value.
+    """
+    numbered: Final = f"<{entity_type}_{seq}>"
+    return _token_holding(pii_tokens, entity_type, original) or (
+        numbered
+        if pii_tokens.get(numbered, original) == original
+        else next(
+            spare for spare in (f"<{entity_type}_{number}>" for number in spare_numbers) if spare not in pii_tokens
+        )
+    )
+
+
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     user_api_key_cache = None
     ad_hoc_recognizers: list[str] | None = None
@@ -1320,26 +1339,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
         # Every message and content part numbers its runs from 1 into this one map. A value
-        # another part already masked keeps that part's token, whatever its position here,
-        # and a token another part holds for a different value takes a spare number that no
-        # token in the map holds yet.
+        # already in the map keeps its token, whatever its position here, and a token the
+        # map holds for a different value takes a spare number that no token holds yet.
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
+        for seq, run in enumerate(runs, start=1):
+            original = text[run.start : run.end]
+            pii_tokens[_token_for(pii_tokens, run.entity_type, seq, original, spare_numbers)] = original
+            masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
 
         for seq, run in reversed(tuple(enumerate(runs, start=1))):
-            original = text[run.start : run.end]
-            numbered = f"<{run.entity_type}_{seq}>"
-            replacement = _token_holding(pii_tokens, run.entity_type, original) or (
-                numbered
-                if pii_tokens.get(numbered, original) == original
-                else next(
-                    spare
-                    for spare in (f"<{run.entity_type}_{number}>" for number in spare_numbers)
-                    if spare not in pii_tokens
-                )
-            )
-            pii_tokens[replacement] = original
-            new_text = new_text[: run.start] + replacement + new_text[run.end :]
-            masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
+            held = _token_for(pii_tokens, run.entity_type, seq, text[run.start : run.end], spare_numbers)
+            new_text = new_text[: run.start] + held + new_text[run.end :]
         return new_text
 
     async def anonymize_text(

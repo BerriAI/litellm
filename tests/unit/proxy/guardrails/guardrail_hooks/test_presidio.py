@@ -6378,6 +6378,21 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
             {"<PHONE_NUMBER_1>": "555-0100", "<PHONE_1>": "555-0100"},
             id="reuse-matches-the-exact-entity-type-not-a-prefix",
         ),
+        pytest.param(
+            (
+                (
+                    "Call Ann Lee. Ann Lee will confirm with Bob Ray.",
+                    [
+                        {"entity_type": "PERSON", "start": 5, "end": 12, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 14, "end": 21, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 40, "end": 47, "score": 0.85},
+                    ],
+                ),
+            ),
+            ("Call <PERSON_1>. <PERSON_1> will confirm with <PERSON_3>.",),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray"},
+            id="value-repeated-in-one-part-keeps-its-first-token",
+        ),
     ],
 )
 def test_numbered_tokens_stay_unique_across_parts_of_one_request(
