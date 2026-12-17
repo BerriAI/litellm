@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from typing import Final, Protocol
 
 from pydantic import SecretStr
-from sqlalchemy import inspect, select, text
+from sqlalchemy import Table, exists, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.migrate import ADVISORY_LOCK, VERSION_TABLE, engine_for, head_revision
 from litellm.proxy.control_plane.store.models import Entry, Kind
-from litellm.proxy.control_plane.store.schema import dataplanes, fleet_teams, roles
+from litellm.proxy.control_plane.store.schema import FLEET_TABLES, dataplanes, roles
 
 
 class Transaction(Protocol):
@@ -60,6 +60,8 @@ class PostgresTransaction:
         name_column: Final = table.c.id if change.kind == "dataplane" else table.c.name
         if change.op == "delete":
             await self.connection.execute(table.delete().where(name_column == change.name))
+            if change.kind == "dataplane":
+                await self._forget_fleet_targets(change.name)
             return
         values: Final = {
             name_column.name: change.name,
@@ -85,6 +87,11 @@ class PostgresTransaction:
             )
         )
 
+    async def _forget_fleet_targets(self, dataplane_id: str) -> None:
+        for resources, targets, link in FLEET_TABLES:
+            await self.connection.execute(targets.delete().where(targets.c.dataplane_id == dataplane_id))
+            await self.connection.execute(resources.delete().where(~exists().where(link == resources.c.id)))
+
 
 @dataclass(frozen=True, slots=True)
 class PostgresStore:
@@ -103,13 +110,12 @@ class PostgresStore:
             return tuple(result.scalars()) == (head_revision(),)
 
     @asynccontextmanager
-    async def transaction(self, *, fleet_team_id: str | None = None) -> AsyncGenerator[PostgresTransaction]:
+    async def transaction(self, *, lock: tuple[Table, str] | None = None) -> AsyncGenerator[PostgresTransaction]:
         async with self.engine.begin() as connection:
-            if fleet_team_id is not None:
-                # Wait for the team's reconciler before taking the global configuration lock.
-                await connection.execute(
-                    select(fleet_teams.c.id).where(fleet_teams.c.id == fleet_team_id).with_for_update()
-                )
+            if lock is not None:
+                table, row_id = lock
+                # Wait for the resource's reconciler before taking the global configuration lock.
+                await connection.execute(select(table.c.id).where(table.c.id == row_id).with_for_update())
             await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": ADVISORY_LOCK})
             yield PostgresTransaction(connection)
 

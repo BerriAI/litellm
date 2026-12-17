@@ -1,7 +1,8 @@
 import json
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import ClassVar, Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -2161,3 +2162,101 @@ class TestToolDescriptionScanNeedsARequestScan:
         finally:
             for cb_list, snapshot in zip(lists, snapshots):
                 cb_list[:] = snapshot
+
+
+@pytest.mark.parametrize(
+    ("registered", "requested", "error"),
+    [
+        (("mounted.Safe",), "mounted.Other", "Register"),
+        (("mounted.Other",), "mounted.Other", "Unable to initialize"),
+        (("missing.Safe",), "missing.Safe", "Unable to initialize"),
+    ],
+)
+def test_db_guardrail_rejects_unregistered_or_unloadable_class(
+    tmp_path: Path, registered: tuple[str, ...], requested: str, error: str
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    marker: Final = tmp_path / "constructed"
+    (tmp_path / "mounted.py").write_text(
+        "from pathlib import Path\n"
+        "class Other:\n"
+        "    def __init__(self, **kwargs):\n"
+        f"        Path({str(marker)!r}).touch()\n"
+    )
+    handler.register_mounted_classes(registered, str(tmp_path / "config.yaml"))
+    guardrail: Final = Guardrail(
+        guardrail_name="order-mask",
+        litellm_params=LitellmParams(guardrail=requested, mode=GuardrailEventHooks.pre_call),
+    )
+    with pytest.raises(ValueError, match=error):
+        handler.initialize_guardrail(guardrail, source="db")
+    assert not marker.exists()
+
+
+def test_mounted_class_registration_accepts_only_dotted_python_names(tmp_path: Path) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    with pytest.raises(ValueError, match="dotted Python class name"):
+        handler.register_mounted_classes(("mounted/handlers.Mask",), str(tmp_path / "config.yaml"))
+
+
+@pytest.fixture
+def mounted_handler(tmp_path: Path) -> InMemoryGuardrailHandler:
+    (tmp_path / "mounted.py").write_text(
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\nclass Mask(CustomGuardrail):\n    pass\n"
+    )
+    handler: Final = InMemoryGuardrailHandler()
+    handler.register_mounted_classes(("mounted.Mask",), str(tmp_path / "config.yaml"))
+    return handler
+
+
+def test_poll_removes_a_mounted_callback_when_the_saved_class_loses_activation(
+    mounted_handler: InMemoryGuardrailHandler,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import guardrail_from_db_row
+
+    fields: Final = {
+        "guardrail_id": "test-mount",
+        "guardrail_name": "mask",
+        "litellm_params": {"guardrail": "mounted.Mask", "mode": "pre_call"},
+    }
+    activated: Final = guardrail_from_db_row({**fields, "activated_mounted_class": "mounted.Mask"}.items())
+    different_class: Final = guardrail_from_db_row({**fields, "activated_mounted_class": "mounted.Other"}.items())
+    try:
+        assert mounted_handler.sync_guardrail_from_db(activated) is not None
+        assert mounted_handler.sync_guardrail_from_db(different_class) is None
+        assert mounted_handler.get_guardrail_by_id("test-mount") is None
+    finally:
+        mounted_handler.delete_in_memory_guardrail("test-mount")
+
+
+def test_reapplying_an_identical_mounted_guardrail_preserves_callback_order(
+    mounted_handler: InMemoryGuardrailHandler,
+) -> None:
+    import litellm
+
+    names: Final = ("first-mounted-mask", "second-mounted-mask")
+
+    def apply(name: str) -> None:
+        guardrail: Final = Guardrail(
+            guardrail_name=name,
+            litellm_params=LitellmParams(guardrail="mounted.Mask", mode=GuardrailEventHooks.pre_call),
+        )
+        prepared: Final = mounted_handler.prepare_mounted_guardrail(guardrail, guardrail_id=name)
+        assert prepared is not None
+        mounted_handler.install_mounted_guardrail(name, guardrail, prepared)
+
+    try:
+        for name in names:
+            apply(name)
+        apply(names[0])
+        assert (
+            tuple(
+                callback.guardrail_name
+                for callback in litellm.callbacks
+                if isinstance(callback, CustomGuardrail) and callback.guardrail_name in names
+            )
+            == names
+        )
+    finally:
+        for name in names:
+            mounted_handler.delete_in_memory_guardrail(name)
