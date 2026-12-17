@@ -90,17 +90,34 @@ def test_coreweave_wildcard_lists_prefixed_models() -> None:
 
     models: Final = get_known_models_from_wildcard("coreweave/*")
     assert _ROUTE in models
-    assert all(model.startswith("coreweave/") for model in models)
+    assert set(models) == litellm.coreweave_models
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_shared_models_have_the_same_prices_and_limits_under_either_prefix() -> None:
+def test_coreweave_excludes_text_only_models_from_image_routing() -> None:
+    from litellm.utils import is_vision_explicitly_disabled
+
+    for model in litellm.coreweave_models:
+        assert litellm.supports_vision(model) or is_vision_explicitly_disabled(model), model
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_coreweave_output_limits_leave_room_for_the_prompt() -> None:
+    for model in litellm.coreweave_models:
+        info: Final = litellm.get_model_info(model)
+        output: Final = litellm.get_max_tokens(model)
+        assert output == info["max_output_tokens"]
+        assert info["max_input_tokens"] is not None
+        assert output is None or output < info["max_input_tokens"], model
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_shared_models_have_the_same_prices_and_context_windows_under_either_prefix() -> None:
     fields: Final = (
         "input_cost_per_token",
         "cache_read_input_token_cost",
         "output_cost_per_token",
         "max_input_tokens",
-        "max_output_tokens",
     )
     for route in litellm.coreweave_models:
         wandb: Final = route.replace("coreweave/", "wandb/", 1)
