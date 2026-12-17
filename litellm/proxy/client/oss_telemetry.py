@@ -39,6 +39,10 @@ def _is_falsy(value: str | None) -> bool:
     return value is not None and value.strip().lower() in _FALSY
 
 
+def _is_ci_environment(env: Mapping[str, str]) -> bool:
+    return any(bool((value := env.get(var) or "").strip()) and not _is_falsy(value) for var in _CI_ENV_VARS)
+
+
 def cli_telemetry_enabled(env: Mapping[str, str] | None = None) -> bool:
     environ: Final = os.environ if env is None else env
     if (environ.get("LITELLM_LICENSE") or "").strip():
@@ -46,6 +50,8 @@ def cli_telemetry_enabled(env: Mapping[str, str] | None = None) -> bool:
     if _is_truthy(environ.get("LITELLM_AIRGAPPED")):
         return False
     if _is_truthy(environ.get("LITELLM_OFFLINE_MODE")):
+        return False
+    if _is_ci_environment(environ):
         return False
     if _is_truthy(environ.get("DO_NOT_TRACK")):
         return False
@@ -113,7 +119,7 @@ def build_cli_event(
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
             "os": platform.system().lower(),
             "arch": platform.machine().lower(),
-            "is_ci": any(bool(environ.get(var)) for var in _CI_ENV_VARS),
+            "is_ci": _is_ci_environment(environ),
             "ephemeral": ephemeral,
         },
     }

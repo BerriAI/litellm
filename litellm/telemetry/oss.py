@@ -1,5 +1,4 @@
 import functools
-import json
 import os
 import platform
 import sys
@@ -8,11 +7,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import Final, Literal, TypeAlias
+from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
-OSS_TELEMETRY_SCHEMA_VERSION: Final = 1
+from litellm.telemetry.oss_schema import (
+    KNOWN_CALLBACK_TYPES,
+    KNOWN_GUARDRAIL_TYPES,
+    OSS_TELEMETRY_SCHEMA_VERSION,
+    OssEventName,
+    OssSurface,
+    VolumeBucket,
+    validate_oss_event,
+)
+
 DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://events.litellm.ai/v1/events"
 DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS: Final = 86_400.0
 OSS_TELEMETRY_DOCS_URL: Final = "https://docs.litellm.ai/docs/proxy/telemetry"
@@ -29,79 +37,8 @@ _CI_ENV_VARS: Final = (
     "TF_BUILD",
 )
 
-OssEventName: TypeAlias = Literal[
-    "deployment_heartbeat",
-    "cli_command",
-    "feature_milestone",
-    "setting_toggled",
-]
-OssSurface: TypeAlias = Literal["gateway", "cli"]
-VolumeBucket: TypeAlias = Literal["0", "1-100", "100-10k", "10k-1M", "1M+"]
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = "JsonScalar | Sequence[JsonValue] | Mapping[str, JsonValue]"
-
-KNOWN_GUARDRAIL_TYPES: Final = frozenset(
-    {
-        "aporia",
-        "aim",
-        "azure_content_safety",
-        "bedrock",
-        "crowdstrike_aidr",
-        "enkryptai",
-        "generic_guardrail_api",
-        "guardrails_ai",
-        "javelin",
-        "lakera",
-        "lakera_v2",
-        "lasso",
-        "litellm_content_filter",
-        "model_armor",
-        "noma",
-        "openai_moderation",
-        "pangea",
-        "panw_prisma_airs",
-        "pillar",
-        "presidio",
-        "prompt_injection_detection",
-        "prompt_security",
-        "qualifire",
-        "tool_permission",
-        "tool_policy",
-        "unified_guardrail",
-        "zscaler_ai_guard",
-    }
-)
-
-KNOWN_CALLBACK_TYPES: Final = frozenset(
-    {
-        "arize",
-        "arize_phoenix",
-        "braintrust",
-        "clickhouse",
-        "datadog",
-        "datadog_llm_observability",
-        "gcs_bucket",
-        "helicone",
-        "langfuse",
-        "langfuse_otel",
-        "langsmith",
-        "lens",
-        "loki",
-        "mlflow",
-        "newrelic",
-        "openmeter",
-        "otel",
-        "otel_v1",
-        "otel_v2",
-        "posthog",
-        "prometheus",
-        "s3",
-        "s3_v2",
-        "sentry",
-        "signoz",
-        "weave",
-    }
-)
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -110,6 +47,10 @@ def _is_truthy(value: str | None) -> bool:
 
 def _is_falsy(value: str | None) -> bool:
     return value is not None and value.strip().lower() in _FALSY
+
+
+def _is_ci_environment(env: Mapping[str, str]) -> bool:
+    return any(bool((value := env.get(var) or "").strip()) and not _is_falsy(value) for var in _CI_ENV_VARS)
 
 
 def oss_telemetry_enabled(
@@ -125,6 +66,8 @@ def oss_telemetry_enabled(
     if _is_truthy(environ.get("LITELLM_AIRGAPPED")):
         return False
     if _is_truthy(environ.get("LITELLM_OFFLINE_MODE")):
+        return False
+    if _is_ci_environment(environ):
         return False
     if _is_truthy(environ.get("DO_NOT_TRACK")):
         return False
@@ -327,7 +270,7 @@ def detect_runtime_environment(
         python_version=f"{sys.version_info.major}.{sys.version_info.minor}",
         os_name=platform.system().lower(),
         arch=platform.machine().lower(),
-        is_ci=any(_is_truthy(environ.get(var)) or bool(environ.get(var)) for var in _CI_ENV_VARS),
+        is_ci=_is_ci_environment(environ),
         is_docker=_is_truthy(environ.get("LITELLM_DOCKER")) or check_dockerenv(),
         is_k8s=bool(environ.get("KUBERNETES_SERVICE_HOST")),
     )
@@ -404,14 +347,18 @@ def build_event_payload(
     distinct_id: str,
     properties: Mapping[str, JsonValue],
 ) -> Mapping[str, JsonValue]:
-    return {
-        "schema_version": OSS_TELEMETRY_SCHEMA_VERSION,
-        "event": event,
-        "surface": surface,
-        "distinct_id": distinct_id,
-        "properties": dict(properties),
-    }
+    validated: Final = validate_oss_event(
+        {
+            "schema_version": OSS_TELEMETRY_SCHEMA_VERSION,
+            "event": event,
+            "surface": surface,
+            "distinct_id": distinct_id,
+            "properties": dict(properties),
+        }
+    )
+    return validated.model_dump(mode="json", exclude_none=True)
 
 
 def serialize_event_payload(payload: Mapping[str, JsonValue]) -> bytes:
-    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    validated: Final = validate_oss_event(payload)
+    return validated.model_dump_json(exclude_none=True).encode("utf-8")

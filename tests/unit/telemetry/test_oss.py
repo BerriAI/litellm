@@ -1,11 +1,14 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from litellm.proxy.client.oss_telemetry import build_cli_event, cli_telemetry_enabled
 from litellm.telemetry.oss import (
     DEFAULT_OSS_TELEMETRY_ENDPOINT,
+    JsonValue,
     OssActivityTracker,
+    build_event_payload,
     builtin_known_models,
     canonical_callback_type,
     canonical_guardrail_type,
@@ -16,8 +19,10 @@ from litellm.telemetry.oss import (
     maybe_emit_first_run_notice,
     oss_telemetry_enabled,
     oss_telemetry_endpoint,
+    serialize_event_payload,
     volume_bucket,
 )
+from litellm.telemetry.oss_schema import validate_oss_event
 
 
 @pytest.mark.parametrize(
@@ -28,6 +33,10 @@ from litellm.telemetry.oss import (
         ({"LITELLM_LICENSE": "ent-license-token"}, False, False),
         ({"LITELLM_AIRGAPPED": "true"}, False, False),
         ({"LITELLM_OFFLINE_MODE": "true"}, False, False),
+        ({"CI": "true"}, False, False),
+        ({"GITHUB_ACTIONS": "true"}, False, False),
+        ({"JENKINS_URL": "https://ci.example.com"}, False, False),
+        ({"CI": "false"}, False, True),
         ({"DO_NOT_TRACK": "1"}, False, False),
         ({"DO_NOT_TRACK": "true"}, False, False),
         ({"LITELLM_TELEMETRY": "false"}, False, False),
@@ -50,6 +59,9 @@ def test_oss_telemetry_enabled_honors_enterprise_and_opt_out_env(
         ({}, True),
         ({"LITELLM_LICENSE": "ent-license-token"}, False),
         ({"LITELLM_OFFLINE_MODE": "true"}, False),
+        ({"CI": "true"}, False),
+        ({"GITHUB_ACTIONS": "true"}, False),
+        ({"CI": "false"}, True),
         ({"DO_NOT_TRACK": "1"}, False),
         ({"LITELLM_TELEMETRY": "false"}, False),
         ({"LITELLM_TELEMETRY_DISABLED": "true"}, False),
@@ -212,3 +224,66 @@ def test_corrupt_telemetry_id_file_is_replaced_without_crashing(tmp_path: Path) 
     repaired_id, ephemeral = load_or_create_machine_id(config_dir)
     assert repaired_id == event["distinct_id"]
     assert ephemeral is False
+
+
+def test_oss_schema_rejects_undeclared_fields_and_invalid_enums() -> None:
+    valid_props: dict[str, JsonValue] = {
+        "litellm_version": "1.115.0",
+        "python_version": "3.12",
+        "os": "linux",
+        "arch": "x86_64",
+        "volume_bucket": "1-100",
+        "used_in_last_24h": {"requests": True, "guardrails": ["presidio"], "callbacks": ["otel_v2"]},
+    }
+    payload = build_event_payload(
+        event="deployment_heartbeat",
+        surface="gateway",
+        distinct_id="abc123",
+        properties=valid_props,
+    )
+    assert b'"deployment_heartbeat"' in serialize_event_payload(payload)
+
+    with pytest.raises(ValidationError):
+        validate_oss_event(
+            {
+                "schema_version": 1,
+                "event": "deployment_heartbeat",
+                "surface": "gateway",
+                "distinct_id": "abc123",
+                "properties": {**valid_props, "prompt": "secret user prompt"},
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        validate_oss_event(
+            {
+                "schema_version": 1,
+                "event": "deployment_heartbeat",
+                "surface": "gateway",
+                "distinct_id": "abc123",
+                "properties": {**valid_props, "guardrail_types": ["private_corp_guardrail"]},
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        validate_oss_event(
+            {
+                "schema_version": 1,
+                "event": "feature_milestone",
+                "surface": "gateway",
+                "distinct_id": "abc123",
+                "properties": {"milestone": "undeclared_milestone"},
+            }
+        )
+
+
+def test_cli_event_validates_against_strict_oss_schema(tmp_path: Path) -> None:
+    event = build_cli_event(
+        command="lite",
+        subcommand="models",
+        litellm_version="1.115.0",
+        env={"XDG_CONFIG_HOME": str(tmp_path)},
+    )
+    validated = validate_oss_event(event)
+    assert validated.event == "cli_command"
+    assert validated.surface == "cli"
