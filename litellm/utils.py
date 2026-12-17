@@ -7529,18 +7529,23 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
+        plain_model: Final = _strip_api_routing_prefix(model, None)
         get_llm_provider: Final = litellm_utils.get_llm_provider
         model, custom_llm_provider, _, _ = get_llm_provider(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
-        plain_model: Final = _strip_api_routing_prefix(model, custom_llm_provider)
-        if plain_model in litellm.model_cost:  # check if extracted model is in model_list
-            if "max_output_tokens" in litellm.model_cost[plain_model]:
-                return litellm.model_cost[plain_model]["max_output_tokens"]
-        else:
+        registered_model: Final = next(
+            (
+                name
+                for name in (model, plain_model, _strip_api_routing_prefix(model, custom_llm_provider))
+                if name in litellm.model_cost
+            ),
+            None,
+        )
+        if registered_model is None:
             raise Exception()
-        return None
+        return litellm.model_cost[registered_model].get("max_output_tokens")
     except Exception:
         raise Exception(
             f"Model {model} isn't mapped yet. Add it here - https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json"

@@ -548,6 +548,31 @@ def test_get_max_tokens_of_a_routed_name_is_the_plain_model_output_limit(
     assert litellm.get_max_tokens(routed_model) == litellm.get_max_tokens(plain_model)
 
 
+def test_get_max_tokens_of_a_routed_name_reads_the_provider_row_its_plain_name_reads(
+    local_model_cost_map: None,
+) -> None:
+    bare_limit: Final = litellm.get_max_tokens("gpt-4o")
+    assert bare_limit is not None
+    litellm.register_model({"azure/gpt-4o": {"max_output_tokens": bare_limit + 1, "litellm_provider": "azure"}})
+
+    assert (litellm.get_max_tokens("azure/responses/gpt-4o"), litellm.get_max_tokens("azure/gpt-4o")) == (
+        bare_limit + 1,
+        bare_limit + 1,
+    )
+
+
+def test_get_max_tokens_prefers_an_output_limit_registered_under_the_routed_name(local_model_cost_map: None) -> None:
+    plain_limit: Final = litellm.get_max_tokens("openai/gpt-4o")
+    assert plain_limit is not None
+
+    litellm.register_model({"responses/gpt-4o": {"max_output_tokens": plain_limit + 1, "litellm_provider": "openai"}})
+
+    assert (litellm.get_max_tokens("openai/responses/gpt-4o"), litellm.get_max_tokens("openai/gpt-4o")) == (
+        plain_limit + 1,
+        plain_limit,
+    )
+
+
 @pytest.mark.parametrize("model", ["openai/responses/gpt-3.5-turbo", "openai/gpt-3.5-turbo"])
 def test_router_pre_call_check_rejects_a_prompt_over_the_context_window_for_routed_and_plain_names_alike(
     local_model_cost_map: None, model: str
