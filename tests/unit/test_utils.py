@@ -13939,3 +13939,45 @@ def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str
 
     assert len(tokens) == litellm.token_counter(model=model, text=text)
     assert litellm.decode(model=model, tokens=tokens) == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_best_effort_drops_unsupported_params_without_forwarding_the_flag(
+    use_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model: Final = "gpt-6.3-astra"
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json={"model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}]}
+    )
+    options: Final = dict(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        api_key="<API_KEY>",
+        temperature=0.3,
+        best_effort=True,
+    )
+
+    async def send(params: Mapping[str, object]) -> None:
+        if use_async:
+            await litellm.acompletion(**params)
+        else:
+            litellm.completion(**params)
+
+    await send(options)
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "temperature" not in body
+    assert "best_effort" not in body
+    assert "drop_params" not in body
+    with pytest.raises(litellm.UnsupportedParamsError):
+        await send({**options, "drop_params": False})
+
+
+def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "best_effort", True, raising=False)
+    assert litellm.drop_params is True
+    monkeypatch.setattr(litellm, "drop_params", False)
+    assert litellm.best_effort is False
