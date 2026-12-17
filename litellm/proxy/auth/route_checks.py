@@ -93,6 +93,7 @@ _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = 
         ("GET", "/skill-hub/skills/{name}/archive"),
     ),
     "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
+    "hosted_connector_routes": (("GET", "/v1/mcp/connectors"), ("POST", "/v1/mcp/connectors")),
 }
 """Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
 skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
