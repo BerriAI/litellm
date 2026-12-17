@@ -2357,7 +2357,10 @@ def get_async_httpx_client(
         if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
         else ""
     )
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider
+    _shared_session_key_part: Final = f"shared_session_{id(shared_session)}" if shared_session is not None else ""
+    _cache_key_name: Final = (
+        "async_httpx_client" + _params_key_name + _keepalive_key_part + _shared_session_key_part + llm_provider
+    )
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
