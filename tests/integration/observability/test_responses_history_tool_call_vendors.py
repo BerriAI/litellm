@@ -44,6 +44,11 @@ def _as_text_parts(row: JsonValue) -> JsonValue:
     )
 
 
+def _with_tool_content(row: JsonValue, content: JsonValue) -> JsonValue:
+    fields: Final = object_value(row)
+    return {**fields, "content": content} if fields.get("role") == "tool" else row
+
+
 def _vendor(request: Request) -> Reply:
     vendor: Final = request.target.split("/")[1]
     body: Final = _JSON.validate_json(request.body)
@@ -54,6 +59,16 @@ def _vendor(request: Request) -> Reply:
         "generic-rows-parts": {
             "action": "NONE",
             "structured_messages": [_as_text_parts(row) for row in _rewritten(body.get("structured_messages"))],
+        },
+        "generic-rows-null": {
+            "action": "NONE",
+            "structured_messages": [
+                _with_tool_content(row, None) for row in _rewritten(body.get("structured_messages"))
+            ],
+        },
+        "generic-rows-empty": {
+            "action": "NONE",
+            "structured_messages": [_with_tool_content(row, []) for row in _rewritten(body.get("structured_messages"))],
         },
         "generic-rows-added": {
             "action": "NONE",
@@ -113,7 +128,15 @@ def _config(directory: Path, provider: Wire, vendor: Wire) -> Path:
             _guardrail(
                 name, guardrail="generic_guardrail_api", api_base=f"{vendor.url}/{name}", api_key="synthetic-generic"
             )
-            for name in ("generic", "generic-fewer", "generic-rows", "generic-rows-parts", "generic-rows-added")
+            for name in (
+                "generic",
+                "generic-fewer",
+                "generic-rows",
+                "generic-rows-parts",
+                "generic-rows-null",
+                "generic-rows-empty",
+                "generic-rows-added",
+            )
         ),
         *(
             _guardrail(
@@ -350,6 +373,17 @@ def test_a_vendor_row_rewrite_of_an_mcp_result_as_text_parts_lands_on_its_mcp_ca
     assert rig.provider_input() == [
         _user("go"),
         {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+@pytest.mark.parametrize("answer", ["generic-rows-null", "generic-rows-empty"], ids=["content null", "content []"])
+def test_a_vendor_row_rewrite_that_empties_an_mcp_result_empties_it_on_its_mcp_call(rig: Rig, answer: str) -> None:
+    status, text = rig.responses(answer, {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": ""},
         _user("and now?"),
     ]
 
