@@ -344,8 +344,8 @@ def _path_through_referenced_rows(
     referenced_rows: Sequence[Mapping[str, object]], request_ids: Sequence[str]
 ) -> tuple[str, ...] | None:
     """The response ids to replay, root first, ending at the referenced response, or None without a stored path. A
-    path names each turn by the id its response carried, which is the row's ``provider_response_id``, or its
-    ``request_id`` on a row logged before that column existed."""
+    path names each replayed turn by its row's ``request_id``, which no other row shares. A turn whose lookup missed
+    is named by the id its response carried, which is the row's ``provider_response_id``."""
     stored_path: Final = next(
         (path for path in map(_stored_previous_response_ids, referenced_rows) if path is not None), None
     )
@@ -814,10 +814,7 @@ class ResponsesSessionHandler:
             previous_response_ids=(
                 tuple(
                     _REQUEST_IDS_ADAPTER.validate_python(
-                        [
-                            spend_log.get("provider_response_id") or spend_log["request_id"]
-                            for spend_log in all_spend_logs[:replayed_turns]
-                        ]
+                        [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
                     )
                 )
                 if all_spend_logs

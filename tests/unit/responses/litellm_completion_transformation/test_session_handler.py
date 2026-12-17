@@ -1746,7 +1746,7 @@ async def test_a_response_id_finds_the_turns_logged_under_ids_of_their_own():
         )
 
     assert [row["request_id"] for row in spend_logs] == ["row-root", "row-child"]
-    assert session["previous_response_ids"] == ("resp_root", "resp_child")
+    assert session["previous_response_ids"] == ("row-root", "row-child")
 
 
 @pytest.mark.asyncio
