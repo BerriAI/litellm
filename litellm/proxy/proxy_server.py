@@ -3106,7 +3106,7 @@ def _build_oss_feature_snapshot() -> GatewayFeatureSnapshot:
     guardrail_names: Final = tuple(
         str(_str_mapping(entry.get("litellm_params")).get("guardrail", "")) for entry in guardrail_entries
     )
-    router_models: Final = _mapping_items(llm_router.registry().deployments()) if llm_router is not None else ()
+    router_models: Final = _mapping_items(llm_router.registry().all()) if llm_router is not None else ()
     model_list_cfg: Final = router_models if router_models else _mapping_items(config_map.get("model_list"))
     known_models: Final = builtin_known_models()
     general_settings_map: Final = _str_mapping(globals().get("general_settings"))
