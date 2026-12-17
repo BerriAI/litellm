@@ -1,0 +1,93 @@
+import json
+from typing import Final
+
+import pytest
+import respx
+
+import litellm
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+
+_MODEL: Final = "zai-org/GLM-5.3-Flash"
+_ROUTE: Final = f"coreweave/{_MODEL}"
+_BASE: Final = "https://api.inference.wandb.ai/v1"
+
+
+def test_shared_endpoint_keeps_coreweave_and_wandb_credentials_separate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORGE_API_KEY", "forge")
+    monkeypatch.setenv("COREWEAVE_API_KEY", "fallback")
+    monkeypatch.setenv("WANDB_API_KEY", "wandb")
+    monkeypatch.delenv("COREWEAVE_API_BASE", raising=False)
+    monkeypatch.delenv("WANDB_API_BASE", raising=False)
+
+    assert get_llm_provider(model=_ROUTE) == (_MODEL, "coreweave", "forge", _BASE)
+    assert get_llm_provider(model=f"wandb/{_MODEL}") == (_MODEL, "wandb", "wandb", _BASE)
+    assert get_llm_provider(model=_MODEL, api_base=_BASE) == (_MODEL, "wandb", "wandb", _BASE)
+
+
+def test_wandb_credentials_alone_do_not_enable_coreweave(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FORGE_API_KEY", raising=False)
+    monkeypatch.delenv("COREWEAVE_API_KEY", raising=False)
+    monkeypatch.setenv("WANDB_API_KEY", "wandb")
+
+    assert litellm.validate_environment(_ROUTE) == {"keys_in_environment": False, "missing_keys": ["FORGE_API_KEY"]}
+    with pytest.raises(litellm.AuthenticationError, match="FORGE_API_KEY"):
+        litellm.completion(model=_ROUTE, messages=[{"role": "user", "content": "Hi"}])
+
+
+def test_coreweave_accepts_fallback_credentials_and_explicit_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FORGE_API_KEY", raising=False)
+    monkeypatch.setenv("COREWEAVE_API_KEY", "fallback")
+    monkeypatch.setenv("COREWEAVE_API_BASE", "https://env.example/v1")
+
+    assert litellm.validate_environment(_ROUTE) == {"keys_in_environment": True, "missing_keys": []}
+    assert get_llm_provider(model=_ROUTE) == (_MODEL, "coreweave", "fallback", "https://env.example/v1")
+    assert get_llm_provider(model=_ROUTE, api_key="explicit", api_base="https://custom.example/v1") == (
+        _MODEL,
+        "coreweave",
+        "explicit",
+        "https://custom.example/v1",
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_coreweave_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json={
+            "id": "chatcmpl_test",
+            "object": "chat.completion",
+            "created": 1,
+            "model": _MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        }
+    )
+    response: Final = litellm.completion(
+        model=_ROUTE, messages=[{"role": "user", "content": "Hi"}], api_key="explicit", max_completion_tokens=64
+    )
+
+    request: Final = route.calls.last.request
+    assert json.loads(request.content) == {
+        "model": _MODEL,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 64,
+    }
+    assert request.headers["authorization"].split() == ["Bearer", "explicit"]
+    row: Final = litellm.model_cost[_ROUTE]
+    expected: Final = (
+        6 * row["input_cost_per_token"] + 4 * row["cache_read_input_token_cost"] + 2 * row["output_cost_per_token"]
+    )
+    assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_coreweave_wildcard_lists_prefixed_models() -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+
+    models: Final = get_known_models_from_wildcard("coreweave/*")
+    assert _ROUTE in models
+    assert all(model.startswith("coreweave/") for model in models)

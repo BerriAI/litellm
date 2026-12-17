@@ -9325,6 +9325,9 @@ def validate_environment(
                 keys_in_environment = True
             else:
                 missing_keys.append("NEBIUS_API_KEY")
+        elif custom_llm_provider == "coreweave":
+            if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
+                missing_keys.append("FORGE_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
                 keys_in_environment = True
