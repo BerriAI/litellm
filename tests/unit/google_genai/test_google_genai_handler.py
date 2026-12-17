@@ -623,25 +623,39 @@ class _ChatStreamWithProviderHeaders:
 
 @pytest.mark.asyncio
 async def test_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():
-    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.common_request_processing import _bridged_provider_headers
     from litellm.types.utils import Choices, Message, ModelResponse
 
-    provider_headers: Final = {"llm_provider-x-served-model": "served-model-1"}
     completion: Final = ModelResponse(
         id="chatcmpl-1",
         model="test-model",
         choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="hi"))],
     )
-    completion._hidden_params = {"additional_headers": provider_headers, "model_id": "chat-deployment"}
+    completion._hidden_params = {
+        "additional_headers": {"llm_provider-x-served-model": "served-model-1"},
+        "model_id": "chat-deployment",
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="agenerate_content",
+        start_time=1234567890,
+        litellm_call_id="test-call-123",
+        function_id="test-function-123",
+    )
 
     with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
         result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
             model="test-model",
             contents=[{"role": "user", "parts": [{"text": "hi"}]}],
             litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            litellm_logging_obj=logging_obj,
         )
 
-    assert get_hidden_params_dict(result) == {"additional_headers": provider_headers}
+    assert _bridged_provider_headers(result, logging_obj) == {"llm_provider-x-served-model": "served-model-1"}
+    assert "_hidden_params" not in result
 
 
 @pytest.mark.asyncio

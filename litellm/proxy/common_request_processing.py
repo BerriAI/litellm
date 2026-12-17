@@ -2854,23 +2854,28 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
-def _anthropic_messages_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
-    if not isinstance(response, dict) or logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
-        return {}
-    recorded: Final = logging_obj.model_call_details.get("response_headers")
-    bridged: Final = get_hidden_params_dict(logging_obj.bridged_model_response).get("additional_headers")
-    if not isinstance(recorded, Mapping) and not isinstance(bridged, Mapping):
-        return {}
-    provider_headers: Final[Mapping[str, object]] = (
-        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
-        if isinstance(recorded, Mapping)
-        else _RESPONSE_HEADERS.validate_python(bridged)
-    )
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
     return {
         name: sendable
         for name, value in provider_headers.items()
         if (sendable := _sendable_header_value(str(value))) is not None
     }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    recorded: Final = logging_obj.model_call_details.get("response_headers")
+    bridged: Final = get_hidden_params_dict(logging_obj.bridged_model_response).get("additional_headers")
+    if not isinstance(recorded, Mapping) and not isinstance(bridged, Mapping):
+        return {}
+    return _sendable_provider_headers(
+        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
+        if isinstance(recorded, Mapping)
+        else _RESPONSE_HEADERS.validate_python(bridged)
+    )
 
 
 def _get_cost_breakdown_from_logging_obj(
@@ -5092,7 +5097,7 @@ class ProxyBaseLLMRequestProcessing:
                 ),
             )
 
-        fastapi_response.headers.update(_anthropic_messages_provider_headers(response, logging_obj))
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,

@@ -131,12 +131,15 @@ def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
 _PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
+def provider_headers(obj: object) -> Mapping[str, object]:
+    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
+    return dict(_PROVIDER_HEADERS.validate_python(headers)) if isinstance(headers, Mapping) else {}
+
+
 def provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
     """The hidden params a bridged response keeps from the response it was translated from."""
-    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
-    if not isinstance(headers, Mapping):
-        return {}
-    return {"additional_headers": dict(_PROVIDER_HEADERS.validate_python(headers))}
+    headers: Final = provider_headers(obj)
+    return {"additional_headers": headers} if headers else {}
 
 
 def recorded_model_prefix(obj: object) -> str | None:

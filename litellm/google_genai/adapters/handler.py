@@ -5,7 +5,7 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import provider_headers_hidden_params
+from litellm.litellm_core_utils.hidden_params import provider_headers, provider_headers_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -40,13 +40,13 @@ def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsPar
 
 
 def _generate_content_response(
-    completion_response: object,
+    completion_response: object, adapter_kwargs: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the generateContent body the handlers already return
-    translated: Final = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-        cast(ModelResponse, completion_response)
-    )
-    hidden_params: Final = provider_headers_hidden_params(completion_response)
-    return {**translated, "_hidden_params": dict(hidden_params)} if hidden_params else translated
+    outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
+    bridged_headers: Final = provider_headers(completion_response)
+    if isinstance(outer_logging_obj, LiteLLMLoggingObj) and bridged_headers:
+        outer_logging_obj.record_bridged_provider_headers(bridged_headers)
+    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(cast(ModelResponse, completion_response))
 
 
 class GenerateContentToCompletionHandler:
@@ -136,7 +136,7 @@ class GenerateContentToCompletionHandler:
             # This can happen in error cases or when stream is not properly supported
             if not hasattr(completion_response, "__aiter__"):
                 # If it's not a stream, treat it as a regular response
-                return _generate_content_response(completion_response)
+                return _generate_content_response(completion_response, kwargs)
             else:
                 # Transform streaming completion response to generate_content format
                 transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
@@ -147,7 +147,7 @@ class GenerateContentToCompletionHandler:
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            return _generate_content_response(completion_response)
+            return _generate_content_response(completion_response, kwargs)
 
     @staticmethod
     def generate_content_handler(
@@ -194,7 +194,7 @@ class GenerateContentToCompletionHandler:
             # This can happen in error cases or when stream is not properly supported
             if not hasattr(completion_response, "__iter__"):
                 # If it's not a stream, treat it as a regular response
-                return _generate_content_response(completion_response)
+                return _generate_content_response(completion_response, kwargs)
             else:
                 # Transform streaming completion response to generate_content format
                 transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
@@ -205,4 +205,4 @@ class GenerateContentToCompletionHandler:
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            return _generate_content_response(completion_response)
+            return _generate_content_response(completion_response, kwargs)
