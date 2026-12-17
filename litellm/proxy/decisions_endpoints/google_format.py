@@ -141,6 +141,10 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
             assert_never(instructions)
 
 
+def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
+    return not isinstance(block, GoogleDecisionsMedia) or block.type not in ("audio", "video") or block.data is not None
+
+
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
     return tuple(f"{owner} field `{name}`" for name in model.model_extra or {})
 
@@ -159,6 +163,7 @@ def _unsupported(body: GoogleDecisionsRequestBody) -> tuple[str, ...]:
         dict.fromkeys(
             (
                 *(("document input",) if any(block.type == "document" for block in blocks) else ()),
+                *(f"{block.type} block without `data`" for block in blocks if not _carried(block)),
                 *chain.from_iterable(_extra_fields(f"{block.type} block", block) for block in blocks),
                 *chain.from_iterable(_extra_fields("text block", block) for block in instruction_blocks),
                 *chain.from_iterable(_extra_fields("question", question) for question in body.questions.values()),
@@ -217,7 +222,9 @@ def _media_field(
     field: str, kind: Literal["image", "audio", "video"], blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
 ) -> Mapping[str, JsonValue]:
     entries: Final = [
-        _media(block) for block in blocks if isinstance(block, GoogleDecisionsMedia) and block.type == kind
+        _media(block)
+        for block in blocks
+        if isinstance(block, GoogleDecisionsMedia) and block.type == kind and _carried(block)
     ]
     return {field: entries} if entries else {}
 

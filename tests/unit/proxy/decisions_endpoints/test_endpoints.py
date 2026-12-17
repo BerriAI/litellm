@@ -3364,8 +3364,12 @@ def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_wa
             {"type": "image", "data": "AA==", "mime_type": "image/png", "resolution": "high"},
             "image block field `resolution`",
         ),
+        (
+            {"type": "audio", "uri": "https://example.com/call.mp3", "mime_type": "audio/mpeg"},
+            "audio block without `data`",
+        ),
     ),
-    ids=("document", "block_field"),
+    ids=("document", "block_field", "audio_uri"),
 )
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort"))
 def test_a_google_field_the_proxy_cannot_send_is_a_400_unless_drop_params_drops_it(
@@ -3394,4 +3398,4 @@ def test_a_google_field_the_proxy_cannot_send_is_a_400_unless_drop_params_drops_
     assert dropped.status_code == 200, dropped.text
     sent_input: Final = json.loads(upstream.calls[0].request.content)["input"]
     assert sent_input[0] == _GOOGLE_INPUT[0]
-    assert [block for block in sent_input[1:] if block["type"] == "document" or "resolution" in block] == []
+    assert [block for block in sent_input[1:] if block["type"] in ("document", "audio") or "resolution" in block] == []
