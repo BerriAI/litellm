@@ -15477,8 +15477,7 @@ async def test_roster_user_ids_for_email_match_what_team_info_shows(email, user_
     assert find_many.await_count == user_lookups
     if user_lookups:
         assert find_many.await_args.kwargs["where"] == {
-            "user_id": {"in": ("no-email-on-roster", "blank-email-on-roster")},
-            "user_email": email,
+            "AND": ({"user_email": email}, {"user_id": {"in": ["no-email-on-roster", "blank-email-on-roster"]}})
         }
 
 

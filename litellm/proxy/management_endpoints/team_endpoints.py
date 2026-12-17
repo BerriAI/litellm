@@ -4513,12 +4513,11 @@ async def _roster_user_ids_for_email(
     if not user_email:
         return ()
     no_roster_email_ids: Final = tuple(m.user_id for m in roster if not m.user_email and m.user_id is not None)
-    users_with_email: Final = (
-        await UserRepository(prisma_client, use_writer=True).table.find_many(
-            where={"user_id": {"in": no_roster_email_ids}, "user_email": user_email}
-        )
-        if no_roster_email_ids
-        else ()
+    users_with_email: Final = await find_many_in(
+        UserRepository(prisma_client, use_writer=True).table,
+        "user_id",
+        no_roster_email_ids,
+        where={"user_email": user_email},
     )
     user_ids_with_email: Final = frozenset(user.user_id for user in users_with_email)
     return tuple(
