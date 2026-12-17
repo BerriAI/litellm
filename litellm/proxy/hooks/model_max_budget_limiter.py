@@ -22,6 +22,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.batch_utils import (
     ChargeOnceJob,
     defers_batch_cost,
@@ -665,6 +666,8 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
 
 def _bedrock_profile_id(model: str) -> str:
     _, bedrock_model_id = split_bedrock_region_path(model)
+    if not contains_bedrock_arn(bedrock_model_id):
+        return bedrock_model_id
     return extract_model_name_from_bedrock_arn(bedrock_model_id)
 
 
