@@ -225,6 +225,8 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
 
+    from litellm.provider_plugins import ProviderMetadata
+
 router: Final = APIRouter()
 
 
@@ -1918,8 +1920,26 @@ def update_db_model(
 
 
 class PluginProviderInfo(ProviderCreateInfo):
+    model_config = ConfigDict(frozen=True)
+
     logo: str | None
     models: tuple[str, ...]
+
+
+def _plugin_provider_info(prefix: str, metadata: "ProviderMetadata") -> PluginProviderInfo:
+    return PluginProviderInfo(
+        provider=prefix,
+        litellm_provider=prefix,
+        provider_display_name=metadata.display_name or prefix,
+        logo=metadata.logo,
+        models=tuple(f"{prefix}/{name}" for name in metadata.models),
+        default_model_placeholder=f"{prefix}/model",
+        credential_fields=[
+            ProviderCredentialField(
+                key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
+            )
+        ],
+    )
 
 
 @router.get(
@@ -1932,29 +1952,11 @@ async def get_provider_plugins() -> tuple[PluginProviderInfo, ...]:
     from litellm.llms.custom_llm import CustomLLM
     from litellm.provider_plugins import plugin_metadata
 
-    providers: Final = list[PluginProviderInfo]()
-    for entry in litellm.custom_provider_map:
-        handler = entry["custom_handler"]
-        if not entry.get("is_plugin") or not isinstance(handler, CustomLLM):
-            continue
-        prefix = entry["provider"]
-        metadata = plugin_metadata(handler)
-        providers.append(
-            PluginProviderInfo(
-                provider=prefix,
-                litellm_provider=prefix,
-                provider_display_name=metadata.display_name or prefix,
-                logo=metadata.logo,
-                models=tuple(f"{prefix}/{name}" for name in metadata.models),
-                default_model_placeholder=f"{prefix}/model",
-                credential_fields=[
-                    ProviderCredentialField(
-                        key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
-                    )
-                ],
-            )
-        )
-    return tuple(providers)
+    return tuple(
+        _plugin_provider_info(entry["provider"], plugin_metadata(entry["custom_handler"]))
+        for entry in litellm.custom_provider_map
+        if entry.get("is_plugin") and isinstance(entry["custom_handler"], CustomLLM)
+    )
 
 
 @router.get(
