@@ -304,6 +304,20 @@ def _override_row_cost(
     response: object | None,
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
+    if is_decisions_call_type(call_type):
+        decision_cost: Final = decisions_cost(
+            model,
+            custom_llm_provider or "",
+            usage,
+            None,
+            None,
+            service_tier,
+            data_residency,
+            model_info=row,
+            vertex_location=vertex_location,
+        )
+        if decision_cost is not None:
+            return decision_cost
     if call_type in _RERANK_CALL_TYPES:
         return rerank_cost(
             model=model,
