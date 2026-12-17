@@ -211,6 +211,7 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
+    from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server import hosted_connectors
@@ -2759,17 +2760,20 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # Groups are cleaned while the row still exists, so a delete that fails partway is finished by
-        # sending it again. A crash in between leaves the server ungranted, never a stale grant.
-        existing: Final = await get_mcp_server(prisma_client, server_id, use_writer=True)
-        if existing is not None:
-            await invalidate_access_group_caches(
-                await drop_mcp_server_from_access_groups(
-                    prisma_client, _identifiers_only_this_server_answers_to(existing)
-                )
+        touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
+
+        async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
+            nonlocal touched_access_group_ids
+            touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
+                tx, _identifiers_only_this_server_answers_to(deleted)
             )
 
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client,
+            server_id,
+            drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+        )
+        await invalidate_access_group_caches(touched_access_group_ids)
 
         if mcp_server_record_deleted is None:
             raise HTTPException(

@@ -1,10 +1,8 @@
-from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.management_helpers.access_group_member_sync import (
     drop_agent_from_access_groups,
     drop_mcp_server_from_access_groups,
@@ -31,8 +29,7 @@ async def test_dropping_an_agent_reports_the_groups_that_listed_it():
 @pytest.mark.asyncio
 async def test_dropping_an_mcp_server_reports_each_group_that_listed_any_of_its_identifiers_once():
     executor: Final = _executor_touching({"server-1": ("ag-1", "ag-2"), "docs-alias": ("ag-2", "ag-3")})
-    prisma_client: Final = SimpleNamespace(db=PrismaWrapper(original_prisma=executor, iam_token_db_auth=False))
 
-    touched: Final = await drop_mcp_server_from_access_groups(prisma_client, ("server-1", "docs-alias"))
+    touched: Final = await drop_mcp_server_from_access_groups(executor, ("server-1", "docs-alias"))
 
     assert touched == ("ag-1", "ag-2", "ag-3")

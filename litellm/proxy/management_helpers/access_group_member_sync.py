@@ -12,7 +12,7 @@ from typing import Final
 from pydantic import ConfigDict
 
 from litellm.proxy._types import SpecialMCPServerNames
-from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor, raw_executor
+from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
 from litellm.types.llms.base import LiteLLMBaseModel
 
 
@@ -66,9 +66,8 @@ async def drop_agent_from_access_groups(executor: RawExecutor, agent_id: str) ->
     return await _touched_group_ids(executor, _REMOVE_AGENT_ID_SQL, agent_id)
 
 
-async def drop_mcp_server_from_access_groups(prisma_client: object, identifiers: Sequence[str]) -> tuple[str, ...]:
-    """Returns the groups whose caches the caller evicts."""
-    executor: Final = raw_executor(prisma_client)
+async def drop_mcp_server_from_access_groups(executor: RawExecutor, identifiers: Sequence[str]) -> tuple[str, ...]:
+    """Runs on the caller's transaction and returns the groups whose caches the caller evicts after commit."""
     touched: Final = [
         await _touched_group_ids(executor, _REMOVE_MCP_SERVER_ID_SQL, identifier) for identifier in identifiers
     ]

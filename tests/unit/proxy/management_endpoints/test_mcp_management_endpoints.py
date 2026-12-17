@@ -12159,7 +12159,7 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
 
 
-def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(monkeypatch):
+def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from litellm.proxy.management_endpoints import mcp_management_endpoints
