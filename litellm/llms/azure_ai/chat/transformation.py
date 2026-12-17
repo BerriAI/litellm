@@ -233,7 +233,7 @@ def _catalog_row(key: str) -> Mapping[str, object] | None:
 
 
 def _lacks_capability(model: str, base_model: str | None, capability: str) -> bool:
-    name: Final = (base_model or model).removeprefix("azure_ai/")
+    name: Final = (base_model or model).removeprefix("azure_ai/").removeprefix("azure/")
     row: Final = _catalog_row(f"azure_ai/{name}")
     declared: Final = row.get(capability) if row is not None else None
     if isinstance(declared, bool):
@@ -249,7 +249,7 @@ def _without_rejected_params(
     sendable: Final = {
         param: value
         for param, value in mapped_params.items()
-        if param != "stream_options" or not _lacks_capability(model, base_model, "supports_stream_options")
+        if param != "stream_options" or not _lacks_capability(model, base_model, "azure_ai_supports_stream_options")
     }
     if "max_completion_tokens" not in sendable or not _lacks_capability(
         model, base_model, "supports_max_completion_tokens"

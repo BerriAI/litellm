@@ -2909,13 +2909,22 @@ def test_stream_options_reach_only_the_foundry_deployments_that_accept_them(
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("model", ["mistral-medium-3-5", "mistral-large-4-latest"])
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("mistral-medium-3-5", None),
+        ("mistral-large-4-latest", None),
+        ("prod-chat", "azure_ai/mistral-medium-3-5"),
+        ("prod-chat", "azure/mistral-medium-3-5"),
+    ],
+)
 def test_a_foundry_mistral_model_that_declares_support_keeps_max_completion_tokens_and_stream_options(
-    model: str,
+    model: str, base_model: str | None
 ) -> None:
     params: Final = litellm.get_optional_params(
         model=model,
         custom_llm_provider="azure_ai",
+        base_model=base_model,
         max_completion_tokens=50,
         stream=True,
         stream_options={"include_usage": True},
