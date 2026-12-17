@@ -648,10 +648,17 @@ async def test_get_supports_system_message():
         ("gemini-3-flash-preview", True),
         ("gemini-123-pro", True),
         ("vertex_ai/gemini-3.1-pro-preview", True),
+        ("gemini-1.0-pro-vision", False),
+        ("gemini-pro", False),
+        ("gemini-pro-vision", False),
+        ("gemini-flash-latest", False),
+        ("gemini-unnumbered-name", True),
+        ("gemini/gemini-unnumbered-name", True),
+        ("gemini/1234567890", False),
     ],
 )
 def test_supports_response_json_schema(model: str, expected: bool):
-    """Test supports_response_json_schema correctly detects Gemini 2.0+ model names"""
+    """Every Gemini name newer than 1.x takes responseJsonSchema, whether or not it carries a generation number"""
 
     assert supports_response_json_schema(model) == expected
 
