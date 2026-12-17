@@ -825,7 +825,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             await asyncify(_converse_tools_as_sent)(
                 converse_bridge, capability_model, tools, _deployment_model_info(deployment), litellm_params
             )
-            if converse_bridge is not None and tools
+            if converse_bridge is not None and converse_sends is not None and tools
             else None
         )
         counted_tools: Final = (

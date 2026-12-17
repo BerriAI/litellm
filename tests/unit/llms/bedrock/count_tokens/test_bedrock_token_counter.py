@@ -2400,6 +2400,25 @@ async def test_claude_converse_messages_count_sends_the_client_tools_when_the_ad
 
 
 @pytest.mark.asyncio
+async def test_claude_converse_messages_count_on_mantle_sends_the_client_tools_when_options_cannot_translate() -> None:
+    tool: Final = {**_MESSAGES_WEATHER_TOOL, "name": "1st_weather"}
+    bedrock: Final = _Bedrock(runtime=(400, UNSUPPORTED), mantle=(200, {"input_tokens": 27}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=_OPUS_4_1,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], "model": f"bedrock/converse/{_OPUS_4_1}"}},
+        request_model=_OPUS_4_1,
+        tools=[tool],
+        count_options={"tool_choice": {"type": "nope"}},
+    )
+
+    assert result is not None and result.total_tokens == 27
+    assert _sent_tools(_count_body(bedrock.requests[-1])) == [tool]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("modify_params", (False, True), ids=("modify_params_off", "modify_params"))
 @pytest.mark.parametrize(
     ("model", "runtime"),
