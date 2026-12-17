@@ -579,9 +579,13 @@ class LiteLLMRoutes(enum.Enum):
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
         "/antigravity/code-assist/v1internal/operations/{operation}",
+        "/v1beta/models/{model_name:path}:embedContent",
+        "/v1beta/models/{model_name:path}:batchEmbedContents",
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
+        "/models/{model_name:path}:embedContent",
+        "/models/{model_name:path}:batchEmbedContents",
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
