@@ -1,8 +1,9 @@
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from itertools import chain
+from itertools import chain, product
+from operator import itemgetter
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -17,16 +18,65 @@ EntityKey: TypeAlias = tuple[str, tuple[tuple[str, str], ...]]
 
 
 @dataclass(frozen=True, slots=True)
+class PeriodClock:
+    reset: BudgetResetSettings
+    default_customer_budget_id: str | None
+    now: Callable[[], datetime]
+
+
+@dataclass(frozen=True, slots=True)
+class _ClockQuery:
+    columns: tuple[Sequence[str], ...]
+    customer_keys: tuple[tuple[str, str], ...]
+    default_customer_budget_id: str | None
+    checked_at: datetime
+
+
+def _own_keys(query: _ClockQuery) -> tuple[object, ...]:
+    return query.columns
+
+
+def _own_keys_when_checked(query: _ClockQuery) -> tuple[object, ...]:
+    return (*query.columns, query.checked_at.isoformat())
+
+
+def _customers_with_their_keys(query: _ClockQuery) -> tuple[object, ...]:
+    return (
+        [customer for customer, _ in query.customer_keys],
+        [token for _, token in query.customer_keys],
+        query.default_customer_budget_id,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class _ClockedTable:
     table: str
     key_columns: tuple[str, ...]
     lock_sql: str
     clock_sql: str
+    clock_args: Callable[[_ClockQuery], tuple[object, ...]] = _own_keys
 
 
 _TIER_JOIN: Final = 'LEFT JOIN "LiteLLM_BudgetTable" b ON b.budget_id = e.budget_id'
 _TIER_CLOCK: Final = "b.budget_duration AS budget_duration, b.budget_reset_at AS budget_reset_at"
 _OWN_CLOCK: Final = "e.budget_duration AS budget_duration, e.budget_reset_at AS budget_reset_at"
+
+
+def _customer_scope_clock(table: str, id_column: str) -> str:
+    """The tier the reset job resets a customer team or member with: an unexpired override that has its own duration,
+    else the template, and only while the row has a finite limit to reset against."""
+    return (
+        f'SELECT e.{id_column} AS k0, {_TIER_CLOCK} FROM "{table}" e '
+        'LEFT JOIN "LiteLLM_BudgetTable" o ON o.budget_id = e.budget_override_id '
+        "AND (e.budget_override_expires_at IS NULL "
+        "OR e.budget_override_expires_at > ($2::text::timestamptz AT TIME ZONE 'UTC')) "
+        'LEFT JOIN "LiteLLM_BudgetTable" t ON t.budget_id = e.budget_id '
+        'LEFT JOIN "LiteLLM_BudgetTable" b '
+        "ON b.budget_id = CASE WHEN o.budget_duration IS NULL THEN e.budget_id ELSE o.budget_id END "
+        f"WHERE e.{id_column} = ANY($1::text[]) "
+        "AND ABS(COALESCE(o.max_budget, t.max_budget)) < 'Infinity'::double precision"
+    )
+
 
 _CLOCKED_TABLES: Final = (
     _ClockedTable(
@@ -56,8 +106,12 @@ _CLOCKED_TABLES: Final = (
         ("user_id",),
         'SELECT 1 AS locked FROM "LiteLLM_EndUserTable" WHERE user_id = ANY($1::text[]) '
         'ORDER BY user_id COLLATE "C" FOR UPDATE',
-        f'SELECT e.user_id AS k0, {_TIER_CLOCK} FROM "LiteLLM_EndUserTable" e {_TIER_JOIN} '
-        "WHERE e.user_id = ANY($1::text[])",
+        f"SELECT e.user_id AS k0, {_TIER_CLOCK} FROM unnest($1::text[], $2::text[]) AS charge(user_id, token) "
+        'JOIN "LiteLLM_EndUserTable" e ON e.user_id = charge.user_id '
+        'LEFT JOIN "LiteLLM_VerificationToken" k ON k.token = charge.token '
+        'LEFT JOIN "LiteLLM_BudgetTable" b '
+        "ON b.budget_id = COALESCE(e.budget_id, $3::text, k.metadata->>'end_user_budget_id')",
+        _customers_with_their_keys,
     ),
     _ClockedTable(
         "LiteLLM_TeamMembership",
@@ -101,6 +155,31 @@ _CLOCKED_TABLES: Final = (
         'ORDER BY access_group_name COLLATE "C" FOR UPDATE',
         f'SELECT e.access_group_name AS k0, {_TIER_CLOCK} FROM "LiteLLM_ModelAccessGroupBudgetTable" e {_TIER_JOIN} '
         "WHERE e.access_group_name = ANY($1::text[])",
+    ),
+    _ClockedTable(
+        "LiteLLM_CustomerOrganizationTable",
+        ("customer_org_id",),
+        'SELECT 1 AS locked FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = ANY($1::text[]) '
+        'ORDER BY customer_org_id COLLATE "C" FOR UPDATE',
+        f'SELECT e.customer_org_id AS k0, {_TIER_CLOCK} FROM "LiteLLM_CustomerOrganizationTable" e '
+        'LEFT JOIN "LiteLLM_BudgetTable" b ON b.budget_id = e.budget_id AND b.max_budget IS NOT NULL '
+        "WHERE e.customer_org_id = ANY($1::text[])",
+    ),
+    _ClockedTable(
+        "LiteLLM_CustomerTeamTable",
+        ("customer_team_id",),
+        'SELECT 1 AS locked FROM "LiteLLM_CustomerTeamTable" WHERE customer_team_id = ANY($1::text[]) '
+        'ORDER BY customer_team_id COLLATE "C" FOR UPDATE',
+        _customer_scope_clock("LiteLLM_CustomerTeamTable", "customer_team_id"),
+        _own_keys_when_checked,
+    ),
+    _ClockedTable(
+        "LiteLLM_CustomerMemberTable",
+        ("customer_member_id",),
+        'SELECT 1 AS locked FROM "LiteLLM_CustomerMemberTable" WHERE customer_member_id = ANY($1::text[]) '
+        'ORDER BY customer_member_id COLLATE "C" FOR UPDATE',
+        _customer_scope_clock("LiteLLM_CustomerMemberTable", "customer_member_id"),
+        _own_keys_when_checked,
     ),
 )
 
@@ -147,6 +226,10 @@ class PeriodCharges:
     closed: tuple[Contribution, ...]
 
 
+def _as_utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
 def served_at(row: Mapping[str, object]) -> datetime | None:
     """When the charge was incurred, the request's end, which is when the live spend path charges it."""
     moment: Final = row.get("endTime") or row.get("startTime")
@@ -154,19 +237,23 @@ def served_at(row: Mapping[str, object]) -> datetime | None:
         parsed: Final = _SERVED_AT.validate_python(moment)
     except ValidationError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return _as_utc(parsed)
 
 
-def _period_start(clock: _Clock, settings: BudgetResetSettings) -> datetime | None:
+def _period_start(clock: _Clock, settings: BudgetResetSettings, checked_at: datetime) -> datetime | None:
+    """A clock past its reset is a period the reset job has not advanced yet, and it may already have zeroed rows
+    that follow the clock, so the new period starts at that reset."""
     if clock.budget_duration is None or clock.budget_reset_at is None:
         return None
+    reset_at: Final = _as_utc(clock.budget_reset_at)
     try:
         _ = duration_in_seconds(clock.budget_duration)
-        return get_budget_window_start(
-            clock.budget_duration, clock.budget_reset_at, settings.timezone, settings.reset_time_of_day
+        scheduled: Final = get_budget_window_start(
+            clock.budget_duration, reset_at, settings.timezone, settings.reset_time_of_day
         )
     except (ValueError, OverflowError):
         return None
+    return reset_at if reset_at <= checked_at else scheduled
 
 
 def _keys_of(table: _ClockedTable, contributions: tuple[Contribution, ...]) -> tuple[tuple[str, ...], ...]:
@@ -188,28 +275,49 @@ async def _table_period_starts(
     transaction: LedgerTransaction,
     table: _ClockedTable,
     keys: tuple[tuple[str, ...], ...],
-    settings: BudgetResetSettings,
+    customer_keys: tuple[tuple[str, str], ...],
+    clock: PeriodClock,
 ) -> tuple[tuple[EntityKey, datetime], ...]:
     columns: Final = tuple(list(column) for column in zip(*keys))
     _ = await transaction.query_raw(table.lock_sql, *columns)
-    clocks: Final = _CLOCKS.validate_python(await transaction.query_raw(table.clock_sql, *columns))
-    starts: Final = tuple((_entity_key(table, clock), _period_start(clock, settings)) for clock in clocks)
+    checked_at: Final = clock.now()
+    query: Final = _ClockQuery(columns, customer_keys, clock.default_customer_budget_id, checked_at)
+    clocks: Final = _CLOCKS.validate_python(await transaction.query_raw(table.clock_sql, *table.clock_args(query)))
+    starts: Final = tuple((_entity_key(table, row), _period_start(row, clock.reset, checked_at)) for row in clocks)
     return tuple((key, start) for key, start in starts if start is not None)
 
 
+def _charged_ids(delivery: ProjectedDelivery, table: str, column: str) -> tuple[str, ...]:
+    return tuple(dict(item.key)[column] for item in delivery.contributions if item.table == table)
+
+
+def _customer_keys(projected: Sequence[ProjectedDelivery]) -> tuple[tuple[str, str], ...]:
+    """Each charged customer with the keys that charged it, since a customer without a budget of its own resets
+    with the proxy's default customer budget or, without one, with its key's."""
+    pairs: Final = (
+        product(
+            _charged_ids(delivery, "LiteLLM_EndUserTable", "user_id"),
+            _charged_ids(delivery, "LiteLLM_VerificationToken", "token") or ("",),
+        )
+        for delivery in projected
+    )
+    return tuple(dict.fromkeys(chain.from_iterable(pairs)))
+
+
 async def current_period_starts(
-    transaction: LedgerTransaction,
-    contributions: tuple[Contribution, ...],
-    settings: BudgetResetSettings,
+    transaction: LedgerTransaction, projected: Sequence[ProjectedDelivery], clock: PeriodClock
 ) -> Mapping[EntityKey, datetime]:
     """Locks every charged row that carries a budget clock, in the order the spend writer locks them, then reads
     when each one's current budget period started. The clock is read after the lock, so a budget reset either
-    commits before it or waits for this transaction."""
+    commits before it or waits for this transaction. A customer charged through keys with different default
+    budgets starts its period at the latest of their starts."""
+    contributions: Final = tuple(chain.from_iterable(delivery.contributions for delivery in projected))
+    customer_keys: Final = _customer_keys(projected)
     tables: Final = tuple((table, _keys_of(table, contributions)) for table in _CLOCKED_TABLES)
     starts: Final = tuple(
-        [await _table_period_starts(transaction, table, keys, settings) for table, keys in tables if keys]
+        [await _table_period_starts(transaction, table, keys, customer_keys, clock) for table, keys in tables if keys]
     )
-    return MappingProxyType(dict(chain.from_iterable(starts)))
+    return MappingProxyType(dict(sorted(chain.from_iterable(starts), key=itemgetter(1))))
 
 
 def _closed_part(item: Contribution, served: datetime | None, starts: Mapping[EntityKey, datetime]) -> bool:

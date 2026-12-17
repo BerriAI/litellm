@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -6,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.accounting.budget_periods import (
+    PeriodClock,
     ProjectedDelivery,
     current_period_starts,
     served_at,
@@ -18,18 +20,32 @@ from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 _PERIOD_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
 _KEY: Final = ("LiteLLM_VerificationToken", (("token", "key"),))
 _TEAM: Final = ("LiteLLM_TeamTable", (("team_id", "team"),))
+_CUSTOMER: Final = ("LiteLLM_EndUserTable", (("user_id", "customer"),))
+_CLOCK: Final = PeriodClock(BudgetResetSettings(), None, lambda: _PERIOD_START + timedelta(hours=1))
 
 
-def _delivery(served: datetime | None, spend: float) -> ProjectedDelivery:
+def _delivery(served: datetime | None, spend: float, key: str = "key") -> ProjectedDelivery:
     row: Final = {
-        "request_id": f"request-{spend}",
+        "request_id": f"request-{spend}-{key}",
         "startTime": _PERIOD_START.isoformat(),
-        "api_key": "key",
+        "api_key": key,
         "team_id": "team",
         "spend": spend,
-        "metadata": {"accounting_entities": {"api_key": "key", "team_id": "team"}},
+        "metadata": {"accounting_entities": {"api_key": key, "team_id": "team", "end_user": "customer"}},
     }
     return ProjectedDelivery(served, project(row))
+
+
+def _transaction(clocks: Mapping[str, tuple[Mapping[str, object], ...]]) -> MagicMock:
+    async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if statement.startswith("SELECT 1 AS locked"):
+            return ()
+        first_table: Final = re.search(r'"(LiteLLM_\w+)"', statement)
+        return clocks.get(first_table.group(1), ()) if first_table else ()
+
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(side_effect=query)
+    return transaction
 
 
 def _spend(contributions: tuple[Contribution, ...]) -> Mapping[tuple[str, tuple[tuple[str, str], ...]], float]:
@@ -57,7 +73,9 @@ def test_only_a_charge_served_before_its_entitys_period_start_leaves_that_entity
     assert current[_KEY] == (0 if closed else 0.25)
     assert current[_TEAM] == 0.25, "an entity without a budget period keeps every charge"
     assert _spend(charges.closed) == ({_KEY: 0.25} if closed else {})
-    unchanged: Final = tuple(item for item in delivery.contributions if item.table not in (_KEY[0], _TEAM[0]))
+    unchanged: Final = tuple(
+        item for item in delivery.contributions if item.table not in (_KEY[0], _TEAM[0], _CUSTOMER[0])
+    )
     assert unchanged and all(item in charges.current for item in unchanged), "daily rows keep every charge"
 
 
@@ -97,25 +115,39 @@ def test_a_charge_is_served_when_its_request_ended(row: Mapping[str, object], ex
     [
         ("1d", _PERIOD_START + timedelta(days=1), _PERIOD_START),
         ("7d", _PERIOD_START + timedelta(days=7), _PERIOD_START),
+        ("7d", _PERIOD_START, _PERIOD_START),
+        ("7d", _PERIOD_START.replace(tzinfo=None), _PERIOD_START),
         (None, _PERIOD_START + timedelta(days=1), None),
         ("1d", None, None),
         ("not-a-duration", _PERIOD_START + timedelta(days=1), None),
     ],
-    ids=["one-day", "one-week", "no-duration", "no-reset", "unknown-duration"],
+    ids=["one-day", "one-week", "reset-due", "naive-reset-due", "no-duration", "no-reset", "unknown-duration"],
 )
-async def test_a_period_starts_one_duration_before_its_reset_and_a_row_without_a_valid_clock_has_none(
+async def test_a_period_starts_one_duration_before_its_reset_or_at_a_due_reset_and_an_invalid_clock_has_none(
     duration: str | None, reset_at: datetime | None, team_start: datetime | None
 ) -> None:
-    async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if statement.startswith("SELECT 1 AS locked"):
-            return ()
-        if '"LiteLLM_VerificationToken"' in statement:
-            return ({"k0": "key", "budget_duration": "1d", "budget_reset_at": _PERIOD_START + timedelta(days=1)},)
-        return ({"k0": "team", "budget_duration": duration, "budget_reset_at": reset_at},)
+    transaction: Final = _transaction(
+        {
+            "LiteLLM_VerificationToken": (
+                {"k0": "key", "budget_duration": "1d", "budget_reset_at": _PERIOD_START + timedelta(days=1)},
+            ),
+            "LiteLLM_TeamTable": ({"k0": "team", "budget_duration": duration, "budget_reset_at": reset_at},),
+        }
+    )
 
-    transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=query)
-
-    starts: Final = await current_period_starts(transaction, _delivery(None, 0.25).contributions, BudgetResetSettings())
+    starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), _CLOCK)
 
     assert starts == ({_KEY: _PERIOD_START, _TEAM: team_start} if team_start else {_KEY: _PERIOD_START})
+
+
+@pytest.mark.asyncio
+async def test_a_customer_charged_through_keys_with_different_budgets_starts_at_the_latest_period() -> None:
+    weekly: Final = {"k0": "customer", "budget_duration": "7d", "budget_reset_at": _PERIOD_START + timedelta(days=6)}
+    daily: Final = {"k0": "customer", "budget_duration": "1d", "budget_reset_at": _PERIOD_START + timedelta(days=1)}
+    transaction: Final = _transaction({"LiteLLM_EndUserTable": (daily, weekly)})
+
+    starts: Final = await current_period_starts(
+        transaction, (_delivery(None, 0.25, "weekly-key"), _delivery(None, 0.5, "daily-key")), _CLOCK
+    )
+
+    assert starts == {_CUSTOMER: _PERIOD_START}

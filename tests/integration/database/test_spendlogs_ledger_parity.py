@@ -17,6 +17,8 @@ import pytest
 import litellm
 
 from litellm.accounting.application import apply_deliveries
+from litellm.accounting.budget_periods import PeriodClock
+from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 from litellm.caching.dual_cache import DualCache
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
@@ -596,9 +598,6 @@ async def _assert_legacy_database_parity(
         windows = results[-1]["LiteLLM_BudgetWindowSpend"]
         assert len(windows) == (2 if cost else 0) + (1 if status == "success" else 0)
         assert all(row["spend"] == cost for row in windows)
-        if reset_kind == "window_rollover":
-            model_window = next(row for row in windows if row["entity_type"] == "model_max_budget")
-            assert model_window["window_start"].startswith("2026-11-04")
         if reset_kind in ("key", "global"):
             assert results[-1]["LiteLLM_VerificationToken"][0]["spend"] == cost
         if reset_kind == "global":
@@ -637,7 +636,7 @@ async def test_missing_organization_matches_legacy_daily_rollups(parity_database
         assert connection.execute('SELECT count(*) FROM "LiteLLM_DailyOrganizationSpend"').fetchone() == (0,)
 
 
-@pytest.mark.parametrize("reset_kind", ["key", "team_member", "global", "window_rollover"])
+@pytest.mark.parametrize("reset_kind", ["key", "team_member", "global"])
 @pytest.mark.asyncio
 async def test_pending_delivery_after_reset_matches_queued_legacy_spend(
     parity_database: str, monkeypatch: pytest.MonkeyPatch, reset_kind: str
@@ -658,16 +657,7 @@ async def _apply_reset(reset_kind: str, client: PrismaClient) -> None:
     from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
 
     admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
-    if reset_kind == "window_rollover":
-        from litellm.proxy.db.budget_window_spend_writer import roll_window_spend_row
-
-        windows = await client.writer_db.query_raw('SELECT * FROM "LiteLLM_BudgetWindowSpend"')
-        assert windows
-        for window in windows:
-            await roll_window_spend_row(
-                client, window["entity_type"], window["entity_id"], window["window_duration"], _NOW + timedelta(days=2)
-            )
-    elif reset_kind == "global":
+    if reset_kind == "global":
         await global_spend_reset()
     elif reset_kind == "key":
         await reset_key_spend_fn(
@@ -715,26 +705,94 @@ def _delivery_served_at(served: datetime, spend: float) -> DeliveryProjection:
                     "end_user": "end-user",
                     "project_id": "project",
                     "agent_id": "agent",
+                    "customer_org_id": "customer-org",
+                    "customer_team_id": "customer-team",
+                    "customer_member_id": "member",
                 },
                 "accounting_model_access_groups": ["group"],
+                "accounting_windows": [
+                    {
+                        "entity_type": "key",
+                        "entity_id": "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
+                        "window_duration": "1d",
+                        "window_start": served.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+                    }
+                ],
             },
         }
     )
 
 
-@pytest.mark.parametrize("key_clock", ["own", "budget_tier"])
+_CUSTOMER_TABLES: Final = ("LiteLLM_CustomerOrganizationTable", "LiteLLM_CustomerTeamTable", "LiteLLM_CustomerMemberTable")
+
+
+def _customer_period_spend(scenario: str) -> dict[str, list[tuple[float]]]:
+    lifetime: Final = {
+        "uncapped_customer_budget": _CUSTOMER_TABLES,
+        "infinite_customer_budget": _CUSTOMER_TABLES[1:],
+        "customer_override_expired": _CUSTOMER_TABLES[2:],
+    }.get(scenario, ())
+    return {table: [(0.75,)] if table in lifetime else [(0.5,)] for table in _CUSTOMER_TABLES}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "own_key_clock",
+        "key_budget_tier",
+        "reset_due",
+        "default_customer_budget",
+        "key_customer_budget",
+        "customer_override",
+        "customer_override_expired",
+        "uncapped_customer_budget",
+        "infinite_customer_budget",
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_lifetime_and_daily_spend(
-    parity_database: str, monkeypatch: pytest.MonkeyPatch, key_clock: str
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    """Every budgeted row's period started at _NOW, so of two deliveries applied together, the request served an
-    hour before belongs to the closed period and the one served an hour after to the current one."""
+    """Every budgeted row's period and the key's budget window started at _NOW, so of two deliveries applied
+    together, the request served an hour before belongs to the closed period and the one served an hour after to the
+    current one. A due reset the reset job has not advanced yet started the period too, and a customer without a
+    budget of its own follows the proxy's default customer budget or its key's. A customer member follows its
+    unexpired override's clock, and customer rows the reset job never resets, with no finite limit, keep every
+    charge."""
     monkeypatch.setenv("DATABASE_URL", parity_database)
-    clock: Final = {"duration": "1d", "reset_at": _NOW + timedelta(days=1)}
+    _seed_customer_hierarchy(parity_database)
+    clock: Final = {"duration": "1d", "reset_at": _NOW if scenario == "reset_due" else _NOW + timedelta(days=1)}
     with psycopg.connect(parity_database, autocommit=True) as connection:
         connection.execute(
             "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s", clock
         )
+        connection.execute(
+            'INSERT INTO "LiteLLM_BudgetWindowSpend" '
+            "(entity_type, entity_id, window_duration, window_start, spend, updated_at) "
+            "VALUES ('key', '2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683', '1d', %s, 0, %s)",
+            (_NOW.replace(tzinfo=None), _NOW.replace(tzinfo=None)),
+        )
+        if scenario in ("customer_override", "customer_override_expired"):
+            connection.execute(
+                'INSERT INTO "LiteLLM_BudgetTable" '
+                "(budget_id, max_budget, budget_duration, budget_reset_at, created_by, updated_by) "
+                "VALUES ('template', %s, '30d', %s, 'test', 'test')",
+                (None if scenario == "customer_override" else 100, _NOW + timedelta(days=10)),
+            )
+            connection.execute(
+                'UPDATE "LiteLLM_CustomerMemberTable" '
+                "SET budget_id='template', budget_override_id='budget', budget_override_expires_at=%s",
+                (_NOW + timedelta(hours=1 if scenario == "customer_override_expired" else 120),),
+            )
+        if scenario in ("uncapped_customer_budget", "infinite_customer_budget"):
+            connection.execute(
+                'INSERT INTO "LiteLLM_BudgetTable" '
+                "(budget_id, max_budget, budget_duration, budget_reset_at, created_by, updated_by) "
+                "VALUES ('customer', %(max_budget)s, %(duration)s, %(reset_at)s, 'test', 'test')",
+                {**clock, "max_budget": None if scenario == "uncapped_customer_budget" else float("inf")},
+            )
+            for table in _CUSTOMER_TABLES:
+                connection.execute(sql.SQL("UPDATE {} SET budget_id='customer'").format(sql.Identifier(table)))
         for table in ("LiteLLM_UserTable", "LiteLLM_TeamTable"):
             connection.execute(
                 sql.SQL("UPDATE {} SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s").format(
@@ -743,19 +801,30 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
                 clock,
             )
         key_update: Final = (
-            "UPDATE \"LiteLLM_VerificationToken\" SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s"
-            if key_clock == "own"
-            else "UPDATE \"LiteLLM_VerificationToken\" SET budget_id='budget'"
+            "UPDATE \"LiteLLM_VerificationToken\" SET budget_id='budget'"
+            if scenario == "key_budget_tier"
+            else "UPDATE \"LiteLLM_VerificationToken\" SET budget_duration=%(duration)s, budget_reset_at=%(reset_at)s"
         )
         connection.execute(key_update, clock)
         for table in (
             "LiteLLM_TeamMembership",
-            "LiteLLM_EndUserTable",
             "LiteLLM_ProjectTable",
             "LiteLLM_TagTable",
             "LiteLLM_ModelAccessGroupBudgetTable",
         ):
             connection.execute(sql.SQL("UPDATE {} SET budget_id='budget'").format(sql.Identifier(table)))
+        if scenario not in ("default_customer_budget", "key_customer_budget"):
+            connection.execute("UPDATE \"LiteLLM_EndUserTable\" SET budget_id='budget'")
+        if scenario == "key_customer_budget":
+            connection.execute(
+                "UPDATE \"LiteLLM_VerificationToken\" "
+                "SET metadata = metadata || '{\"end_user_budget_id\": \"budget\"}'::jsonb"
+            )
+    period_clock: Final = PeriodClock(
+        BudgetResetSettings(),
+        "budget" if scenario == "default_customer_budget" else None,
+        lambda: _NOW + timedelta(hours=2),
+    )
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     await client.db.connect()
     try:
@@ -769,6 +838,7 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
                 prisma_client=client,
                 writer=DBSpendUpdateWriter(),
                 proxy_logging_obj=proxy_server.proxy_logging_obj,
+                period_clock=lambda: period_clock,
             )
     finally:
         await client.db.disconnect()
@@ -779,6 +849,11 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
             for table in _BUDGETED_TABLES
         }
         assert period_spend == dict.fromkeys(period_spend, [(0.5,)])
+        assert {
+            table: connection.execute(sql.SQL("SELECT spend FROM {}").format(sql.Identifier(table))).fetchall()
+            for table in _CUSTOMER_TABLES
+        } == _customer_period_spend(scenario)
+        assert connection.execute('SELECT spend FROM "LiteLLM_BudgetWindowSpend"').fetchall() == [(0.5,)]
         assert connection.execute('SELECT spend FROM "LiteLLM_AgentsTable"').fetchall() == [(0.75,)]
         assert connection.execute('SELECT spend FROM "LiteLLM_OrganizationMembership"').fetchall() == [(0.75,)]
         assert connection.execute('SELECT total_spend FROM "LiteLLM_VerificationToken"').fetchall() == [(0.75,)]
