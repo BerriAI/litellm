@@ -21755,7 +21755,7 @@
     "ptuNotBilled": "This model sets PTU fields, but they do not bill: PTU cost attribution is off or the PTU configuration is incomplete. The per-token prices below apply.",
     "billedFromCostMap": "Billed from the cost map row {{row}}.",
     "requestDependent": "The row can change with the model, region, or service tier the provider reports on a response.",
-    "providerCostBeatsCustomPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices, except on image and video calls. Set custom_pricing_overrides_provider_cost: true under litellm_settings to bill these prices instead.",
+    "providerCostBeatsCustomPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices, except on image and video calls. Set custom_pricing_overrides_provider_returned_cost: true under litellm_settings to bill these prices instead.",
     "unpriced": "Nothing prices this model, so its calls bill at $0.",
     "baseModel": "base_model: {{value}}",
     "pricingProvider": "pricing_provider: {{value}}",

@@ -99,7 +99,7 @@ def test_reports_whether_a_provider_returned_total_is_billed_over_the_models_own
     custom_price_wins: bool,
     provider_cost_beats_custom_price: bool,
 ):
-    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_price_wins)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", custom_price_wins)
     assert _runtime_pricing(litellm_params, {}).provider_cost_beats_custom_price is provider_cost_beats_custom_price
 
 
