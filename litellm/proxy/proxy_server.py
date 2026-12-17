@@ -6566,8 +6566,8 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
-            last_good_bucket_config (LastGoodBucketConfigStore | None): where a starting worker finds the bucket
-                config its proxy instance last started a worker with, used when the bucket cannot be read
+            last_good_bucket_config (LastGoodBucketConfigStore | None): where a worker finds the bucket config its
+                proxy instance last started a worker with, used when the bucket cannot be read
         Returns:
             dict: config
 
@@ -7938,7 +7938,10 @@ class ProxyConfig:
 
         ## CONFIG MODELS ##
         try:
-            config: Final = await self.get_config(config_file_path=user_config_file_path)
+            config: Final = await self.get_config(
+                config_file_path=user_config_file_path,
+                last_good_bucket_config=last_good_bucket_config_store(os.environ),
+            )
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to load config in _delete_deployment: %s. "
@@ -8097,7 +8100,9 @@ class ProxyConfig:
         config_data: dict | None = None
         search_tools = None
         try:
-            config_data = await proxy_config.get_config()
+            config_data = await proxy_config.get_config(
+                last_good_bucket_config=last_good_bucket_config_store(os.environ)
+            )
             search_tools = self.parse_search_tools(config_data)
         except Exception as e:
             verbose_proxy_logger.warning(
@@ -9967,7 +9972,10 @@ class ProxyConfig:
         Delete any from litellm.credential_list that are not in the all-up list
         """
         ## CONFIG credentials ##
-        config: Final = await self.get_config(config_file_path=user_config_file_path)
+        config: Final = await self.get_config(
+            config_file_path=user_config_file_path,
+            last_good_bucket_config=last_good_bucket_config_store(os.environ),
+        )
         credential_list: Final = self.load_credential_list(config=config)
 
         names_to_keep: Final = frozenset(cred.credential_name for cred in db_credentials + credential_list)

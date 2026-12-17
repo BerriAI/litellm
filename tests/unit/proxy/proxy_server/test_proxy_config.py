@@ -1984,6 +1984,55 @@ async def test_a_running_worker_reading_the_config_during_a_bucket_outage_still_
 
 
 @pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_credentials_saved_in_the_database(
+    monkeypatch, tmp_path
+):
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+
+    await ProxyConfig().get_credentials(
+        prisma_client=_fake_prisma_with_encrypted_credential("openai-cred", "sk-from-db")
+    )
+
+    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "sk-from-db"}
+
+
+@pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_registers_the_callbacks_saved_in_the_database(
+    monkeypatch, tmp_path
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+
+    async def get_config_param(_, param_name):
+        if param_name != "litellm_settings":
+            return None
+        return SimpleNamespace(param_name=param_name, param_value={"success_callback": ["db_success_callback"]})
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr(litellm, "success_callback", [])
+    restarted_worker = ProxyConfig()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", restarted_worker)
+
+    await restarted_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+    assert "db_success_callback" in litellm.success_callback
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("broken_upload", "startup_error"),
     [

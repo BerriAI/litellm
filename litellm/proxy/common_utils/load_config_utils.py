@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import contextlib
+import hashlib
 import os
 import posixpath
 import shutil
@@ -263,37 +264,74 @@ def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketC
         return None
 
 
-def save_last_good_bucket_config(store: LastGoodBucketConfigStore, config: Mapping[str, object]) -> None:
+def _write_encrypted(store: LastGoodBucketConfigStore, file_name: str, plaintext: bytes) -> None:
     try:
-        encrypted: Final = store.fernet.encrypt(yaml.safe_dump(dict(config), sort_keys=False).encode())
         descriptor, temporary_path = tempfile.mkstemp(dir=store.directory, suffix=".tmp")
-    except (OSError, yaml.YAMLError) as e:
-        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
         return
     try:
         with os.fdopen(descriptor, "wb") as temporary_file:
-            temporary_file.write(encrypted)
-        os.replace(temporary_path, os.path.join(store.directory, _LAST_GOOD_CONFIG_FILE))
+            temporary_file.write(store.fernet.encrypt(plaintext))
+        os.replace(temporary_path, os.path.join(store.directory, file_name))
     except OSError as e:
-        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
         with contextlib.suppress(OSError):
             os.unlink(temporary_path)
 
 
-def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+def _read_encrypted(store: LastGoodBucketConfigStore, file_name: str) -> bytes | None:
     try:
-        with open(os.path.join(store.directory, _LAST_GOOD_CONFIG_FILE), "rb") as saved_file:
+        with open(os.path.join(store.directory, file_name), "rb") as saved_file:
             encrypted: Final = saved_file.read()
     except FileNotFoundError:
         return None
     except OSError as e:
-        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %s", store.directory, e)
+        verbose_proxy_logger.warning("Could not read %s in %s: %s", file_name, store.directory, e)
         return None
     try:
-        return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(store.fernet.decrypt(encrypted)))
-    except (InvalidToken, yaml.YAMLError, ValidationError) as e:
+        return store.fernet.decrypt(encrypted)
+    except InvalidToken:
+        verbose_proxy_logger.warning("Could not decrypt %s in %s", file_name, store.directory)
+        return None
+
+
+def save_last_good_bucket_config(store: LastGoodBucketConfigStore, config: Mapping[str, object]) -> None:
+    try:
+        dumped: Final = yaml.safe_dump(dict(config), sort_keys=False).encode()
+    except yaml.YAMLError as e:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        return
+    _write_encrypted(store, _LAST_GOOD_CONFIG_FILE, dumped)
+
+
+def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+    decrypted: Final = _read_encrypted(store, _LAST_GOOD_CONFIG_FILE)
+    if decrypted is None:
+        return None
+    try:
+        return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(decrypted))
+    except (yaml.YAMLError, ValidationError) as e:
         verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %r", store.directory, e)
         return None
+
+
+def _remote_module_file(remote_url: str) -> str:
+    return f"module_{hashlib.sha256(remote_url.encode()).hexdigest()}.py"
+
+
+def save_last_good_remote_module(store: LastGoodBucketConfigStore, remote_url: str, source: bytes) -> None:
+    _write_encrypted(store, _remote_module_file(remote_url), source)
+
+
+def last_good_remote_module(store: LastGoodBucketConfigStore, remote_url: str) -> bytes | None:
+    source: Final = _read_encrypted(store, _remote_module_file(remote_url))
+    if source is not None:
+        verbose_proxy_logger.error(
+            "Could not download %s, so this worker loads the copy this proxy instance saved the last time it loaded it.",
+            remote_url,
+        )
+    return source
 
 
 def _last_good_config_after_failed_read(
@@ -305,9 +343,9 @@ def _last_good_config_after_failed_read(
 ) -> Mapping[str, object] | None:
     last_good: Final = None if store is None else _saved_last_good_config(store)
     if last_good is not None:
-        verbose_proxy_logger.warning(
-            "Could not load config object %s from bucket %s (%s), so this worker starts from the config this proxy "
-            "instance last started a worker with.",
+        verbose_proxy_logger.error(
+            "Could not load config object %s from bucket %s (%s), so this worker uses the config this proxy instance "
+            "last started a worker with.",
             object_key,
             bucket_name,
             reason,
