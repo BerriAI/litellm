@@ -194,13 +194,8 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
     ) -> TranscriptionResponse:
         response: Final = self.transform_audio_transcription_response(raw_response=raw_response)
-        timestamp_granularities: Final = optional_params.get("timestamp_granularities")
-        response_format: Final = optional_params.get("response_format")
-        if not _wants_segments(timestamp_granularities, response_format):
-            return response
-        response["segments"] = list(synthesize_transcription_segments(response.get("words")))
-        if not _wants_words(timestamp_granularities, response_format) and "words" in response:
-            delattr(response, "words")
+        if _wants_segments(optional_params.get("timestamp_granularities"), optional_params.get("response_format")):
+            response["segments"] = list(synthesize_transcription_segments(response.get("words")))
         return response
 
 

@@ -401,25 +401,17 @@ class TestSegmentsThroughHandler:
         [
             {"response_format": "verbose_json"},
             {"response_format": "verbose_json", "timestamp_granularities": ["segment"]},
+            {"response_format": "verbose_json", "timestamp_granularities": ["word"]},
+            {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]},
             {"timestamp_granularities": ["segment"]},
         ],
     )
-    def test_segment_requests_return_segments_without_top_level_words(self, config, optional_params):
+    def test_segment_requests_return_segments(self, config, optional_params):
         response = transform_through_handler(config, optional_params, TWO_SENTENCE_RESPONSE)
         assert response["segments"] == TWO_SENTENCE_SEGMENTS
-        assert "words" not in response
+        assert response["words"] == TWO_SENTENCE_WORDS
         assert response.text == "Hello world. Good night."
         assert response["duration"] == 2.0
-
-    @pytest.mark.parametrize("timestamp_granularities", [["word"], ["segment", "word"]])
-    def test_verbose_json_with_word_granularity_returns_segments_and_words(self, config, timestamp_granularities):
-        response = transform_through_handler(
-            config,
-            {"response_format": "verbose_json", "timestamp_granularities": timestamp_granularities},
-            TWO_SENTENCE_RESPONSE,
-        )
-        assert response["segments"] == TWO_SENTENCE_SEGMENTS
-        assert response["words"] == TWO_SENTENCE_WORDS
 
     def test_verbose_json_without_word_annotations_returns_empty_segments(self, config):
         payload = json.loads(json.dumps(TWO_SENTENCE_RESPONSE))
