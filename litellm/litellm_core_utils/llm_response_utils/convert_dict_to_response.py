@@ -1052,6 +1052,8 @@ def convert_to_model_response_object(
             if "usage" in response_object and response_object["usage"] is not None:
                 usage_object: Final = litellm.Usage(**response_object["usage"])
                 setattr(model_response_object, "usage", usage_object)
+            else:
+                set_hidden_param(model_response_object, "usage_missing", True)
             if "created" in response_object:
                 model_response_object.created = safe_convert_created_field(response_object["created"])
 
