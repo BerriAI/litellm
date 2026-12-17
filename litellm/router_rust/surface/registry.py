@@ -153,6 +153,7 @@ from litellm.utils import (
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
+    deployment_row_registered_alone,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -653,6 +654,21 @@ def _catalog_backend_keys(
     )
 
 
+def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
+    """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
+    is not billed. ``register_model`` only adds to the row it finds.
+
+    An id that names a catalog row shares the catalog's row, which keeps its fields."""
+    rows: Final = model_cost_table.published()
+    row: Final = rows.get(model_id)
+    if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
+        return
+    alone: Final = deployment_row_registered_alone(model_id, registered)
+    model_cost_table.write(
+        rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
+    )
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -671,6 +687,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
+        row_before: Final = model_cost_table.published().get(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -678,6 +695,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
+        if row_before is not None and model_cost_table.published().get(model_id) is not row_before:
+            _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
