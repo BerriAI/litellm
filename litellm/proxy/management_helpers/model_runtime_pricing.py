@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from litellm.cost.shared.model_resolution import pricing_entry_for_cost_calc
+import litellm
+from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_pricing_provider,
+    cost_map_entry_prices_anything,
+    pricing_entry_for_cost_calc,
+    subscription_api_rate_model,
+)
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
@@ -117,6 +124,13 @@ def _served_mode(model: object, provider: object, model_info: Mapping[str, objec
         return None
 
 
+def _serving_provider(model: str | None, provider: object) -> str | None:
+    if isinstance(provider, str):
+        return provider
+    prefix: Final = model.partition("/")[0] if model is not None and "/" in model else None
+    return prefix if prefix in litellm.provider_list else None
+
+
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -129,21 +143,44 @@ def runtime_pricing(
     base_model: Final = get_base_model_from_metadata({"litellm_params": request_params})
     pricing_provider: Final = router_pricing_provider(request_params)
     model: Final = litellm_params.get("model")
-    provider: Final = litellm_params.get("custom_llm_provider")
-    resolved: Final = pricing_entry_for_cost_calc(
-        model=model if isinstance(model, str) else None,
-        completion_response=None,
-        custom_llm_provider=pricing_provider or (provider if isinstance(provider, str) else None),
-        custom_pricing=custom_pricing,
-        base_model=base_model,
-        router_model_id=model_id,
-        region_name=None,
-        litellm_logging_obj=None,
+    model_name: Final = model if isinstance(model, str) else None
+    provider: Final = _serving_provider(model_name, litellm_params.get("custom_llm_provider"))
+    priced_base_model: Final = base_model_for_pricing(base_model) or (
+        subscription_api_rate_model(model_name, provider) if not custom_pricing else None
     )
-    from_deployment: Final = (
+    base_model_provider: Final = (
+        base_model_pricing_provider(priced_base_model, provider)
+        if priced_base_model is not None and not custom_pricing
+        else None
+    )
+    invoked_model_id: Final = litellm_params.get("model_id")
+
+    def resolve(priced_by_deployment: bool) -> tuple[str, Mapping[str, object]] | None:
+        return pricing_entry_for_cost_calc(
+            model=model_name,
+            completion_response=None,
+            custom_llm_provider=base_model_provider or pricing_provider or provider,
+            custom_pricing=priced_by_deployment,
+            base_model=priced_base_model,
+            router_model_id=model_id,
+            region_name=None,
+            litellm_logging_obj=None,
+            invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
+        )
+
+    resolved: Final = resolve(custom_pricing)
+    is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    billed: Final = resolved if resolved is not None and (from_deployment or not custom_pricing) else None
+    from_deployment: Final = is_deployment_row and resolved is not None and cost_map_entry_prices_anything(resolved[1])
+    falls_to_cost_map: Final = is_deployment_row and not from_deployment
+    billed: Final = (
+        resolve(False)
+        if falls_to_cost_map
+        else resolved
+        if resolved is not None and (from_deployment or not custom_pricing)
+        else None
+    )
     key: Final = billed[0] if billed is not None else None
     entry: Final[Mapping[str, object]] = billed[1] if billed is not None else {}
     deployment: Final = (
@@ -162,7 +199,7 @@ def runtime_pricing(
         inherits_from=cost_map_backend_model(deployment) if deployment is not None else None,
         base_model=base_model,
         pricing_provider=pricing_provider,
-        request_dependent=not custom_pricing and base_model is None,
+        request_dependent=(not custom_pricing or falls_to_cost_map) and base_model is None,
         provider_cost_beats_custom_price=custom_pricing
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
@@ -206,10 +243,14 @@ def listed_row_runtime_pricing(
 
 def with_billed_prices(model_info: Mapping[str, object], pricing: RuntimePricing) -> Mapping[str, object]:
     """
-    `model_info` with every price field set to the value that bills, and to None where no rate bills.
+    `model_info` with every price field set to the value that bills, and to None where no rate bills
+    (a field that listed 0 keeps 0).
     A row the resolver cannot price without a response keeps the prices it had
     """
     if pricing.billed_from == "unresolved":
         return model_info
     billed: Final = {price.field: price.value for price in pricing.prices}
-    return {**{k: billed.get(k) if is_price_field(k) else v for k, v in model_info.items()}, **billed}
+    return {
+        **{k: billed.get(k, 0 if v == 0 else None) if is_price_field(k) else v for k, v in model_info.items()},
+        **billed,
+    }

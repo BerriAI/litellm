@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy import proxy_server
+from litellm.proxy.management_helpers.model_runtime_pricing import runtime_pricing, with_billed_prices
 
 CATALOG_INPUT: Final = 3e-06
 CATALOG_OUTPUT: Final = 9e-06
@@ -26,6 +27,19 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
             "cache_read_input_token_cost": CATALOG_CACHE_READ,
         },
         "acme-image": {"litellm_provider": "openai", "mode": "image_generation", "output_cost_per_image": 0.01},
+        "chatgpt/acme-sub": {"litellm_provider": "chatgpt", "mode": "chat"},
+        "acme-sub": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": OTHER_INPUT,
+            "output_cost_per_token": OTHER_OUTPUT,
+        },
+        "us.acme-profile": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "input_cost_per_token": OTHER_INPUT,
+            "output_cost_per_token": OTHER_OUTPUT,
+        },
         "acme-other": {
             "litellm_provider": "openai",
             "mode": "chat",
@@ -107,6 +121,33 @@ def test_model_info_lists_the_registered_deployment_entry_for_a_custom_priced_ro
     assert row["model_info"].get("output_cost_per_token") == registered.get("output_cost_per_token")
 
 
+@pytest.mark.parametrize("field", ["cache_read_input_token_cost", "cache_creation_input_token_cost"])
+def test_a_deployment_that_sets_only_a_cache_price_lists_the_cost_map_rates_its_calls_bill(
+    catalog: None, field: str
+) -> None:
+    row: Final = _listed({field: 0.005}, {"id": "rp-cache-only"})
+    plain: Final = _listed({}, {"id": "rp-cache-only-plain"})
+
+    pricing: Final = row["runtime_pricing"]
+    assert pricing["billed_from"] == "cost_map"
+    assert pricing["request_dependent"] is True
+    assert pricing["prices"] == plain["runtime_pricing"]["prices"]
+    assert row["model_info"]["input_cost_per_token"] == plain["model_info"]["input_cost_per_token"]
+    assert row["model_info"]["output_cost_per_token"] == plain["model_info"]["output_cost_per_token"]
+
+
+def test_a_price_the_row_listed_as_zero_stays_zero_when_no_rate_bills_it(catalog: None) -> None:
+    pricing: Final = runtime_pricing(
+        model_id=None, litellm_params={"model": "openai/acme-image"}, model_info={}, find_deployment=None
+    )
+
+    listed: Final = with_billed_prices(
+        {"output_cost_per_token": 0, "input_cost_per_token": 0.5, "output_cost_per_image": 0.5}, pricing
+    )
+
+    assert listed == {"output_cost_per_token": 0, "input_cost_per_token": None, "output_cost_per_image": 0.01}
+
+
 def test_an_explicit_zero_is_a_custom_price_and_keeps_its_source(catalog: None) -> None:
     row: Final = _listed({"input_cost_per_token": 0}, {"id": "rp-zero", "output_cost_per_token": 0})
 
@@ -179,3 +220,37 @@ def test_declared_ptu_terms_ride_with_the_per_token_prices(catalog: None) -> Non
 
 def test_a_row_without_ptu_terms_reports_no_ptu(catalog: None) -> None:
     assert _listed({}, {"id": "rp-no-ptu"})["runtime_pricing"]["ptu"] is None
+
+
+def _token_rates(litellm_params: Mapping[str, object]) -> tuple[str, str | None, dict[str, object]]:
+    pricing: Final = runtime_pricing(model_id=None, litellm_params=litellm_params, model_info={}, find_deployment=None)
+    return (
+        pricing.billed_from,
+        pricing.cost_map_key,
+        {price.field: price.value for price in pricing.prices if price.field.endswith("_cost_per_token")},
+    )
+
+
+def test_a_subscription_model_lists_the_api_rates_only_when_subscriptions_bill_at_api_rates(
+    catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _token_rates({"model": "chatgpt/acme-sub"}) == ("unresolved", None, {})
+
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", True)
+
+    assert _token_rates({"model": "chatgpt/acme-sub"}) == (
+        "cost_map",
+        "acme-sub",
+        {"input_cost_per_token": OTHER_INPUT, "output_cost_per_token": OTHER_OUTPUT},
+    )
+
+
+def test_a_bedrock_deployment_lists_the_rates_of_the_inference_profile_it_invokes(catalog: None) -> None:
+    arn: Final = "bedrock/arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/acme"
+
+    assert _token_rates({"model": arn}) == ("unresolved", None, {})
+    assert _token_rates({"model": arn, "model_id": "us.acme-profile"}) == (
+        "cost_map",
+        "us.acme-profile",
+        {"input_cost_per_token": OTHER_INPUT, "output_cost_per_token": OTHER_OUTPUT},
+    )
