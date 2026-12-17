@@ -15476,7 +15476,28 @@ async def test_roster_user_ids_for_email_match_what_team_info_shows(email, user_
     assert resolved == expected
     assert find_many.await_count == user_lookups
     if user_lookups:
-        assert find_many.await_args.kwargs["where"] == {"user_email": email}
+        assert find_many.await_args.kwargs["where"] == {
+            "user_id": {"in": ("no-email-on-roster", "blank-email-on-roster")},
+            "user_email": email,
+        }
+
+
+@pytest.mark.asyncio
+async def test_roster_user_ids_for_email_skips_the_user_table_when_every_roster_entry_has_an_email():
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    roster = (
+        Member(user_id="member", user_email="member@example.com", role="user"),
+        Member(user_id="other", user_email="other@example.com", role="user"),
+    )
+    find_many = AsyncMock(return_value=[])
+
+    with patch.object(team_endpoints, "UserRepository") as repo:
+        repo.return_value.table.find_many = find_many
+        resolved = await team_endpoints._roster_user_ids_for_email(MagicMock(), roster, "member@example.com")
+
+    assert resolved == ("member",)
+    find_many.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -16081,9 +16102,7 @@ async def test_team_member_update_refuses_a_user_id_that_is_not_the_roster_membe
                 team_id="team-roster", user_id=user_id, user_email=user_email, role=role, max_budget_in_team=150.0
             ),
             http_request=MagicMock(),
-            user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
-            ),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
         )
 
     assert exc_info.value.status_code == status
@@ -16114,14 +16133,43 @@ async def test_team_member_update_writes_the_budget_for_the_roster_member_named(
                 team_id="team-roster", user_id=user_id, user_email=user_email, max_budget_in_team=150.0
             ),
             http_request=MagicMock(),
-            user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
-            ),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
         )
 
     assert response.user_id == updated
     upsert_budget.assert_awaited_once()
     assert upsert_budget.await_args.kwargs["user_id"] == updated
+
+
+@pytest.mark.asyncio
+async def test_team_member_update_refuses_another_members_email_the_read_replica_has_not_seen_yet(monkeypatch):
+    mock_prisma_client = _roster_team_client(monkeypatch)
+    mock_prisma_client.writer_db = MagicMock()
+    mock_prisma_client.writer_db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=LiteLLM_TeamTable(
+            team_id="team-roster",
+            metadata={},
+            members_with_roles=[
+                Member(user_id="member", user_email="member@example.com", role="user"),
+                Member(user_id="no-roster-email", role="user"),
+            ],
+        )
+    )
+    mock_prisma_client.writer_db.litellm_usertable.find_many = AsyncMock(
+        return_value=[MagicMock(user_id="no-roster-email")]
+    )
+
+    with _upsert_budget_patch() as upsert_budget, pytest.raises(HTTPException) as exc_info:
+        await team_member_update(
+            data=TeamMemberUpdateRequest(
+                team_id="team-roster", user_id="member", user_email="changed@example.com", max_budget_in_team=150.0
+            ),
+            http_request=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
+        )
+
+    assert exc_info.value.status_code == 400
+    upsert_budget.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -16142,9 +16190,7 @@ async def test_team_member_update_finds_a_member_and_budget_the_read_replica_has
         response = await team_member_update(
             data=TeamMemberUpdateRequest(team_id="team-roster", user_id="just-added", tpm_limit=100),
             http_request=MagicMock(),
-            user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
-            ),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
         )
 
     assert response.user_id == "just-added"
