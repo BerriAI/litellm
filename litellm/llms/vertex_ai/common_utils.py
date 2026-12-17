@@ -941,19 +941,6 @@ def with_enums_that_fit(
     )
 
 
-_TYPE_GIVING_KEYWORDS: Final = frozenset({"type", "anyOf", "oneOf", "allOf", "$ref"})
-
-
-def _is_untyped_string_enum(schema: Mapping[str, JsonValue]) -> bool:
-    values: Final = schema.get("enum")
-    return (
-        isinstance(values, list)
-        and bool(values)
-        and all(isinstance(value, str) for value in values)
-        and _TYPE_GIVING_KEYWORDS.isdisjoint(schema)
-    )
-
-
 def _fix_enum_types(schema: object, depth: int = 0, send_integer_enums: bool = False):
     """Make `enum` fields acceptable to Gemini / Vertex.
 
@@ -971,8 +958,6 @@ def _fix_enum_types(schema: object, depth: int = 0, send_integer_enums: bool = F
 
     # If enum exists but type is not string (and anyOf doesn't include string), drop enum
     if "enum" in schema and isinstance(schema["enum"], list):
-        if _is_untyped_string_enum(cast("Mapping[str, JsonValue]", schema)):  # cast-ok: schemas are JSON request data
-            schema["type"] = "string"  # rebind-ok: this function edits the schema in place by design
         schema_type: Final = schema.get("type")
         keep_enum = False
         if isinstance(schema_type, str) and schema_type.lower() == "string":
@@ -1110,6 +1095,41 @@ def _push_const_into_branches(schema: JsonValue) -> None:
     ]
 
 
+_KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(
+    {
+        "type",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$ref",
+        "properties",
+        "patternProperties",
+        "additionalProperties",
+        "items",
+        "prefixItems",
+    }
+)
+
+
+def _is_untyped_string_enum(schema: Mapping[str, JsonValue]) -> bool:
+    values: Final = schema.get("enum")
+    return (
+        isinstance(values, list)
+        and bool(values)
+        and all(isinstance(value, str) for value in values)
+        and _KEYWORDS_OF_A_NON_STRING_NODE.isdisjoint(schema)
+    )
+
+
+def _type_untyped_string_enums(schema: JsonValue, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    if depth > 0 and _is_untyped_string_enum(schema):
+        schema["type"] = "string"  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _type_untyped_string_enums(subschema, depth=depth + 1)
+
+
 def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int = 0) -> None:
     if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
         return
@@ -1192,6 +1212,9 @@ def build_vertex_schema_within(
     convert_anyof_null_to_nullable(converted_parameters)
 
     # Handle empty strings in enum values - Gemini doesn't accept empty strings in enums
+    _type_untyped_string_enums(
+        cast(JsonValue, converted_parameters)  # cast-ok: tool and response schemas are JSON request data
+    )
     _fix_enum_empty_strings(converted_parameters)
 
     # Remove enums for non-string typed fields (Gemini requires enum only on strings)

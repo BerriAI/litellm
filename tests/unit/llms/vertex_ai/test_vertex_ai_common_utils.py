@@ -1605,6 +1605,12 @@ def test_fix_enum_types():
             {"anyOf": [{"enum": ["alice", "bob"]}, {"type": "number"}]},
             {"anyOf": [{"enum": ["alice", "bob"], "type": "string"}, {"type": "number"}]},
         ),
+        ({"enum": ["alice", ""]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": ["alice"], "properties": {}}, {"type": "object"}),
+        (
+            {"enum": ["alice"], "properties": {"name": {"type": "string"}}},
+            {"type": "object", "properties": {"name": {"type": "string"}}},
+        ),
         ({"enum": [1, 2]}, {"type": "object"}),
         ({"enum": ["alice", 1]}, {"type": "object"}),
         ({"enum": ["alice", None]}, {"type": "object"}),
@@ -1615,6 +1621,9 @@ def test_fix_enum_types():
         "string-enum-with-description",
         "string-enum-in-array-items",
         "string-enum-on-an-any-of-branch",
+        "string-enum-with-an-empty-string",
+        "string-enum-beside-empty-properties-stays-an-object",
+        "string-enum-beside-properties-stays-an-object",
         "integer-enum-stays-untyped",
         "mixed-enum-stays-untyped",
         "enum-with-null-stays-untyped",
@@ -1627,6 +1636,12 @@ def test_build_vertex_schema_keeps_a_string_enum_that_declares_no_type(
     sent: Final = build_vertex_schema({"type": "object", "properties": {"owner": owner}})
 
     assert sent == {"type": "object", "properties": {"owner": expected_owner}}, sent
+
+
+def test_build_vertex_schema_keeps_tool_parameters_an_object_when_the_root_is_an_untyped_string_enum() -> None:
+    sent: Final = build_vertex_schema({"enum": ["alice", "bob"]})
+
+    assert sent == {"type": "object"}, sent
 
 
 def test_build_vertex_schema_sends_integer_enum_as_string_values():
