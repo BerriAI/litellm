@@ -176,6 +176,11 @@ async def test_enduser_page_commits_on_its_own_batch():
     not_reset_in_window = {"OR": [{"spend_reset_window": None}, {"spend_reset_window": {"not": window}}]}
 
     async with enduser_spend_reset_unit_of_work(lambda: batch) as writes:
+        writes.queue_period_start(
+            where={"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"lte": 0}},
+            window=window,
+            period_start=closed_at,
+        )
         writes.queue_spend_zero(
             where={"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}},
             window=window,
@@ -191,6 +196,11 @@ async def test_enduser_page_commits_on_its_own_batch():
 
     assert batch.commit_count == 1
     assert batch.calls == [
+        (
+            "litellm_endusertable.update_many",
+            {"AND": [{"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"lte": 0}}, not_reset_in_window]},
+            {"budget_period_start": closed_at, "spend_reset_window": window},
+        ),
         (
             "litellm_endusertable.update_many",
             {"AND": [{"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}}, not_reset_in_window]},
@@ -276,13 +286,21 @@ async def test_membership_total_spend_repair_is_queued_on_the_cascade_batch_ahea
 
     async with budget_cascade_unit_of_work(lambda: batch) as uow:
         uow.team_memberships.queue_total_spend_repair(["budget-1", "budget-2"])
+        uow.team_memberships.queue_period_start(
+            where={"budget_id": "budget-1", "spend": {"lte": 0}}, period_start=closed_at
+        )
         uow.team_memberships.queue_spend_zero(where={"budget_id": "budget-1"}, period_start=closed_at)
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
-    repair, reset = batch.calls
+    repair, period_start, reset = batch.calls
     assert repair[0] == "execute_raw"
     assert repair[2] == {"args": (["budget-1", "budget-2"],)}
+    assert period_start == (
+        "litellm_teammembership.update_many",
+        {"budget_id": "budget-1", "spend": {"lte": 0}},
+        {"budget_period_start": closed_at},
+    )
     assert reset == (
         "litellm_teammembership.update_many",
         {"budget_id": "budget-1"},

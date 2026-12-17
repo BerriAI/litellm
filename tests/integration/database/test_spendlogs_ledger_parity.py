@@ -997,26 +997,20 @@ async def test_a_late_delivery_keeps_counting_where_no_reset_closed_its_period(
         assert connection.execute('SELECT total_spend FROM "LiteLLM_TeamMembership"').fetchall() == [(0.75,)]
 
 
-_LEFT_ALONE_WITHOUT_SPEND: Final = (
-    "LiteLLM_OrganizationTable",
-    "LiteLLM_EndUserTable",
-    "LiteLLM_ProjectTable",
-    "LiteLLM_TagTable",
-    "LiteLLM_ModelAccessGroupBudgetTable",
-    *_CUSTOMER_TABLES,
-)
-
-
 @pytest.mark.parametrize(
     "scenario,spend_at_reset,not_closed",
     [
         ("own_key_clock", 5.0, {}),
-        ("own_key_clock", 0.0, dict.fromkeys(_LEFT_ALONE_WITHOUT_SPEND, 0.75)),
+        ("own_key_clock", 0.0, {}),
         ("key_budget_tier", 5.0, {}),
+        ("key_budget_tier", 0.0, {}),
         ("member_rollover_credit", 5.0, {"LiteLLM_TeamMembership": 0.75}),
         ("default_customer_budget", 5.0, {}),
+        ("default_customer_budget", 0.0, {}),
         ("key_customer_budget", 5.0, {}),
+        ("key_customer_budget", 0.0, {}),
         ("customer_override", 5.0, {}),
+        ("customer_override", 0.0, {}),
         ("customer_override_expired", 5.0, {"LiteLLM_CustomerMemberTable": 5.75}),
         ("uncapped_customer_budget", 5.0, dict.fromkeys(_CUSTOMER_TABLES, 5.75)),
         ("expired_key", 5.0, {"LiteLLM_VerificationToken": 5.75}),
@@ -1030,10 +1024,10 @@ async def test_a_delivery_held_across_a_reset_job_run_counts_only_toward_the_per
     spend_at_reset: float,
     not_closed: dict[str, float],
 ) -> None:
-    """No period start is recorded before the reset job runs, so the write that zeroes each row is what starts its
-    new period at the reset time it closed. A row the job leaves alone, with no spend to zero, a customer override
-    or budget with no limit, or an expired key, keeps counting the late charge, and a team member whose budget
-    grants rollover credit keeps counting it toward the period the credit was granted from."""
+    """No period start is recorded before the reset job runs, so the write that resets each row is what starts its
+    new period at the reset time it closed, whether or not the row had spend to zero. A row the job leaves alone, a
+    customer override or budget with no limit, or an expired key, keeps counting the late charge, and a team member
+    whose budget grants rollover credit keeps counting it toward the period the credit was granted from."""
     await _apply_deliveries_served_around_a_reset(
         parity_database, monkeypatch, scenario, by_reset_job=True, spend_at_reset=spend_at_reset
     )

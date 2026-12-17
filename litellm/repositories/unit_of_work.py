@@ -274,6 +274,8 @@ class TeamSpendResetWrites:
 
 @runtime_checkable
 class SpendResetWrites(Protocol):
+    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None: ...
+
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None: ...
 
     def queue_spend_decrement(self, where: Mapping[str, object], amount: float, period_start: datetime) -> None: ...
@@ -282,6 +284,9 @@ class SpendResetWrites(Protocol):
 @dataclass(frozen=True, slots=True)
 class LinkedSpendResetWrites:
     table: BatchTable
+
+    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None:
+        self.table.update_many(where=where, data={"budget_period_start": period_start})
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
         self.table.update_many(where=where, data={"spend": 0, "budget_period_start": period_start})
@@ -304,6 +309,12 @@ class WindowedSpendResetWrites:
     spend accrued since. Without a window the resets are unguarded."""
 
     table: BatchTable
+
+    def queue_period_start(self, where: Mapping[str, object], window: str | None, period_start: datetime) -> None:
+        self.table.update_many(
+            where=_not_reset_in(window, where),
+            data=_stamped(window, {"budget_period_start": period_start}),
+        )
 
     def queue_spend_zero(self, where: Mapping[str, object], window: str | None, period_start: datetime) -> None:
         self.table.update_many(
@@ -350,6 +361,9 @@ WHERE budget_id = ANY($1::text[]) AND spend > total_spend
 class TeamMembershipSpendResetWrites:
     resets: LinkedSpendResetWrites
     batch: PrismaBatch
+
+    def queue_period_start(self, where: Mapping[str, object], period_start: datetime) -> None:
+        self.resets.queue_period_start(where, period_start)
 
     def queue_spend_zero(self, where: Mapping[str, object], period_start: datetime) -> None:
         self.resets.queue_spend_zero(where, period_start)

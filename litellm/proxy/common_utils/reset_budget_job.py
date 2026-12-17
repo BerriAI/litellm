@@ -194,8 +194,10 @@ class _RowReset(Generic[_RowT]):
     expected_reset_at: datetime | None
 
 
-_LINKED_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None, "spend": {"gt": 0}})
+_TIER_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None})
 _SPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"gt": 0}})
+_UNSPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"lte": 0}})
+_LINKED_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({**_TIER_KEYS_WHERE, **_SPENT_ROWS_WHERE})
 
 
 class _BudgetLinkedRow(Protocol):
@@ -365,10 +367,7 @@ def _budget_link_where(
 
 def _active_override_where(now: datetime) -> Mapping[str, object]:
     """Teams or members whose unexpired override carries its own window, reset on the override's schedule."""
-    return {
-        **_SPENT_ROWS_WHERE,
-        "OR": [{"budget_override_expires_at": None}, {"budget_override_expires_at": {"gt": now}}],
-    }
+    return {"OR": [{"budget_override_expires_at": None}, {"budget_override_expires_at": {"gt": now}}]}
 
 
 def _customer_due_where(budget_ids: Sequence[str], now: datetime) -> Mapping[str, object]:
@@ -442,6 +441,7 @@ def _queue_customer_page_resets(
     window its clock tier closes."""
     for (cap, window, period_start), ids in ids_by_reset.items():
         page = {id_field: {"in": list(ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
+        writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
         if cap is None:
             writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
             continue
@@ -456,7 +456,6 @@ def _queue_customer_page_resets(
 def _template_governed_where(now: datetime) -> Mapping[str, object]:
     """Teams or members whose window comes from their budget: no override, an expired one, or one without a duration."""
     return {
-        **_SPENT_ROWS_WHERE,
         "OR": [
             {"budget_override_id": None},
             {"budget_override_expires_at": {"lte": now}},
@@ -498,11 +497,7 @@ def _unlinked_enduser_tier(budget_ids: Sequence[str]) -> str | None:
 
 def _enduser_candidates_where(cascade: "_BudgetCascade") -> dict[str, object]:
     """Customers a reset of these tiers may touch: the linked ones, and the unlinked ones when a
-    default tier expires. ``_enduser_tiers`` then keeps the unlinked ones that ride an expiring tier.
-
-    ``_enduser_reset_where`` adds the ``spend > 0`` filter, which post-commit
-    would match nobody.
-    """
+    default tier expires. ``_enduser_tiers`` then keeps the unlinked ones that ride an expiring tier."""
     linked: Final = _budget_link_where(cascade.budget_ids)
     if cascade.unlinked_enduser_tier is None and not cascade.key_default_tiers:
         return linked
@@ -517,11 +512,17 @@ def _queue_budget_linked_resets(
 ) -> None:
     """Reset one linked table's spend for every expiring tier: tiers with a
     rollover cap keep spend beyond the cap (decrement preserves writes racing
-    the reset), everything else is zeroed as before. Zero the under-cap rows
+    the reset), everything else is zeroed as before. Rows with no spend only
+    start their new period, so a charge served before the reset that is
+    delivered after it stays out of it. Zero the under-cap rows
     BEFORE decrementing the over-cap ones: the statements run sequentially in
     one transaction, so the reverse order lets the zero re-match a row the
     decrement just moved into the (0, cap] range and erase its carried spend."""
     for budget_id, cap in cascade.rollover_caps.items():
+        writes.queue_period_start(
+            where={link: budget_id, **extra, **_UNSPENT_ROWS_WHERE},
+            period_start=_tier_period_start(cascade, budget_id),
+        )
         writes.queue_spend_zero(
             where={link: budget_id, **extra, "spend": {"gt": 0, "lte": cap}},
             period_start=_tier_period_start(cascade, budget_id),
@@ -533,7 +534,12 @@ def _queue_budget_linked_resets(
         )
     plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
     for period_start, budget_ids in _budget_ids_by_period_start(cascade, plain_ids).items():
-        writes.queue_spend_zero(where=_budget_link_where(budget_ids, extra, link), period_start=period_start)
+        writes.queue_period_start(
+            where=_budget_link_where(budget_ids, {**extra, **_UNSPENT_ROWS_WHERE}, link), period_start=period_start
+        )
+        writes.queue_spend_zero(
+            where=_budget_link_where(budget_ids, {**extra, **_SPENT_ROWS_WHERE}, link), period_start=period_start
+        )
 
 
 def _tier_period_start(cascade: "_BudgetCascade", budget_id: str) -> datetime:
@@ -551,12 +557,6 @@ def _budget_ids_by_period_start(
             for period_start in dict.fromkeys(starts)
         }
     )
-
-
-def _enduser_reset_where(cascade: "_BudgetCascade") -> Mapping[str, object]:
-    """End users with spend to reset: linked to an expiring tier, or carrying
-    no link and riding an expiring default tier (``_enduser_tiers``)."""
-    return {**_enduser_candidates_where(cascade), **_SPENT_ROWS_WHERE}
 
 
 def _enduser_ids_by_tier(tiers: Mapping[str, str]) -> Mapping[str, tuple[str, ...]]:
@@ -598,6 +598,7 @@ def _queue_enduser_tier_resets(
     period_start: datetime,
 ) -> None:
     page: Final = {"user_id": {"in": list(user_ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
+    writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
     if cap is None:
         writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
         return
@@ -1414,7 +1415,7 @@ class ResetBudgetJob:
         """
         if not cascade.budget_ids:
             return 0
-        where: Final = _enduser_reset_where(cascade)
+        where: Final = _enduser_candidates_where(cascade)
         walk = _EndUserWalk()  # rebind-ok: keyset cursor advances one committed page at a time
         while walk.cursor is not None:
             walk = await self._reset_enduser_page(cascade, where=where, cursor=walk.cursor, reached=walk.invalidated)
@@ -1557,7 +1558,7 @@ class ResetBudgetJob:
             budget_cascade_unit_of_work(self._new_batch) as uow,
         ):
             uow.row_locks.queue_row_locks(cascade.budget_ids)
-            _queue_budget_linked_resets(uow.organizations, cascade, extra=_SPENT_ROWS_WHERE)
+            _queue_budget_linked_resets(uow.organizations, cascade)
             uow.team_memberships.queue_total_spend_repair(cascade.budget_ids)
             _queue_budget_linked_resets(
                 uow.team_memberships,
@@ -1573,14 +1574,12 @@ class ResetBudgetJob:
                     ),
                 ),
             )
-            _queue_budget_linked_resets(uow.keys, cascade, extra=_LINKED_KEYS_WHERE)
-            _queue_budget_linked_resets(uow.projects, cascade, extra=_SPENT_ROWS_WHERE)
-            _queue_budget_linked_resets(uow.tags, cascade, extra=_SPENT_ROWS_WHERE)
-            _queue_budget_linked_resets(uow.model_access_groups, cascade, extra=_SPENT_ROWS_WHERE)
+            _queue_budget_linked_resets(uow.keys, cascade, extra=_TIER_KEYS_WHERE)
+            _queue_budget_linked_resets(uow.projects, cascade)
+            _queue_budget_linked_resets(uow.tags, cascade)
+            _queue_budget_linked_resets(uow.model_access_groups, cascade)
             _queue_budget_linked_resets(
-                uow.customer_organizations,
-                replace(cascade, budget_ids=cascade.customer_budget_ids),
-                extra=_SPENT_ROWS_WHERE,
+                uow.customer_organizations, replace(cascade, budget_ids=cascade.customer_budget_ids)
             )
             for advance in cascade.budget_resets:
                 if advance.budget_id in cascade.member_credit_budget_ids:
