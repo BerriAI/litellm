@@ -6920,6 +6920,7 @@ class TestDisconnectGatherCleanup:
         upstream: Coroutine[object, object, object],
         data: dict[str, object],
         general_settings: dict[str, object],
+        route_type: Literal["acompletion", "agenerate_content_stream"] = "acompletion",
     ) -> HTTPException:
         """base_process_llm_request for a client that hangs up at once, returning the HTTPException it raised."""
         import litellm.proxy.common_request_processing as cpr
@@ -6955,7 +6956,7 @@ class TestDisconnectGatherCleanup:
                     proxy_logging_obj=mock_proxy_logging,
                     general_settings=general_settings,
                     proxy_config=MagicMock(spec=ProxyConfig),
-                    route_type="acompletion",
+                    route_type=route_type,
                     version=None,
                 ),
                 timeout=5,
@@ -6977,8 +6978,11 @@ class TestDisconnectGatherCleanup:
         assert raised.status_code == 499
         assert "disconnected" in raised.detail.lower()
 
+    @pytest.mark.parametrize("route_type", ["acompletion", "agenerate_content_stream"])
     @pytest.mark.asyncio
-    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(self, monkeypatch):
+    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(
+        self, monkeypatch, route_type: Literal["acompletion", "agenerate_content_stream"]
+    ):
         """A stream's first chunk is read inside the router, before create_response's disconnect
         watch starts. A client that hangs up during the time to first token cancels the upstream
         call anyway, with cancel_on_disconnect unset (#51393)."""
@@ -6996,6 +7000,7 @@ class TestDisconnectGatherCleanup:
             upstream=stalled_upstream(),
             data={"model": "gemini-3.5-flash-lite", "stream": True},
             general_settings={},
+            route_type=route_type,
         )
 
         assert raised.status_code == 499

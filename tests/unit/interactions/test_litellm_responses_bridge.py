@@ -170,7 +170,7 @@ class TestBridgeResponseTransformation:
 
 
 def test_interaction_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
-    provider_headers: Final = {"llm_provider-x-served-model": "served-model-1"}
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
     reply: Final = _responses_api_response("completed", None)
     reply._hidden_params = {"additional_headers": provider_headers, "model_id": "responses-deployment"}
 
@@ -184,12 +184,12 @@ def test_interaction_bridged_to_the_responses_api_carries_the_provider_headers_t
 def test_streamed_interaction_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
     from types import SimpleNamespace
 
-    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
     from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
         LiteLLMResponsesInteractionsStreamingIterator,
     )
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 
-    provider_headers: Final = {"llm_provider-x-served-model": "served-model-1"}
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
     responses_stream: Final = SimpleNamespace(
         _hidden_params={"additional_headers": provider_headers, "model_id": "responses-deployment"}
     )

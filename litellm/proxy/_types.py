@@ -485,6 +485,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills/{name}/unpublish",
         "/skill-hub/skills/{name}/upload",
         "/skill-hub/skills/{name}/refresh",
+        "/skill-hub/refresh-schedule",
         "/skill-hub/submissions",
         "/skill-hub/submissions/{submission_id}",
         "/skill-hub/submissions/{submission_id}/archive",
