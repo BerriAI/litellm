@@ -112,6 +112,9 @@ func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error 
 			return err
 		}
 	}
+	if _, managed := d.GetOk("max_budget_in_team"); !managed {
+		return nil
+	}
 	return d.Set("max_budget_in_team", roster.settingsFor(member).MaxBudget)
 }
 
@@ -161,16 +164,19 @@ func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
 }
 
 func (r *teamRoster) findMember(userID, userEmail string) *teamRosterMember {
-	for i := range r.TeamInfo.MembersWithRoles {
-		member := &r.TeamInfo.MembersWithRoles[i]
-		if userID != "" {
-			if member.UserID == userID {
-				return member
+	members := r.TeamInfo.MembersWithRoles
+	if userID != "" {
+		for i := range members {
+			if members[i].UserID == userID {
+				return &members[i]
 			}
-			continue
 		}
-		if userEmail != "" && strings.EqualFold(member.UserEmail, userEmail) {
-			return member
+	}
+	if userEmail != "" {
+		for i := range members {
+			if strings.EqualFold(members[i].UserEmail, userEmail) {
+				return &members[i]
+			}
 		}
 	}
 	return nil

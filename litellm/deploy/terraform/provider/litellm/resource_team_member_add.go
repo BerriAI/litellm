@@ -253,6 +253,9 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		"budget_duration":    settings.BudgetDuration,
 		"allowed_models":     settings.AllowedModels,
 	} {
+		if _, managed := d.GetOk(key); !managed {
+			continue
+		}
 		if err := d.Set(key, value); err != nil {
 			return err
 		}

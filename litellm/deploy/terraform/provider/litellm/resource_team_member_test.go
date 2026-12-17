@@ -175,6 +175,11 @@ func newTeamInfoServer(t *testing.T, teamID string, status int, body string) *ht
 
 func readTeamMember(t *testing.T, status int, body string) (*schema.ResourceData, error) {
 	t.Helper()
+	return readTeamMemberWithBudget(t, status, body, 25.0)
+}
+
+func readTeamMemberWithBudget(t *testing.T, status int, body string, budget float64) (*schema.ResourceData, error) {
+	t.Helper()
 	srv := newTeamInfoServer(t, "team 1", status, body)
 	defer srv.Close()
 
@@ -183,7 +188,7 @@ func readTeamMember(t *testing.T, status int, body string) (*schema.ResourceData
 		"user_id":            "user-1",
 		"user_email":         "user@example.com",
 		"role":               "user",
-		"max_budget_in_team": 25.0,
+		"max_budget_in_team": budget,
 	})
 	d.SetId("team 1:user-1")
 	return d, resourceLiteLLMTeamMemberRead(d, NewClient(srv.URL, "test-key", true))
@@ -254,7 +259,7 @@ func TestTeamMemberReadRemovesMissingMemberFromState(t *testing.T) {
 		status int
 		body   string
 	}{
-		{"member removed from the team", http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-2","user_email":"user@example.com","role":"user"}]},"team_memberships":[]}`},
+		{"member removed from the team", http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-2","user_email":"other@example.com","role":"user"}]},"team_memberships":[]}`},
 		{"team deleted", http.StatusNotFound, `{"detail":{"error":"Team not found, passed team id: team 1."}}`},
 	}
 	for _, tc := range cases {
@@ -277,5 +282,29 @@ func TestTeamMemberReadKeepsStateWhenTeamInfoFails(t *testing.T) {
 	}
 	if d.Id() != "team 1:user-1" {
 		t.Fatalf("resource ID = %q after a failed read, want the member kept in state", d.Id())
+	}
+}
+
+func TestTeamMemberReadLeavesUnconfiguredBudgetUnset(t *testing.T) {
+	d, err := readTeamMemberWithBudget(t, http.StatusOK, `{"team_info":{"members_with_roles":[
+		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
+	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":50}}]}`, 0)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got, ok := d.GetOk("max_budget_in_team"); ok {
+		t.Fatalf("max_budget_in_team after read = %v, want it left unset because the configuration omits it", got)
+	}
+}
+
+func TestTeamMemberReadFallsBackToEmailWhenTheProxyStoredAnotherID(t *testing.T) {
+	d, err := readTeamMember(t, http.StatusOK, `{"team_info":{"members_with_roles":[
+		{"user_id":"stored-id","user_email":"USER@example.com","role":"admin"}
+	]},"team_memberships":[]}`)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if d.Id() == "" || d.Get("role") != "admin" {
+		t.Fatalf("ID = %q, role = %v, want the member matched by email and kept in state", d.Id(), d.Get("role"))
 	}
 }
