@@ -41826,6 +41826,13 @@ export interface components {
              */
             client_secret?: string | null;
             /**
+             * Compression Mode
+             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.
+             * @default lossless
+             * @enum {string}
+             */
+            compression_mode: "lossless" | "lossy_inline";
+            /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
              * @default 0.5
@@ -41982,6 +41989,12 @@ export interface components {
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans
              */
             gateway_name?: string | null;
+            /**
+             * Gateway Turn
+             * @description Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @default false
+             */
+            gateway_turn: boolean;
             /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.
