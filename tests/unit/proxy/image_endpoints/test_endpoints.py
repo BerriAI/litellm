@@ -13,6 +13,7 @@ import pytest
 import respx
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -1650,6 +1651,9 @@ def test_content_policy_violation_relays_provider_specific_fields_on_image_endpo
     assert response.json()["error"]["provider_specific_fields"] == details
 
 
+_MIRRORED_PROMPT: Final = TypeAdapter(list[dict[str, str]])
+
+
 class _EmailMaskingGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="mask-email", default_on=True, event_hook=GuardrailEventHooks.pre_call)
@@ -1665,14 +1669,15 @@ class _SsnMaskingMessagesGuardrail(CustomGuardrail):
         super().__init__(guardrail_name="mask-ssn", default_on=True, event_hook=GuardrailEventHooks.pre_call)
 
     async def async_pre_call_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
-        self, data: dict[str, Any], **_: object
-    ) -> dict[str, Any]:
-        for message in data["messages"]:
-            message["content"] = message["content"].replace("536-90-4399", "<US_SSN>")
-        return data
+        self, data: Mapping[str, object], **_: object
+    ) -> dict[str, object]:
+        masked: Final = [
+            {**message, "content": message["content"].replace("536-90-4399", "<US_SSN>")}
+            for message in _MIRRORED_PROMPT.validate_python(data["messages"])
+        ]
+        return {**data, "messages": masked}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("guardrails", "expected_prompt"),
     [
@@ -1693,41 +1698,22 @@ class _SsnMaskingMessagesGuardrail(CustomGuardrail):
         ),
     ],
 )
-async def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
-    monkeypatch: pytest.MonkeyPatch, guardrails: tuple[type[CustomGuardrail], ...], expected_prompt: str
+def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrails: tuple[type[CustomGuardrail], ...],
+    expected_prompt: str,
 ) -> None:
-    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
-        return kwargs["data"]
-
-    sent_to_provider: Final[dict[str, object]] = {}
-
-    async def capturing_route_request(*, data: dict[str, object], **_: object) -> object:
-        sent_to_provider.update(data)
-
-        async def respond() -> ImageResponse:
-            return ImageResponse(data=[ImageObject(url="https://example.com/img.png")])
-
-        return respond()
-
     monkeypatch.setattr(litellm, "callbacks", [guardrail() for guardrail in guardrails])
-    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
-    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
-    monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", capturing_route_request)
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post(
+            "/v1/images/generations",
+            json={"model": "image-model", "prompt": "card for jane@example.com with SSN 536-90-4399"},
+        )
 
-    body: Final = meteorjson.dumps({"model": "dall-e-3", "prompt": "card for jane@example.com with SSN 536-90-4399"})
-
-    async def receive() -> dict[str, object]:
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    request: Final = Request(
-        {"type": "http", "method": "POST", "path": "/v1/images/generations", "headers": []}, receive
-    )
-
-    await endpoints.image_generation(request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth())
-
+    assert response.status_code == 200, response.text
+    sent_to_provider: Final = meteorjson.loads(upstream.calls.last.request.content)
     assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider

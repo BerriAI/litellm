@@ -6,7 +6,7 @@ The handler processes the 'prompt' parameter for guardrails.
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import TypeAdapter
 
@@ -37,6 +37,8 @@ class OpenAIImageGenerationHandler(BaseTranslation):
     the text description for image generation.
     """
 
+    prompt_is_mirrored_in_messages: ClassVar[bool] = True
+
     async def process_input_messages(
         self,
         data: dict[str, object],
@@ -59,7 +61,9 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             return data
 
         if isinstance(prompt, str):
-            messages: Final = _PROMPT_MESSAGES.validate_python(data.get("messages"))
+            messages: Final = (
+                _PROMPT_MESSAGES.validate_python(data.get("messages")) if self.prompt_is_mirrored_in_messages else None
+            )
             text: Final = get_str_from_messages(messages) if messages else prompt
             inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
@@ -117,3 +121,11 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         """
         verbose_proxy_logger.debug("OpenAI Image Generation: Output processing not needed for image responses")
         return response
+
+
+class OpenAIImageEditHandler(OpenAIImageGenerationHandler):
+    """
+    Image edits carry `messages` straight from the caller, so only `prompt` is scanned.
+    """
+
+    prompt_is_mirrored_in_messages: ClassVar[bool] = False
