@@ -155,6 +155,9 @@ def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
     )
 
 
+_ROUTED_BY: Final = "_latency_routed_by"
+
+
 class LowestLatencyLoggingHandler(CustomLogger):
     test_flag: bool = False
     logged_success: int = 0
@@ -170,6 +173,14 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self.router_cache_id = str(id(router_cache))
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
+
+    def _routed_by_another_router(self, kwargs: Mapping[str, object]) -> bool:
+        metadata_field: Final = self._select_metadata_field(kwargs)
+        metadata: Final = (
+            require_get(kwargs.get("litellm_params") or {}).get(metadata_field) if metadata_field else None
+        )
+        routed_by: Final = require_get(metadata or {}).get(_ROUTED_BY)
+        return routed_by is not None and routed_by != self.router_cache_id
 
     def _increment_shared_usage(
         self, model_group: object, deployment_id: object, minute: str, total_tokens: int
@@ -238,7 +249,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or self._routed_by_another_router(kwargs):
             return
         try:
             """
@@ -380,7 +391,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         """
         Check if Timeout Error, if timeout set deployment latency -> 100
         """
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or self._routed_by_another_router(kwargs):
             return
         try:
             metadata_field: Final = self._select_metadata_field(kwargs)
@@ -445,7 +456,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or self._routed_by_another_router(kwargs):
             return
         try:
             """
@@ -597,6 +608,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
     ):
         """Common logic for both sync and async get_available_deployments"""
 
+        metadata_field: Final = self._select_metadata_field(request_kwargs)
+        if request_kwargs is not None and metadata_field in request_kwargs:
+            request_kwargs[metadata_field][_ROUTED_BY] = self.router_cache_id  # rebind-ok: names the routing router
+
         # -----------------------
         # Find lowest used model
         # ----------------------
@@ -708,7 +723,6 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
         random_valid_deployment: Final = random.choice(valid_deployments or sorted_deployments)
         deployment = random_valid_deployment[0]
-        metadata_field: Final = self._select_metadata_field(request_kwargs)
         if request_kwargs is not None and metadata_field in request_kwargs:
             request_kwargs[metadata_field]["_latency_per_deployment"] = _latency_per_deployment
         return deployment

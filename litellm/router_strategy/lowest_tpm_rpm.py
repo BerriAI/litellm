@@ -30,7 +30,6 @@ class LowestTPMLoggingHandler(CustomLogger):
 
     def __init__(self, router_cache: DualCache, routing_args: Mapping[str, object] = {}):
         self.router_cache = router_cache
-        self.router_cache_id = str(id(router_cache))
         self.routing_args = RoutingArgs.model_validate(routing_args)
 
     @with_service_target(ROUTER_USAGE_TARGET)
