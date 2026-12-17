@@ -205,6 +205,11 @@ from litellm.proxy.common_utils.token_count_settings import (
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
+from litellm.proxy.management_helpers.model_runtime_pricing import (
+    RUNTIME_PRICING_KEY,
+    listed_row_runtime_pricing,
+    with_billed_prices,
+)
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
@@ -17250,6 +17255,16 @@ def _enrich_model_info_with_litellm_data(
             else MappingProxyType({})
         )
     )
+    pricing: Final = (
+        None
+        if isinstance(priced_as, RoutedElsewhere)
+        else listed_row_runtime_pricing(
+            model,
+            billed_model=billed_model if isinstance(billed_model, str) else None,
+            other_deployments_bill=isinstance(priced_as, OtherDeploymentsBill),
+            find_deployment=llm_router.registry().deployment if llm_router is not None else None,
+        )
+    )
     model_info_reader: Final = require_attributes(model_info_value, _SupportsGet, "get")
     routed_model: Final = _routed_model_name(model)
     discovered_limits: Final = (
@@ -17286,12 +17301,14 @@ def _enrich_model_info_with_litellm_data(
             "supports_bedrock_native_structured_output_by_default"
         ),
     }
-    model["model_info"] = (
+    capable_model_info: Final = (
         {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info
     )
+    model["model_info"] = capable_model_info if pricing is None else with_billed_prices(capable_model_info, pricing)
+    model[RUNTIME_PRICING_KEY] = pricing.model_dump() if pricing is not None else None
     # don't return the api key / vertex credentials
     # don't return the llm credentials
     model = remove_sensitive_info_from_deployment(model, excluded_keys={"litellm_credential_name"})
