@@ -179,6 +179,9 @@ _DB_FAULTED_DESCRIPTION: Final = (
     "the gateway database reported a fault that is not a transient outage; "
     "retrying will not help until the gateway deployment is repaired"
 )
+_MISSING_VENDOR_CREDENTIAL_DESCRIPTION: Final = (
+    "the upstream OAuth credential for this MCP server is missing or expired"
+)
 
 PROXY_API_AUDIENCE: Final[SessionAudience] = "proxy_api"
 HOSTED_CLIENT_ROUTES: Final = (
@@ -318,6 +321,10 @@ class LookupVendorCredential(Protocol):
     """Injected read of a user's vendor credential for one server."""
 
     def __call__(self, user_id: str, server: MCPServer, /) -> Awaitable[VendorCredentialState]: ...
+
+
+class LookupGatewayServer(Protocol):
+    def __call__(self, identifier: str, /) -> MCPServer | None: ...
 
 
 class LookupServerReachability(Protocol):
@@ -676,18 +683,48 @@ def _is_aggregate_resource(request: Request, resource: str) -> bool:
     return canonical in (base, f"{base}/mcp")
 
 
-def _gateway_flow_server(name: str) -> MCPServer | None:
+def _lookup_gateway_server_by_identifier(name: str) -> MCPServer | None:
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # proxy import cycle
         global_mcp_server_manager,
     )
 
-    server: Final = global_mcp_server_manager.get_mcp_server_by_identifier(name)
+    return global_mcp_server_manager.get_mcp_server_by_identifier(name)
+
+
+def _lookup_gateway_server_by_id(server_id: str) -> MCPServer | None:
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # proxy import cycle
+        global_mcp_server_manager,
+    )
+
+    return global_mcp_server_manager.get_mcp_server_by_id(server_id)
+
+
+def _requires_vendor_credential(server: MCPServer) -> bool:
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # proxy import cycle
+        MCPServerManager,
+    )
+
+    return (
+        not server.is_byok
+        and server.is_gateway_managed_oauth2
+        and MCPServerManager.effective_oauth2_flow(server) != "client_credentials"
+    )
+
+
+def _gateway_flow_server(
+    name: str, lookup_server: LookupGatewayServer = _lookup_gateway_server_by_identifier
+) -> MCPServer | None:
+    server: Final = lookup_server(name)
     if server is None or not (server.is_gateway_managed_oauth2 or server.advertises_gateway_authorization_server):
         return None
     return server
 
 
-def resolve_scoped_resource_server(request: Request, resource: str | None) -> MCPServer | None:
+def resolve_scoped_resource_server(
+    request: Request,
+    resource: str | None,
+    lookup_server: LookupGatewayServer = _lookup_gateway_server_by_identifier,
+) -> MCPServer | None:
     """Resolve an RFC 8707 ``resource`` value to the single gateway-owned server it
     names, or ``None`` for every other shape: absent, the aggregate resource, a foreign
     host, an unparseable value, a multi-server path, an unknown name, or any server mode the
@@ -716,7 +753,7 @@ def resolve_scoped_resource_server(request: Request, resource: str | None) -> MC
     names: Final = MCPRequestHandler.extract_target_server_names_from_path(canonical[len(base) :])
     if len(names) != 1:
         return None
-    return _gateway_flow_server(names[0])
+    return _gateway_flow_server(names[0], lookup_server=lookup_server)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1747,7 +1784,10 @@ def _mint_failure_response(failure: ProxyCredentialMintFailure) -> Response:
 
 
 def _resource_conflicts_with_scope(
-    request: Request, resource: str | None, sealed_resource_server_ids: tuple[str, ...] | None
+    request: Request,
+    resource: str | None,
+    sealed_resource_server_ids: tuple[str, ...] | None,
+    lookup_server: LookupGatewayServer = _lookup_gateway_server_by_identifier,
 ) -> bool:
     """True when a scoped grant is being redeemed for a DIFFERENT resource than the one
     sealed into it (RFC 8707 section 2.2: reject with ``invalid_target``). An absent
@@ -1758,7 +1798,7 @@ def _resource_conflicts_with_scope(
         return False
     if _is_aggregate_resource(request, resource):
         return False
-    resolved: Final = resolve_scoped_resource_server(request, resource)
+    resolved: Final = resolve_scoped_resource_server(request, resource, lookup_server=lookup_server)
     return resolved is None or sealed_resource_server_ids != (resolved.server_id,)
 
 
@@ -1783,6 +1823,9 @@ async def aggregate_token(
     client_secret: str | None = None,
     redeem_assertion: RedeemAssertion = _refuse_assertion,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    lookup_vendor_credential: LookupVendorCredential = _unavailable_vendor_credential,
+    lookup_server_by_id: LookupGatewayServer = _lookup_gateway_server_by_id,
+    lookup_server_by_identifier: LookupGatewayServer = _lookup_gateway_server_by_identifier,
 ) -> Response:
     """The aggregate token verb: authorization_code and refresh_token grants for the
     identity-only session pair, or for the proxy-API credential when the grant was issued
@@ -1821,6 +1864,9 @@ async def aggregate_token(
             signing=signing,
             issue=issue,
             lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
+            lookup_vendor_credential=lookup_vendor_credential,
+            lookup_server_by_id=lookup_server_by_id,
+            lookup_server_by_identifier=lookup_server_by_identifier,
         )
     if grant_type == TOKEN_EXCHANGE_GRANT_TYPE:
         return await _token_exchange_grant(
@@ -2135,6 +2181,48 @@ def _open_presented_refresh_token(
     return opened
 
 
+def _refresh_target_server(
+    request: Request,
+    principal: SessionPrincipal,
+    resource: str | None,
+    lookup_server_by_id: LookupGatewayServer,
+    lookup_server_by_identifier: LookupGatewayServer,
+) -> MCPServer | None:
+    if principal.audience is not None:
+        return None
+    server_ids: Final = principal.resource_server_ids
+    if server_ids is None:
+        return resolve_scoped_resource_server(request, resource, lookup_server=lookup_server_by_identifier)
+    if len(server_ids) == 1:
+        return lookup_server_by_id(server_ids[0])
+    return None
+
+
+async def _vendor_credential_refusal(
+    request: Request,
+    principal: SessionPrincipal,
+    resource: str | None,
+    lookup_server_by_id: LookupGatewayServer,
+    lookup_server_by_identifier: LookupGatewayServer,
+    lookup_vendor_credential: LookupVendorCredential,
+) -> Response | None:
+    server: Final = _refresh_target_server(
+        request, principal, resource, lookup_server_by_id, lookup_server_by_identifier
+    )
+    if server is None or not _requires_vendor_credential(server):
+        return None
+    credential: Final = await lookup_vendor_credential(principal.user_id, server)
+    match credential:
+        case "present":
+            return None
+        case "absent":
+            return _oauth_error(400, "invalid_grant", _MISSING_VENDOR_CREDENTIAL_DESCRIPTION)
+        case "unavailable":
+            return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
+        case _:
+            assert_never(credential)
+
+
 async def _refresh_token_grant(
     request: Request,
     refresh_token: str | None,
@@ -2143,11 +2231,16 @@ async def _refresh_token_grant(
     signing: SessionSigning,
     issue: _GrantIssuer,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
+    lookup_vendor_credential: LookupVendorCredential,
+    lookup_server_by_id: LookupGatewayServer,
+    lookup_server_by_identifier: LookupGatewayServer,
 ) -> Response:
     opened: Final = _open_presented_refresh_token(refresh_token, client_id, signing)
     if isinstance(opened, Response):
         return opened
-    if _resource_conflicts_with_scope(request, resource, opened.principal.resource_server_ids):
+    if _resource_conflicts_with_scope(
+        request, resource, opened.principal.resource_server_ids, lookup_server=lookup_server_by_identifier
+    ):
         return _oauth_error(400, "invalid_target", "resource does not match the scope this token was issued for")
     bound_key: Final = opened.principal.dpop_jkt
     unproven: Final = await issue.token_endpoint_proof(bound_key) if bound_key is not None else None
@@ -2157,6 +2250,16 @@ async def _refresh_token_grant(
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
             return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
+    credential_refusal: Final = await _vendor_credential_refusal(
+        request=request,
+        principal=opened.principal,
+        resource=resource,
+        lookup_server_by_id=lookup_server_by_id,
+        lookup_server_by_identifier=lookup_server_by_identifier,
+        lookup_vendor_credential=lookup_vendor_credential,
+    )
+    if credential_refusal is not None:
+        return credential_refusal
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's
