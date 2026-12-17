@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { useDisableShowPrompts } from "@/app/(dashboard)/hooks/useDisableShowPrompts";
 import { DOCS_URL } from "@/components/Navbar/DocsLink/DocsLink";
 import { useThemeToggle } from "@/components/ThemeToggle/ThemeToggle";
@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
+import { DEFAULT_HUB_TABS, type HubTab } from "./useHubUrlState";
 import { catalogTypography } from "./fonts";
 import blueLogo from "./images/litellm-primary-blue.svg";
 
@@ -31,15 +32,17 @@ export function CatalogNavbar({
   title,
   search,
   onSearchChange,
+  tabs = DEFAULT_HUB_TABS,
 }: {
   title: string;
   search: string;
   onSearchChange: (value: string) => void;
+  tabs?: readonly HubTab[];
 }) {
   const { t } = useTranslation();
   const { label: themeLabel, toggleTheme } = useThemeToggle();
   const { logoUrl, logoUrlDark } = useBranding();
-  const hideBlog = useDisableBlogPosts();
+  const hideBlog = useBlogPostsHidden();
   const hideCommunity = useDisableShowPrompts();
   const inputRef = useRef<HTMLInputElement>(null);
   const iconButton =
@@ -95,12 +98,11 @@ export function CatalogNavbar({
           className="flex items-stretch self-stretch gap-[25px] max-[1180px]:gap-5 max-[1000px]:order-3 max-[1000px]:h-11 max-[1000px]:w-full max-[1000px]:gap-7 max-[640px]:h-auto max-[640px]:min-h-11 max-[640px]:flex-wrap max-[640px]:justify-between max-[640px]:gap-x-3 max-[640px]:gap-y-0"
           aria-label={t("publicModelHub.header.title")}
         >
-          <Tabs.Tab value="models" className={navTab}>
-            {t("publicModelHub.catalog.modelHub")}
-          </Tabs.Tab>
-          <Tabs.Tab value="skills" className={navTab}>
-            {t("publicModelHub.catalog.skillsHub")}
-          </Tabs.Tab>
+          {tabs.map((tab) => (
+            <Tabs.Tab key={tab} value={tab} className={navTab}>
+              {t(`aiHub.publicModelHub.tabs.${tab}`)}
+            </Tabs.Tab>
+          ))}
         </Tabs.List>
         <form
           className="ml-auto w-60 min-w-[150px] max-[1000px]:order-2 max-[1000px]:m-0 max-[1000px]:w-full"

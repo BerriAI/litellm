@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal, TypeAlias
@@ -68,6 +69,27 @@ def _validate_event_callback_base(value: str) -> str:
 
 
 MCPEventCallbackBase: TypeAlias = Annotated[str, AfterValidator(_validate_event_callback_base)]
+
+
+def _blank_claim_name_to_none(value: str | None) -> str | None:
+    return (value or "").strip() or None
+
+
+JwtClaimPath: TypeAlias = Annotated[str | None, AfterValidator(_blank_claim_name_to_none)]
+
+_OAUTH_SCOPE_TOKEN: Final = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
+
+
+def validate_oauth_scope_token(value: str) -> str:
+    if not _OAUTH_SCOPE_TOKEN.fullmatch(value):
+        raise ValueError(
+            "OAuth scope names must be non-empty RFC 6749 scope-token values "
+            "(printable ASCII without spaces, quotes, or backslashes)."
+        )
+    return value
+
+
+OAuthScopeToken: TypeAlias = Annotated[str, AfterValidator(validate_oauth_scope_token)]
 
 
 class MCPOAuthMetadata(LiteLLMBaseModel):
@@ -316,6 +338,14 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    upstream_resource_metadata_url: str | None = Field(default=None, exclude=True)
+    registration_checked: bool = Field(default=False, exclude=True)
+    use_litellm_resource_url: bool = Field(default=False, exclude=True)
+    resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])
@@ -379,6 +409,11 @@ class MCPServer(LiteLLMBaseModel):
     @property
     def effective_registration_url(self) -> str | None:
         return self.registration_url or self.configured_registration_url
+
+    @property
+    def needs_registration_discovery(self) -> bool:
+        pending: Final = self.upstream_resource_metadata_url is not None and not self.registration_checked
+        return not self.client_id and self.effective_registration_url is None and (self.is_dcr_bridge or pending)
 
     @property
     def has_client_credentials(self) -> bool:
