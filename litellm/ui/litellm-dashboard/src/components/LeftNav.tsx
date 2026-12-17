@@ -81,6 +81,7 @@ import { usePathname } from "next/navigation";
 import { type MouseEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { productNames } from "@/i18n/untranslated/productNames";
+import i18n from "@/i18n/i18n";
 import { groupText, labelText, prettify, sectionText } from "./leftNavLabels";
 import { cn } from "@/lib/cva.config";
 import { rolesWithCapability } from "../utils/capabilities";
@@ -604,6 +605,8 @@ export { groupText, labelText, sectionText };
 // Breadcrumb ("Section" / "Page") for the top bar, derived from the same nav config.
 export const getBreadcrumb = (pathname: string): { section: string | null; title: string } => {
   const route = routeForPathname(pathname);
+  if (route === "connect")
+    return { section: sectionText("AI GATEWAY"), title: i18n.t("mcpServers.servers.header.myConnections") };
   if (route === "aria") return { section: null, title: "Aria Agent" };
   const match = findMenuItem(route, [...menuGroups, ...customerPortalGroups]);
   return match
@@ -645,7 +648,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
     currentRoute === "aria"
       ? []
       : findMenuItemKeys(
-          currentRoute,
+          currentRoute === "connect" ? "mcp-servers" : currentRoute,
           [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
           controlPlane ? [] : [HOME_ROUTE],
         );

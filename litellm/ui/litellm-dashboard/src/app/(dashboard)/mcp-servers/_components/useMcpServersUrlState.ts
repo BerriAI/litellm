@@ -12,13 +12,13 @@ export type McpServerSortKey = (typeof MCP_SERVER_SORT_KEYS)[number];
 
 export const PAGE_TABS = [
   "servers",
-  "toolsets",
   "connect",
+  "toolsets",
+  "submitted",
+  "connections",
   "semantic-filter",
   "tool-search",
   "network-settings",
-  "submitted",
-  "connections",
 ] as const;
 export type McpPageTab = (typeof PAGE_TABS)[number];
 
@@ -115,7 +115,8 @@ const toSortKey = (value: string | null): McpServerSortKey | null =>
 
 export function useMcpServersUrlState(access: McpPageAccess, servers: readonly MCPServer[], serversLoaded: boolean) {
   const [requestedTab, setTab] = useUrlTab(PAGE_TABS, "servers");
-  const tab = resolveVisibleTab(requestedTab, visiblePageTabs(access), "servers");
+  const visibleTabs = visiblePageTabs(access);
+  const tab = resolveVisibleTab(requestedTab, visibleTabs, "servers");
   const [filters, setFilters] = useQueryStates(listParsers);
   const [detail, setDetail] = useQueryStates(detailParsers);
   const [fillEnvVars, setFillEnvVars] = useQueryState("fill_env_vars", parseAsString);
@@ -164,6 +165,7 @@ export function useMcpServersUrlState(access: McpPageAccess, servers: readonly M
   }, [setDetail]);
 
   return {
+    visibleTabs,
     tab,
     setTab,
     team: filters.team,

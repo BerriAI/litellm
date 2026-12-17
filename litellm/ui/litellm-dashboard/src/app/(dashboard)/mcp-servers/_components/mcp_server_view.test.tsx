@@ -28,6 +28,9 @@ vi.mock("./mcp_server_edit", () => ({
 
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
+  fetchMCPServers: vi.fn(),
+  getMCPOAuthUserCredentialStatus: vi.fn(),
+  deleteMCPOAuthUserCredential: vi.fn(),
   fetchMCPServerUserCredentials: vi.fn(),
   revokeMCPServerUserCredential: vi.fn(),
 }));
@@ -111,6 +114,23 @@ describe("MCPServerView", () => {
     expect(screen.getAllByText("demo server").length).toBeGreaterThan(0);
     expect(screen.getAllByText("A demo MCP server").length).toBeGreaterThan(0);
     expect(screen.getAllByText("demo_alias").length).toBeGreaterThan(0);
+  });
+
+  it("keeps a saved account manageable when its access token expires", async () => {
+    const server = { ...baseServer, auth_type: "oauth2" };
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([server]);
+    const credential = { server_id: server.server_id, has_credential: true, is_expired: true };
+    vi.mocked(networking.getMCPOAuthUserCredentialStatus)
+      .mockResolvedValueOnce(credential)
+      .mockResolvedValue({ ...credential, has_credential: false, is_expired: false });
+    renderView(server);
+
+    const disconnect = await screen.findByRole("button", { name: "Disconnect" });
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    await userEvent.click(disconnect);
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Disconnect" }));
+    expect(await screen.findByRole("button", { name: /Sign in to/ })).toBeVisible();
+    expect(networking.deleteMCPOAuthUserCredential).toHaveBeenCalledWith("tok", server.server_id);
   });
 
   it("falls back to a placeholder name when the server has neither name nor alias", () => {

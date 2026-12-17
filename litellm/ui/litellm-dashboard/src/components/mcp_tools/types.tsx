@@ -508,11 +508,11 @@ export interface MCPServer {
   env_vars?: MCPEnvVar[] | null;
 }
 
-export function mcpServerDisplayName(server: MCPServer): string {
+export function mcpServerDisplayName(server: MCPServer, fallback = server.server_id): string {
   const title = server.mcp_info?.display_name;
   const displayName = typeof title === "string" ? title.trim() : "";
   if (displayName) return displayName;
-  return server.server_name || server.alias || server.server_id;
+  return server.server_name || server.alias || fallback;
 }
 
 /** One environment variable entry on an MCP server. */
@@ -576,12 +576,17 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
+  self_hosted?: boolean;
+  http_setup_url?: string;
+  oauth_client?: { setup_url: string; scopes: string[]; redirect_uri?: string };
   command?: string | null;
   args?: string[] | null;
   env_vars?: Array<{ name: string; description?: string; secret?: boolean }> | null;
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }

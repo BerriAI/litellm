@@ -8,7 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-import { MCPServer, TRANSPORT, handleTransport, handleAuth } from "@/components/mcp_tools/types";
+import { MCPServerIcon, serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
+import { PersonalMCPSignIn, usePersonalMCPServers } from "@/components/mcp_tools/PersonalMCPSignIn";
+import { MCPServer, getMcpOAuthMode, TRANSPORT, handleTransport, handleAuth } from "@/components/mcp_tools/types";
 // TODO: Move Tools viewer from index file
 import { MCPToolsViewer } from ".";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
@@ -69,6 +71,9 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
+  const interactive = !controlPlane && getMcpOAuthMode(mcpServer) === "authorization_code";
+  const personal = usePersonalMCPServers({ accessToken: accessToken ?? "", userId: userID ?? "" }, interactive);
+  const canSignIn = interactive && personal.data?.some((s) => s.server_id === mcpServer.server_id);
   const canEdit = isProxyAdmin && !isViewOnly && !mcpServer.is_config;
   const [editing, setEditing] = useState(() => isEditing || isReturningFromEditOAuth(canEdit, mcpServer.server_id));
   const [showFullUrl, setShowFullUrl] = useState(false);
@@ -114,6 +119,14 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
 
   const getAuthBadge = (authType: string) => <Badge variant="outline">{authType}</Badge>;
 
+  const signedInUser = accessToken && userID;
+  const personalSignIn = canSignIn && signedInUser && (
+    <div className="mt-3 space-y-2">
+      <p className="text-xs text-muted-foreground">{t("mcpServers.agentSetup.personalIdentity")}</p>
+      <PersonalMCPSignIn server={mcpServer} accessToken={accessToken} userId={userID} />
+    </div>
+  );
+
   return (
     <div className="max-w-full p-4">
       <div className="mb-6">
@@ -122,9 +135,8 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
           {t("mcpServers.serverView.backToServers")}
         </Button>
         <div className="flex items-center gap-2">
-          <h1 className="text-2xl font-semibold">
-            {mcpServer.server_name || mcpServer.alias || t("mcpServers.serverView.unnamedServer")}
-          </h1>
+          <MCPServerIcon server={mcpServer} className="size-6 shrink-0 object-contain" />
+          <h1 className="text-2xl font-semibold">{serverTitle(mcpServer, t("mcpServers.serverView.unnamedServer"))}</h1>
           <Button
             variant="ghost"
             size="icon-sm"
@@ -194,6 +206,7 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                 {t("mcpServers.serverView.overview.authentication")}
               </p>
               <div className="mt-3">{getAuthBadge(handleAuth(mcpServer.auth_type ?? undefined))}</div>
+              {serverTab === "overview" && personalSignIn}
             </Card>
 
             <Card className="p-4">
@@ -338,7 +351,10 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                   <p className="text-sm font-medium text-muted-foreground">
                     {t("mcpServers.serverView.settings.fields.authentication")}
                   </p>
-                  <div className="col-span-2">{getAuthBadge(handleAuth(mcpServer.auth_type))}</div>
+                  <div className="col-span-2">
+                    {getAuthBadge(handleAuth(mcpServer.auth_type))}
+                    {serverTab === "settings" && personalSignIn}
+                  </div>
                 </div>
                 <div className="grid grid-cols-3 gap-4 py-3">
                   <p className="text-sm font-medium text-muted-foreground">

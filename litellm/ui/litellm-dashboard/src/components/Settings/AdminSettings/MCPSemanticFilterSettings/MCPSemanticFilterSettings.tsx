@@ -4,7 +4,7 @@ import { useMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanti
 import { useUpdateMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useUpdateMCPSemanticFilterSettings";
 import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
-import { CircleCheck, CircleHelp, Info, Save, X } from "lucide-react";
+import { CircleCheck, CircleHelp, Save, X } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -198,11 +198,14 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
         </Alert>
       ) : (
         <>
-          <Alert variant="info" className="mb-6">
-            <Info />
-            <AlertTitle>{t("mcpServers.semanticFilterSettings.intro.title")}</AlertTitle>
-            <AlertDescription>{t("mcpServers.semanticFilterSettings.intro.description")}</AlertDescription>
-          </Alert>
+          <details className="mb-4 rounded-md border px-3 py-2">
+            <summary className="cursor-pointer text-sm font-medium">
+              {t("mcpServers.semanticFilterSettings.intro.title")}
+            </summary>
+            <p className="pt-3 text-sm text-muted-foreground">
+              {t("mcpServers.semanticFilterSettings.intro.description")}
+            </p>
+          </details>
 
           {saveSuccess && <SaveSuccessAlert />}
 
