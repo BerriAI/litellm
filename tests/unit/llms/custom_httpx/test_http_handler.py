@@ -639,9 +639,9 @@ async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_sessio
     from litellm.types.utils import LlmProviders
 
     async with ClientSession() as first_session, ClientSession() as second_session:
-        first_client = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
-        second_client = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
-        first_client_again = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+        first_client_again: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
 
         assert second_client.shared_session is second_session, "second caller was handed the first caller's session"
         assert first_client.shared_session is first_session
