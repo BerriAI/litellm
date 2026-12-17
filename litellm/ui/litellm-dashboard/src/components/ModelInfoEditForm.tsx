@@ -215,6 +215,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     if (!form.getValues("custom_pricing")) {
       for (const field of BASE_PRICING_FIELDS) form.resetField(field);
       form.resetField("long_context_costs");
+      clearTouched();
     }
     return form.handleSubmit(async (values) => {
       await onSubmit(values, isFieldTouched);
