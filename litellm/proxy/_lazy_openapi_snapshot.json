@@ -65365,7 +65365,7 @@
           ]
         },
         "post": {
-          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run downloads without credentials, so a skill whose source needs an access token is skipped and\nstays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
+          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,\nand without credentials when the host has none, so a skill whose source needs a token the proxy was not\ngiven is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
           "operationId": "set_refresh_schedule_skill_hub_refresh_schedule_post",
           "requestBody": {
             "content": {
