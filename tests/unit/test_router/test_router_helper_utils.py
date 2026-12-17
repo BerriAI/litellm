@@ -1918,13 +1918,13 @@ def _is_registered(callback: object) -> bool:
 
 
 def test_discard_registers_the_selector_of_a_same_strategy_survivor_built_without_a_model_list():
-    retired: Final = Router(model_list=[], routing_strategy="latency-based-routing")
-    survivor: Final = Router(routing_strategy="latency-based-routing")
-    assert not _is_registered(survivor.lowestlatency_logger)
+    retired: Final = Router(model_list=[], routing_strategy="cost-based-routing")
+    survivor: Final = Router(routing_strategy="cost-based-routing")
+    assert not _is_registered(survivor.lowestcost_logger)
 
     retired.discard()
 
-    assert _is_registered(survivor.lowestlatency_logger)
+    assert _is_registered(survivor.lowestcost_logger)
     survivor.discard()
 
 
