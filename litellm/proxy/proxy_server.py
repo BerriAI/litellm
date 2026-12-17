@@ -639,6 +639,7 @@ from litellm.proxy.common_utils.load_config_utils import (
     get_config_from_bucket_or_last_good,
     last_good_bucket_config_store,
     save_last_good_bucket_config,
+    save_synced_bucket_config,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
@@ -6569,8 +6570,8 @@ class ProxyConfig:
         Args:
             config_file_path (str): path to the config file
             last_good_bucket_config (LastGoodBucketConfigStore | RunningBucketConfig | None): the bucket config used
-                when the bucket cannot be read, either the one this proxy instance last started a worker with or the
-                one this worker is running
+                when the bucket cannot be read, either the last one this proxy instance loaded or the one this worker
+                is running. A running worker that reads a newer one saves it for workers started after it
         Returns:
             dict: config
 
@@ -6628,6 +6629,8 @@ class ProxyConfig:
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
+        if bucket_config is not None and isinstance(last_good_bucket_config, RunningBucketConfig):
+            save_synced_bucket_config(os.environ, last_good_bucket_config, bucket_config)
         if bucket_config is not None:
             self._running_bucket_config = RunningBucketConfig(bucket_config)
 

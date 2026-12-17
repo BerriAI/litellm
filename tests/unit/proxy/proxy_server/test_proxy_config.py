@@ -2073,6 +2073,28 @@ async def test_a_running_worker_keeps_the_bucket_config_it_last_synced_when_the_
 
 
 @pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_running_worker_synced(
+    monkeypatch, tmp_path
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    running_worker = await _started_worker()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", running_worker)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
+    await running_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    objects.clear()
+    await running_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("broken_upload", "startup_error"),
     [

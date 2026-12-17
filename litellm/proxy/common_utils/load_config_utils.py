@@ -311,6 +311,16 @@ def save_last_good_bucket_config(store: LastGoodBucketConfigStore, config: Mappi
     _write_encrypted(store, _LAST_GOOD_CONFIG_FILE, dumped)
 
 
+def save_synced_bucket_config(
+    environ: Mapping[str, str], running: RunningBucketConfig, synced: Mapping[str, object]
+) -> None:
+    if synced == running.config:
+        return
+    store: Final = last_good_bucket_config_store(environ)
+    if store is not None:
+        save_last_good_bucket_config(store, synced)
+
+
 def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
     decrypted: Final = _read_encrypted(store, _LAST_GOOD_CONFIG_FILE)
     if decrypted is None:
@@ -362,8 +372,8 @@ def _last_good_config_after_failed_read(
             saved: Final = _saved_last_good_config(last_good)
             if saved is not None:
                 verbose_proxy_logger.error(
-                    "Could not load config object %s from bucket %s (%s), so this worker starts with the config this "
-                    "proxy instance last started a worker with.",
+                    "Could not load config object %s from bucket %s (%s), so this worker starts with the last config "
+                    "this proxy instance loaded from it.",
                     object_key,
                     bucket_name,
                     reason,
