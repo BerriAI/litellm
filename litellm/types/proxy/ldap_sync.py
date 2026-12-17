@@ -1,8 +1,21 @@
-from typing import Final, Literal
+from datetime import datetime, timezone
+from typing import Final, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from typing_extensions import Self
+
+
+class CronScheduleTrigger(Protocol):
+    def get_next_fire_time(self, previous_fire_time: datetime | None, now: datetime) -> datetime | None: ...
+
+
+def ldap_cron_trigger(expression: str) -> CronScheduleTrigger:
+    from apscheduler.triggers import (
+        cron,  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # apscheduler ships no type stubs
+    )
+
+    return cron.CronTrigger.from_crontab(expression, timezone=timezone.utc)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # apscheduler is untyped
 
 
 class LDAPSyncSettings(BaseModel):
@@ -19,8 +32,8 @@ class LDAPSyncSettings(BaseModel):
     member_lookup_attribute: str = "uid"
     user_match_attribute: str = "mail"
     litellm_match_field: Literal["user_email", "user_id", "sso_user_id"] = "user_email"
-    # At least 5 minutes so the job lock (interval - 1s) outlasts the time budget plus one roster transaction.
-    interval_minutes: float = Field(default=30, ge=5, allow_inf_nan=False)
+    schedule: str = "*/30 * * * *"
+    max_run_seconds: int = Field(default=600, ge=1, le=86400)
     dry_run: bool = False
     allow_empty_groups: bool = False
     bind_dn: str | None = None
@@ -28,6 +41,17 @@ class LDAPSyncSettings(BaseModel):
     ca_cert_path: str | None = None
     start_tls: bool = False
     timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+    @field_validator("schedule")
+    @classmethod
+    def validate_schedule(cls, value: str) -> str:
+        try:
+            trigger: Final = ldap_cron_trigger(value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"schedule must be a valid 5-field UTC crontab expression: {exc}") from exc
+        if trigger.get_next_fire_time(None, datetime(2026, 1, 1, tzinfo=timezone.utc)) is None:
+            raise ValueError("schedule never fires")
+        return value
 
     @field_validator("server_url")
     @classmethod
