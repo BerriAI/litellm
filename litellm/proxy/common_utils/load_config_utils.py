@@ -4,8 +4,10 @@ import contextlib
 import hashlib
 import os
 import posixpath
+import re
 import shutil
 import tempfile
+import time
 from collections.abc import Awaitable, Mapping, MutableMapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -29,7 +31,7 @@ _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
 LAST_GOOD_CONFIG_DIR_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"
 LAST_GOOD_CONFIG_KEY_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY"
-_LAST_GOOD_CONFIG_FILE: Final = "config.yaml"
+_SAVED_CONFIG_FILE: Final = re.compile(r"config-\d{20}\.yaml")
 
 
 class _ConfigBucketAWS(BaseAWSLLM):
@@ -232,6 +234,17 @@ class RunningBucketConfig:
     config: Mapping[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class FreshBucketConfig:
+    config: Mapping[str, object]
+    read_started_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackBucketConfig:
+    config: Mapping[str, object]
+
+
 def export_last_good_bucket_config_store(
     environ: MutableMapping[str, str],  # mutable-ok: the store is exported to every worker started after this
 ) -> LastGoodBucketConfigStore | None:
@@ -302,19 +315,31 @@ def _read_encrypted(store: LastGoodBucketConfigStore, file_name: str) -> bytes |
         return None
 
 
-def save_last_good_bucket_config(store: LastGoodBucketConfigStore, config: Mapping[str, object]) -> None:
+def _saved_config_files(store: LastGoodBucketConfigStore) -> tuple[str, ...]:
     try:
-        dumped: Final = yaml.safe_dump(dict(config), sort_keys=False).encode()
+        names: Final = os.listdir(store.directory)
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not list the saved bucket configs in %s: %s", store.directory, e)
+        return ()
+    return tuple(sorted((name for name in names if _SAVED_CONFIG_FILE.fullmatch(name)), reverse=True))
+
+
+def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBucketConfig) -> None:
+    try:
+        dumped: Final = yaml.safe_dump(dict(read.config), sort_keys=False).encode()
     except yaml.YAMLError as e:
         verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
         return
-    _write_encrypted(store, _LAST_GOOD_CONFIG_FILE, dumped)
+    _write_encrypted(store, f"config-{read.read_started_ns:020d}.yaml", dumped)
+    for older in _saved_config_files(store)[1:]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(store.directory, older))
 
 
 def save_synced_bucket_config(
-    environ: Mapping[str, str], running: RunningBucketConfig, synced: Mapping[str, object]
+    environ: Mapping[str, str], running: RunningBucketConfig, synced: FreshBucketConfig
 ) -> None:
-    if synced == running.config:
+    if synced.config == running.config:
         return
     store: Final = last_good_bucket_config_store(environ)
     if store is not None:
@@ -322,7 +347,10 @@ def save_synced_bucket_config(
 
 
 def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
-    decrypted: Final = _read_encrypted(store, _LAST_GOOD_CONFIG_FILE)
+    saved_files: Final = _saved_config_files(store)
+    if not saved_files:
+        return None
+    decrypted: Final = _read_encrypted(store, saved_files[0])
     if decrypted is None:
         return None
     try:
@@ -356,7 +384,7 @@ def _last_good_config_after_failed_read(
     bucket_name: str,
     object_key: str,
     reason: str,
-) -> Mapping[str, object] | None:
+) -> FallbackBucketConfig | None:
     match last_good:
         case None:
             return None
@@ -367,18 +395,19 @@ def _last_good_config_after_failed_read(
                 bucket_name,
                 reason,
             )
-            return running
+            return FallbackBucketConfig(running)
         case LastGoodBucketConfigStore():
             saved: Final = _saved_last_good_config(last_good)
-            if saved is not None:
-                verbose_proxy_logger.error(
-                    "Could not load config object %s from bucket %s (%s), so this worker starts with the last config "
-                    "this proxy instance loaded from it.",
-                    object_key,
-                    bucket_name,
-                    reason,
-                )
-            return saved
+            if saved is None:
+                return None
+            verbose_proxy_logger.error(
+                "Could not load config object %s from bucket %s (%s), so this worker starts with the last config "
+                "this proxy instance loaded from it.",
+                object_key,
+                bucket_name,
+                reason,
+            )
+            return FallbackBucketConfig(saved)
         case _:
             assert_never(last_good)
 
@@ -389,7 +418,8 @@ async def get_config_from_bucket_or_last_good(
     bucket_name: str,
     object_key: str,
     last_good: LastGoodBucketConfigStore | RunningBucketConfig | None,
-) -> Mapping[str, object] | None:
+) -> FreshBucketConfig | FallbackBucketConfig | None:
+    read_started_ns: Final = time.time_ns()
     try:
         config: Final = await get_config_from_bucket(
             bucket_type=bucket_type,
@@ -410,7 +440,7 @@ async def get_config_from_bucket_or_last_good(
             object_key=object_key,
             reason="the object is missing, empty or unreadable, see the error above",
         )
-    return config
+    return FreshBucketConfig(config, read_started_ns)
 
 
 def download_python_file_from_s3(

@@ -1,20 +1,54 @@
 """Backend launcher for a bucket config: export the last good config store, then run uvicorn.
 
-LiteLLM imports wait for ``main``: every uvicorn worker imports this module again
-before it can answer its first 5 s health ping, so a slow host would kill each one.
+It never imports LiteLLM, so the uvicorn supervisor stays small and every uvicorn worker, which
+imports this module again, can answer its first 5 s health ping on a slow host. The store it
+exports must match what ``litellm.proxy.common_utils.load_config_utils`` reads in the workers.
 
 Run with:
     python -m backend.launch --workers 4 --host 0.0.0.0 --port 4001
 """
 
+import atexit
+import base64
+import logging
 import os
+import shutil
 import sys
-from collections.abc import Callable, Sequence
+import tempfile
+from collections.abc import Callable, MutableMapping, Sequence
 from typing import Final
 
 from uvicorn.main import main as uvicorn_main
 
 BACKEND_APP: Final = "litellm.runtime.backend.main:app"
+LAST_GOOD_CONFIG_DIR_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"
+LAST_GOOD_CONFIG_KEY_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY"
+
+_logger: Final = logging.getLogger(__name__)
+
+
+def _remove_directory_created_by(creator_pid: int, directory: str) -> None:
+    if os.getpid() == creator_pid:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def export_last_good_bucket_config_store(
+    environ: MutableMapping[str, str],  # mutable-ok: the store is exported to every worker started after this
+) -> None:
+    if environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+        return
+    try:
+        directory: Final = tempfile.mkdtemp(prefix="litellm_bucket_config_")
+    except OSError as e:
+        _logger.warning(
+            "Could not create a directory for the last good bucket config, so a worker restarted while the bucket "
+            "is unreadable will fail to start: %s",
+            e,
+        )
+        return
+    atexit.register(_remove_directory_created_by, os.getpid(), directory)
+    environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
+    environ[LAST_GOOD_CONFIG_KEY_ENV] = base64.urlsafe_b64encode(os.urandom(32)).decode()  # rebind-ok: same
 
 
 def _serve(argv: Sequence[str]) -> None:
@@ -22,8 +56,6 @@ def _serve(argv: Sequence[str]) -> None:
 
 
 def main(argv: Sequence[str], serve: Callable[[Sequence[str]], None] = _serve) -> None:
-    from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
-
     export_last_good_bucket_config_store(os.environ)
     serve((BACKEND_APP, *argv))
 

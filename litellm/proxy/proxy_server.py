@@ -634,6 +634,8 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import (
+    FallbackBucketConfig,
+    FreshBucketConfig,
     LastGoodBucketConfigStore,
     RunningBucketConfig,
     get_config_from_bucket_or_last_good,
@@ -5566,7 +5568,7 @@ class _ConfigWithBaseline(dict[str, object]):
         config: Mapping[str, object],
         *,
         custom_guardrail_classes: tuple[str, ...] = (),
-        bucket_config: Mapping[str, object] | None = None,
+        bucket_config: FreshBucketConfig | FallbackBucketConfig | None = None,
     ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
         self.bucket_config: Final = bucket_config
@@ -5864,7 +5866,7 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
 
 async def _get_config_from_config_bucket(
     bucket_name: str, last_good: LastGoodBucketConfigStore | RunningBucketConfig | None
-) -> Mapping[str, object]:
+) -> FreshBucketConfig | FallbackBucketConfig:
     object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
     bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
     verbose_proxy_logger.debug("bucket_name: %s, object_key: %s", bucket_name, object_key)
@@ -6584,7 +6586,7 @@ class ProxyConfig:
             None if bucket_name is None else await _get_config_from_config_bucket(bucket_name, last_good_bucket_config)
         )
         if bucket_config is not None:
-            config = dict(bucket_config)
+            config = dict(bucket_config.config)
         else:
             # default to file
 
@@ -6629,10 +6631,10 @@ class ProxyConfig:
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
-        if bucket_config is not None and self._running_bucket_config is not None:
+        if isinstance(bucket_config, FreshBucketConfig) and self._running_bucket_config is not None:
             save_synced_bucket_config(os.environ, self._running_bucket_config, bucket_config)
         if bucket_config is not None:
-            self._running_bucket_config = RunningBucketConfig(bucket_config)
+            self._running_bucket_config = RunningBucketConfig(bucket_config.config)
 
         return _ConfigWithBaseline(
             config, custom_guardrail_classes=custom_guardrail_classes, bucket_config=bucket_config
@@ -7677,7 +7679,7 @@ class ProxyConfig:
 
         _bind_general_settings_store(self.settings)
         loaded_bucket_config: Final = config.bucket_config if isinstance(config, _ConfigWithBaseline) else None
-        if last_good_bucket_config is not None and loaded_bucket_config is not None:
+        if last_good_bucket_config is not None and isinstance(loaded_bucket_config, FreshBucketConfig):
             save_last_good_bucket_config(last_good_bucket_config, loaded_bucket_config)
         return router, router.registry().deployments(), self.settings
 

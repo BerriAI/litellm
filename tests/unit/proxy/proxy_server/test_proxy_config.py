@@ -17,6 +17,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -2103,6 +2104,36 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_runn
     await _database_sync(running_worker)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
+async def test_a_starting_worker_that_read_an_older_bucket_config_keeps_the_newer_one_a_running_worker_saved(
+    monkeypatch, tmp_path
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    running_worker = await _started_worker()
+    read_started = threading.Event()
+    release_read = threading.Event()
+    blocked_reads = iter([True])
+
+    def read(object_key):
+        snapshot = objects.get(object_key)
+        if next(blocked_reads, False):
+            read_started.set()
+            release_read.wait(timeout=30)
+        return snapshot
+
+    monkeypatch.setattr("litellm.proxy.common_utils.load_config_utils.s3_object_reader", lambda bucket_name: read)
+    starting_worker = asyncio.create_task(_start_worker())
+    await asyncio.to_thread(read_started.wait, 30)
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
+    await _admin_ui_config_read(running_worker)
+    release_read.set()
+    assert await starting_worker == ["first-model"]
+    objects.clear()
 
     assert await _start_worker() == ["synced-model"]
 

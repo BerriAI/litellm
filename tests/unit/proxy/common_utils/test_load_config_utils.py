@@ -14,6 +14,7 @@ from litellm.proxy.common_utils.load_config_utils import (
     _remove_directory_created_by,
     LAST_GOOD_CONFIG_DIR_ENV,
     LAST_GOOD_CONFIG_KEY_ENV,
+    FreshBucketConfig,
     LastGoodBucketConfigStore,
     export_last_good_bucket_config_store,
     gcs_config_bucket,
@@ -479,15 +480,15 @@ class TestLastGoodBucketConfig:
 
     @staticmethod
     async def _read(store):
-        config = await get_config_from_bucket_or_last_good(
+        read = await get_config_from_bucket_or_last_good(
             bucket_type="s3",
             bucket_name="litellm-configs",
             object_key="configs/config.yaml",
             last_good=store,
         )
-        if config is not None and store is not None:
-            save_last_good_bucket_config(store, config)
-        return config
+        if isinstance(read, FreshBucketConfig) and store is not None:
+            save_last_good_bucket_config(store, read)
+        return None if read is None else read.config
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -526,6 +527,21 @@ class TestLastGoodBucketConfig:
         objects.clear()
 
         assert await self._read(store) == {"model_list": [{"model_name": "second"}]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newest_saved_first", [True, False])
+    async def test_a_save_from_an_older_read_never_replaces_a_newer_one(
+        self, monkeypatch, tmp_path, newest_saved_first
+    ):
+        store = _store(tmp_path)
+        older = FreshBucketConfig({"model_list": [{"model_name": "older"}]}, read_started_ns=1)
+        newer = FreshBucketConfig({"model_list": [{"model_name": "newer"}]}, read_started_ns=2)
+        for read in (newer, older) if newest_saved_first else (older, newer):
+            save_last_good_bucket_config(store, read)
+        self._serve(monkeypatch, {})
+
+        assert await self._read(store) == {"model_list": [{"model_name": "newer"}]}
+        assert len(list(tmp_path.iterdir())) == 1
 
     @pytest.mark.asyncio
     async def test_the_fallback_keeps_the_key_order_that_decides_callback_order(self, monkeypatch, tmp_path):
@@ -599,27 +615,28 @@ class TestLastGoodBucketConfig:
     @pytest.mark.asyncio
     async def test_a_saved_config_that_cannot_be_opened_reads_as_nothing_saved(self, monkeypatch, tmp_path):
         self._serve(monkeypatch, {})
-        (tmp_path / "config.yaml").mkdir()
+        (tmp_path / f"config-{1:020d}.yaml").mkdir()
 
         assert await self._read(_store(tmp_path)) is None
 
     @pytest.mark.asyncio
     async def test_a_config_that_cannot_be_written_keeps_the_previous_one(self, monkeypatch, tmp_path):
         store = _store(tmp_path)
-        save_last_good_bucket_config(store, {"model_list": [{"model_name": "a-model"}]})
+        save_last_good_bucket_config(store, FreshBucketConfig({"model_list": [{"model_name": "a-model"}]}, 1))
 
-        save_last_good_bucket_config(store, {"model_list": [{"model_name": object()}]})
+        save_last_good_bucket_config(store, FreshBucketConfig({"model_list": [{"model_name": object()}]}, 2))
 
         self._serve(monkeypatch, {})
-        assert [saved.name for saved in tmp_path.iterdir()] == ["config.yaml"]
+        assert [saved.name for saved in tmp_path.iterdir()] == [f"config-{1:020d}.yaml"]
         assert await self._read(store) == {"model_list": [{"model_name": "a-model"}]}
 
     def test_a_save_that_cannot_replace_the_saved_file_leaves_no_partial_file(self, tmp_path):
-        (tmp_path / "config.yaml").mkdir()
+        (tmp_path / f"config-{1:020d}.yaml").mkdir()
+        read = FreshBucketConfig({"model_list": [{"model_name": "a-model"}]}, read_started_ns=1)
 
-        save_last_good_bucket_config(_store(tmp_path), {"model_list": [{"model_name": "a-model"}]})
+        save_last_good_bucket_config(_store(tmp_path), read)
 
-        assert [saved.name for saved in tmp_path.iterdir()] == ["config.yaml"]
+        assert [saved.name for saved in tmp_path.iterdir()] == [f"config-{1:020d}.yaml"]
 
     @pytest.mark.asyncio
     async def test_a_worker_reads_what_another_worker_of_its_boot_saved(self, monkeypatch):
