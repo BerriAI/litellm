@@ -9,13 +9,14 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from typing import Final
 
 import httpx
+import psutil
 import pytest
 import yaml
 from integration._support.anthropic_sse import message_json, message_stream
@@ -103,9 +104,10 @@ def _detect(entity: str, text: str) -> tuple[dict[str, JsonValue], ...]:
     )
 
 
-def _analyzer(outage: threading.Event) -> Callable[[Request], Reply]:
+def _analyzer(outage: threading.Event, released: threading.Event) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         assert request.target == "/analyze", request.target
+        assert released.wait(timeout=60), "a held scan was never released"
         if outage.is_set():
             return Reply(status=503, body=b'{"error": "scripted analyzer outage"}')
         body: Final = json.loads(request.body)
@@ -291,6 +293,7 @@ class Rig:
     panw: Wire
     bedrock: Wire
     outage: threading.Event
+    released: threading.Event
 
     @property
     def proxy(self) -> Gateway:
@@ -316,10 +319,12 @@ class Rig:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("responses-history-tool-calls")
     outage: Final = threading.Event()
+    released: Final = threading.Event()
+    released.set()
     with (
         gateway_from_environment() as shared,
         wire_server(answering_model_discovery(_provider)) as provider,
-        wire_server(_analyzer(outage)) as analyzer,
+        wire_server(_analyzer(outage, released)) as analyzer,
         wire_server(_anonymize) as anonymizer,
         wire_server(_panw) as panw,
         wire_server(_bedrock) as bedrock,
@@ -327,12 +332,13 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             shared, directory, {}, config=_config(directory, provider, analyzer, anonymizer, panw, bedrock), workers=2
         ) as owned,
     ):
-        yield Rig(owned, provider, analyzer, panw, bedrock, outage)
+        yield Rig(owned, provider, analyzer, panw, bedrock, outage, released)
 
 
 @pytest.fixture(autouse=True)
 def _drained(rig: Rig) -> None:
     rig.outage.clear()
+    rig.released.set()
     for wire in (rig.provider, rig.analyzer, rig.panw, rig.bedrock):
         wire.drain()
 
@@ -871,8 +877,25 @@ def _burst_request(rig: Rig, index: int, marker: str) -> tuple[str, Mapping[str,
     }
 
 
-def _burst(rig: Rig, marker: str, size: int, on_first_answer: Callable[[], None] = lambda: None) -> list[int | None]:
-    """Every request's status, with None for one whose connection died with its worker."""
+def _scanning_worker(rig: Rig) -> int | None:
+    port: Final = httpx.URL(rig.analyzer.url).port
+    return next(
+        (
+            pid
+            for pid in rig.owned.worker_pids()
+            if any(
+                connection.raddr and connection.raddr.port == port and connection.status == psutil.CONN_ESTABLISHED
+                for connection in psutil.Process(pid).net_connections(kind="tcp")
+            )
+        ),
+        None,
+    )
+
+
+def _burst(rig: Rig, marker: str, size: int, while_scanning: Callable[[int], object] | None = None) -> list[int | None]:
+    """Every request's status, with None for one whose connection died with its worker.
+
+    ``while_scanning`` runs while every Presidio scan is held open, with the pid of a worker waiting on one."""
 
     def one(index: int) -> int | None:
         path, body = _burst_request(rig, index, marker)
@@ -885,10 +908,17 @@ def _burst(rig: Rig, marker: str, size: int, on_first_answer: Callable[[], None]
                 return None
             return response.status_code
 
+    if while_scanning is not None:
+        rig.released.clear()
     with ThreadPoolExecutor(max_workers=size) as pool:
         pending: Final = [pool.submit(one, index) for index in range(size)]
-        wait(pending, return_when=FIRST_COMPLETED)
-        on_first_answer()
+        if while_scanning is not None:
+            try:
+                scanning: Final = eventually(lambda: _scanning_worker(rig), lambda pid: pid is not None, seconds=30)
+                assert scanning is not None
+                while_scanning(scanning)
+            finally:
+                rig.released.set()
         return [future.result() for future in pending]
 
 
@@ -900,36 +930,36 @@ def _assert_each_reached_the_provider_once_and_masked(bodies: Sequence[str], mar
     assert len(recovered) == size and not [body for body in recovered if EMAIL in body], recovered
 
 
-def test_an_analyzer_outage_mid_burst_fails_closed_and_recovery_masks_every_request(rig: Rig) -> None:
-    """Presidio scans the answer too, so an outage can fail a request whose masked copy was already sent."""
+def test_an_analyzer_outage_mid_scan_fails_closed_and_recovery_masks_every_request(rig: Rig) -> None:
     size: Final = 24
     cut_marker: Final = uuid.uuid4().hex
     down_marker: Final = uuid.uuid4().hex
     up_marker: Final = uuid.uuid4().hex
-    cut: Final = _burst(rig, cut_marker, size, on_first_answer=rig.outage.set)
+    cut: Final = _burst(rig, cut_marker, size, while_scanning=lambda _: rig.outage.set())
     down: Final = _burst(rig, down_marker, size)
     rig.outage.clear()
     up: Final = _burst(rig, up_marker, size)
-    assert None not in cut and 200 in cut, cut
-    assert all(status is not None and status >= 400 for status in down), down
+    assert all(status is not None and status >= 400 for status in cut + down), (cut, down)
     assert up == [200] * size, up
     bodies: Final = [json.dumps(body) for body in rig.sent()]
-    assert not [body for body in bodies if EMAIL in body], bodies
-    reached: Final = re.findall(rf"{cut_marker}-\d+", " ".join(bodies))
-    assert len(reached) == len(set(reached)) >= cut.count(200), (cut, reached)
-    assert [body for body in bodies if down_marker in body] == [], bodies
+    assert [body for body in bodies if cut_marker in body or down_marker in body] == [], bodies
     _assert_each_reached_the_provider_once_and_masked(bodies, up_marker, size)
 
 
-def test_a_worker_killed_mid_burst_never_lets_an_unmasked_tool_call_through(rig: Rig) -> None:
+def test_a_worker_killed_mid_scan_never_lets_an_unmasked_tool_call_through(rig: Rig) -> None:
     size: Final = 24
-    victim: Final = min(rig.owned.worker_pids())
     marker: Final = uuid.uuid4().hex
-    with rig.owned.replacing_worker(victim) as kill:
-        statuses: Final = _burst(rig, marker, size, on_first_answer=kill)
-    assert set(statuses) <= {200, None} and 200 in statuses, statuses
+
+    def kill_mid_scan(pid: int) -> None:
+        with rig.owned.replacing_worker(pid) as kill:
+            kill()
+            rig.released.set()
+
+    statuses: Final = _burst(rig, marker, size, while_scanning=kill_mid_scan)
+    assert set(statuses) <= {200, None} and None in statuses, statuses
     after_marker: Final = uuid.uuid4().hex
     assert _burst(rig, after_marker, size) == [200] * size
     bodies: Final = [json.dumps(body) for body in rig.sent()]
     assert not [body for body in bodies if EMAIL in body], bodies
+    assert len([body for body in bodies if marker in body and after_marker not in body]) == statuses.count(200), bodies
     _assert_each_reached_the_provider_once_and_masked(bodies, after_marker, size)
