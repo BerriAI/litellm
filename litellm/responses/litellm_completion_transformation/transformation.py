@@ -3219,9 +3219,9 @@ class LiteLLMCompletionResponsesConfig:
             )
         )
 
-        assistant_message: Final[
-            AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage
-        ] = ChatCompletionAssistantMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)
+        assistant_message: Final[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage] = (
+            ChatCompletionAssistantMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)
+        )
         return [assistant_message]
 
     @staticmethod
