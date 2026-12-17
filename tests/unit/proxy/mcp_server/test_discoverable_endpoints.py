@@ -17219,24 +17219,21 @@ async def test_callback_legacy_encrypted_state_without_cookie_still_redirects(
     assert query["code"] == ["test-upstream-code"]
 
 
-@pytest.mark.asyncio
-async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifecycle(
+async def _post_scoped_refresh_token(
     monkeypatch: pytest.MonkeyPatch,
-    credentials_prisma: SimpleNamespace,
-) -> None:
-    from datetime import datetime, timezone
-
+    server: "MCPServer",
+) -> "httpx.Response":
     import httpx
     from fastapi import FastAPI
 
     from litellm.caching.caching import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.mcp_server import db
     from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.gateway_dcr_flow import SessionSigning, resolve_session_signing
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-    from litellm.proxy.mcp_server.outbound_credentials.session_credentials import session_keys_from_master_key
     from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+        MintedSessionToken,
         SessionPrincipal,
         mint_session_refresh_token,
     )
@@ -17252,14 +17249,12 @@ async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifec
         LiteLLM_UserTable(user_id="owner", user_role="internal_user_viewer"),
     )
     monkeypatch.setattr(proxy_server, "user_api_key_cache", user_cache)
-
-    server: Final = _connect_server("analytics-id")
     monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
     app: Final = FastAPI()
     app.include_router(endpoints.router)
-    now: Final = datetime.now(timezone.utc)
-    keys: Final = session_keys_from_master_key(test_master_key)
+    signing: Final = resolve_session_signing(test_master_key, "refresh-grant-test")
+    assert isinstance(signing, SessionSigning)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -17271,35 +17266,50 @@ async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifec
         )
         assert registered.status_code == 201
         client_id: Final = registered.json()["client_id"]
-
-        def fresh_session_refresh() -> str:
-            minted: Final = mint_session_refresh_token(
-                SessionPrincipal(
-                    user_id="owner",
-                    client_id=client_id,
-                    resource_server_ids=(server.server_id,),
-                ),
-                keys,
-                now,
-            )
-            return minted.token.get_secret_value()
-
-        missing_response: Final = await client.post(
+        minted: Final = mint_session_refresh_token(
+            SessionPrincipal(
+                user_id="owner",
+                client_id=client_id,
+                resource_server_ids=(server.server_id,),
+            ),
+            signing.keys,
+            signing.now,
+        )
+        assert isinstance(minted, MintedSessionToken)
+        return await client.post(
             "/token",
             data={
                 "grant_type": "refresh_token",
                 "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert (missing_response.status_code, missing_response.json()) == (
-            400,
-            {
-                "error": "invalid_grant",
-                "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
+                "refresh_token": minted.token.get_secret_value(),
             },
         )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grant_state", "expect_allowed"),
+    [
+        ("missing", False),
+        ("valid", True),
+        ("step_up_scope_refusal", True),
+        ("expired_with_refresh_token", True),
+        ("expired_without_refresh_token", False),
+        ("invalidated", False),
+        ("deleted", False),
+    ],
+)
+async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    credentials_prisma: SimpleNamespace,
+    grant_state: str,
+    expect_allowed: bool,
+) -> None:
+    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    server: Final = _connect_server("analytics-id")
+    if grant_state in {"valid", "step_up_scope_refusal", "invalidated", "deleted"}:
         await db.store_user_oauth_credential(
             credentials_prisma,
             "owner",
@@ -17308,29 +17318,10 @@ async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifec
             refresh_token="upstream-refresh",
             expires_in=3600,
         )
-        valid_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert valid_response.status_code == 200
-        assert set(valid_response.json()) == {"access_token", "token_type", "expires_in", "refresh_token"}
-
+    if grant_state == "step_up_scope_refusal":
         await db.record_oauth_scope_refusal(credentials_prisma, "owner", server.server_id, "admin:write")
         assert await endpoints._vendor_credential_state("owner", server) == "absent"
-        step_up_pending_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert step_up_pending_response.status_code == 200
-
+    elif grant_state == "expired_with_refresh_token":
         await db.store_user_oauth_credential(
             credentials_prisma,
             "owner",
@@ -17339,16 +17330,7 @@ async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifec
             refresh_token="upstream-refresh",
             expires_in=-300,
         )
-        refreshable_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert refreshable_response.status_code == 200
-
+    elif grant_state == "expired_without_refresh_token":
         await db.store_user_oauth_credential(
             credentials_prisma,
             "owner",
@@ -17357,84 +17339,70 @@ async def test_token_endpoint_refresh_grant_tracks_stored_oauth_credential_lifec
             refresh_token=None,
             expires_in=-300,
         )
-        unrefreshable_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert (unrefreshable_response.status_code, unrefreshable_response.json()) == (
-            400,
-            {
-                "error": "invalid_grant",
-                "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
-            },
-        )
-
-        await db.store_user_oauth_credential(
-            credentials_prisma,
-            "owner",
-            server.server_id,
-            "restored-access",
-            refresh_token="upstream-refresh",
-            expires_in=3600,
-        )
+    elif grant_state == "invalidated":
         assert await db.invalidate_user_oauth_credential_if_grant_matches(
             credentials_prisma,
             "owner",
             server.server_id,
-            "restored-access",
+            "upstream-access",
             "upstream-refresh",
         )
-        invalidated_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert (invalidated_response.status_code, invalidated_response.json()) == (
-            400,
-            {
-                "error": "invalid_grant",
-                "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
-            },
-        )
-
-        await db.store_user_oauth_credential(
-            credentials_prisma,
-            "owner",
-            server.server_id,
-            "active-access",
-            refresh_token="upstream-refresh",
-            expires_in=3600,
-        )
-        stored_grant: Final = await db.get_user_oauth_credential(credentials_prisma, "owner", server.server_id)
-        assert stored_grant is not None
+    elif grant_state == "deleted":
+        stored: Final = await db.get_user_oauth_credential(credentials_prisma, "owner", server.server_id)
+        assert stored is not None
         assert (
             await db.delete_user_oauth_credential_if_grant_matches(
                 credentials_prisma,
                 "owner",
                 server.server_id,
-                stored_grant.get("grant_id"),
+                stored.get("grant_id"),
             )
             == "deleted"
         )
-        deleted_response: Final = await client.post(
-            "/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "refresh_token": fresh_session_refresh(),
-            },
-        )
-        assert (deleted_response.status_code, deleted_response.json()) == (
+
+    response: Final = await _post_scoped_refresh_token(monkeypatch, server)
+    if expect_allowed:
+        assert response.status_code == 200, response.text
+        assert set(response.json()) == {"access_token", "token_type", "expires_in", "refresh_token"}
+    else:
+        assert (response.status_code, response.json()) == (
             400,
             {
                 "error": "invalid_grant",
                 "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
             },
         )
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_refresh_grant_reads_writer_db_past_stale_replica(
+    monkeypatch: pytest.MonkeyPatch,
+    credentials_prisma: SimpleNamespace,
+) -> None:
+    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from tests.unit.proxy.mcp_server.conftest import _UserCredentialsTable
+
+    server: Final = _connect_server("analytics-id")
+    replica_db: Final = SimpleNamespace(litellm_mcpusercredentials=_UserCredentialsTable())
+    writer_db: Final = SimpleNamespace(litellm_mcpusercredentials=_UserCredentialsTable())
+    await db.store_user_oauth_credential(
+        SimpleNamespace(db=replica_db, writer_db=replica_db),
+        "owner",
+        server.server_id,
+        "stale-replica-access",
+        refresh_token="stale-replica-refresh",
+        expires_in=3600,
+    )
+    credentials_prisma.db = replica_db
+    credentials_prisma.writer_db = writer_db
+
+    assert await endpoints._vendor_credential_state("owner", server) == "present"
+    response: Final = await _post_scoped_refresh_token(monkeypatch, server)
+    assert (response.status_code, response.json()) == (
+        400,
+        {
+            "error": "invalid_grant",
+            "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
+        },
+    )

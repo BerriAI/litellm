@@ -382,6 +382,10 @@ async def _unreachable_server(user_id: str, server_id: str) -> bool:
     return False
 
 
+async def _no_pre_claim_refusal() -> Response | None:
+    return None
+
+
 class GatewayDcrClient(LiteLLMBaseModel):
     """The registration record sealed into a gateway DCR ``client_id``.
 
@@ -1971,10 +1975,13 @@ class _GrantIssuer:
         claim_ttl_seconds: int,
         replayed: str,
         family: str | None = None,
+        pre_claim_check: Callable[[], Awaitable[Response | None]] = _no_pre_claim_refusal,
     ) -> Response:
         match principal.audience:
             case None:
-                return await self._issue_session_pair(principal, claim_key, claim_ttl_seconds, replayed, family)
+                return await self._issue_session_pair(
+                    principal, claim_key, claim_ttl_seconds, replayed, family, pre_claim_check
+                )
             case "proxy_api":
                 return await self._issue_proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
             case _:
@@ -1991,7 +1998,13 @@ class _GrantIssuer:
         return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
 
     async def _issue_session_pair(
-        self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
+        self,
+        principal: SessionPrincipal,
+        claim_key: str,
+        claim_ttl_seconds: int,
+        replayed: str,
+        family: str | None,
+        pre_claim_check: Callable[[], Awaitable[Response | None]] = _no_pre_claim_refusal,
     ) -> Response:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
@@ -1999,6 +2012,9 @@ class _GrantIssuer:
         failure: Final = await self._reload_user(principal.user_id)
         if failure is not None:
             return _reload_failure_response(failure)
+        pre_claim_refusal: Final = await pre_claim_check()
+        if pre_claim_refusal is not None:
+            return pre_claim_refusal
         refusal: Final = _claim_refusal(
             await self._guard.claim(claim_key, claim_ttl_seconds),
             replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
@@ -2250,16 +2266,17 @@ async def _refresh_token_grant(
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
             return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
-    credential_refusal: Final = await _vendor_credential_refusal(
-        request=request,
-        principal=opened.principal,
-        resource=resource,
-        lookup_server_by_id=lookup_server_by_id,
-        lookup_server_by_identifier=lookup_server_by_identifier,
-        lookup_vendor_credential=lookup_vendor_credential,
-    )
-    if credential_refusal is not None:
-        return credential_refusal
+
+    async def check_vendor_credential() -> Response | None:
+        return await _vendor_credential_refusal(
+            request=request,
+            principal=opened.principal,
+            resource=resource,
+            lookup_server_by_id=lookup_server_by_id,
+            lookup_server_by_identifier=lookup_server_by_identifier,
+            lookup_vendor_credential=lookup_vendor_credential,
+        )
+
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's
@@ -2272,6 +2289,7 @@ async def _refresh_token_grant(
         claim_ttl_seconds=_REFRESH_CLAIM_TTL_SECONDS,
         replayed=_REFRESH_REPLAYED_DESCRIPTION,
         family=opened.family,
+        pre_claim_check=check_vendor_credential,
     )
 
 
