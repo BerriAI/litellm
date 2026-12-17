@@ -5,7 +5,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +18,7 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.exceptions import MidStreamFallbackError
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
@@ -5112,7 +5113,7 @@ class _BodyThenTransportFailure(httpx.SyncByteStream, httpx.AsyncByteStream):
 async def test_streamed_usage_is_the_last_message_delta_usage_however_the_stream_ends_after_the_stop_reason(
     is_async: bool,
     include_usage: bool,
-    events_after_last_usage: list[dict],
+    events_after_last_usage: Sequence[Mapping[str, object]],
     transport_failure: httpx.TransportError | None,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -5170,3 +5171,51 @@ async def test_streamed_usage_is_the_last_message_delta_usage_however_the_stream
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "stop"
     assert await asyncio.to_thread(recorder.logged.wait, 10)
     assert recorder.logged_tokens == (prompt_tokens, final_output_tokens)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_read_timeout_after_a_usage_update_with_no_stop_reason_fails_the_stream(
+    is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_BodyThenTransportFailure(
+                _anthropic_sse(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_cut_short",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-haiku-4-5",
+                            "content": [],
+                            "usage": {"input_tokens": 1234, "output_tokens": 1},
+                        },
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+                    {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 10}},
+                ),
+                httpx.ReadTimeout("idle"),
+            ),
+        )
+    )
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "<API_KEY>",
+        "messages": [{"role": "user", "content": "count these input tokens please"}],
+        "stream": True,
+        "num_retries": 0,
+    }
+
+    async def read_stream() -> list[object]:
+        if is_async:
+            return [chunk async for chunk in await litellm.acompletion(**request)]
+        return list(litellm.completion(**request))
+
+    with pytest.raises(MidStreamFallbackError):
+        await read_stream()

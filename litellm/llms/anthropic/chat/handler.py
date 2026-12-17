@@ -1296,7 +1296,6 @@ class ModelResponseIterator:
                 pass
             elif type_chunk == "message_delta":
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
-                self._received_stop_reason = self._received_stop_reason or bool(finish_reason)
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 if container:
@@ -1547,6 +1546,7 @@ class ModelResponseIterator:
             Tuple of (finish_reason, usage, container)
         """
         message_delta: Final = MessageBlockDelta(**chunk)
+        self._received_stop_reason = self._received_stop_reason or bool(message_delta["delta"].get("stop_reason"))
         provider_finish_reason: Final = map_finish_reason(
             finish_reason=message_delta["delta"].get("stop_reason", "stop") or "stop"
         )
@@ -1670,6 +1670,7 @@ class ModelResponseIterator:
             except (StopIteration, httpx.TransportError) as e:
                 if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
                     raise
+                self._received_message_stop = True
                 last_chunk = self._chunk_at_stream_end()
                 if last_chunk is not None:
                     return last_chunk
@@ -1695,6 +1696,7 @@ class ModelResponseIterator:
             except (StopAsyncIteration, httpx.TransportError) as e:
                 if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
                     raise
+                self._received_message_stop = True
                 last_chunk = self._chunk_at_stream_end()
                 if last_chunk is not None:
                     return last_chunk
