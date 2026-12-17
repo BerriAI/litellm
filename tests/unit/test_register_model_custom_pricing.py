@@ -1452,6 +1452,13 @@ _CUSTOM_OUTPUT_RATE: Final = 9e-04
     [
         pytest.param({"output_cost_per_token": _CUSTOM_OUTPUT_RATE}, {}, None, _CUSTOM_OUTPUT_RATE, id="params-output"),
         pytest.param({"input_cost_per_token": _CUSTOM_INPUT_RATE}, {}, _CUSTOM_INPUT_RATE, None, id="params-input"),
+        pytest.param(
+            {"output_cost_per_token": _CUSTOM_OUTPUT_RATE, "regional_processing_uplift_multiplier_eu": 1.1},
+            {},
+            None,
+            _CUSTOM_OUTPUT_RATE,
+            id="params-output-beside-uplift-multiplier",
+        ),
         pytest.param({}, {"output_cost_per_token": _CUSTOM_OUTPUT_RATE}, None, _CUSTOM_OUTPUT_RATE, id="info-output"),
         pytest.param({}, {"input_cost_per_token": _CUSTOM_INPUT_RATE}, _CUSTOM_INPUT_RATE, None, id="info-input"),
         pytest.param(

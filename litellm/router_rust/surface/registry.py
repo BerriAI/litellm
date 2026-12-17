@@ -192,6 +192,7 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost_above_200k_tokens",
 )
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
+_UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -432,13 +433,17 @@ def _inherited_unset_prices(
     """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
     is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
     variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
-    never copied beside a token price and an entry that sets one inherits nothing. A set flat rate also stands in for
+    never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
+    rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
     rate for its direction's other batch rates."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
-        if value is not None and is_server_derived_pricing_key(field) and field not in _TIME_WINDOW_PRICING_FIELDS
+        if value is not None
+        and is_server_derived_pricing_key(field)
+        and field not in _TIME_WINDOW_PRICING_FIELDS
+        and _UPLIFT_MULTIPLIER_MARKER not in field
     )
     if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
         return {}
