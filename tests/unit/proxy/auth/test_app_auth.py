@@ -514,6 +514,12 @@ def _rejected_query_error() -> Exception:
     return DataError({"user_facing_error": {"message": "value too long", "error_code": "P2000", "meta": {}}})
 
 
+def _missing_query_engine_error() -> Exception:
+    from prisma.engine.errors import BinaryNotFoundError
+
+    return BinaryNotFoundError("query engine binary not found")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("allow_requests", "database_error", "admitted"),
@@ -524,6 +530,7 @@ def _rejected_query_error() -> Exception:
         (False, _unreachable_database_error, False),
         (False, _disconnected_client_error, False),
         (True, _rejected_query_error, False),
+        (True, _missing_query_engine_error, False),
     ),
 )
 async def test_app_lookup_outage_admits_the_request_only_with_the_db_unavailable_opt_in(
@@ -558,6 +565,41 @@ async def test_app_lookup_outage_admits_the_request_only_with_the_db_unavailable
         with pytest.raises(type(error)) as raised:
             await resolve()
         assert raised.value is error
+
+
+@pytest.mark.asyncio
+async def test_outage_after_the_app_is_known_keeps_its_identity_and_surcharge(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = AppDatabase()
+    await seed_resources(database)
+    writer: Final = AppStore(database, NOW)
+    await writer.put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
+    app: Final = await writer.create(AppCreate(resource_id="chat", customer_margin=0.05), "admin")
+    assert isinstance(app, App)
+    cache, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+
+    async def resolve(db: object, customer: CustomerHierarchyAuth | None) -> CustomerHierarchyAuth | None:
+        return await resolve_app_hierarchy(
+            customer,
+            {},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=db)),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat", team_alias="Chat"),
+        )
+
+    await resolve(database, None)
+    offline: Final = await resolve(_FailingAppDatabase(_unreachable_database_error()), hierarchy)
+
+    assert offline == hierarchy.model_copy(
+        update={"app_id": app.app_id, "app_group_id": None, "app_alias": "Chat", "app_customer_margin": 0.05}
+    )
 
 
 @pytest.mark.asyncio
