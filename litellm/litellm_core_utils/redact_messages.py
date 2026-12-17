@@ -11,6 +11,7 @@ import asyncio
 import copy
 import inspect
 import json
+from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
@@ -38,14 +39,14 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
+from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
-from litellm.llms.vertex_ai.common_utils import (
-    redact_vertex_ai_metadata_from_litellm_params,
-    redact_vertex_ai_metadata_from_logged_object,
-)
+from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_logged_object
+from litellm.responses.utils import responses_api_response_typed_where_valid
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.llms.vertex_ai import VERTEX_AI_PROVIDER_METADATA_FIELDS
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -95,16 +96,8 @@ class _HasAction(Protocol):
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
 
 
-def _opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
+def opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
     return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
-
-
-def redact_message_input_output_from_custom_logger(
-    litellm_logging_obj: LiteLLMLoggingObject, result: object, custom_logger: CustomLogger
-) -> object:
-    if _opted_out_of_message_logging(custom_logger):
-        return perform_redaction(litellm_logging_obj.model_call_details, result, redact_streaming_responses=False)
-    return result
 
 
 def redacted_model_call_details_for_custom_logger(
@@ -115,7 +108,7 @@ def redacted_model_call_details_for_custom_logger(
     redacted when the custom logger has opted out of message logging. The shared model_call_details is left
     untouched so other callbacks and the spend log still receive the unredacted values.
     """
-    if not _opted_out_of_message_logging(custom_logger):
+    if not opted_out_of_message_logging(custom_logger):
         return model_call_details
     return {
         **{key: value for key, value in model_call_details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
@@ -137,7 +130,11 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         **_request_field_redactions(model_call_details),
         **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
         **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params is not None else {}),
-        **({"litellm_params": redacted_litellm_params(litellm_params)} if litellm_params is not None else {}),
+        **(
+            {"litellm_params": _without_vertex_ai_metadata(redacted_litellm_params(litellm_params))}
+            if litellm_params is not None
+            else {}
+        ),
         **(
             {"standard_logging_object": _redact_standard_logging_object(standard_logging_object)}
             if standard_logging_object is not None
@@ -155,13 +152,58 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
     }
 
 
-def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
-    is_redactable: Final = _is_redactable_response(response_obj) or isinstance(
-        response_obj, litellm.ModelResponseStream
+def _is_container(value: object) -> bool:
+    return type(value) is dict or type(value) is list
+
+
+def _entries(node: object) -> tuple[tuple[object, object], ...]:
+    """A plain dict's items or a plain list's indexed items, read in one pass so a writer elsewhere cannot tear the
+    copy."""
+    if (mapping := _as_mapping(node)) is not None:
+        return tuple(mapping.items())
+    if (items := as_object_list(node)) is not None:
+        return tuple(enumerate(items))
+    return ()
+
+
+def _empty_copy_of(container: object) -> dict[object, object] | list[object]:  # mutable-ok: filled by the walk
+    return {} if type(container) is dict else []
+
+
+_OWN_CONTAINER_DEPTH: Final = 4
+
+
+def with_own_containers(details: Mapping[str, object]) -> Mapping[str, object]:
+    """Copies each dict and list within four levels of details once, nearest first, so aliases stay aliased in the
+    copy and a hook's write to the call's params, metadata, tags, request body or optional params stays the copy's
+    own. Deeper containers and every other object, such as a span or a result, stay shared, so a large nested
+    payload costs no deep copy."""
+    root: Final = dict(details)
+    own_root: Final[dict[object, object]] = {}  # mutable-ok: filled by the walk below
+    copies: Final[dict[int, dict[object, object] | list[object]]] = {id(root): own_root}  # mutable-ok: id memo
+    pending: Final[deque[tuple[object, dict[object, object] | list[object], int]]] = deque(  # mutable-ok: walk queue
+        [(root, own_root, 0)]
     )
-    if not _opted_out_of_message_logging(custom_logger) or not is_redactable:
+    while pending:
+        node, own, depth = pending.popleft()
+        entries = _entries(node)
+        for _, value in entries:
+            if depth < _OWN_CONTAINER_DEPTH and _is_container(value) and id(value) not in copies:
+                copies[id(value)] = (child := _empty_copy_of(value))
+                pending.append((value, child, depth + 1))
+        if isinstance(own, dict):
+            own.update((key, copies.get(id(value), value)) for key, value in entries)
+        else:
+            own.extend(copies.get(id(value), value) for _, value in entries)
+    return {str(key): value for key, value in own_root.items()}
+
+
+def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
+    if not opted_out_of_message_logging(custom_logger):
         return response_obj
-    return perform_redaction({}, response_obj)
+    if response_obj is None or _is_redactable_response(response_obj):
+        return perform_redaction({}, response_obj)
+    return redacted_typed_result(response_obj)
 
 
 _ANSWER_RESPONSE_TYPES: Final = (DecisionsResponse, OpenAIDecisionResponse, ExtractionResponse)
@@ -306,6 +348,7 @@ def _redact_choice_content(choice: object) -> None:
         _drop_field_when_present(choice.message, "reasoning_items")
         _drop_field_when_present(choice.message, "audio")
         _drop_field_when_present(choice.message, "images")
+        _drop_field_when_present(choice.message, "annotations")
         _redact_provider_specific_fields(choice.message)
         _redact_tool_calls(getattr(choice.message, "tool_calls", None))
         _redact_function_call(getattr(choice.message, "function_call", None))
@@ -320,6 +363,7 @@ def _redact_choice_content(choice: object) -> None:
         _drop_field_when_present(choice.delta, "reasoning_items")
         _drop_field_when_present(choice.delta, "audio")
         _drop_field_when_present(choice.delta, "images")
+        _drop_field_when_present(choice.delta, "annotations")
         _redact_provider_specific_fields(choice.delta)
         _redact_tool_calls(getattr(choice.delta, "tool_calls", None))
         _redact_function_call(getattr(choice.delta, "function_call", None))
@@ -673,6 +717,11 @@ def _drop_field_when_present(item: object, field: str) -> None:
         setattr(item, field, None)
 
 
+def _empty_list_field_when_present(item: object, field: str) -> None:
+    if getattr(item, field, None):
+        setattr(item, field, [])
+
+
 def _drop_prompt_derived_fields(response: object) -> None:
     for field in VLLM_PROMPT_DERIVED_FIELDS:
         if isinstance(response, dict) and field in response:
@@ -824,6 +873,7 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             _redact_field_when_present(content_part, "text")
             _redact_field_when_present(content_part, "refusal")
             _drop_field_when_present(content_part, "logprobs")
+            _empty_list_field_when_present(content_part, "annotations")
 
         if output_type == "reasoning":
             for summary_item in stream_item_items(output_item, "summary"):
@@ -850,10 +900,18 @@ def _redacted_responses_api_output_part(part: object, fields: tuple[str, ...], r
     if (part_mapping := _as_mapping(part)) is None:
         return part
     return {
-        key: redacted_str if key in fields and value is not None else value
+        key: _redacted_output_part_value(key, value, fields, redacted_str)
         for key, value in part_mapping.items()
         if key != "logprobs"
     }
+
+
+def _redacted_output_part_value(key: str, value: object, fields: tuple[str, ...], redacted_str: str) -> object:
+    if key in fields and value is not None:
+        return redacted_str
+    if key == "annotations" and value:
+        return list[object]()
+    return value
 
 
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
@@ -1051,7 +1109,7 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
                 for field in ("content", "reasoning_content", "refusal"):
                     if body.get(field) is not None:
                         body[field] = redacted_str
-                for field in ("thinking_blocks", "reasoning_items", "audio", "images"):
+                for field in ("thinking_blocks", "reasoning_items", "audio", "images", "annotations"):
                     if field in body:
                         body[field] = None
                 _redact_tool_calls_dict(body)
@@ -1093,6 +1151,32 @@ def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> Non
             }
 
 
+def _without_vertex_ai_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    success_handler() merges response._hidden_params into litellm_params.metadata['hidden_params'] before
+    redaction runs, so the Vertex metadata is dropped from that copy too. The metadata is rebuilt rather than
+    edited, since its hidden_params can be the response's own dict.
+    """
+    stripped: Final = {
+        key: {**metadata, "hidden_params": _hidden_params_without_vertex_ai_metadata(metadata)}
+        for key, value in params.items()
+        if key in ("metadata", "litellm_metadata")
+        and (metadata := _as_mapping(value)) is not None
+        and _holds_vertex_ai_metadata(metadata.get("hidden_params"))
+    }
+    return {**params, **stripped} if stripped else params
+
+
+def _holds_vertex_ai_metadata(hidden_params: object) -> bool:
+    fields: Final = _as_mapping(hidden_params)
+    return fields is not None and any(field in fields for field in VERTEX_AI_PROVIDER_METADATA_FIELDS)
+
+
+def _hidden_params_without_vertex_ai_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    hidden_params: Final = _as_mapping(metadata.get("hidden_params")) or {}
+    return {key: value for key, value in hidden_params.items() if key not in VERTEX_AI_PROVIDER_METADATA_FIELDS}
+
+
 def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
@@ -1131,8 +1215,8 @@ def perform_redaction(
     if params is not None:
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
-        model_call_details["litellm_params"] = redacted_litellm_params(
-            params, redact_request_body=redact_streaming_responses
+        model_call_details["litellm_params"] = _without_vertex_ai_metadata(
+            redacted_litellm_params(params, redact_request_body=redact_streaming_responses)
         )
     model_call_details["messages"] = [{"role": "user", "content": REDACTED_BY_LITELLM}]
     model_call_details["prompt"] = ""
@@ -1155,7 +1239,6 @@ def perform_redaction(
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(
             standard_logging_object, redact_shared_fields=redact_streaming_responses
         )
-    redact_vertex_ai_metadata_from_litellm_params(model_call_details)
 
     # Redact streaming response
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
@@ -1198,14 +1281,16 @@ def perform_redaction(
         elif isinstance(_result, dict) and "output" in _result:
             return _redacted_responses_api_response(_result, redact_instructions=redact_streaming_responses)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
-            if hasattr(_result, "output"):
-                _redact_responses_api_output(_result.output)
+            typed_result: Final = responses_api_response_typed_where_valid(_result)
+            output: Final[object] = getattr(typed_result, "output", None)
+            if isinstance(output, list):
+                _redact_responses_api_output(output)
             # Redact reasoning field in ResponsesAPIResponse
-            if hasattr(_result, "reasoning") and _result.reasoning is not None:
-                _result.reasoning = None
-            return _result.model_copy(
+            if typed_result.reasoning is not None:
+                typed_result.reasoning = None
+            return typed_result.model_copy(
                 update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and _result.instructions is not None
+                if redact_streaming_responses and typed_result.instructions is not None
                 else {}
             )
         elif isinstance(_result, litellm.EmbeddingResponse):

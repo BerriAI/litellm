@@ -1120,6 +1120,43 @@ async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     assert "is not allowed in request body" in error_message
 
 
+async def _authenticate_with_body(body: Mapping[str, object]) -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    request._url = URL(url="/chat/completions")
+
+    async def return_body() -> bytes:
+        return bytes(json.dumps(body), "utf-8")
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing", [{"model": "sap/gpt-4o"}, {"model": "model-a"}, {"model": None}, {}])
+async def test_user_api_key_auth_refuses_a_service_key_document_in_the_body_api_key(
+    routing: Mapping[str, object],
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_with_body({**routing, "api_key": document})
+
+    assert exc_info.value.code == "401"
+    assert "api_key is not allowed in request body" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> None:
+    result: Final = await _authenticate_with_body({"model": "sap-grp", "api_key": "PLAIN_KEY_STUB"})
+
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
     "route, should_raise_error",

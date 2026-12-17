@@ -354,6 +354,29 @@ async def test_proxy_config_loads_a_single_string_callback_setting_like_a_one_it
     assert getattr(litellm, key) == ["langfuse"]
 
 
+@pytest.mark.asyncio
+async def test_proxy_config_reports_and_drops_an_unknown_audit_log_callback_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_file: Final = tmp_path / "callbacks.yaml"
+    config_file.write_text("model_list: []\nlitellm_settings:\n  audit_log_callbacks: [s3_V2, s3_v2, nope]\n")
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.audit_log_callbacks == ["s3_v2"]
+    errors: Final = tuple(
+        record.getMessage() for record in caplog.records if "audit_log_callbacks" in record.getMessage()
+    )
+    assert len(errors) == 2, errors
+    assert "'s3_V2'" in errors[0] and "'nope'" in errors[1]
+    assert all("s3_v2" in error for error in errors)
+
+
 # ---------------------------------------------------------------------------
 # _is_remote_module_url
 # ---------------------------------------------------------------------------
@@ -3166,6 +3189,28 @@ async def test_bucket_config_reload_with_a_db_serves_an_edited_per_request_gener
     request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions"})
     with pytest.raises(Exception, match="'user' param not passed"):
         _enforce_user_param_check(in_use, request, {}, "/v1/chat/completions")
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_switches_the_skills_hub_refresh_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import _configured_host_tokens
+
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "general_settings": {"skill_hub_refresh_tokens": {"git.luna.internal": "luna-token-old"}}}
+    )
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {"skill_hub_refresh_tokens": {"git.luna.internal": "luna-token-new"}},
+    }
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert {host: token.get_secret_value() for host, token in _configured_host_tokens().items()} == {
+        "git.luna.internal": "luna-token-new"
+    }
 
 
 @pytest.mark.asyncio

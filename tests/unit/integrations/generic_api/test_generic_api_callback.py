@@ -850,6 +850,75 @@ async def test_generic_api_concurrent_flushes_deliver_each_event_once(log_format
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ("llm_api_success", "llm_api_failure"))
+async def test_full_queue_batch_is_delivered_after_its_callback_is_cancelled(event_type: API_EVENT_TYPES) -> None:
+    sink: Final = _InProcessLogSink(hold_first=True)
+    delivered: Final = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        response: Final = await sink.respond(request)
+        delivered.set()
+        return response
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    logger: Final = GenericAPILogger(
+        endpoint="https://owned-logger.invalid",
+        async_httpx_client=handler,
+        batch_size=1,
+        flush_interval=3600,
+    )
+    log_event: Final = (
+        logger.async_log_success_event if event_type == "llm_api_success" else logger.async_log_failure_event
+    )
+    try:
+        callback: Final = asyncio.create_task(
+            log_event({"standard_logging_object": {"id": "fills-the-queue"}}, None, None, None)
+        )
+        await asyncio.wait_for(sink.arrived.wait(), timeout=5)
+        callback.cancel()
+        await asyncio.gather(callback, return_exceptions=True)
+        sink.release.set()
+        await logger.flush_queue()
+        assert delivered.is_set()
+        assert tuple(_received_log_ids(sink.requests, "json_array")) == ("fills-the-queue",)
+    finally:
+        sink.release.set()
+        logger.shutdown()
+        await logger._flush_task
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_events_filling_the_queue_during_a_send_are_each_delivered_once() -> None:
+    sink: Final = _InProcessLogSink(hold_first=True)
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(sink.respond))
+    logger: Final = GenericAPILogger(
+        endpoint="https://owned-logger.invalid",
+        async_httpx_client=handler,
+        batch_size=1,
+        flush_interval=3600,
+    )
+    try:
+        async with asyncio.TaskGroup() as callbacks:
+            callbacks.create_task(
+                logger.async_log_success_event({"standard_logging_object": {"id": "first"}}, None, None, None)
+            )
+            await asyncio.wait_for(sink.arrived.wait(), timeout=5)
+            for log_id in ("second", "third"):
+                callbacks.create_task(
+                    logger.async_log_success_event({"standard_logging_object": {"id": log_id}}, None, None, None)
+                )
+            await asyncio.sleep(0)
+            sink.release.set()
+        assert tuple(_received_log_ids(sink.requests, "json_array")) == ("first", "second", "third")
+    finally:
+        sink.release.set()
+        logger.shutdown()
+        await logger._flush_task
+        await handler.close()
+
+
+@pytest.mark.asyncio
 async def test_v1_payload_of_a_chat_row_never_shows_the_committed_spend_auth_read() -> None:
     counter_keys: Final = EntitySpendCounterKeys.of(
         token="hashed-token", team_id="t1", user_id=None, org_id=None, end_user_id=None

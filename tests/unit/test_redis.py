@@ -3,7 +3,7 @@ import inspect
 import json
 import os
 import ssl
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -3528,23 +3528,70 @@ def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_pa
     assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
 
 
-def test_password_refresh_re_reads_a_url_held_password_for_a_cluster_too(
-    clean_redis_environment: None, password_read_every_connection: None
+@pytest.mark.parametrize(
+    "url",
+    [_url_with_credentials("url-user"), f"rediss://cache.example.com:6380?password={_URL_PASSWORD}"],
+    ids=["password in the userinfo", "password in the query"],
+)
+def test_password_refresh_does_not_hand_a_cluster_url_s_password_to_the_clients_that_ignore_the_url(
+    clean_redis_environment: None, password_read_every_connection: None, url: str
 ) -> None:
-    """redis-py's cluster client also takes the password out of a url it is given, so main uses the url's password
-    there as well."""
-    with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}):
+    cluster = {"url": "os.environ/CACHE_URL", "startup_nodes": [{"host": "cache.example.com", "port": 6380}]}
+    with patch.dict(os.environ, {"CACHE_URL": url}):
+        refreshed = merge_redis_kwargs({**cluster, "password_refresh": True})
+        async_client = get_redis_async_client(**cluster, password_refresh=True)
+
+        assert refreshed == merge_redis_kwargs(cluster)
+    assert async_client.connection_kwargs.get("credential_provider") is None
+    assert async_client.connection_kwargs.get("password") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "tls_setting"),
+    [
+        (f"redis://url-user:{_URL_PASSWORD}@cache.example.com:6380", {}),
+        (_url_with_credentials("url-user"), {"ssl": True}),
+        (_url_with_credentials("url-user"), {"ssl": "true"}),
+    ],
+    ids=["a url without TLS", "a TLS url next to ssl", "a TLS url next to ssl given as text"],
+)
+def test_password_refresh_re_reads_a_cluster_url_password_when_every_client_keeps_the_url_s_transport(
+    clean_redis_environment: None, password_read_every_connection: None, url: str, tls_setting: Mapping[str, object]
+) -> None:
+    with patch.dict(os.environ, {"CACHE_URL": url}):
         redis_kwargs = merge_redis_kwargs(
             {
                 "url": "os.environ/CACHE_URL",
                 "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
                 "password_refresh": True,
+                **tls_setting,
             }
         )
         credentials = redis_kwargs["credential_provider"].get_credentials()
 
     assert credentials == ("url-user", _URL_PASSWORD)
-    assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
+
+
+def test_password_refresh_warns_once_that_a_cluster_url_password_is_not_re_read(
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm._redis._warn_once.cache_clear()
+    cluster = {
+        "url": "os.environ/CACHE_URL",
+        "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
+        "password_refresh": True,
+    }
+    with (
+        patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        merge_redis_kwargs(cluster)
+        merge_redis_kwargs(cluster)
+
+    warnings = [record.getMessage() for record in caplog.records if "Redis Cluster" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "`password` setting with `ssl: true`" in warnings[0]
+    assert _URL_PASSWORD not in caplog.text
 
 
 def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment: None) -> None:
