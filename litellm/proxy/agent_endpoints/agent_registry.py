@@ -25,6 +25,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
@@ -144,7 +145,7 @@ class AgentTableClient(Protocol):
     ) -> AgentRecord | None: ...
 
 
-def agents_table(prisma_client: PrismaClient) -> AgentTableClient:
+def agents_table(prisma_client: PrismaClient | WriterPinnedClient) -> AgentTableClient:
     table: Final[AgentTableClient] = AgentsRepository(prisma_client).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
     return table
 
@@ -282,7 +283,14 @@ class AgentWriteEffects(NamedTuple):
             try:
                 await evict_and_broadcast(team_cache_keys, user_api_key_cache)
             except Exception as exc:  # noqa: BLE001  # best-effort post-commit effect
-                verbose_proxy_logger.warning("Post-commit team cache eviction failed: %s", exc)
+                verbose_proxy_logger.warning("Post-commit team cache eviction failed: %s", type(exc).__name__)
+
+
+class ReviewedFields(NamedTuple):
+    agent_card_params: str
+    litellm_params: str
+    static_headers: str
+    extra_headers: tuple[str, ...]
 
 
 _DELETE_AGENT_TOKENS_SQL: Final = (
@@ -556,6 +564,18 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
+    async def apply_committed_agent(self, prisma_client: PrismaClient, agent_id: str) -> None:
+        # Commit acknowledgements can arrive out of order, including after a delete.
+        async with AGENT_RECONCILE_LOCK:
+            row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
+                where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
+            )
+            current: Final = self.get_agent_by_id(agent_id)
+            if current is not None and current.agent_name in self.db_agent_names:
+                self.deregister_agent(current.agent_name)
+            if row is not None:
+                self.register_agent_from_db(row.model_dump())
+
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
         self.db_agent_names = self.db_agent_names.difference((agent_name,))
@@ -598,6 +618,9 @@ class AgentRegistry:
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
+    def has_configured_name(self, name: str) -> bool:
+        return self._create_agent_id({"agent_name": name}) in self.config_agent_legacy_ids.values()
+
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
@@ -612,9 +635,11 @@ class AgentRegistry:
         if agent_config is None:
             return
 
-        for agent_config_item in agent_config:
-            if not isinstance(agent_config_item, dict):
-                raise ValueError("agent_config must be a list of dictionaries")
+        def valid_entry(entry: object) -> bool:
+            return isinstance(entry, dict)
+
+        if not all(map(valid_entry, agent_config)):
+            raise ValueError("agent_config must be a list of dictionaries")
 
         self.config_agents = tuple(agent_config)
         self.config_agent_legacy_ids = MappingProxyType(
@@ -637,7 +662,11 @@ class AgentRegistry:
             # create a stable hash id for config item
             config_hash = self._create_agent_id(agent_config_item)
 
-            self.register_agent(agent_config=AgentResponse(agent_id=config_hash, **agent_config_item))
+            self.register_agent(
+                agent_config=AgentResponse.model_validate(
+                    {**agent_config_item, "agent_id": config_hash, "version": None}
+                )
+            )
 
     def load_agents_from_db_and_config(
         self,
@@ -728,7 +757,13 @@ class AgentRegistry:
         return written
 
     async def add_agent_in_transaction(
-        self, agent: AgentConfig, tx: "PrismaTransaction", created_by: str, agent_id: str | None = None
+        self,
+        agent: AgentConfig,
+        tx: "PrismaTransaction",
+        created_by: str,
+        agent_id: str | None = None,
+        *,
+        reviewed: ReviewedFields | None = None,
     ) -> tuple[AgentResponse, AgentWriteEffects]:
         """
         Add an agent to the database.
@@ -799,7 +834,11 @@ class AgentRegistry:
 
             # Create agent in DB
             created_agent: Final = await tx.litellm_agentstable.create(
-                data={**create_data, **await _managed_fields(agent, None, created_by, database)},
+                data={
+                    **create_data,
+                    **(reviewed._asdict() if reviewed else {}),
+                    **await _managed_fields(agent, None, created_by, database),
+                },
                 include={"object_permission": True, "identity": True},
             )
 
@@ -854,7 +893,14 @@ class AgentRegistry:
         return written
 
     async def patch_agent_in_transaction(
-        self, agent_id: str, agent: PatchAgentRequest, tx: "PrismaTransaction", updated_by: str
+        self,
+        agent_id: str,
+        patch: PatchAgentRequest,
+        tx: "PrismaTransaction",
+        updated_by: str,
+        *,
+        prepare: Callable[[AgentResponse, PatchAgentRequest], Mapping[str, object] | None] | None = None,
+        reviewed: ReviewedFields | None = None,
     ) -> tuple[AgentResponse, AgentWriteEffects]:
         database: Final = TransactionDatabase(tx)
         existing_record: Final = await tx.litellm_agentstable.find_unique(
@@ -862,26 +908,27 @@ class AgentRegistry:
         )
         if existing_record is None:
             raise Exception(f"Agent with ID {agent_id} not found")
+        previous: Final = AgentResponse.model_validate(existing_record.model_dump())
+        card: Final = prepare(previous, patch) if prepare is not None else patch.get("agent_card_params")
         try:
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
-            augment_agent: Final = {**existing_agent, **agent}
             update_data: Final[dict[str, object]] = {
-                **_patched_access_group_ids(agent),
-                **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
+                **_patched_access_group_ids(patch),
+                **_patched_kill_switch(patch, existing_agent.get("kill_switch")),
             }
-            if augment_agent.get("agent_name"):
-                update_data["agent_name"] = augment_agent.get("agent_name")
-            if "litellm_params" in agent:
+            if patch.get("agent_name"):
+                update_data["agent_name"] = patch.get("agent_name")
+            if "litellm_params" in patch:
                 existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
                 update_data["litellm_params"] = safe_dumps(
                     _restore_redacted_litellm_params(
-                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
+                        _dump_agent_params(patch.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
                         existing_litellm_params,
                     )
                 )
-            if augment_agent.get("agent_card_params"):
-                update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
+            if card:
+                update_data["agent_card_params"] = safe_dumps(card)
 
             for rate_field in (
                 "tpm_limit",
@@ -889,24 +936,24 @@ class AgentRegistry:
                 "session_tpm_limit",
                 "session_rpm_limit",
             ):
-                if rate_field in agent:
-                    update_data[rate_field] = agent.get(rate_field)
-            if "static_headers" in agent:
-                headers_value: Final = agent.get("static_headers")
+                if rate_field in patch:
+                    update_data[rate_field] = patch.get(rate_field)
+            if "static_headers" in patch:
+                headers_value: Final = patch.get("static_headers")
                 update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
-            if "extra_headers" in agent:
-                extra_headers_value: Final = agent.get("extra_headers")
+            if "extra_headers" in patch:
+                extra_headers_value: Final = patch.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
-            permission_write: Final = await _permission_write(agent, existing_record.object_permission_id, database)
+            permission_write: Final = await _permission_write(patch, existing_record.object_permission_id, database)
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
-            previous: Final = AgentResponse.model_validate(existing_record.model_dump())
             patched_agent: Final = await tx.litellm_agentstable.update(
                 where={"agent_id": agent_id},
                 data={
                     **update_data,
-                    **await _managed_fields(agent, previous, updated_by, database),
+                    **(reviewed._asdict() if reviewed else {}),
+                    **await _managed_fields(patch, previous, updated_by, database),
                     "updated_by": updated_by,
                     "updated_at": datetime.now(timezone.utc),
                 },
@@ -918,7 +965,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise _registration_conflict(agent, getattr(existing_record, "identity", None)) from e
+                raise _registration_conflict(patch, getattr(existing_record, "identity", None)) from e
             raise
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
@@ -937,14 +984,25 @@ class AgentRegistry:
         return written
 
     async def update_agent_in_transaction(
-        self, agent_id: str, agent: AgentConfig, tx: "PrismaTransaction", updated_by: str
+        self,
+        agent_id: str,
+        agent: AgentConfig,
+        tx: "PrismaTransaction",
+        updated_by: str,
+        *,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> tuple[AgentResponse, AgentWriteEffects]:
+        def validated(previous: AgentResponse, _patch: PatchAgentRequest) -> None:
+            if validate:
+                validate(previous)
+
         if "agent_card_params" not in agent:
             return await self.patch_agent_in_transaction(
                 agent_id=agent_id,
-                agent=PatchAgentRequest(**agent),
+                patch=PatchAgentRequest(**agent),
                 tx=tx,
                 updated_by=updated_by,
+                prepare=validated,
             )
         # A PUT fully replaces litellm_params from the request body, so the
         # existing row is read up front to restore any sensitive key the
@@ -954,6 +1012,9 @@ class AgentRegistry:
         existing_row: Final = await tx.litellm_agentstable.find_unique(
             where={"agent_id": agent_id}, include={"identity": True}
         )
+        previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
+        if validate and previous is not None:
+            validate(previous)
         try:
             agent_name: Final = agent.get("agent_name")
             existing_litellm_params: Final = parse_agent_litellm_params(
@@ -1011,7 +1072,6 @@ class AgentRegistry:
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
 
-            previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
             # Update agent in DB
             updated_agent: Final = await tx.litellm_agentstable.update(
                 where={"agent_id": agent_id},
@@ -1047,7 +1107,7 @@ class AgentRegistry:
         Get all agents from the database
         """
         try:
-            agents_from_db: Final = await agents_table(prisma_client).find_many(
+            agents_from_db: Final = await agents_table(WriterPinnedClient(prisma_client.db)).find_many(
                 order={"created_at": "desc"},
                 include={"object_permission": True, "identity": True},
             )
@@ -1061,7 +1121,7 @@ class AgentRegistry:
                         agent_dict["object_permission"] = agent.object_permission.model_dump()
                     except Exception:
                         agent_dict["object_permission"] = agent.object_permission.dict()
-                agents.append(agent_dict)
+                agents.append(dict(agent_dict))
 
             return agents
         except Exception as e:
