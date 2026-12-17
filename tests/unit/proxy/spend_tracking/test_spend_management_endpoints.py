@@ -27,14 +27,17 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.auth.authorization import OwnedRows
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup, load_permitted_log_team_ids
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
 from litellm.proxy.utils import hash_token_if_needed
+from litellm.redis.stores.cache_invalidation import PythonCaches
 from tests.unit.proxy.db.fake_prisma_engine import (
     ReadTargetOf,
     statement_timeout_error,
     statement_timeout_reads,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -9384,26 +9387,35 @@ _RESET_LIVE_COUNTERS: Final = ("spend:key:hashed", "spend:team:t1")
 _RESET_FLOOR_MARKERS: Final = tuple(f"spend_db_floor:{counter}" for counter in _RESET_LIVE_COUNTERS)
 
 
+def _exhausted_floors() -> InMemoryCache:
+    floors: Final = InMemoryCache()
+    for marker in _RESET_FLOOR_MARKERS:
+        floors.set_cache(key=marker, value=7.0, ttl=60)
+    return floors
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered_callbacks", [[MagicMock(spec=PrometheusLogger)], []])
-async def test_global_spend_reset_zeroes_the_key_and_team_counters_and_floors_enforcement_reads(
+async def test_global_spend_reset_drops_the_key_and_team_counters_and_every_workers_floor_enforcement_reads(
     monkeypatch, registered_callbacks
 ):
     untouched: Final = ("spend:user:u1", "spend:key:hashed:window:1d")
     twins: Final = ("spend:committed:key:hashed", "spend:committed:team:t1")
     spend: Final = _stored_spend(monkeypatch, (*_RESET_LIVE_COUNTERS, *twins, *untouched))
-    floors: Final = InMemoryCache()
-    for marker in _RESET_FLOOR_MARKERS:
-        floors.set_cache(key=marker, value=7.0, ttl=60)
-    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_cache", SimpleNamespace(in_memory_cache=floors))
+    own_floors: Final = _exhausted_floors()
+    other_worker_floors: Final = _exhausted_floors()
+    invalidation, _ = channel(Worker(UserApiKeyCache(), PythonCaches(copies=(other_worker_floors,))))
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_cache", SimpleNamespace(in_memory_cache=own_floors))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(_ResetDb()))
     monkeypatch.setattr(litellm, "callbacks", registered_callbacks)
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == {**dict.fromkeys(_RESET_LIVE_COUNTERS, 0.0), **dict.fromkeys(untouched, 7.0)}
-    assert [floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [0.0, 0.0]
+    assert spend.memory == dict.fromkeys(untouched, 7.0)
+    assert [own_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
+    assert [other_worker_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
 
 
 class _PagedResetDb(_ResetDb):
@@ -9421,7 +9433,7 @@ class _PagedResetDb(_ResetDb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token_count", [999, 1000, 1001, 2500])
-async def test_global_spend_reset_zeroes_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
+async def test_global_spend_reset_drops_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
     db: Final = _PagedResetDb(token_count)
     live: Final = tuple(f"spend:key:token-{index}" for index in range(token_count))
     twins: Final = tuple(f"spend:committed:key:token-{index}" for index in range(token_count))
@@ -9432,7 +9444,7 @@ async def test_global_spend_reset_zeroes_every_key_counter_reading_the_keys_in_b
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == dict.fromkeys(live, 0.0)
+    assert spend.memory == {}
     assert db.largest_page <= 1000
 
 
