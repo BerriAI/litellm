@@ -4899,10 +4899,20 @@ def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | No
     return current if isinstance(current, bool) else None
 
 
-def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
+def bedrock_native_output_flag(model_info: Mapping[str, object]) -> bool | None:
+    opted_in: Final = model_info.get("supports_bedrock_native_structured_output")
     by_default: Final = bedrock_native_output_default(model_info)
     if isinstance(by_default, bool):
-        return by_default and model_info.get("supports_bedrock_native_structured_output") is not False
+        return by_default and opted_in is not False
+    if opted_in is True or model_info.get("supports_native_structured_output") is True:
+        return True
+    return False if opted_in is False else None
+
+
+def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
+    flag: Final = bedrock_native_output_flag(model_info)
+    if isinstance(flag, bool):
+        return flag
     declared: Final = model_info.get("supports_native_structured_output")
     return declared if isinstance(declared, bool) else None
 

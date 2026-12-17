@@ -2701,6 +2701,30 @@ def test_a_model_without_a_native_output_flag_that_cannot_force_a_tool_still_goe
     assert bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None) is True
 
 
+@pytest.mark.parametrize(
+    ("row", "native"),
+    [
+        (
+            {
+                "supports_bedrock_native_structured_output_by_default_v2": True,
+                "supports_bedrock_native_structured_output": False,
+            },
+            False,
+        ),
+        ({"supports_bedrock_native_structured_output": True}, True),
+        ({"supports_bedrock_native_structured_output": False, "supports_forced_tool_use": False}, False),
+    ],
+    ids=["map-opt-out-beats-the-default", "map-opt-in-without-a-default", "map-opt-out-beats-the-unforceable-tool"],
+)
+def test_a_registered_model_row_turns_native_output_on_or_off_for_chat(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, row: dict[str, object], native: bool
+) -> None:
+    model: Final = "anthropic.claude-registered-test"
+    monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "bedrock_converse", "mode": "chat", **row})
+
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None) is native
+
+
 _COMMERCIAL_PROFILE_PREFIXES: Final = ("us.", "eu.", "apac.", "au.", "jp.", "global.", "ca.", "in.")
 
 

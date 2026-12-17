@@ -17248,8 +17248,16 @@ def _enrich_model_info_with_litellm_data(
             "supports_bedrock_native_structured_output_by_default"
         ),
     }
+    deployment_native_output: Final = model_info.get("supports_bedrock_native_structured_output")
     model["model_info"] = (
-        {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
+        {
+            **merged_model_info,
+            "supports_native_structured_output": (
+                deployment_native_output
+                if isinstance(deployment_native_output, bool)
+                else native_structured_output_support(native_output_info)
+            ),
+        }
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info

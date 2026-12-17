@@ -70,7 +70,8 @@ def test_native_structured_output_support_prefers_the_bedrock_default_flag() -> 
         is True
     )
     assert native_structured_output_support({"supports_native_structured_output": True}) is True
-    assert native_structured_output_support({"supports_bedrock_native_structured_output": True}) is None
+    assert native_structured_output_support({"supports_bedrock_native_structured_output": True}) is True
+    assert native_structured_output_support({"supports_bedrock_native_structured_output": False}) is False
 
 
 @pytest.mark.parametrize(
