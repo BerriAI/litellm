@@ -265,8 +265,12 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
             if not isinstance(error, httpx.TransportError):
                 raise
             mapped: Final = _first_event_error(error, self.model, self.custom_llm_provider)
-            await self.litellm_logging_obj.dispatch_failure_handlers(
-                mapped, traceback.format_exc(), prefer_async_handlers=True
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.litellm_logging_obj.dispatch_failure_handlers(
+                    mapped, traceback.format_exc(), prefer_async_handlers=True
+                ),
+                task_name="Google GenAI stream failure log",
             )
             raise mapped from error
 
