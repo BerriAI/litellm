@@ -2433,8 +2433,8 @@ class TestPIIMaskingScenario:
             response, FirstTextOnlyReplacements(guardrail_name="first_text_replacements")
         )
 
-        assert result.text.replace("-", " ") == reply
-        assert " ".join(word["word"] for word in result.words) == reply
+        assert result.text == reply
+        assert [word["word"] for word in result.words] == re.sub(r"[^\w\s\[\]]", "", reply).split()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2480,6 +2480,39 @@ class TestPIIMaskingScenario:
 
         assert result.text.replace("-", " ") == masked(text)
         assert "".join(segment["text"] for segment in result.segments).strip().replace("-", " ") == masked(text)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("before", "name", "after", "stand_in"),
+        [
+            ("Send it to", ("Dana", "Whitfield"), "today", "redacted"),
+            ("Call", ("Bob", "Lee"), "now", "someone"),
+        ],
+    )
+    async def test_a_one_word_stand_in_for_a_two_word_name_stays_whole_in_one_word(
+        self, before: str, name: tuple[str, str], after: str, stand_in: str
+    ):
+        class FirstTextOnlyStandIn(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(" ".join(name), stand_in)]}
+
+        spoken: Final = (*before.split(), *name, after)
+        response: Final = TranscriptionResponse(
+            text=f"{' '.join(spoken)}.",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyStandIn(guardrail_name="first_text_stand_in")
+        )
+
+        assert [word["word"] for word in result.words] == [*before.split(), stand_in, "", after]
 
     @pytest.mark.asyncio
     async def test_a_marks_only_word_keeps_its_own_marks_when_a_guardrail_rewrites_the_one_inside_it(self):
@@ -2536,6 +2569,161 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == [
             "[SECRET]" if word == secret else word for word in spoken
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("secret", ["€£", "¥", "§°±"])
+    @pytest.mark.parametrize(
+        "sentence",
+        [
+            "The door code is {secret}, and the self-employed guy knows it.",
+            "The door code is ({secret}) and the self-employed guy knows it.",
+            "The door code is {secret}! And the self-employed guy knows it.",
+        ],
+    )
+    async def test_a_masked_symbol_only_value_keeps_one_copy_of_its_marks_when_hyphens_become_spaces(
+        self, secret: str, sentence: str
+    ):
+        class FirstTextOnlySecretMaskAndHyphenSpacer(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [re.sub(r"(?<=\w)-(?=\w)", " ", inputs["texts"][0].replace(secret, "[SECRET]"))]}
+
+        text: Final = sentence.format(secret=secret)
+        spoken: Final = re.sub(r"[.,()!]", "", text.replace("-", " ")).split()
+        response: Final = TranscriptionResponse(
+            text=text,
+            segments=[{"id": 0, "start": 0.0, "end": 9.0, "text": f" {text}"}],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySecretMaskAndHyphenSpacer(guardrail_name="first_text_symbol_secret_hyphen_spacer")
+        )
+
+        masked: Final = text.replace(secret, "[SECRET]").replace("-", " ")
+        assert result.text.replace("-", " ") == masked
+        assert result.segments[0]["text"].strip().replace("-", " ") == masked
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mark", ["，", "、"])
+    async def test_a_fullwidth_comma_reply_reads_once_in_every_copy_and_leaves_the_words_unpunctuated(self, mark: str):
+        class FirstTextOnlyFullwidthCommas(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(",", mark)]}
+
+        sentences: Final = (
+            "You must do two things.",
+            "One, keep the notice from Dana Whitfield.",
+            "And two, share the source with Marcus Bell.",
+            "That is, a, for you.",
+        )
+        text: Final = " ".join(sentences)
+        spoken: Final = re.sub(r"[.,]", "", text).split()
+        response: Final = TranscriptionResponse(
+            text=text,
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": f" {sentence}"}
+                for index, sentence in enumerate(sentences)
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyFullwidthCommas(guardrail_name="first_text_fullwidth_commas")
+        )
+
+        reply: Final = text.replace(",", mark)
+        assert result.text == reply
+        assert "".join(segment["text"] for segment in result.segments).strip() == reply
+        assert [word["word"] for word in result.words] == spoken
+
+    @pytest.mark.asyncio
+    async def test_a_segment_keeps_the_colon_after_marks_the_reply_made_fullwidth(self):
+        class FirstTextOnlyFullwidthBangs(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace("!", "！")]}
+
+        response: Final = TranscriptionResponse(
+            text="send me! !: bread",
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " send me!! : bread"}],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyFullwidthBangs(guardrail_name="first_text_fullwidth_bangs")
+        )
+
+        assert result.text == "send me！ ！: bread"
+        assert re.sub(r"\s", "", result.segments[0]["text"]) == "sendme！！:bread"
+
+    @pytest.mark.asyncio
+    async def test_a_first_text_reply_that_drops_a_lone_dash_keeps_its_mask_in_text(self):
+        class FirstTextOnlyDashlessNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace("--", "").replace("Dana", "[PERSON]")]}
+
+        spoken: Final = ("Send", "the", "notes", "to", "me", "--Dana")
+        response: Final = TranscriptionResponse(
+            text="Send the notes to me -- Dana",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyDashlessNameMask(guardrail_name="first_text_dashless_name_mask")
+        )
+
+        assert result.text == "Send the notes to me  [PERSON]"
+        assert "Dana" not in " ".join(word["word"] for word in result.words)
+
+    @pytest.mark.asyncio
+    async def test_spaced_chinese_segments_keep_the_space_after_a_bracket_the_reply_made_ascii(self):
+        class FirstTextOnlyAsciiBrackets(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace("（", "(").replace("）", ")")]}
+
+        segments: Final = ("王 小 明 （ 项 目 经 理 ） 说，", "预 算 没 问题。")
+        response: Final = TranscriptionResponse(
+            text="王小明（项目经理）说，预算没问题。",
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": f" {segment}"}
+                for index, segment in enumerate(segments)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyAsciiBrackets(guardrail_name="first_text_ascii_brackets")
+        )
+
+        assert result.text == "王小明(项目经理)说，预算没问题。"
+        assert [segment["text"] for segment in result.segments] == [" 王 小 明 ( 项 目 经 理 ) 说，", " 预 算 没 问题。"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

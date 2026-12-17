@@ -35,7 +35,8 @@ _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _LINE_SEPARATOR: Final = "\n"
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
 _SENTENCE_ENDS: Final = ".,;:!?"
-_WORD_END_MARKS: Final = _SENTENCE_ENDS + "…。、，．！？；："
+_FULLWIDTH_ENDS: Final = "。、，．！？；："
+_WORD_END_MARKS: Final = _SENTENCE_ENDS + "…" + _FULLWIDTH_ENDS
 _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
@@ -43,6 +44,8 @@ _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
 _SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
 _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
+_SPACE_AFTER_OPENING: Final = re.compile(r"(?<=[(\[{（［｛【「『〈《〔]) +")
+_ALNUM_RUN_OR_MARK: Final = re.compile(r"[^\W_]+|[\W_]")
 _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
 _MASK_TOKEN: Final = "\0"
@@ -146,6 +149,18 @@ def _spans_words(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...]) 
     return tag == "equal" and bisect_right(ends, start) != bisect_right(ends, end - 1)
 
 
+def _keeps_a_piece_of_each(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], ends: tuple[int, ...], original: str
+) -> bool:
+    kept: Final = tuple((start, end) for tag, _, _, start, end in opcodes if tag == "equal")
+    return all(_keeps_a_piece(kept, original, word_start, word_end) for word_start, word_end in pairwise((0, *ends)))
+
+
+def _keeps_a_piece(kept: tuple[tuple[int, int], ...], original: str, word_start: int, word_end: int) -> bool:
+    shortest: Final = 1 if sum(map(str.isalnum, original[word_start:word_end])) == 1 else 2
+    return any(start < word_end and end > word_start and end - start >= shortest for start, end in kept)
+
+
 def _one_replace(group: tuple[tuple[str, int, int, int, int], ...]) -> tuple[str, int, int, int, int]:
     if len(group) == 1:
         return group[0]
@@ -179,7 +194,9 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     opcodes: Final = _brackets_kept_whole(
         tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0)), glued
     )
-    if not any(_spans_words(opcode, ends) for opcode in opcodes):
+    if not any(_spans_words(opcode, ends) for opcode in opcodes) and not _keeps_a_piece_of_each(
+        opcodes, ends, "".join(originals)
+    ):
         return _merged_into_first(originals, guardrailed)
     pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
     owned: Final = MappingProxyType(
@@ -391,7 +408,7 @@ def _with_tokens(text: str, tokens: Iterator[str]) -> str:
 
 
 def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple((token.strip(string.punctuation) or token).casefold() for token in tokens)
+    return tuple((token.strip(string.punctuation + _FULLWIDTH_ENDS) or token).casefold() for token in tokens)
 
 
 def _is_punctuation(character: str) -> bool:
@@ -446,7 +463,9 @@ def _carried_marks(copy: str, original: str, change: str) -> str:
     if found:
         return change.removeprefix(before).removesuffix(after)
     lead, kept, trail = copy.partition(original)
-    return lead + change + trail if kept else change
+    if not kept:
+        return change
+    return ("" if change.startswith(lead) else lead) + change + ("" if change.endswith(trail) else trail)
 
 
 def _carried_token(copy: str, original: str, change: str) -> str:
@@ -881,18 +900,26 @@ def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) ->
     return _letters_and_digits(placed) == _letters_and_digits(returned)
 
 
+def _runs_and_marks(text: str) -> Mapping[str, int]:
+    return Counter(chain.from_iterable(map(_ALNUM_RUN_OR_MARK.findall, _tokens(text))))
+
+
+def _overlaps(sent: tuple[Mapping[str, int], ...], returned: Mapping[str, int]) -> tuple[int, ...]:
+    return tuple(_shared(counts, returned) for counts in sent)
+
+
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
     if len(returned_texts) != 1:
         return 0
     returned: Final = _tokens(returned_texts[0])
-    returned_counts: Final = Counter(returned)
-    sent: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
-    overlaps: Final = tuple((tokens & returned_counts).total() for tokens in sent)
-    pieces: Final = len(returned_texts[0].split())
-    best: Final = max(
-        range(len(overlaps)), key=lambda index: (overlaps[index], -abs(len(sent_texts[index].split()) - pieces))
+    run_overlaps: Final = _overlaps(tuple(map(_runs_and_marks, sent_texts)), _runs_and_marks(returned_texts[0]))
+    sent_tokens: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
+    token_overlaps: Final = _overlaps(sent_tokens, Counter(returned))
+    piece_overlaps: Final = _overlaps(
+        tuple(Counter(text.split()) for text in sent_texts), Counter(returned_texts[0].split())
     )
-    if best == 0 or not overlaps[best] or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
+    best: Final = max(range(len(sent_texts)), key=lambda index: (run_overlaps[index], piece_overlaps[index]))
+    if best == 0 or not token_overlaps[best] or token_overlaps[best] < _SOURCE_AGREEMENT * sent_tokens[best].total():
         return 0
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
 
@@ -1088,8 +1115,10 @@ def _tidied(original: str, text: str, punctuated: bool) -> str:
     if text == original or not original.strip():
         return text
     collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
-    spaced: Final = collapsed if _SPACE_BY_UNSPACED.search(original) else _SPACE_BY_UNSPACED.sub("", collapsed)
-    trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
+    unspaced: Final = _UNSPACED.search(original) and not _SPACE_BY_UNSPACED.search(original)
+    spaced: Final = _SPACE_BY_UNSPACED.sub("", collapsed) if unspaced else collapsed
+    opened: Final = spaced if _SPACE_AFTER_OPENING.search(original) else _SPACE_AFTER_OPENING.sub("", spaced)
+    trimmed: Final = opened if original[-1].isspace() else opened.rstrip()
     if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
         return trimmed
     return trimmed.rstrip(_SENTENCE_ENDS) or trimmed
