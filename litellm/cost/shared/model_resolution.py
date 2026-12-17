@@ -603,10 +603,10 @@ def foreign_deployment_model_info(
     if entry is None or not cost_map_entry_prices_anything(entry):
         return None
     declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
-    if declared_provider is None:
+    if declared_provider is None and cached_cost_map_key(router_model_id, request_provider) == router_model_id:
         return None
     info: Final = lookup_catalog_model_info(router_model_id, declared_provider)
-    if isinstance(info, ModelInfoLookupMiss):
+    if isinstance(info, ModelInfoLookupMiss) or (declared_provider is None and info["key"] != router_model_id):
         return None
     return ModelInfo(**info, supported_openai_params=None)
 

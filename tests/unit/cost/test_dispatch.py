@@ -3066,6 +3066,57 @@ def test_deployment_prices_apply_when_the_caller_names_no_provider() -> None:
     assert cost == pytest.approx(1000 * 2.1e-6 + 200 * 8.4e-6)
 
 
+@pytest.mark.parametrize("call_provider", ("vertex_ai", "gemini", "mistral", "azure"))
+@pytest.mark.parametrize("call_type", ("completion", "aresponses", "decisions"))
+@pytest.mark.parametrize("names_provider", (True, False))
+def test_deployment_prices_apply_when_its_id_is_the_name_of_a_catalog_model_of_its_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    call_provider: str,
+    call_type: Literal["completion", "aresponses", "decisions"],
+    names_provider: bool,
+) -> None:
+    deployment_id: Final = "cc-catalog-model-name"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{call_provider}/{deployment_id}",
+        {
+            "input_cost_per_token": 1e-7,
+            "output_cost_per_token": 4e-7,
+            "litellm_provider": call_provider,
+            "mode": "chat",
+        },
+    )
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-deployment",
+                "litellm_params": {
+                    "model": f"{call_provider}/{deployment_id}",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 1e-3,
+                    "output_cost_per_token": 2e-3,
+                },
+                "model_info": {"id": deployment_id},
+            },
+        ]
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            model=deployment_id, usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)
+        ),
+        model=deployment_id if names_provider else f"{call_provider}/{deployment_id}",
+        custom_llm_provider=call_provider if names_provider else None,
+        call_type=call_type,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 1e-3 + 200 * 2e-3)
+
+
 def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
