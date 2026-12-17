@@ -5077,24 +5077,45 @@ class _UsageRecorder(CustomLogger):
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
 
-class _ConnectionDropsAfterBody(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self, body: bytes) -> None:
+class _BodyThenTransportFailure(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes, failure: httpx.TransportError | None) -> None:
         self.body: Final = body
+        self.failure: Final = failure
 
     def __iter__(self) -> Iterator[bytes]:
         yield self.body
-        raise httpx.ReadError("connection dropped after message_stop")
+        if self.failure is not None:
+            raise self.failure
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield self.body
-        raise httpx.ReadError("connection dropped after message_stop")
+        if self.failure is not None:
+            raise self.failure
 
 
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize(
+    ("events_after_last_usage", "transport_failure"),
+    [
+        pytest.param([{"type": "message_stop"}], None, id="clean_end"),
+        pytest.param([{"type": "message_stop"}], httpx.ReadError("dropped"), id="connection_drops_after_message_stop"),
+        pytest.param([], httpx.ReadTimeout("idle"), id="read_times_out_without_message_stop"),
+        pytest.param(
+            [{"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}],
+            None,
+            id="error_event_without_message_stop",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_streamed_usage_is_the_last_message_delta_usage_and_reading_ends_at_message_stop(
-    is_async: bool, include_usage: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+async def test_streamed_usage_is_the_last_message_delta_usage_however_the_stream_ends_after_the_stop_reason(
+    is_async: bool,
+    include_usage: bool,
+    events_after_last_usage: list[dict],
+    transport_failure: httpx.TransportError | None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _UsageRecorder()
@@ -5105,7 +5126,7 @@ async def test_streamed_usage_is_the_last_message_delta_usage_and_reading_ends_a
         return_value=httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            stream=_ConnectionDropsAfterBody(
+            stream=_BodyThenTransportFailure(
                 _anthropic_sse(
                     {
                         "type": "message_start",
@@ -5123,14 +5144,15 @@ async def test_streamed_usage_is_the_last_message_delta_usage_and_reading_ends_a
                     {"type": "content_block_stop", "index": 0},
                     {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
                     {"type": "message_delta", "delta": {}, "usage": {"output_tokens": final_output_tokens}},
-                    {"type": "message_stop"},
+                    *events_after_last_usage,
                 ),
+                transport_failure,
             ),
         )
     )
     request: Final = {
         "model": "anthropic/claude-haiku-4-5",
-        "api_key": "mock_api_key",
+        "api_key": "<API_KEY>",
         "messages": [{"role": "user", "content": "count these input tokens please"}],
         "stream": True,
         **({"stream_options": {"include_usage": True}} if include_usage else {}),

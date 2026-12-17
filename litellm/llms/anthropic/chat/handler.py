@@ -841,6 +841,7 @@ class ModelResponseIterator:
         self._json_buffer = JSONFragmentAccumulator()
         self.chunk_type: Literal["valid_json", "accumulated_json"] = "valid_json"
         self._received_message_stop: bool = False
+        self._received_stop_reason: bool = False
 
         # Track current content block type to avoid emitting tool calls for non-tool blocks
         # See: https://github.com/BerriAI/litellm/issues/17254
@@ -1295,6 +1296,7 @@ class ModelResponseIterator:
                 pass
             elif type_chunk == "message_delta":
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
+                self._received_stop_reason = self._received_stop_reason or bool(finish_reason)
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 if container:
@@ -1636,42 +1638,48 @@ class ModelResponseIterator:
     def __iter__(self):
         return self
 
+    def _chunk_at_stream_end(self) -> ModelResponseStream | None:
+        if self._json_buffer:
+            result: Final = self._handle_accumulated_json_chunk(data_str="", is_final=True)
+            if result is not None:
+                return result
+        return self.cut_stream_chunk()
+
+    def _chunk_from_line(self, line: str | bytes) -> ModelResponseStream | None:
+        decoded: Final = line.decode("utf-8") if isinstance(line, bytes) else line
+        data_start: Final = decoded.find("data:") if isinstance(line, bytes) else 0
+        str_line: Final = decoded[max(data_start, 0) :]
+        if not str_line.startswith("data:"):
+            return None
+        try:
+            return self._parse_sse_data(str_line)
+        except AnthropicError:
+            if not self._received_stop_reason:
+                raise
+            self._received_message_stop = True
+            return None
+        except ValueError as e:
+            raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {line}")
+
     def __next__(self):
         while True:
             try:
                 if self._received_message_stop:
                     raise StopIteration
-                chunk = self.response_iterator.__next__()
-            except StopIteration:
-                # If we have accumulated JSON when stream ends, try to parse it
-                if self._json_buffer:
-                    result = self._handle_accumulated_json_chunk(data_str="", is_final=True)
-                    if result is not None:
-                        return result
-                cut_stream_chunk = self.cut_stream_chunk()
-                if cut_stream_chunk is not None:
-                    return cut_stream_chunk
+                line = self.response_iterator.__next__()
+            except (StopIteration, httpx.TransportError) as e:
+                if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
+                    raise
+                last_chunk = self._chunk_at_stream_end()
+                if last_chunk is not None:
+                    return last_chunk
                 raise StopIteration
             except ValueError as e:
                 raise RuntimeError(f"Error receiving chunk from stream: {e}")
 
-            try:
-                str_line = chunk
-                if isinstance(chunk, bytes):  # Handle binary data
-                    str_line = chunk.decode("utf-8")  # Convert bytes to string
-                    index = str_line.find("data:")
-                    if index != -1:
-                        str_line = str_line[index:]
-
-                if str_line.startswith("data:"):
-                    result = self._parse_sse_data(str_line)
-                    if result is not None:
-                        return result
-                    # If None, continue loop to get more chunks for accumulation
-            except StopIteration:
-                raise StopIteration
-            except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            result = self._chunk_from_line(line)
+            if result is not None:
+                return result
 
     # Async iterator
     def __aiter__(self):
@@ -1683,37 +1691,20 @@ class ModelResponseIterator:
             try:
                 if self._received_message_stop:
                     raise StopAsyncIteration
-                chunk = await self.async_response_iterator.__anext__()
-            except StopAsyncIteration:
-                # If we have accumulated JSON when stream ends, try to parse it
-                if self._json_buffer:
-                    result = self._handle_accumulated_json_chunk(data_str="", is_final=True)
-                    if result is not None:
-                        return result
-                cut_stream_chunk = self.cut_stream_chunk()
-                if cut_stream_chunk is not None:
-                    return cut_stream_chunk
+                line = await self.async_response_iterator.__anext__()
+            except (StopAsyncIteration, httpx.TransportError) as e:
+                if isinstance(e, httpx.TransportError) and not self._received_stop_reason:
+                    raise
+                last_chunk = self._chunk_at_stream_end()
+                if last_chunk is not None:
+                    return last_chunk
                 raise StopAsyncIteration
             except ValueError as e:
                 raise RuntimeError(f"Error receiving chunk from stream: {e}")
 
-            try:
-                str_line = chunk
-                if isinstance(chunk, bytes):  # Handle binary data
-                    str_line = chunk.decode("utf-8")  # Convert bytes to string
-                    index = str_line.find("data:")
-                    if index != -1:
-                        str_line = str_line[index:]
-
-                if str_line.startswith("data:"):
-                    result = self._parse_sse_data(str_line)
-                    if result is not None:
-                        return result
-                    # If None, continue loop to get more chunks for accumulation
-            except StopAsyncIteration:
-                raise StopAsyncIteration
-            except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            result = self._chunk_from_line(line)
+            if result is not None:
+                return result
 
     def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream | None:
         """
