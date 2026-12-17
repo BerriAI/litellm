@@ -547,15 +547,19 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     return warning
 
 
+def _is_custom_pricing_field(field: str) -> bool:
+    return field in CustomPricingLiteLLMParams.model_fields or bool(ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
+
+
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
-    (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
-    declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
+    (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates.
+    A deployment with any price on ``litellm_params`` is priced from there alone, never mixed with ``model_info``."""
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    custom_pricing: Final = {
-        field: value
-        for field, value in params.items()
-        if field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field)
+    custom_pricing: Final = {field: value for field, value in params.items() if _is_custom_pricing_field(field)}
+    model_info: Final = _MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
+    declared: Final = {
+        field: value for field, value in model_info.items() if not custom_pricing or not _is_custom_pricing_field(field)
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider

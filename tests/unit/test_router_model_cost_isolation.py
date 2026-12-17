@@ -4678,6 +4678,40 @@ def test_deployment_model_cost_payload_folds_in_litellm_params_pricing():
         _restore_model_cost_entries(model_keys)
 
 
+def test_a_litellm_params_price_keeps_model_info_prices_out_of_the_deployment_entry() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("params-priced-id", "info-priced-id")
+    }
+    info_prices: Final = {"output_cost_per_token": 0.0009, "input_cost_per_token_above_50k_tokens": 0.0007}
+    try:
+        Router(
+            model_list=[
+                Deployment(
+                    model_name="params-priced",
+                    litellm_params=LiteLLM_Params(model="openai/an-unmapped-model", input_cost_per_token=0.000123),
+                    model_info=ModelInfo.model_validate(
+                        {"id": "params-priced-id", "max_input_tokens": 4242, **info_prices}
+                    ),
+                ).to_json(exclude_none=True),
+                Deployment(
+                    model_name="info-priced",
+                    litellm_params=LiteLLM_Params(model="openai/an-unmapped-model"),
+                    model_info=ModelInfo.model_validate({"id": "info-priced-id", **info_prices}),
+                ).to_json(exclude_none=True),
+            ]
+        )
+        params_priced: Final = litellm.model_cost["params-priced-id"]
+        info_priced: Final = litellm.model_cost["info-priced-id"]
+
+        assert params_priced["input_cost_per_token"] == 0.000123
+        assert params_priced["max_input_tokens"] == 4242
+        assert not params_priced.get("output_cost_per_token")
+        assert not params_priced.get("input_cost_per_token_above_50k_tokens")
+        assert {field: info_priced[field] for field in info_prices} == info_prices
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -> None:
     model_id: Final = "tier-priced-payload"
     model_cost_entries: Final = {
