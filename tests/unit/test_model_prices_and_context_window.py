@@ -197,7 +197,10 @@ def _copilot_endpoint_rows(path: Path) -> Mapping[str, _CopilotEndpointRow]:
         {
             key: _CopilotEndpointRow.model_validate(value)
             for key, value in prices.items()
-            if key.startswith("github_copilot/") and isinstance(value, dict) and "supported_endpoints" in value
+            if key.startswith("github_copilot/")
+            and isinstance(value, dict)
+            and "supported_endpoints" in value
+            and value.get("mode") != "decisions"
         }
     )
 

@@ -138290,6 +138290,32 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "github_copilot/gpt-6-luna-decisions": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "github_copilot",
+        "metadata": {
+            "notes": "Public preview decision model on GitHub Copilot. GitHub's Copilot models-and-pricing table lists no per-token price for decision models as of 2026-12-16, so LiteLLM records no spend for it."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://blog.github.com/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk/",
+        "supported_endpoints": [
+            "/v1/decisions"
+        ]
+    },
+    "github_copilot/microsoft-decision-1-1": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "github_copilot",
+        "metadata": {
+            "notes": "Public preview decision model on GitHub Copilot. GitHub's Copilot models-and-pricing table lists no per-token price for decision models as of 2026-12-16, so LiteLLM records no spend for it."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://blog.github.com/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk/",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
     "replicate/kwaivgi/kling-v4.5-preview": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
