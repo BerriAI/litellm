@@ -9047,6 +9047,20 @@ def request_model_access_groups_from_litellm_params(litellm_params: Mapping[str,
     return ()
 
 
+_RESPONSES_COUNT_FIELDS: Final = frozenset({"input_tokens", "output_tokens"})
+
+
+def _responses_counts_are_zero_placeholders(usage: Mapping[str, object]) -> bool:
+    prompt: Final = usage.get("prompt_tokens")
+    completion: Final = usage.get("completion_tokens")
+    total: Final = usage.get("total_tokens")
+    if not (type(prompt) is int and type(completion) is int and type(total) is int):
+        return False
+    if prompt < 0 or completion < 0 or prompt + completion != total:
+        return False
+    return (prompt > 0 and usage.get("input_tokens") == 0) or (completion > 0 and usage.get("output_tokens") == 0)
+
+
 class StandardLoggingPayloadSetup:
     @staticmethod
     def cleanup_timestamps(
@@ -9328,6 +9342,10 @@ class StandardLoggingPayloadSetup:
         raw_fields: Final = as_str_mapping(_raw)
         if isinstance(raw_fields, dict):
             if ResponseAPILoggingUtils.is_response_api_usage(raw_fields):
+                if response_obj.get("object") == "chat.completion" and _responses_counts_are_zero_placeholders(
+                    raw_fields
+                ):
+                    return {key: value for key, value in raw_fields.items() if key not in _RESPONSES_COUNT_FIELDS}
                 return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_fields).model_dump()
             if InteractionsUsageObjectTransformation.is_interactions_usage_object(raw_fields):
                 return InteractionsUsageObjectTransformation.transform_interactions_usage_object(

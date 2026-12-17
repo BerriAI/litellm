@@ -93,6 +93,35 @@ from litellm.types.utils import (
 )
 
 
+@pytest.mark.parametrize("call_type", ("acompletion", "anthropic_messages"))
+def test_spend_log_row_keeps_completion_tokens_when_chat_response_also_reports_zero_output_tokens(
+    call_type: str,
+) -> None:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    response: Final = litellm.ModelResponse(
+        model="test-model",
+        usage=litellm.Usage(
+            prompt_tokens=16,
+            completion_tokens=28,
+            total_tokens=44,
+            input_tokens=16,
+            output_tokens=0,
+            prompt_tokens_details={"cached_tokens": 4},
+        ),
+    )
+
+    payload: Final = get_logging_payload(
+        kwargs={"model": "test-model", "call_type": call_type, "litellm_params": {}},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (16, 28, 44), payload
+    details: Final = json.loads(payload["metadata"])["additional_usage_values"]
+    assert details["prompt_tokens_details"]["cached_tokens"] == 4, details
+
+
 @pytest.mark.parametrize("call_type", ("completion", "anthropic_messages", "pass_through_endpoint"))
 def test_spend_log_keeps_subscription_usage_from_standard_logging(call_type: str) -> None:
     now: Final = datetime.datetime(2025, 1, 1, tzinfo=timezone.utc)
