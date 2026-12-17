@@ -106,6 +106,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -373,6 +374,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.utils import (
+    CallTypes,
     Choices,
     LLMResponseTypes,
     ModelResponse,
@@ -2288,6 +2290,35 @@ def _totals_to_zero(response_cost: float | str | None) -> bool:
 def _is_cache_hit(litellm_logging_obj: LiteLLMLoggingObj) -> bool:
     caching_details: Final = litellm_logging_obj.caching_details
     return caching_details is not None and caching_details.get("cache_hit") is True
+
+
+_UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
+
+
+def _sendable_header_value(value: str) -> str | None:
+    field_value: Final = value.strip(" \t")
+    if any(ord(character) > 0xFF or character in _UNSENDABLE_HEADER_CHARACTERS for character in field_value):
+        return None
+    return field_value
+
+
+_ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
+
+
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        name: sendable
+        for name, value in provider_headers.items()
+        if (sendable := _sendable_header_value(str(value))) is not None
+    }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    return _sendable_provider_headers(fireworks_provider_headers(logging_obj.bridged_model_response))
 
 
 def _get_cost_breakdown_from_logging_obj(
@@ -4398,6 +4429,7 @@ class ProxyBaseLLMRequestProcessing:
                 return_raw_model_name=should_return_raw_model_name(self.data),
             )
 
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,

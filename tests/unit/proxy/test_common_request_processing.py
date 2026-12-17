@@ -17248,3 +17248,30 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
 
     assert headers["x-litellm-attempted-fallbacks"] == "0"
     assert "x-litellm-fallback-reason" not in headers
+
+
+def test_messages_bridged_to_chat_completions_answers_only_the_firerouter_headers_of_that_completion():
+    import litellm.proxy.common_request_processing as crp
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj = Logging(
+        model="fw-auto",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-request",
+        function_id="bridged-request",
+    )
+    chat_completion = litellm.ModelResponse()
+    chat_completion._hidden_params["additional_headers"] = {
+        "llm_provider-x-firerouter-served-model": "served-model-1",
+        "llm_provider-x-request-id": "provider-request-1",
+        "x-litellm-call-id": "provider-chosen-call-id",
+    }
+    logging_obj.record_bridged_model_response(chat_completion)
+
+    assert crp._bridged_provider_headers({"type": "message"}, logging_obj) == {
+        "llm_provider-x-firerouter-served-model": "served-model-1"
+    }
+    assert crp._bridged_provider_headers(object(), logging_obj) == {}
