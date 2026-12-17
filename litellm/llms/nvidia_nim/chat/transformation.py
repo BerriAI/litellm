@@ -3,8 +3,6 @@ Nvidia NIM endpoint: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-i
 
 This is OpenAI compatible
 
-This file only contains param mapping logic
-
 API calling is done using the OpenAI SDK with an api_base
 """
 
@@ -13,9 +11,11 @@ from typing import Final, cast  # noqa: TID251  # litellm.model_cost is an untyp
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, without
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import reasoning_content_from_thinking_blocks
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
+from litellm.types.llms.openai import AllMessageValues
 
 
 def _serves_logprobs(model: str) -> bool:
@@ -35,12 +35,39 @@ def _malformed_logprobs_params(non_default_params: Mapping[str, object]) -> froz
     )
 
 
+def _replayable_message(message: AllMessageValues) -> AllMessageValues:
+    if message["role"] != "assistant" or "thinking_blocks" not in message:
+        return message
+    reasoning: Final = (
+        reasoning_content_from_thinking_blocks(message["thinking_blocks"] or ())
+        if "reasoning_content" not in message or message["reasoning_content"] is None
+        else ""
+    )
+    return cast(  # cast-ok: preserves the assistant shape with the replayable reasoning field
+        AllMessageValues,
+        {**without(message, "thinking_blocks"), **({"reasoning_content": reasoning} if reasoning else {})},
+    )
+
+
 class NvidiaNimConfig(OpenAIGPTConfig, MapsAllowedOpenAIParams):
     """
     Reference: https://docs.api.nvidia.com/nim/reference/databricks-dbrx-instruct-infer
 
     The class `NvidiaNimConfig` provides configuration for the Nvidia NIM's Chat Completions API interface. Below are the parameters:
     """
+
+    def transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: inherited request contract
+        optional_params: dict[str, object],  # mutable-ok: inherited request contract
+        litellm_params: dict[str, object],  # mutable-ok: inherited request contract
+        headers: dict[str, object],  # mutable-ok: inherited request contract
+    ) -> dict[str, object]:  # mutable-ok: inherited request contract
+        replayable_messages: Final = [_replayable_message(message) for message in messages]
+        return super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the base request transform uses bare dicts
+            model, replayable_messages, optional_params, litellm_params, headers
+        )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
