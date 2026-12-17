@@ -109,7 +109,6 @@ func resourceLiteLLMUnifiedAccessGroup() *schema.Resource {
 func buildUnifiedAccessGroupData(d *schema.ResourceData) map[string]interface{} {
 	data := map[string]interface{}{
 		"access_group_name": d.Get("access_group_name").(string),
-		"description":       nil,
 	}
 	if v, ok := d.GetOk("description"); ok {
 		data["description"] = v
@@ -123,11 +122,9 @@ func buildUnifiedAccessGroupData(d *schema.ResourceData) map[string]interface{} 
 func setUnifiedAccessGroupFields(d *schema.ResourceData, group unifiedAccessGroupResponse) {
 	d.Set("access_group_id", group.AccessGroupID)
 	d.Set("access_group_name", group.AccessGroupName)
-	description := ""
 	if group.Description != nil {
-		description = *group.Description
+		d.Set("description", *group.Description)
 	}
-	d.Set("description", description)
 	d.Set("access_model_names", group.AccessModelNames)
 	d.Set("access_mcp_server_ids", group.AccessMCPServerIDs)
 	d.Set("access_agent_ids", group.AccessAgentIDs)
@@ -201,6 +198,9 @@ func resourceLiteLLMUnifiedAccessGroupRead(d *schema.ResourceData, m interface{}
 	}
 
 	setUnifiedAccessGroupFields(d, group)
+	if group.Description == nil && d.Get("description").(string) != "" {
+		d.Set("description", "")
+	}
 
 	log.Printf("[INFO] Successfully read unified access group with ID: %s", d.Id())
 	return nil
@@ -210,6 +210,9 @@ func resourceLiteLLMUnifiedAccessGroupUpdate(d *schema.ResourceData, m interface
 	client := m.(*Client)
 
 	groupData := buildUnifiedAccessGroupData(d)
+	if _, ok := d.GetOk("description"); !ok && d.HasChange("description") {
+		groupData["description"] = nil
+	}
 	log.Printf("[DEBUG] Update unified access group request payload: %+v", groupData)
 
 	resp, err := MakeRequest(client, "PUT", fmt.Sprintf("/v1/unified_access_group/%s", d.Id()), groupData)

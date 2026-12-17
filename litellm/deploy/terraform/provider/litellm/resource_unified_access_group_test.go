@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,11 +9,27 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func unifiedAccessGroupTestData(t *testing.T, raw map[string]interface{}) *schema.ResourceData {
 	t.Helper()
 	return schema.TestResourceDataRaw(t, resourceLiteLLMUnifiedAccessGroup().Schema, raw)
+}
+
+func unifiedAccessGroupPlannedData(t *testing.T, prior map[string]string, config map[string]interface{}) *schema.ResourceData {
+	t.Helper()
+	r := resourceLiteLLMUnifiedAccessGroup()
+	state := &terraform.InstanceState{ID: "uag-123", Attributes: prior}
+	diff, err := r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatalf("failed to plan: %v", err)
+	}
+	d, err := schema.InternalMap(r.Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("failed to build planned data: %v", err)
+	}
+	return d
 }
 
 func unifiedAccessGroupJSON(id string) []byte {
@@ -208,9 +225,9 @@ func TestUnifiedAccessGroupDelete(t *testing.T) {
 	}
 }
 
-func TestUnifiedAccessGroupUpdateClearsRemovedDescription(t *testing.T) {
-	stored := map[string]interface{}{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": "before"}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func unifiedAccessGroupStoringServer(t *testing.T, stored map[string]interface{}) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" {
 			var sent map[string]interface{}
 			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
@@ -222,21 +239,50 @@ func TestUnifiedAccessGroupUpdateClearsRemovedDescription(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(stored)
 	}))
+}
+
+func TestUnifiedAccessGroupUpdateClearsDescription(t *testing.T) {
+	for name, config := range map[string]map[string]interface{}{
+		"removed from the config": {"access_group_name": "prod-group"},
+		"set to an empty string":  {"access_group_name": "prod-group", "description": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored := map[string]interface{}{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": "before"}
+			srv := unifiedAccessGroupStoringServer(t, stored)
+			defer srv.Close()
+
+			d := unifiedAccessGroupPlannedData(t, map[string]string{"access_group_name": "prod-group", "description": "before"}, config)
+
+			if err := resourceLiteLLMUnifiedAccessGroupUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+
+			if stored["description"] != nil {
+				t.Fatalf("expected the proxy's description to be cleared, got %v", stored["description"])
+			}
+			if got := d.Get("description").(string); got != "" {
+				t.Fatalf("expected an empty description in state, got %q", got)
+			}
+		})
+	}
+}
+
+func TestUnifiedAccessGroupUpdateKeepsDescriptionSetOutsideTerraform(t *testing.T) {
+	stored := map[string]interface{}{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": "set in the UI"}
+	srv := unifiedAccessGroupStoringServer(t, stored)
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "test-key", true)
-	d := unifiedAccessGroupTestData(t, map[string]interface{}{"access_group_name": "prod-group"})
-	d.SetId("uag-123")
+	d := unifiedAccessGroupPlannedData(t, map[string]string{"access_group_name": "prod-group"}, map[string]interface{}{
+		"access_group_name":  "prod-group",
+		"access_model_names": []interface{}{"gpt-4"},
+	})
 
-	if err := resourceLiteLLMUnifiedAccessGroupUpdate(d, client); err != nil {
+	if err := resourceLiteLLMUnifiedAccessGroupUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
 		t.Fatalf("update failed: %v", err)
 	}
 
-	if stored["description"] != nil {
-		t.Fatalf("expected the proxy's description to be cleared, got %v", stored["description"])
-	}
-	if got := d.Get("description").(string); got != "" {
-		t.Fatalf("expected an empty description in state, got %q", got)
+	if stored["description"] != "set in the UI" {
+		t.Fatalf("expected an update that does not touch description to leave it alone, got %v", stored["description"])
 	}
 }
 
