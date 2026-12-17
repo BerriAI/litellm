@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import gzip
 import itertools
 import json
@@ -777,23 +778,44 @@ def test_an_oversized_linked_video_stops_downloading_at_the_size_limit(role: str
     assert 0 < host.sent_bytes <= MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * _MIB + _MIB
 
 
+def _gzipped_video_route(router: respx.MockRouter, url: str, video: bytes) -> None:
+    router.get(url).mock(
+        side_effect=lambda _: httpx.Response(
+            200, headers={"content-type": "video/mp4", "content-encoding": "gzip"}, content=iter((gzip.compress(video),))
+        )
+    )
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
 @pytest.mark.parametrize("role", ["user", "tool"])
-def test_a_compressed_linked_video_is_a_bad_request_without_unpacking_it(role: str, custom_llm_provider: str) -> None:
+def test_a_compressed_linked_video_is_sent_unpacked(role: str, custom_llm_provider: str) -> None:
+    video_url: Final = f"https://8.8.8.8/{uuid.uuid4()}"
+    clip: Final = b"a short clip" * 1000
+
+    with respx.mock as router:
+        _gzipped_video_route(router, video_url, clip)
+        contents: Final = transformation.gemini_convert_messages_with_history(
+            _turns_with_a_linked_video(role, video_url), model="gemini-3.8-flash", custom_llm_provider=custom_llm_provider
+        )
+
+    assert base64.b64encode(clip).decode() in json.dumps(contents)
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_a_compressed_linked_video_that_unpacks_past_the_size_limit_is_a_bad_request(
+    role: str, custom_llm_provider: str
+) -> None:
     video_url: Final = f"https://8.8.8.8/{uuid.uuid4()}"
 
     with respx.mock as router:
-        route: Final = router.get(video_url).respond(
-            200, headers={"content-type": "video/mp4", "content-encoding": "gzip"}, content=gzip.compress(b"\0" * _MIB)
-        )
+        _gzipped_video_route(router, video_url, bytes(int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * _MIB) + _MIB))
         with pytest.raises(litellm.BadRequestError):
             transformation.gemini_convert_messages_with_history(
                 _turns_with_a_linked_video(role, video_url),
                 model="gemini-3.8-flash",
                 custom_llm_provider=custom_llm_provider,
             )
-
-    assert route.calls.last.request.headers["accept-encoding"] == "identity"
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])

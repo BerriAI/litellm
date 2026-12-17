@@ -7265,6 +7265,34 @@ def test_vertex_ai_usage_metadata_video_tokens_with_caching():
     assert result.prompt_tokens_details.audio_tokens == 200
 
 
+def test_vertex_ai_usage_metadata_never_reports_negative_uncached_video_tokens():
+    v: Final = VertexGeminiConfig()
+
+    result: Final = v.calculate_usage(
+        completion_response={
+            "usageMetadata": {
+                "promptTokenCount": 20132,
+                "candidatesTokenCount": 8,
+                "totalTokenCount": 20843,
+                "cachedContentTokenCount": 20483,
+                "promptTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 19472},
+                    {"modality": "VIDEO", "tokenCount": 660},
+                ],
+                "cacheTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 19453},
+                    {"modality": "AUDIO", "tokenCount": 320},
+                    {"modality": "VIDEO", "tokenCount": 710},
+                ],
+                "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 8}],
+                "thoughtsTokenCount": 703,
+            }
+        }
+    )
+
+    assert result.prompt_tokens_details.video_tokens == 0
+
+
 def test_vertex_ai_usage_metadata_with_document_tokens_in_prompt():
     """Test promptTokensDetails with DOCUMENT modality for PDF inputs.
 
@@ -9025,7 +9053,7 @@ def test_gemini_context_caching_with_ttl():
         },
     ]
 
-    cached_messages, non_cached_messages = separate_cached_messages(messages_mixed)
+    cached_messages, non_cached_messages = separate_cached_messages(messages_mixed, lambda _: True)
     assert len(cached_messages) > 0
     assert len(non_cached_messages) > 0
 
@@ -9082,7 +9110,7 @@ def test_gemini_context_caching_separate_messages():
             ],
         },
     ]
-    cached_messages, non_cached_messages = separate_cached_messages(messages)
+    cached_messages, non_cached_messages = separate_cached_messages(messages, lambda _: True)
     print(cached_messages)
     print(non_cached_messages)
     assert len(cached_messages) > 0, "Cached messages should be present"
