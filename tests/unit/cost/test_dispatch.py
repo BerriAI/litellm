@@ -1282,7 +1282,12 @@ def test_cost_calculator_with_response_cost_in_additional_headers():
 
 
 @pytest.mark.parametrize(
-    ("custom_pricing_overrides_provider_cost", "input_cost_per_token", "output_cost_per_token", "expected_cost"),
+    (
+        "custom_pricing_overrides_provider_returned_cost",
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "expected_cost",
+    ),
     (
         (True, 0.0, 0.0, 0.0),
         (True, 0.001, 0.002, 10 * 0.001 + 253 * 0.002),
@@ -1292,12 +1297,14 @@ def test_cost_calculator_with_response_cost_in_additional_headers():
 )
 def test_deployment_custom_pricing_beats_the_upstream_response_cost_header_only_when_set_to(
     monkeypatch: pytest.MonkeyPatch,
-    custom_pricing_overrides_provider_cost: bool,
+    custom_pricing_overrides_provider_returned_cost: bool,
     input_cost_per_token: float,
     output_cost_per_token: float,
     expected_cost: float,
 ) -> None:
-    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
+    monkeypatch.setattr(
+        litellm, "custom_pricing_overrides_provider_returned_cost", custom_pricing_overrides_provider_returned_cost
+    )
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(
@@ -1459,11 +1466,13 @@ def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
     assert cost == 0.25
 
 
-@pytest.mark.parametrize("custom_pricing_overrides_provider_cost", [True, False])
+@pytest.mark.parametrize("custom_pricing_overrides_provider_returned_cost", [True, False])
 def test_an_image_deployment_custom_price_beats_the_upstream_cost_header_with_or_without_the_setting(
-    monkeypatch: pytest.MonkeyPatch, custom_pricing_overrides_provider_cost: bool
+    monkeypatch: pytest.MonkeyPatch, custom_pricing_overrides_provider_returned_cost: bool
 ) -> None:
-    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
+    monkeypatch.setattr(
+        litellm, "custom_pricing_overrides_provider_returned_cost", custom_pricing_overrides_provider_returned_cost
+    )
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(

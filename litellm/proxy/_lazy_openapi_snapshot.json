@@ -63690,6 +63690,142 @@
           "title": "SkillHubPublication",
           "type": "object"
         },
+        "SkillHubRefreshResult": {
+          "properties": {
+            "refreshed": {
+              "default": [],
+              "description": "Skills that got a new version",
+              "items": {
+                "type": "string"
+              },
+              "title": "Refreshed",
+              "type": "array"
+            },
+            "skipped": {
+              "default": [],
+              "description": "Skills that could not be refreshed",
+              "items": {
+                "$ref": "#/components/schemas/SkillHubRefreshSkip"
+              },
+              "title": "Skipped",
+              "type": "array"
+            },
+            "unchanged": {
+              "default": [],
+              "description": "Skills whose source had not changed",
+              "items": {
+                "type": "string"
+              },
+              "title": "Unchanged",
+              "type": "array"
+            }
+          },
+          "title": "SkillHubRefreshResult",
+          "type": "object"
+        },
+        "SkillHubRefreshSchedule": {
+          "properties": {
+            "interval_hours": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Hours between refreshes, or null when no refresh is scheduled",
+              "title": "Interval Hours"
+            },
+            "last_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillHubRefreshResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the most recent finished scheduled refresh did with each cached skill"
+            },
+            "last_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the most recent scheduled refresh started",
+              "title": "Last Run"
+            },
+            "next_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the next scheduled refresh is due",
+              "title": "Next Run"
+            },
+            "scheduled": {
+              "description": "Whether cached skills are refreshed from their sources on an interval",
+              "title": "Scheduled",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "scheduled",
+            "interval_hours",
+            "last_run",
+            "next_run",
+            "last_result"
+          ],
+          "title": "SkillHubRefreshSchedule",
+          "type": "object"
+        },
+        "SkillHubRefreshScheduleRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "interval_hours": {
+              "description": "Hours between refreshes of the cached skills",
+              "maximum": 168.0,
+              "minimum": 1.0,
+              "title": "Interval Hours",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "interval_hours"
+          ],
+          "title": "SkillHubRefreshScheduleRequest",
+          "type": "object"
+        },
+        "SkillHubRefreshSkip": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the skill was not refreshed",
+              "title": "Reason",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "reason"
+          ],
+          "title": "SkillHubRefreshSkip",
+          "type": "object"
+        },
         "SkillHubRegistration": {
           "additionalProperties": false,
           "properties": {
@@ -65177,6 +65313,103 @@
       }
     },
     "paths": {
+      "/skill-hub/refresh-schedule": {
+        "delete": {
+          "description": "Stop refreshing cached skills on an interval.",
+          "operationId": "cancel_refresh_schedule_skill_hub_refresh_schedule_delete",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Cancel Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "get": {
+          "description": "Read the schedule that refreshes cached skills from their remote Git sources.",
+          "operationId": "get_refresh_schedule_skill_hub_refresh_schedule_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "post": {
+          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run downloads without credentials, so a skill whose source needs an access token is skipped and\nstays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
+          "operationId": "set_refresh_schedule_skill_hub_refresh_schedule_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubRefreshScheduleRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Set Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
       "/skill-hub/skills": {
         "get": {
           "description": "Browse the caller's public and granted private skills.",

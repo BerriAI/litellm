@@ -59,6 +59,7 @@ from litellm.cost.shared.model_resolution import (
     subscription_api_rate_model,
 )
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
+from litellm.cost.shared.ptu import logged_call_is_covered_by_ptu
 from litellm.cost.shared.receipt import Breakdown, BreakdownRecorder, record_breakdown
 from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ratio
 from litellm.cost.shared.response_costs import (
@@ -381,6 +382,8 @@ def _price_call(call: _CostCall) -> _PricedCall | _UnpricedCall:
     ``completion_cost``, the public entry, builds a ``_CostCall``, prices it here, and stores the breakdown on
     its logging object."""
     if call.cache_hit is True:
+        return _PricedCall(cost=0.0, breakdown=None)
+    if logged_call_is_covered_by_ptu(call.logged_call, call.completion_response):
         return _PricedCall(cost=0.0, breakdown=None)
     recorder: Final = None if call.logged_call is None else BreakdownRecorder()
     try:
