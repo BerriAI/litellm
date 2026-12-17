@@ -1,5 +1,6 @@
 from collections import Counter
 from inspect import isawaitable
+from typing import Final
 
 import pytest
 
@@ -31,7 +32,7 @@ async def _draw_model_ids(router: Router) -> Counter[str]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("metric", [{"weight": 5}, {"rpm": 5}, {"tpm": 5}], ids=["weight", "rpm", "tpm"])
 async def test_weighted_pick_when_only_a_later_deployment_carries_the_metric(metric: LiteLLMParamsTypedDict):
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("unweighted"), _deployment("weighted", metric)],
         routing_strategy="simple-shuffle",
         num_retries=0,
@@ -45,7 +46,7 @@ async def test_weighted_pick_when_only_a_later_deployment_carries_the_metric(met
 
 @pytest.mark.asyncio
 async def test_uniform_pick_when_every_configured_weight_is_zero():
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("unweighted"), _deployment("standby", {"weight": 0})],
         routing_strategy="simple-shuffle",
         num_retries=0,
@@ -68,7 +69,7 @@ async def test_uniform_pick_when_every_configured_weight_is_zero():
     ],
 )
 async def test_scoped_weights_are_request_local_and_respect_eligibility(selector: str) -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[
             {
                 **_deployment(
@@ -164,13 +165,15 @@ def test_router_rejects_a_negative_deployment_level_rpm_or_tpm(metric: str) -> N
 
 
 def test_fractional_weight_still_splits_traffic() -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("light", {"weight": 0.25}), _deployment("heavy", {"weight": 1})],
         routing_strategy="simple-shuffle",
         num_retries=0,
     )
 
-    counts = Counter(router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(1000))
+    counts: Final = Counter(
+        router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(1000)
+    )
 
     assert 100 < counts["light"] < 300
 
@@ -178,23 +181,23 @@ def test_fractional_weight_still_splits_traffic() -> None:
 @pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
 @pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf")], ids=["negative", "nan", "inf"])
 def test_simple_shuffle_counts_a_negative_or_non_finite_metric_as_zero(metric: str, invalid: float) -> None:
-    valid = {"litellm_params": {metric: 1}}
-    candidates = [{"litellm_params": {metric: invalid}}, valid]
+    valid: Final = {"litellm_params": {metric: 1}}
+    candidates: Final = [{"litellm_params": {metric: invalid}}, valid]
 
-    picked = [simple_shuffle(lambda _: None, candidates, "group", None) for _ in range(50)]
+    picked: Final = [simple_shuffle(lambda _: None, candidates, "group", None) for _ in range(50)]
 
     assert all(pick is valid for pick in picked)
 
 
 def test_router_sends_no_weighted_traffic_to_a_stored_deployment_with_a_negative_weight() -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("invalid", {"weight": -1}), _deployment("valid", {"weight": 1})],
         routing_strategy="simple-shuffle",
         num_retries=0,
         ignore_invalid_deployments=True,
     )
 
-    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+    picked: Final = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
 
     assert picked == {"valid"}
 
@@ -204,23 +207,25 @@ def test_router_sends_no_weighted_traffic_to_a_stored_deployment_with_a_negative
 def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
     metric: str, ignore_invalid_deployments: bool
 ) -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("valid", {metric: 1})],
         routing_strategy="simple-shuffle",
         num_retries=0,
         ignore_invalid_deployments=ignore_invalid_deployments,
     )
-    change = ChangeSet(upsert=[Deployment.model_validate(_deployment("invalid", {metric: -1}))])
+    change: Final = ChangeSet(upsert=[Deployment.model_validate(_deployment("invalid", {metric: -1}))])
 
     if ignore_invalid_deployments:
         _ = router.apply(change)
-        loaded = {entry["model_info"]["id"]: entry["litellm_params"].get(metric) for entry in router.get_model_list()}
+        loaded: Final = {
+            entry["model_info"]["id"]: entry["litellm_params"].get(metric) for entry in router.get_model_list()
+        }
         assert loaded == {"valid": 1, "invalid": -1}
     else:
         with pytest.raises(ValueError, match="finite values of 0 or more"):
             router.apply(change)
 
-    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+    picked: Final = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
     assert picked == {"valid"}
 
 
@@ -228,26 +233,26 @@ def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
 def test_router_keeps_serving_a_stored_model_whose_only_deployment_has_an_invalid_metric(
     metric: LiteLLMParamsTypedDict,
 ) -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[_deployment("only", metric)],
         routing_strategy="simple-shuffle",
         num_retries=0,
         ignore_invalid_deployments=True,
     )
 
-    picked = router.get_available_deployment(model="test-model")
+    picked: Final = router.get_available_deployment(model="test-model")
 
     assert picked["model_info"]["id"] == "only"
 
 
 def test_router_sends_no_weighted_traffic_to_a_stored_negative_deployment_level_rpm() -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[{**_deployment("invalid", {}), "rpm": -5}, {**_deployment("valid", {}), "rpm": 1}],  # pyright: ignore[reportArgumentType]  # deployment-level rpm
         routing_strategy="simple-shuffle",
         num_retries=0,
         ignore_invalid_deployments=True,
     )
 
-    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+    picked: Final = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
 
     assert picked == {"valid"}
