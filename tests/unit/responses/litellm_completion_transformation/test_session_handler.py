@@ -1750,6 +1750,56 @@ async def test_a_response_id_finds_the_turns_logged_under_ids_of_their_own():
 
 
 @pytest.mark.asyncio
+async def test_a_response_id_two_owners_both_received_replays_neither_history():
+    """A provider that repeats its ids gives two keys the same one, and the id alone cannot say whose turns to send."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("row-victim", "victim-key", "victim-session", "2026-01-01T00:00:01", "", ""),
+            ("row-attacker", "attacker-key", "attacker-session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"row-victim": _stored_path(), "row-attacker": _stored_path()},
+        provider_response_ids={"row-victim": "resp_static", "row-attacker": "resp_static"},
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_static")
+
+    assert list(spend_logs) == []
+
+
+@pytest.mark.asyncio
+async def test_a_response_id_one_owner_received_twice_replays_only_the_newest_conversation():
+    """Two conversations of one key that ended on the same provider id must not be sent to the model as one."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("row-old-root", "key", "old-session", "2026-01-01T00:00:01", "", ""),
+            ("row-old", "key", "old-session", "2026-01-01T00:00:02", "", ""),
+            ("row-new-root", "key", "new-session", "2026-01-01T00:00:03", "", ""),
+            ("row-new", "key", "new-session", "2026-01-01T00:00:04", "", ""),
+        ],
+        metadata={
+            "row-old-root": _stored_path(),
+            "row-old": _stored_path("resp_old_root"),
+            "row-new-root": _stored_path(),
+            "row-new": _stored_path("resp_new_root"),
+        },
+        provider_response_ids={
+            "row-old-root": "resp_old_root",
+            "row-old": "resp_static",
+            "row-new-root": "resp_new_root",
+            "row-new": "resp_static",
+        },
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_static")
+
+    assert [row["request_id"] for row in spend_logs] == ["row-new-root", "row-new"]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_continuing_a_session_stored_before_paths_existed_records_every_turn_it_replayed():
     """The legacy replay feeds the whole session to the model, so the new turn's path must name all of it."""
     fake_prisma_client: Final = _FakePrismaClient(

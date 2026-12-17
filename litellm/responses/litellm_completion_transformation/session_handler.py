@@ -354,6 +354,22 @@ def _path_through_referenced_rows(
     return tuple(dict.fromkeys((*stored_path, *request_ids)))
 
 
+def _owner(spend_log: Mapping[str, object]) -> tuple[object, ...]:
+    """Who a row belongs to, as replay scopes it: its user and team, and its key when it has neither."""
+    user: Final = spend_log.get("user") or None
+    team: Final = spend_log.get("team_id") or None
+    return (user, team, None if user or team else spend_log.get("api_key"))
+
+
+def _referenced_row(referenced_rows: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    """The one row a response id stands for. A provider can give the same id to several responses, so the newest row
+    carrying it is the one replayed, and none is when the rows belong to different owners: the id alone cannot say
+    whose conversation to replay."""
+    if len(frozenset(map(_owner, referenced_rows))) != 1:
+        return None
+    return max(referenced_rows, key=lambda row: str(row.get("endTime") or ""))
+
+
 def _ids_naming(spend_log: Mapping[str, object]) -> tuple[object, ...]:
     """The ids a response id can name a row by: its ``request_id`` (a row logged before the provider's id had a
     column of its own) and its ``provider_response_id``."""
@@ -639,7 +655,7 @@ _OWNER_SCOPED_QUERY: Final = """
     WITH matching_session AS (
         SELECT session_id, api_key, "user", team_id, "endTime"
         FROM "LiteLLM_SpendLogs"
-        WHERE request_id = ANY($1::text[]) OR provider_response_id = ANY($1::text[])
+        WHERE request_id = ANY($1::text[])
     )
     SELECT *
     FROM "LiteLLM_SpendLogs" AS logs
@@ -674,7 +690,7 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 
 
 async def _spend_logs_along(
-    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
+    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[object], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
     return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
 
@@ -689,7 +705,7 @@ async def _with_session_turns_before(
 
 async def _with_turns_before_missed_lookups(
     read_spend_logs: _ReadSpendLogs,
-    request_ids: Sequence[str],
+    request_ids: Sequence[object],
     path: tuple[str, ...],
     spend_logs: Sequence[Mapping[str, object]],
     depth: int = 0,
@@ -1116,9 +1132,12 @@ class ResponsesSessionHandler:
         siblings and the turns sent after the referenced response. A row written before paths were
         stored falls back to its whole session:
 
-        SELECT session_id, api_key, "user", team_id FROM spend_logs
+        SELECT * FROM spend_logs
         WHERE request_id = previous_response_id OR provider_response_id = previous_response_id, then
-        SELECT * FROM spend_logs with that session_id and the same owner
+        SELECT * FROM spend_logs with that row's session_id and the same owner
+
+        A provider can give one id to several responses. The newest row carrying the id is the one replayed, and
+        nothing is replayed when the rows belong to different owners, since the id alone cannot say whose turns to send.
 
         Only rows with the referenced response's owner are returned: the same user and team, and for a key with
         neither, the same key. The session id can be caller supplied, so matching on it alone would mix owners. A
@@ -1155,13 +1174,18 @@ class ResponsesSessionHandler:
             referenced_rows = await read_spend_logs(_REFERENCED_ROWS_QUERY, request_ids)
             if not referenced_rows:
                 continue
-            path = _path_through_referenced_rows(referenced_rows, request_ids)
+            referenced_row = _referenced_row(referenced_rows)
+            if referenced_row is None:
+                verbose_proxy_logger.debug("response id %s names rows of more than one owner", response_id)
+                return []
+            row_keys = [referenced_row.get("request_id")]
+            path = _path_through_referenced_rows([referenced_row], [str(key) for key in row_keys])
             spend_logs = (
                 await _with_turns_before_missed_lookups(
-                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                    read_spend_logs, row_keys, path, await _spend_logs_along(read_spend_logs, row_keys, path)
                 )
                 if path is not None
-                else await read_spend_logs(_SESSION_QUERY, request_ids)
+                else await read_spend_logs(_SESSION_QUERY, row_keys)
             )
             verbose_proxy_logger.debug(
                 "Found the following spend logs for previous response id %s: %s",

@@ -482,7 +482,11 @@ def get_provider_response_id(
     or cancel of a response another row already logged, so a lookup by the response's id finds the row that created
     it."""
     resolved_id: Final = _response_or_call_id(response_obj, kwargs)
-    if resolved_id is None or resolved_id == kwargs.get("litellm_call_id"):
+    response_id: Final = response_obj.get("id")
+    names_the_response: Final = (isinstance(response_id, str) and bool(response_id)) or resolved_id != kwargs.get(
+        "litellm_call_id"
+    )
+    if resolved_id is None or not names_the_response:
         return None
     if call_type in NON_INFERENCE_CALL_TYPES or "parent_request_id" in kwargs:
         return None

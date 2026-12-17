@@ -6361,6 +6361,11 @@ def test_a_request_body_cannot_move_its_spend_row_onto_a_background_settlement_i
     assert row["provider_response_id"] is None
 
 
+def test_a_response_id_equal_to_the_call_id_is_still_the_provider_response_id():
+    """A provider can echo the client's call id as its response id, and a lookup by that id must find the row."""
+    assert get_provider_response_id("acompletion", {"id": "same-id"}, {"litellm_call_id": "same-id"}) == "same-id"
+
+
 def test_the_provider_response_id_prefers_the_response_id_over_the_standard_logging_id():
     """An unredacted response keeps naming the provider's id for its row."""
     assert (
