@@ -139661,5 +139661,25 @@
             "image"
         ],
         "supports_vision": true
+    },
+    "meta/muse-realtime-voice-1.0": {
+        "input_cost_per_second": 0.000333333333333,
+        "litellm_provider": "meta",
+        "mode": "realtime",
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits.md",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": false
     }
 }
