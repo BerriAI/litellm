@@ -1380,7 +1380,17 @@ class RealTimeStreaming:
         self._held_client_content_bytes = 0
         self._held_client_content_deadline = None
         for message in held:
-            await self._send_to_backend(message)
+            await self._send_client_message_to_backend(message)
+
+    async def _send_client_message_to_backend(self, message: str) -> bool:
+        try:
+            return await self._send_to_backend(message)
+        except RealtimeTranscriptionProtocolError as e:
+            await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
+            if self._uses_deferred_backend_setup():
+                await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
+                raise
+            return False
 
     def _setup_deadline(self) -> float:
         content_deadline: Final = self._held_client_content_deadline
@@ -2905,14 +2915,7 @@ class RealTimeStreaming:
                     continue
                 if msg_type in RealTimeStreaming._CLIENT_CONTENT_TYPES:
                     await self._send_setup_before_content(msg_type)
-                try:
-                    sent = await self._send_to_backend(message)
-                except RealtimeTranscriptionProtocolError as e:
-                    await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
-                    if self._uses_deferred_backend_setup():
-                        await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
-                        raise
-                    continue
+                sent = await self._send_client_message_to_backend(message)
                 if guardrail_turn_detection_injected and sent:
                     self._guardrail_turn_detection_update_sent = True
 

@@ -3576,6 +3576,40 @@ async def test_default_mode_sends_the_held_setup_when_no_content_arrives_before_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer_setup", "audio_reaches_backend", "closed_with"),
+    ((False, True, None), (True, False, 1011)),
+    ids=["default_mode_session_continues", "deferred_setup_session_ends"],
+)
+async def test_a_text_turn_held_until_the_setup_on_a_live_translate_model_gets_the_refusal_as_an_error_event(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool, audio_reaches_backend: bool, closed_with: int | None
+) -> None:
+    translate_update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"modalities": ["audio"], "translation_config": {"target_language_code": "ko"}},
+        }
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [translate_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _AUDIO_APPEND],
+        model="gemini-4-live-translate",
+        defer_setup=defer_setup,
+    )
+    streaming.websocket.close = AsyncMock()
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [error["type"] for error in errors] == ["invalid_request_error"]
+    assert "audio input only" in errors[0]["message"]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert any("realtimeInput" in frame for frame in frames) is audio_reaches_backend
+    close_codes: Final = [call.kwargs.get("code") for call in streaming.websocket.close.await_args_list]
+    assert close_codes == ([] if closed_with is None else [closed_with])
+
+
+@pytest.mark.asyncio
 async def test_default_mode_refuses_held_session_updates_past_the_size_cap(monkeypatch):
     def instructions_update(text: str) -> str:
         return json.dumps({"type": "session.update", "event_id": f"evt_{text[0]}", "session": {"instructions": text}})
