@@ -2274,6 +2274,12 @@ class TestZeroCostDiagnostic:
 
             assert logging_obj.response_cost_calculator(result=response) == pytest.approx(expected_cost)
             assert logging_obj.is_usage_explicitly_free(response) is (expected_cost == 0.0)
+
+            search_and_rerank_fee: Final = 0.25
+            logging_obj.model_call_details["additional_response_cost"] = search_and_rerank_fee
+            assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+                expected_cost + search_and_rerank_fee
+            )
         finally:
             litellm.model_cost.pop(router_model_id, None)
             litellm.model_cost.pop(served_model, None)

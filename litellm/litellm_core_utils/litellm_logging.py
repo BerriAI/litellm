@@ -3314,7 +3314,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if self.covered_by_ptu_for(result):
             self.cost_breakdown = None
-            return 0.0
+            ptu_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
+            return (
+                ptu_additional_cost
+                if isinstance(ptu_additional_cost, (int, float)) and ptu_additional_cost > 0
+                else 0.0
+            )
 
         transformed_result: Final = self._generate_content_result_as_model_response(result)
         response_result: Final[object] = (

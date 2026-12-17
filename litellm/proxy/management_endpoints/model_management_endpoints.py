@@ -1436,13 +1436,17 @@ async def _raise_if_ptu_share_teams_missing(
 _EMPTY_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _is_zero_rate(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
+
 def _is_zero_price(value: object) -> bool:
     if isinstance(value, dict):
         rates: Final[tuple[object, ...]] = tuple(value.values())
-        return bool(rates) and all(_is_zero_price(rate) for rate in rates)
+        return bool(rates) and all(_is_zero_rate(rate) for rate in rates)
     if isinstance(value, (list, tuple)):
         return not value
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+    return _is_zero_rate(value)
 
 
 def _is_price_field(field: str) -> bool:
