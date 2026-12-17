@@ -13509,7 +13509,7 @@ class BaseLLMHTTPHandler:
                 data, with_placeholder_native_thought_signatures, None, post, logging_obj, model
             )
             if stream:
-                return AsyncGoogleGenAIGenerateContentStreamingIterator(
+                iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
                     response=response,
                     model=model,
                     logging_obj=logging_obj,
@@ -13524,6 +13524,8 @@ class BaseLLMHTTPHandler:
                         response_headers=response.headers,
                     ),
                 )
+                await iterator.prefetch_first_chunk()
+                return iterator
         except Exception as e:
             raise self._handle_error(
                 e=e,

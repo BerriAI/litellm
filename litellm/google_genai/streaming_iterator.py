@@ -232,6 +232,7 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         # Gemini streamGenerateContent uses SSE line framing; aiter_sse_lines keeps
         # large inlineData payloads (e.g. image/jpeg) intact within one event.
         self.stream_iterator = aiter_sse_lines(response.aiter_text())
+        self._prefetched_chunk: bytes | None = None
 
     def __aiter__(self):
         return self
@@ -240,7 +241,20 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
             return await self._next_chunk()
 
+    async def prefetch_first_chunk(self) -> None:
+        try:
+            with suppress(StopAsyncIteration):
+                self._prefetched_chunk = await self._next_chunk()
+        except BaseException:
+            with suppress(Exception):
+                await self.aclose()
+            raise
+
     async def _next_chunk(self) -> bytes:
+        if self._prefetched_chunk is not None:
+            prefetched: Final = self._prefetched_chunk
+            self._prefetched_chunk = None
+            return prefetched
         try:
             chunk: Final = await _anext_google_genai_sse_chunk(self.stream_iterator)
             if self.litellm_logging_obj.completion_start_time is None:

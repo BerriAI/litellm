@@ -615,6 +615,71 @@ async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_
     assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
 
 
+class _DroppedStream(httpx.AsyncByteStream):
+    def __init__(self, sent_before_the_drop: bytes = b"") -> None:
+        self._sent_before_the_drop: Final = sent_before_the_drop
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._sent_before_the_drop:
+            yield self._sent_before_the_drop
+        raise httpx.ReadError("Connection closed.")
+
+
+def _gemini_stream_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-group",
+                "litellm_params": {"model": "gemini/gemini-2.0-flash", "api_key": "test-key"},
+            }
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+
+
+def _gemini_stream_event() -> bytes:
+    return f"data: {json.dumps(_GEMINI_REPLY)}\n\n".encode()
+
+
+_GEMINI_STREAM_HEADERS: Final = MappingProxyType({"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+async def test_router_retries_a_gemini_stream_dropped_before_its_first_event(_httpx_transport: None) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            side_effect=[
+                httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS)),
+                httpx.Response(200, content=_gemini_stream_event(), headers=dict(_GEMINI_STREAM_HEADERS)),
+            ]
+        )
+        stream: Final = await _gemini_stream_router().agenerate_content_stream(
+            model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+        )
+        frames: Final = [frame async for frame in stream]
+
+    assert (route.call_count, frames) == (2, [_gemini_stream_event()])
+
+
+@pytest.mark.asyncio
+async def test_router_does_not_retry_a_gemini_stream_dropped_after_its_first_event(_httpx_transport: None) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(
+                200, stream=_DroppedStream(_gemini_stream_event()), headers=dict(_GEMINI_STREAM_HEADERS)
+            )
+        )
+        stream: Final = await _gemini_stream_router().agenerate_content_stream(
+            model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+        )
+        first_frame: Final = await anext(stream)
+        with pytest.raises(httpx.ReadError):
+            _ = await anext(stream)
+
+    assert (route.call_count, first_frame) == (1, _gemini_stream_event())
+
+
 class NativeContentLLM(CustomLLM):
     def __init__(self) -> None:
         super().__init__()
