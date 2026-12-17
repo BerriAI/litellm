@@ -1528,17 +1528,36 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
 
 
 @pytest.mark.asyncio
-async def test_native_count_leaves_out_the_persistent_setup_a_client_reasoning_effort_replaces(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("configured", "caller_body"),
+    [
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            {"model": "astra", "input": [FIRST_QUESTION], "reasoning_effort": "high"},
+            id="client-reasoning-effort",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            {"model": "astra", "input": [FIRST_QUESTION], "extra_body": {"reasoning": {"effort": "low"}}},
+            id="client-extra-body-reasoning",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            {"model": "astra", "input": [FIRST_QUESTION], "extra_body": {"reasoning": {"summary": "auto"}}},
+            id="client-extra-body-reasoning-summary",
+        ),
+    ],
+)
+async def test_native_count_leaves_out_the_persistent_setup_a_client_reasoning_replaces(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], caller_body: Mapping[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    caller_body: Final = {"model": "astra", "input": [FIRST_QUESTION], "reasoning_effort": "high"}
-    deployed: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", "reasoning_effort": PERSISTENT_REASONING}
+    deployed: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", **configured}
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
         )
-        await _persistent_router({"reasoning_effort": PERSISTENT_REASONING}).aresponses(**caller_body)
+        await _persistent_router(configured).aresponses(**caller_body)
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 12}))
         await OpenAITokenCounter().count_responses_request(
             model_to_use="gpt-6.3-astra",

@@ -5003,6 +5003,35 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": "xhigh", "summary": "auto"}}
 
+    @pytest.mark.parametrize(
+        ("extra_body", "sends_persistent_setup"),
+        [({}, True), ({"reasoning": {"effort": "low"}}, False)],
+        ids=["persistent-reasoning-effort", "extra-body-reasoning-wins"],
+    )
+    def test_builder_lets_extra_body_reasoning_replace_persistent_reasoning_effort_like_the_http_path(
+        self, extra_body: Mapping[str, object], sends_persistent_setup: bool
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        defaults = _build_responses_websocket_request_defaults(
+            {"model": "gpt-6.3-astra", "reasoning_effort": persistent, "extra_body": extra_body}
+        )
+        turn = defaults.merged_into(
+            {
+                "type": "response.create",
+                "input": [
+                    {"role": "user", "content": "Run date"},
+                    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                ],
+            }
+        )
+
+        assert turn["reasoning"] == (persistent if sends_persistent_setup else extra_body["reasoning"])
+        assert bool(_timing_items_sent(turn)) is sends_persistent_setup
+        assert ({"type": "clock"} in turn.get("tools", [])) is sends_persistent_setup
+
     @pytest.mark.parametrize("reasoning_effort", [5, ["low"], "hgih"])
     def test_builder_forwards_non_enum_reasoning_effort_like_the_http_path(
         self, reasoning_effort: int | list[str] | str

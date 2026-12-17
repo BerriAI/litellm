@@ -76,6 +76,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_deployment_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    extra_body_sets_reasoning,
     input_with_reasoning_deadline,
     is_hosted_clock_tool,
     persistent_reasoning_over_effort,
@@ -3373,7 +3374,7 @@ def _build_responses_websocket_request_defaults(
     configures_persistent: Final = requests_persistent_reasoning(deployment_effort) and not backend_ignores_persistent
     persistent: Final = (
         _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
-        if configures_persistent and not backend_drops_persistent
+        if configures_persistent and not backend_drops_persistent and not extra_body_sets_reasoning(kwargs)
         else None
     )
     default_reasoning: Final = None if configures_persistent else _deployment_reasoning_default(kwargs)

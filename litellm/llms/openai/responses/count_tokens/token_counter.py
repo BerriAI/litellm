@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    extra_body_sets_reasoning,
     is_hosted_clock_tool,
     persistent_reasoning_setting,
     requests_persistent_reasoning,
@@ -536,14 +537,18 @@ class OpenAITokenCounter(BaseTokenCounter):
         native_body: Final = _native_body_inference_sends(
             native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy.drop_params
         )
-        persistent: Final = _persistent_reasoning_inference_sends(
-            (
-                {**generation_kwargs, "reasoning_effort": request.get("reasoning_effort")}
-                if "reasoning_effort" in request
-                else generation_kwargs
-            ),
-            model_to_use,
-            policy,
+        persistent: Final = (
+            None
+            if extra_body_sets_reasoning(request)
+            else _persistent_reasoning_inference_sends(
+                (
+                    {**generation_kwargs, "reasoning_effort": request.get("reasoning_effort")}
+                    if "reasoning_effort" in request
+                    else generation_kwargs
+                ),
+                model_to_use,
+                policy,
+            )
         )
         body: Final = (
             native_body if persistent is None else with_deployment_persistent_reasoning(persistent, native_body)

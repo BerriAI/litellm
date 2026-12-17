@@ -322,6 +322,10 @@ def persistent_reasoning_setting(request: Mapping[str, object]) -> Mapping[str, 
     return sent if requests_persistent_reasoning(sent) else None
 
 
+def extra_body_sets_reasoning(params: Mapping[str, object]) -> bool:
+    return "reasoning" in (as_str_mapping(params.get("extra_body")) or {})
+
+
 def with_deployment_persistent_reasoning(
     persistent: Mapping[str, object],
     turn: Mapping[str, object],
