@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 import yaml
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -226,6 +227,11 @@ class LastGoodBucketConfigStore:
     fernet: Fernet
 
 
+@dataclass(frozen=True, slots=True)
+class RunningBucketConfig:
+    config: Mapping[str, object]
+
+
 def export_last_good_bucket_config_store(
     environ: MutableMapping[str, str],  # mutable-ok: the store is exported to every worker started after this
 ) -> LastGoodBucketConfigStore | None:
@@ -336,21 +342,35 @@ def last_good_remote_module(store: LastGoodBucketConfigStore, remote_url: str) -
 
 def _last_good_config_after_failed_read(
     *,
-    store: LastGoodBucketConfigStore | None,
+    last_good: LastGoodBucketConfigStore | RunningBucketConfig | None,
     bucket_name: str,
     object_key: str,
     reason: str,
 ) -> Mapping[str, object] | None:
-    last_good: Final = None if store is None else _saved_last_good_config(store)
-    if last_good is not None:
-        verbose_proxy_logger.error(
-            "Could not load config object %s from bucket %s (%s), so this worker uses the config this proxy instance "
-            "last started a worker with.",
-            object_key,
-            bucket_name,
-            reason,
-        )
-    return last_good
+    match last_good:
+        case None:
+            return None
+        case RunningBucketConfig(config=running):
+            verbose_proxy_logger.warning(
+                "Could not load config object %s from bucket %s (%s), so this worker keeps the config it is running.",
+                object_key,
+                bucket_name,
+                reason,
+            )
+            return running
+        case LastGoodBucketConfigStore():
+            saved: Final = _saved_last_good_config(last_good)
+            if saved is not None:
+                verbose_proxy_logger.error(
+                    "Could not load config object %s from bucket %s (%s), so this worker starts with the config this "
+                    "proxy instance last started a worker with.",
+                    object_key,
+                    bucket_name,
+                    reason,
+                )
+            return saved
+        case _:
+            assert_never(last_good)
 
 
 async def get_config_from_bucket_or_last_good(
@@ -358,7 +378,7 @@ async def get_config_from_bucket_or_last_good(
     bucket_type: str | None,
     bucket_name: str,
     object_key: str,
-    last_good: LastGoodBucketConfigStore | None,
+    last_good: LastGoodBucketConfigStore | RunningBucketConfig | None,
 ) -> Mapping[str, object] | None:
     try:
         config: Final = await get_config_from_bucket(
@@ -368,14 +388,14 @@ async def get_config_from_bucket_or_last_good(
         )
     except (FileNotFoundError, ValueError) as e:
         last_good_after_error: Final = _last_good_config_after_failed_read(
-            store=last_good, bucket_name=bucket_name, object_key=object_key, reason=str(e)
+            last_good=last_good, bucket_name=bucket_name, object_key=object_key, reason=str(e)
         )
         if last_good_after_error is None:
             raise
         return last_good_after_error
     if config is None:
         return _last_good_config_after_failed_read(
-            store=last_good,
+            last_good=last_good,
             bucket_name=bucket_name,
             object_key=object_key,
             reason="the object is missing, empty or unreadable, see the error above",

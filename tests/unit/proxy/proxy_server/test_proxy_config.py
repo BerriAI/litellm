@@ -1955,6 +1955,12 @@ async def _start_worker():
     return list(router.registry().names())
 
 
+async def _started_worker():
+    worker = ProxyConfig()
+    await worker.load_config(router=None, config_file_path="config.yaml")
+    return worker
+
+
 @pytest.mark.asyncio
 async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_instance_already_loaded(
     monkeypatch, tmp_path
@@ -1993,11 +1999,12 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_credentials_s
     _serve_bucket_config(monkeypatch, tmp_path, objects)
     await _start_worker()
     objects.clear()
+    restarted_worker = await _started_worker()
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
 
-    await ProxyConfig().get_credentials(
+    await restarted_worker.get_credentials(
         prisma_client=_fake_prisma_with_encrypted_credential("openai-cred", "sk-from-db")
     )
 
@@ -2012,6 +2019,7 @@ async def test_a_worker_restarted_during_a_bucket_outage_registers_the_callbacks
     _serve_bucket_config(monkeypatch, tmp_path, objects)
     await _start_worker()
     objects.clear()
+    restarted_worker = await _started_worker()
 
     async def get_config_param(_, param_name):
         if param_name != "litellm_settings":
@@ -2024,12 +2032,44 @@ async def test_a_worker_restarted_during_a_bucket_outage_registers_the_callbacks
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
     monkeypatch.setattr(litellm, "success_callback", [])
-    restarted_worker = ProxyConfig()
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", restarted_worker)
 
     await restarted_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
 
     assert "db_success_callback" in litellm.success_callback
+
+
+@pytest.mark.asyncio
+async def test_a_running_worker_keeps_the_bucket_config_it_last_synced_when_the_bucket_becomes_unreadable(
+    monkeypatch, tmp_path
+):
+    from litellm.proxy import proxy_server
+
+    def bucket_config(version):
+        return {
+            "model_list": [_bucket_model("working-model")],
+            "general_settings": {"config_version": version},
+            "litellm_settings": {"success_callback": [f"{version}_callback"]},
+        }
+
+    objects = {"configs/config.yaml": bucket_config("v1")}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    worker = await _started_worker()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", worker)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    objects["configs/config.yaml"] = bucket_config("v2")
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    objects.clear()
+
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+    assert proxy_server.general_settings["config_version"] == "v2"
+    assert "v2_callback" in litellm.success_callback
 
 
 @pytest.mark.asyncio

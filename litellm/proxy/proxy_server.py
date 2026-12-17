@@ -635,6 +635,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.common_utils.load_config_utils import (
     LastGoodBucketConfigStore,
+    RunningBucketConfig,
     get_config_from_bucket_or_last_good,
     last_good_bucket_config_store,
     save_last_good_bucket_config,
@@ -5861,7 +5862,7 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
 
 
 async def _get_config_from_config_bucket(
-    bucket_name: str, last_good: LastGoodBucketConfigStore | None
+    bucket_name: str, last_good: LastGoodBucketConfigStore | RunningBucketConfig | None
 ) -> Mapping[str, object]:
     object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
     bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
@@ -5889,6 +5890,7 @@ class ProxyConfig:
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
+        self._running_bucket_config: RunningBucketConfig | None = None
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -6554,7 +6556,7 @@ class ProxyConfig:
         self,
         config_file_path: str | None = None,
         *,
-        last_good_bucket_config: LastGoodBucketConfigStore | None = None,
+        last_good_bucket_config: LastGoodBucketConfigStore | RunningBucketConfig | None = None,
     ) -> dict:
         """
         Load config file
@@ -6566,8 +6568,9 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
-            last_good_bucket_config (LastGoodBucketConfigStore | None): where a worker finds the bucket config its
-                proxy instance last started a worker with, used when the bucket cannot be read
+            last_good_bucket_config (LastGoodBucketConfigStore | RunningBucketConfig | None): the bucket config used
+                when the bucket cannot be read, either the one this proxy instance last started a worker with or the
+                one this worker is running
         Returns:
             dict: config
 
@@ -6625,6 +6628,8 @@ class ProxyConfig:
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
+        if bucket_config is not None:
+            self._running_bucket_config = RunningBucketConfig(bucket_config)
 
         return _ConfigWithBaseline(
             config, custom_guardrail_classes=custom_guardrail_classes, bucket_config=bucket_config
@@ -7940,7 +7945,7 @@ class ProxyConfig:
         try:
             config: Final = await self.get_config(
                 config_file_path=user_config_file_path,
-                last_good_bucket_config=last_good_bucket_config_store(os.environ),
+                last_good_bucket_config=self._running_bucket_config,
             )
         except Exception as e:
             verbose_proxy_logger.warning(
@@ -8100,9 +8105,7 @@ class ProxyConfig:
         config_data: dict | None = None
         search_tools = None
         try:
-            config_data = await proxy_config.get_config(
-                last_good_bucket_config=last_good_bucket_config_store(os.environ)
-            )
+            config_data = await proxy_config.get_config(last_good_bucket_config=proxy_config._running_bucket_config)
             search_tools = self.parse_search_tools(config_data)
         except Exception as e:
             verbose_proxy_logger.warning(
@@ -9974,7 +9977,7 @@ class ProxyConfig:
         ## CONFIG credentials ##
         config: Final = await self.get_config(
             config_file_path=user_config_file_path,
-            last_good_bucket_config=last_good_bucket_config_store(os.environ),
+            last_good_bucket_config=self._running_bucket_config,
         )
         credential_list: Final = self.load_credential_list(config=config)
 
