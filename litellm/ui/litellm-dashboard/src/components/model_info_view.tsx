@@ -22,6 +22,7 @@ import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
 import {
   buildPricingPatch,
   editedModelInfoBox,
+  pricesRemovedBySave,
   newLongContextParams,
   withoutPricingOverrides,
 } from "./model-edit/customPricing";
@@ -308,7 +309,6 @@ export default function ModelInfoView({
       };
       const pricingPatch = buildPricingPatch(pricingEdit);
       Object.assign(updatedLitellmParams, pricingPatch.set);
-      for (const param of pricingPatch.remove) delete updatedLitellmParams[param];
 
       const storedCredentialName: string | null = localModelData?.litellm_params?.litellm_credential_name ?? null;
       const selectedCredentialName: string | null = values.litellm_credential_name ?? null;
@@ -344,9 +344,9 @@ export default function ModelInfoView({
         toast.fromError(t("modelInfoView.toasts.invalidModelInfo"));
         return;
       }
-      const editedModelInfo = modelInfoBox
-        ? editedModelInfoBox(modelInfoBox, pricingPatch.remove)
-        : modelData?.model_info;
+      const removedPrices = pricesRemovedBySave(pricingEdit.stored, modelInfoBox, pricingPatch);
+      for (const param of removedPrices) delete updatedLitellmParams[param];
+      const editedModelInfo = modelInfoBox ? editedModelInfoBox(modelInfoBox, removedPrices) : modelData?.model_info;
       const formModelInfo: Record<string, unknown> = {
         ...editedModelInfo,
         ...(values.model_access_group && { access_groups: values.model_access_group }),
@@ -359,7 +359,7 @@ export default function ModelInfoView({
         ...Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
           (key) => !Object.prototype.hasOwnProperty.call(parsedExtraParams, key),
         ),
-        ...pricingPatch.remove,
+        ...removedPrices,
       ];
       // Final guard: never PATCH a redacted secret. The /model/info snapshot that
       // seeds this form masks secrets;
@@ -391,7 +391,7 @@ export default function ModelInfoView({
           selectedCredentialName === null
             ? localLitellmParams
             : { ...localLitellmParams, litellm_credential_name: selectedCredentialName },
-        model_info: savedModelInfo ?? withoutPricingOverrides(updatedModelInfo, pricingPatch.remove),
+        model_info: savedModelInfo ?? withoutPricingOverrides(updatedModelInfo, removedPrices),
       };
 
       setLocalModelData(updatedModelData);

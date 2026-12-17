@@ -4,6 +4,8 @@ import {
   buildPricingPatch,
   customPricingParams,
   editedModelInfoBox,
+  pricesDeletedFromModelInfoBox,
+  pricesRemovedBySave,
   longContextTiers,
   newLongContextParams,
   withoutPricingOverrides,
@@ -227,5 +229,45 @@ describe("editedModelInfoBox", () => {
       output_cost_per_token: 0.000026,
       mode: "chat",
     });
+  });
+});
+
+describe("pricesDeletedFromModelInfoBox", () => {
+  const stored = {
+    litellm_params: { output_cost_per_token: 0.000026 },
+    model_info: { pricing_overrides: ["output_cost_per_token"] },
+  };
+
+  it("reports a custom price the operator deleted from the Model Info box", () => {
+    expect(pricesDeletedFromModelInfoBox(stored, { mode: "chat", input_cost_per_token: 0.00000015 })).toEqual([
+      "output_cost_per_token",
+    ]);
+  });
+
+  it("reports nothing while the custom price is still in the box", () => {
+    expect(pricesDeletedFromModelInfoBox(stored, { mode: "chat", output_cost_per_token: 0.00003 })).toEqual([]);
+  });
+
+  it("reports nothing for a cost map price deleted from the box", () => {
+    expect(pricesDeletedFromModelInfoBox({ litellm_params: {}, model_info: {} }, { mode: "chat" })).toEqual([]);
+  });
+});
+
+describe("pricesRemovedBySave", () => {
+  const stored = {
+    litellm_params: { output_cost_per_token: 0.000026 },
+    model_info: { pricing_overrides: ["output_cost_per_token"] },
+  };
+
+  it("keeps a price the pricing boxes set in the same save, even when it was deleted from the Model Info box", () => {
+    expect(
+      pricesRemovedBySave(stored, { mode: "chat" }, { set: { output_cost_per_token: 0.00004 }, remove: [] }),
+    ).toEqual([]);
+  });
+
+  it("removes a price deleted from the Model Info box alongside the ones the pricing boxes clear", () => {
+    expect(
+      pricesRemovedBySave(stored, { mode: "chat" }, { set: {}, remove: ["input_cost_per_token_above_200k_tokens"] }),
+    ).toEqual(["input_cost_per_token_above_200k_tokens", "output_cost_per_token"]);
   });
 });

@@ -2017,6 +2017,30 @@ describe("ModelInfoView", () => {
       expect(payload.model_info).not.toHaveProperty("pricing_overrides");
     });
 
+    it("removes a custom price from the LiteLLM params when it is deleted from the Model Info box", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: { ...defaultModelData.litellm_params, output_cost_per_token: 0.00003 },
+        model_info: {
+          ...defaultModelData.model_info,
+          output_cost_per_token: 0.00003,
+          pricing_overrides: ["output_cost_per_token"],
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+        target: { value: JSON.stringify({ id: "123" }) },
+      });
+      const payload = await save(user);
+
+      expect(payload.litellm_params_to_remove).toContain("output_cost_per_token");
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+      expect(payload.model_info).not.toHaveProperty("output_cost_per_token");
+    });
+
     it("removes the custom prices and sends none when Custom pricing is turned off", async () => {
       const customPriced = {
         ...defaultModelData,

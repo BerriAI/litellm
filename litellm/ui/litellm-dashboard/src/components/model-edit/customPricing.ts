@@ -106,6 +106,29 @@ export const withoutPricingOverrides = (
   }),
 });
 
+/**
+ * `/model/info` shows every custom price inside model_info, so a custom price missing from the edited
+ * Model Info box is one the operator deleted there.
+ */
+export const pricesDeletedFromModelInfoBox = (
+  stored: PricedModel,
+  modelInfoBox: Readonly<Record<string, unknown>>,
+): string[] => customPricingParams(stored).filter((param) => modelInfoBox[param] == null);
+
+/** Every price a save removes: the ones the pricing boxes clear plus the ones deleted from the Model Info box. */
+export const pricesRemovedBySave = (
+  stored: PricedModel,
+  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
+  patch: PricingPatch,
+): string[] => [
+  ...new Set([
+    ...patch.remove,
+    ...(modelInfoBox
+      ? pricesDeletedFromModelInfoBox(stored, modelInfoBox).filter((param) => !(param in patch.set))
+      : []),
+  ]),
+];
+
 const MODEL_INFO_RESPONSE_ONLY_KEYS: ReadonlySet<string> = new Set(["key", "pricing_overrides"]);
 
 /**
