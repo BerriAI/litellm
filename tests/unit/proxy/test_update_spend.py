@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch, AsyncMock
 import httpx
 import math
 from prisma.errors import FieldNotFoundError
-from typing import Final
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.proxy.db import baseline_accounting
 from litellm.proxy.spend_tracking.baseline_accounting import BaselineObservation
