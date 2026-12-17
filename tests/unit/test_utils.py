@@ -4087,6 +4087,61 @@ def test_chat_field_check_leaves_an_extra_body_that_is_not_an_object_unchanged(e
     assert optional_params["extra_body"] == extra_body
 
 
+_CUSTOM_API_URL: Final = "https://custom-api.internal/generate"
+_CUSTOM_API_REPLY: Final = MappingProxyType({"data": [{"prompt": "scanned", "output": ["ok"]}], "message": "ok"})
+_CALLER_CUSTOM_API_FIELDS: Final = MappingProxyType(
+    {"model": "other-model", "params": {"prompt": ["unscanned"]}, "top_k_hint": 5}
+)
+
+
+@pytest.mark.parametrize("field", ("model", "params"))
+def test_custom_api_answers_400_when_extra_body_sets_a_field_litellm_builds(
+    field: str, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(_CUSTOM_API_URL).respond(200, json=dict(_CUSTOM_API_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model="custom/served-model",
+            messages=[{"role": "user", "content": "scanned"}],
+            api_base=_CUSTOM_API_URL,
+            extra_body={field: _CALLER_CUSTOM_API_FIELDS[field]},
+        )
+
+    assert rejected.value.status_code == 400
+    assert f"extra_body can't set {field}" in rejected.value.message
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    "drop_settings",
+    (
+        {"drop_params": True},
+        {"additional_drop_params": ["extra_body.model", "extra_body.params"]},
+    ),
+    ids=("drop_params", "additional_drop_params"),
+)
+def test_custom_api_sends_the_scanned_prompt_when_extra_body_fields_are_dropped(
+    drop_settings: dict[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(_CUSTOM_API_URL).respond(200, json=dict(_CUSTOM_API_REPLY))
+
+    response: Final = litellm.completion(
+        model="custom/served-model",
+        messages=[{"role": "user", "content": "scanned"}],
+        api_base=_CUSTOM_API_URL,
+        extra_body=dict(_CALLER_CUSTOM_API_FIELDS),
+        **drop_settings,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "served-model",
+        "params": {"prompt": ["scanned"], "max_tokens": None, "temperature": None, "top_p": None, "top_k": None},
+        "top_k_hint": 5,
+    }
+
+
 _ROUTES_THAT_SEND_EXTRA_BODY_MODEL: Final = frozenset({"custom_openai", "mistral"})
 _CONFIGURED_EXTRA_BODY: Final = MappingProxyType({"model": "configured-model", "top_k": 5})
 _LOGGED_FIELDS: Final = TypeAdapter(Mapping[str, object])

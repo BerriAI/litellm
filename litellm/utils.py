@@ -6173,7 +6173,9 @@ def pre_process_non_default_params(
             custom_llm_provider=custom_llm_provider,
             openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
             additional_drop_params=additional_drop_params,
-            extra_body_request_fields=_extra_body_request_fields_checked(passed_params, provider_config),
+            extra_body_request_fields=_extra_body_request_fields_checked(
+                passed_params, provider_config, custom_llm_provider
+            ),
         )
 
     if remove_sensitive_keys:
@@ -7072,7 +7074,9 @@ def get_optional_params(
         ):
             litellm.verbose_logger.warning(_DROP_UNREAD_OUTPUT_CONFIG_WARNING, model, custom_llm_provider)
             passed_params.pop("output_config")
-    request_fields_guarded_here: Final = _extra_body_request_fields_checked(passed_params, provider_config)
+    request_fields_guarded_here: Final = _extra_body_request_fields_checked(
+        passed_params, provider_config, custom_llm_provider
+    )
     extra_body_request_fields: Final = _request_fields_in_extra_body(
         passed_params.get("extra_body"), request_fields_guarded_here, additional_drop_params
     )
@@ -7125,6 +7129,7 @@ def get_optional_params(
 
 EXTRA_BODY_ROUTING_KEYS: Final = frozenset({"model"})
 CHAT_EXTRA_BODY_REQUEST_FIELDS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages"})
+CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS: Final = CHAT_EXTRA_BODY_REQUEST_FIELDS | frozenset({"params"})
 
 
 LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
@@ -7156,10 +7161,12 @@ def _guards_its_own_extra_body(provider_config: BaseConfig | None) -> bool:
 
 
 def _extra_body_request_fields_checked(
-    passed_params: Mapping[str, object], provider_config: BaseConfig | None
+    passed_params: Mapping[str, object], provider_config: BaseConfig | None, custom_llm_provider: str
 ) -> frozenset[str]:
     if _guards_its_own_extra_body(provider_config) or isinstance(passed_params.get("extra_body"), DeploymentExtraBody):
         return frozenset()
+    if custom_llm_provider == "custom":
+        return CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
     return CHAT_EXTRA_BODY_REQUEST_FIELDS
 
 

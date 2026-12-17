@@ -5824,7 +5824,7 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
                 "top_p": top_p,
                 "top_k": kwargs.get("top_k"),
             },
-            **kwargs.get("extra_body", {}),
+            **(as_str_mapping(ctx.optional_params.get("extra_body")) or {}),
         },
     )
     """
