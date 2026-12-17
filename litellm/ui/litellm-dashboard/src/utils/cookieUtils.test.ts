@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { clearTokenCookies, getCookie, storeLoginToken } from "./cookieUtils";
+import { clearTokenCookies, getCookie, getCookieFromDocument, storeLoginToken } from "./cookieUtils";
 import { getToken, setToken } from "./mcpTokenStore";
 
 describe("cookieUtils", () => {
@@ -242,6 +242,51 @@ describe("cookieUtils", () => {
     it("should not fall back to sessionStorage for non-token keys", () => {
       sessionStorage.setItem("other", "other-value");
       expect(getCookie("other")).toBeNull();
+    });
+  });
+
+  describe("getCookie with several cookies of the same name", () => {
+    // An opaque value written by an unrelated app on a shared parent domain
+    // (real-world example: the company SSO portal writes `token=...` on
+    // `.example.com`, which every subdomain then receives).
+    const foreignToken = "cCoUYCXqhPyzq6El6UB4J9pQ2mS7cL0nZ8rT5vW3xY1aB4dE6fG8hI0jK2lM4n";
+    // A dashboard JWT whose payload is {"user_id":"abc","key":"sk-1"}
+    const dashboardToken =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoiYWJjIiwia2V5Ijoic2stMSJ9.c2lnbmF0dXJl";
+
+    it("should pick the dashboard JWT when the foreign cookie is returned first", () => {
+      // The foreign cookie is scoped to the more specific path, so the browser
+      // lists it before ours — this is what made the UI log the user out.
+      document.cookie = `token=${foreignToken}; path=/ui`;
+      document.cookie = `token=${dashboardToken}; path=/`;
+
+      expect(getCookieFromDocument("token")).toBe(dashboardToken);
+      expect(getCookie("token")).toBe(dashboardToken);
+    });
+
+    it("should keep returning the only value when a single cookie exists", () => {
+      document.cookie = `token=${foreignToken}; path=/`;
+
+      expect(getCookieFromDocument("token")).toBe(foreignToken);
+    });
+
+    it("should fall back to the first listed value when none of them is a JWT", () => {
+      document.cookie = "token=first-value; path=/ui";
+      document.cookie = "token=second-value; path=/";
+      const listedFirst = document.cookie
+        .split("; ")
+        .filter((r) => r.startsWith("token="))
+        .map((r) => r.split("=").slice(1).join("="))[0];
+
+      // Nothing is recognisable, so the old "first cookie wins" behaviour is kept.
+      expect(getCookieFromDocument("token")).toBe(listedFirst);
+    });
+
+    it("should not throw on malformed JWT-like values", () => {
+      document.cookie = "token=a.b.c; path=/ui";
+      document.cookie = `token=${dashboardToken}; path=/`;
+
+      expect(getCookieFromDocument("token")).toBe(dashboardToken);
     });
   });
 });
