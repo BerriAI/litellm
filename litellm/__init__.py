@@ -372,6 +372,7 @@ banned_keywords_list: Optional[Union[str, List]] = None
 llm_guard_mode: Literal["all", "key-specific", "request-specific"] = "all"
 guardrail_name_config_map: Dict[str, GuardrailItem] = {}
 include_cost_in_streaming_usage: bool = False
+custom_pricing_overrides_provider_cost: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
@@ -772,7 +773,15 @@ perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated
 aiand_models: Set[str] = set()
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+typesafe_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bespoke_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+laya_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
+anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
 
 def is_bedrock_pricing_only_model(key: str) -> bool:
@@ -955,7 +964,15 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "aiand": aiand_models,
             "reducto": reducto_models,
             "nace": nace_models,
+            "typesafe": typesafe_models,
+            "bespoke": bespoke_models,
+            "laya": laya_models,
+            "eu_jev": eu_jev_models,
+            "strands_decider": strands_decider_models,
+            "parallel_ai": parallel_ai_models,
+            "empiriolabs": empiriolabs_models,
             "bedrock_mantle": bedrock_mantle_models,
+            "anthropic_google_cloud": anthropic_google_cloud_models,
         }
     )
 
@@ -1004,8 +1021,8 @@ def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
             return "-to-" not in key
         case "together_ai":
             return not key.startswith("together-ai-")
-        case "nace":
-            return value.get("mode") == "ocr"
+        case "parallel_ai":
+            return value.get("mode") != "search"
         case _:
             return True
 
@@ -1281,7 +1298,15 @@ def _known_models() -> frozenset[str]:
         | docker_model_runner_models
         | reducto_models
         | nace_models
+        | typesafe_models
+        | bespoke_models
+        | laya_models
+        | eu_jev_models
+        | strands_decider_models
+        | parallel_ai_models
+        | empiriolabs_models
         | bedrock_mantle_models
+        | anthropic_google_cloud_models
         | coralbricks_models
         | perplexity_orchestrator_models
         | aiand_models
@@ -1435,7 +1460,15 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "aiand": aiand_models,
         "reducto": reducto_models,
         "nace": nace_models,
+        "typesafe": typesafe_models,
+        "bespoke": bespoke_models,
+        "laya": laya_models,
+        "eu_jev": eu_jev_models,
+        "strands_decider": strands_decider_models,
+        "parallel_ai": parallel_ai_models,
+        "empiriolabs": empiriolabs_models,
         "bedrock_mantle": bedrock_mantle_models,
+        "anthropic_google_cloud": anthropic_google_cloud_models,
     }
 
 
@@ -1851,6 +1884,12 @@ if TYPE_CHECKING:
     from .llms.anthropic.chat.transformation import AnthropicConfig as AnthropicConfig
     from .llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig as BedrockClaudePlatformConfig,
+    )
+    from .llms.anthropic_google_cloud.chat.transformation import (
+        AnthropicGoogleCloudConfig as AnthropicGoogleCloudConfig,
+    )
+    from .llms.anthropic_google_cloud.messages.transformation import (
+        AnthropicGoogleCloudMessagesConfig as AnthropicGoogleCloudMessagesConfig,
     )
     from .llms.bedrock.claude_platform.messages_transformation import (
         BedrockClaudePlatformMessagesConfig as BedrockClaudePlatformMessagesConfig,
@@ -2535,7 +2574,6 @@ if TYPE_CHECKING:
     cost_per_token: Callable[..., Tuple[float, float]]
     completion_cost: Callable[..., float]
     response_cost_calculator: Callable[..., float]
-    modify_integration: Callable[..., None]
 
     # Utils functions - type stubs for truly lazy loaded functions only
     # (functions NOT imported via "from .main import *")

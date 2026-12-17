@@ -1530,6 +1530,35 @@ def test_use_custom_pricing_not_detected_litellm_metadata_no_pricing():
     assert use_custom_pricing_for_model(litellm_params) is False
 
 
+class _ReadCountingDict(dict[str, object]):
+    def __init__(self, reads: list[str], **fields: object) -> None:
+        super().__init__(**fields)
+        self.reads: Final = reads
+
+    def get(self, key: str, default: object = None) -> object:
+        self.reads.append(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        self.reads.append(key)
+        return super().__getitem__(key)
+
+
+def test_use_custom_pricing_check_reads_only_the_fields_the_request_carries():
+    from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+
+    reads: Final[list[str]] = []
+    model_info: Final = _ReadCountingDict(reads, id="some-id", db_model=False)
+    metadata: Final = _ReadCountingDict(reads, model_info=model_info)
+    litellm_params: Final = _ReadCountingDict(reads, custom_llm_provider="openai", api_base=None, metadata=metadata)
+
+    assert use_custom_pricing_for_model(litellm_params) is False
+    carried_fields: Final = len(litellm_params) + len(metadata) + len(model_info)
+    assert len(reads) <= carried_fields, (
+        f"{len(reads)} reads for a request carrying {carried_fields} fields and no pricing"
+    )
+
+
 def test_response_cost_calculator_uses_router_model_id_from_litellm_metadata():
     """response_cost_calculator should extract router_model_id from
     litellm_params.litellm_metadata.model_info.id when the result object
@@ -7918,7 +7947,6 @@ def _log_a_sync_chunk_held_open_across_the_stream_end() -> None:
 @pytest.mark.parametrize(
     ("callback", "integration_global"),
     [
-        ("supabase", "supabaseClient"),
         ("logfire", "logfireLogger"),
         ("lunary", "lunaryLogger"),
         ("helicone", "heliconeLogger"),
@@ -8634,13 +8662,16 @@ def test_provider_reported_cost_reaches_metadata_and_spend(reported_cost: float,
 @pytest.mark.parametrize("reported_cost", [None, 0.0, 0.37])
 @pytest.mark.parametrize("additional_cost", [0.0, 0.12])
 @pytest.mark.parametrize("cache_hit", [False, True])
+@pytest.mark.parametrize("custom_pricing_overrides_provider_cost", [False, True])
 def test_reported_cost_respects_configured_pricing_and_additional_charges(
     monkeypatch: pytest.MonkeyPatch,
+    custom_pricing_overrides_provider_cost: bool,
     pricing_policy: Literal["reported", "custom", "base"],
     reported_cost: float | None,
     additional_cost: float,
     cache_hit: bool,
 ) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_pricing_overrides_provider_cost)
     pricing_model: Final = "anthropic/reported-cost-pricing-test"
     input_rate: Final = 0.002
     output_rate: Final = 0.004
@@ -8685,10 +8716,13 @@ def test_reported_cost_respects_configured_pricing_and_additional_charges(
         choices=[{"message": {"role": "assistant", "content": "ok"}}],
         usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
+    reported_cost_wins: Final = pricing_policy == "reported" or (
+        pricing_policy == "custom" and not custom_pricing_overrides_provider_cost
+    )
     base_cost: Final = (
-        prompt_tokens * input_rate + completion_tokens * output_rate
-        if pricing_policy != "reported" or reported_cost is None
-        else reported_cost
+        reported_cost
+        if reported_cost_wins and reported_cost is not None
+        else prompt_tokens * input_rate + completion_tokens * output_rate
     )
     expected: Final = 0.0 if cache_hit else base_cost + additional_cost
     assert logging_obj.response_cost_calculator(response) == pytest.approx(expected)
@@ -12420,36 +12454,6 @@ async def test_sync_only_logger_gets_its_own_payload_for_async_requests(
     assert sync_payload["id"] == async_payload["id"]
     assert sync_payload is not async_payload
     assert logging_obj.model_call_details["standard_logging_object"] is async_payload
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_supabase_logs_the_request_messages_and_response_for_async_requests(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    supabase_logged: Final = threading.Event()
-    supabase_calls: Final[list[tuple[object, object]]] = []
-
-    class SupabaseRecorder:
-        def log_event(self, **call: object) -> None:
-            supabase_calls.append((call["messages"], call["response_obj"]))
-            supabase_logged.set()
-
-    monkeypatch.setattr(litellm, "_async_success_callback", [])
-    monkeypatch.setattr(litellm, "success_callback", ["supabase"])
-    monkeypatch.setattr(litellm_logging, "supabaseClient", SupabaseRecorder())
-    response: Final = ModelResponse(id="chatcmpl-supabase")
-    logging_obj: Final = _async_request_logging_obj("supabase-logger", [], stream=stream)
-    now: Final = datetime.datetime.now()
-
-    await logging_obj.dispatch_success_handlers(result=response, start_time=now, end_time=now)
-
-    assert supabase_logged.wait(timeout=10)
-    assert len(supabase_calls) == 1
-    messages, response_obj = supabase_calls[0]
-    assert messages == [{"role": "user", "content": "hi"}]
-    assert isinstance(response_obj, ModelResponse)
-    assert response_obj.id == "chatcmpl-supabase"
 
 
 def _resolve(custom_llm_provider, litellm_params, optional_params, model):

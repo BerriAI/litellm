@@ -104,9 +104,13 @@ def openai_error_type(exc: object, status_code: int) -> str:
     or a backend's own class name such as vLLM's ``BadRequestError``, falls back to the type its
     status code stands for."""
     carried: Final = _relayable_text(attribute_of(exc, "type"))
-    if _OPENAI_ERROR_TYPE_SHAPE.fullmatch(carried):
+    if is_error_kind(carried):
         return carried
     return openai_error_type_for_status(status_code)
+
+
+def is_error_kind(text: str) -> bool:
+    return _OPENAI_ERROR_TYPE_SHAPE.fullmatch(text) is not None
 
 
 def openai_error_type_for_status(status_code: int) -> str:
@@ -122,6 +126,14 @@ def openai_error_param(exc: object) -> str | None:
     """OpenAI types ``error.param`` as nullable, so an exception carrying none
     serializes as JSON ``null``."""
     return _relayable_text(attribute_of(exc, "param")) or None
+
+
+def detail_error_param(detail: object) -> str | None:
+    match detail:
+        case {"param": str() as param}:
+            return _relayable_text(param) or None
+        case _:
+            return None
 
 
 def _relayable_text(carried: object) -> str:

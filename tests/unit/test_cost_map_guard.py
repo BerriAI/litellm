@@ -68,7 +68,7 @@ def _failures(
     head: object,
     changed_files: tuple[str, ...] = MAP_FILES,
     bot: bool = True,
-    evaluation_output_price_sources: Mapping[str, str] = guard.EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = guard.DECISIONS_OUTPUT_PRICE_SOURCES,
     base: object = BASE,
     merged: object = UP_TO_DATE,
 ) -> tuple[str, ...]:
@@ -78,7 +78,7 @@ def _failures(
         head if merged is UP_TO_DATE else merged,
         changed_files,
         bot,
-        evaluation_output_price_sources=evaluation_output_price_sources,
+        decisions_output_price_sources=decisions_output_price_sources,
     )
 
 
@@ -87,30 +87,25 @@ def test_in_sync_files_pass_for_humans_and_bots() -> None:
     assert _failures(BASE, bot=True) == ()
 
 
-EVALUATION_MODEL: Final = "azure_ai/Microsoft-Decision-1"
 DECISIONS_MODEL: Final = "azure_ai/decisions/Microsoft-Decision-1"
 INPUT_ONLY_OUTPUT_PRICE_FAILURE: Final = (
-    "mode evaluation and decisions rows bill input only; output_cost_per_token must be 0 unless the vendor prices "
-    "output tokens for this model (add the source to EVALUATION_OUTPUT_PRICE_SOURCES)"
+    "mode decisions rows bill input only; output_cost_per_token must be 0 unless the vendor prices "
+    "output tokens for this model (add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
 )
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
 @pytest.mark.parametrize("bot", (True, False))
-def test_evaluation_and_decisions_rows_with_output_price_fail_for_humans_and_bots(
-    model: str, mode: str, bot: bool
-) -> None:
-    head: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=4.2e-08)})
-    assert _failures(head, bot=bot) == (f"{model}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",)
+def test_decisions_rows_with_output_price_fail_for_humans_and_bots(bot: bool) -> None:
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
+    assert _failures(head, bot=bot) == (f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",)
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
-def test_evaluation_and_decisions_rows_with_zero_or_missing_output_price_pass(model: str, mode: str) -> None:
-    zero_output: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=0.0)})
+def test_decisions_rows_with_zero_or_missing_output_price_pass() -> None:
+    zero_output: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=0.0)})
     missing_output_entry: Final = {
-        key: value for key, value in _entry(mode=mode).items() if key != "output_cost_per_token"
+        key: value for key, value in _entry(mode="decisions").items() if key != "output_cost_per_token"
     }
-    missing_output: Final = _snapshot({**BASE_MAP, model: missing_output_entry})
+    missing_output: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: missing_output_entry})
 
     assert _failures(zero_output) == ()
     assert _failures(missing_output) == ()
@@ -123,12 +118,11 @@ def test_chat_rows_with_output_price_pass() -> None:
     assert _failures(head) == ()
 
 
-@pytest.mark.parametrize(("model", "mode"), ((EVALUATION_MODEL, "evaluation"), (DECISIONS_MODEL, "decisions")))
-def test_evaluation_and_decisions_output_price_source_allowlist_passes(model: str, mode: str) -> None:
-    head: Final = _snapshot({**BASE_MAP, model: _entry(mode=mode, output_cost_per_token=4.2e-08)})
+def test_decisions_output_price_source_allowlist_passes() -> None:
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
     source: Final = 'https://vendor.example/pricing "Output tokens are charged per token."'
 
-    assert _failures(head, evaluation_output_price_sources={model: source}) == ()
+    assert _failures(head, decisions_output_price_sources={DECISIONS_MODEL: source}) == ()
 
 
 def test_bot_may_add_and_reprice_models() -> None:

@@ -911,11 +911,13 @@ ANTHROPIC_IMAGE_MAX_PIXELS: Final = 1_150_000
 ANTHROPIC_IMAGE_PIXELS_PER_TOKEN: Final = 750
 OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS: Final = 13
 OPENAI_CHAT_PDF_FILE_TOKENS: Final = 192
+TEXT_READ_PDF_DOCUMENT_TOKENS: Final = 46
 PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
 TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
 PDF_MAX_XOBJECT_DRAWS_PER_PAGE: Final = 10_000
 OPENAI_MODEL_NAME_MAX_DASHES: Final = 16
+COST_MAP_KEY_MAX_SEGMENTS: Final = 8
 OPENAI_CHAT_MODES: Final = frozenset({"chat", "responses"})
 VERTEX_BATCH_PREDICTION_JOBS_ROUTE: Final = "batchPredictionJobs"
 ANTHROPIC_WEB_SEARCH_TOOL_MAX_USES: Final = {
@@ -2408,7 +2410,7 @@ DEFAULT_COMPETITOR_DISCOVERY_MODEL: Final = "gpt-4o-mini"
 # Advisor tool orchestration
 # Providers that support advisor_20260301 natively (no LiteLLM orchestration needed).
 # Add vertex_ai here once verified.
-ADVISOR_NATIVE_PROVIDERS: Final[frozenset] = frozenset({"anthropic"})
+ADVISOR_NATIVE_PROVIDERS: Final[frozenset[str]] = frozenset({"anthropic", "anthropic_google_cloud"})
 # Hard cap on advisor iterations per request to prevent runaway loops.
 ADVISOR_MAX_USES: Final[int] = 5
 # Generic-router call types (non chat-completion) that are safe to mirror to a

@@ -19,6 +19,7 @@ from pytest_mock import MockerFixture
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -4446,6 +4447,20 @@ def _bedrock_guard(handler: AsyncHTTPHandler, latest_user_message_only: bool = F
     )
 
 
+def _bedrock_guard_answering_blocks(handler: AsyncHTTPHandler) -> CustomGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="bedrock-guard",
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=handler,
+        disable_exception_on_block=True,
+        event_hook=GuardrailEventHooks.pre_call,
+    )
+
+
 def _another_provider_guard(handler: AsyncHTTPHandler) -> CustomGuardrail:
     return CustomGuardrail(guardrail_name="bedrock-guard", event_hook=GuardrailEventHooks.pre_call)
 
@@ -4534,6 +4549,67 @@ async def test_apply_guardrail_logs_a_blocked_request_with_the_guardrail_verdict
         record["guardrail_status"]
         for record in call.spend_rows[0]["kwargs"]["litellm_params"]["metadata"][_GUARDRAIL_RECORDS]
     ] == ["guardrail_intervened"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "expected_body"),
+    [("standard", {"response_text": "blocked"}), ("native", _BEDROCK_BLOCKED)],
+)
+async def test_apply_guardrail_answers_a_block_with_200_when_exceptions_on_block_are_disabled(
+    mocker: MockerFixture, response_format: str, expected_body: Mapping[str, object]
+) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (_BEDROCK_BLOCKED,),
+        {"text": "hello", "response_format": response_format},
+        guardrail=_bedrock_guard_answering_blocks,
+    )
+
+    assert call.response.status_code == 200, call.response.text
+    assert call.response.json() == expected_body
+    assert _logged_verdicts(call) == [("bedrock-guard", "guardrail_intervened")]
+
+
+class _ReplyingGuardrail(CustomGuardrail):
+    def __init__(self, log_as_failure: bool) -> None:
+        super().__init__(guardrail_name="bedrock-guard", event_hook=GuardrailEventHooks.pre_call)
+        self.log_as_failure: Final = log_as_failure
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise ModifyResponseException(
+            message="no explosives",
+            model="apply_guardrail",
+            request_data=request_data,
+            guardrail_name=self.guardrail_name,
+            log_as_failure=self.log_as_failure,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["standard", "native"])
+@pytest.mark.parametrize("log_as_failure", [False, True])
+async def test_apply_guardrail_keeps_failing_a_block_from_a_guardrail_that_did_not_disable_exceptions_on_block(
+    mocker: MockerFixture, response_format: str, log_as_failure: bool
+) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (),
+        {"text": "hello", "response_format": response_format},
+        guardrail=lambda handler: _ReplyingGuardrail(log_as_failure),
+    )
+
+    assert call.response.status_code == 500, call.response.text
+    assert call.response.json()["error"]["message"] == "no explosives"
+    assert call.logged["status"] == "failure"
+    assert [row["kwargs"]["litellm_params"]["metadata"]["status"] for row in call.spend_rows] == ["failure"]
+    assert call.failure_hook_request != {}
 
 
 @pytest.mark.asyncio

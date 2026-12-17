@@ -40,8 +40,14 @@ _PLAIN_MAPPERS: Final[dict[str, Callable[[], AttributeMapper]]] = {
 }
 
 
-def resolve_mappers(names: Iterable[str]) -> list[AttributeMapper]:
-    """Resolve mapper names to instances. Unknown names raise ``ValueError``."""
+def resolve_mappers(
+    names: Iterable[str], semconv_message_parts: bool = False
+) -> list[AttributeMapper]:  # mutable-ok: return type predates this signature, and the emitter owns the list
+    """Resolve mapper names to instances. Unknown names raise ``ValueError``.
+
+    ``semconv_message_parts`` makes ``genai`` write its message attributes in the
+    GenAI semantic-convention parts shape instead of the OpenAI chat shape.
+    """
     ordered: Final = tuple(names)
     for name in ordered:
         if name not in _TOOL_DEFINITION_MAPPERS and name not in _PLAIN_MAPPERS:
@@ -52,7 +58,11 @@ def resolve_mappers(names: Iterable[str]) -> list[AttributeMapper]:
     # rewrites the same keys, so only distinct ones count.
     budget: Final = tool_attr_budget(len({*ordered} & _TOOL_DEFINITION_MAPPERS.keys()))
     return [
-        _TOOL_DEFINITION_MAPPERS[name](budget) if name in _TOOL_DEFINITION_MAPPERS else _PLAIN_MAPPERS[name]()
+        GenAIMapper(budget, semconv_message_parts=semconv_message_parts)
+        if name == "genai"
+        else _TOOL_DEFINITION_MAPPERS[name](budget)
+        if name in _TOOL_DEFINITION_MAPPERS
+        else _PLAIN_MAPPERS[name]()
         for name in ordered
     ]
 
