@@ -125,6 +125,7 @@
   "lensControls": {
     "title": "Lens",
     "tracing": "追踪",
+    "info": "Lens 是 LiteLLM 的可观测性套件。开启追踪后，LLM 请求会被记录为追踪，可在 Lens 中查看、评估和设置告警。",
     "new": "新增",
     "description": "追踪 · 告警 · 评估",
     "on": "开启",

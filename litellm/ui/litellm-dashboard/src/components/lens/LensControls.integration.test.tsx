@@ -266,6 +266,13 @@ describe("Lens field on the create forms", () => {
     );
   }
 
+  it("explains what Lens is next to the title", async () => {
+    vi.stubGlobal("fetch", gateway(null));
+    renderWithProviders(<Field />);
+    await userEvent.setup().hover(await screen.findByLabelText("question-circle"));
+    expect(await screen.findByText(/Lens is LiteLLM's observability suite/)).toBeInTheDocument();
+  });
+
   it("keeps the switch that predicts from the key and team while no gateway default is saved", async () => {
     vi.stubGlobal("fetch", gateway(null));
     renderWithProviders(<Field />);

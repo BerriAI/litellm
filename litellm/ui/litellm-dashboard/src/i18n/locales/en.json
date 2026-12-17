@@ -343,6 +343,7 @@
   "lensControls": {
     "title": "Lens",
     "tracing": "Tracing",
+    "info": "Lens is LiteLLM's observability suite. With tracing on, LLM requests are recorded as traces you can review, evaluate, and alert on in Lens.",
     "new": "New",
     "description": "Tracing · Alerting · Evals",
     "on": "On",
