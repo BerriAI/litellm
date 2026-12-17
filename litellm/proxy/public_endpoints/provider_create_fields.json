@@ -4882,5 +4882,33 @@
       }
     ],
     "default_model_placeholder": "vispark/vision-medium"
+  },
+  {
+    "provider": "MARIN",
+    "provider_display_name": "Marin",
+    "litellm_provider": "marin",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://fabric.marin.io/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "marin/deepseek-v4.1-flash-1214"
   }
 ]
