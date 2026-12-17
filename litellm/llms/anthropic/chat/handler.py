@@ -840,6 +840,7 @@ class ModelResponseIterator:
         # See: https://github.com/BerriAI/litellm/issues/17473
         self._json_buffer = JSONFragmentAccumulator()
         self.chunk_type: Literal["valid_json", "accumulated_json"] = "valid_json"
+        self._received_message_stop: bool = False
 
         # Track current content block type to avoid emitting tool calls for non-tool blocks
         # See: https://github.com/BerriAI/litellm/issues/17254
@@ -1101,6 +1102,7 @@ class ModelResponseIterator:
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
             type_chunk: Final = chunk.get("type", "") or ""
+            self._received_message_stop = self._received_message_stop or type_chunk == "message_stop"
 
             text = ""
             tool_use: ChatCompletionToolCallChunk | None = None
@@ -1637,6 +1639,8 @@ class ModelResponseIterator:
     def __next__(self):
         while True:
             try:
+                if self._received_message_stop:
+                    raise StopIteration
                 chunk = self.response_iterator.__next__()
             except StopIteration:
                 # If we have accumulated JSON when stream ends, try to parse it
@@ -1677,6 +1681,8 @@ class ModelResponseIterator:
     async def __anext__(self):
         while True:
             try:
+                if self._received_message_stop:
+                    raise StopAsyncIteration
                 chunk = await self.async_response_iterator.__anext__()
             except StopAsyncIteration:
                 # If we have accumulated JSON when stream ends, try to parse it

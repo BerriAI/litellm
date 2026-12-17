@@ -5,7 +5,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -245,7 +245,8 @@ def test_anthropic_completion_answers_400_when_extra_body_raises_max_tokens_with
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(return_value=httpx.Response(500))
 
     with pytest.raises(
-        litellm.BadRequestError, match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)")
+        litellm.BadRequestError,
+        match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)"),
     ):
         litellm.completion(
             model="anthropic/claude-sonnet-5-5",
@@ -1516,7 +1517,11 @@ async def test_anthropic_chat_stream_skips_a_data_line_it_cannot_read_as_an_obje
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
         {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
         {"type": "message_stop"},
     )
     frames: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
@@ -4879,7 +4884,11 @@ _KIMI_TOOL_ROUND: Final = [
         "role": "assistant",
         "content": None,
         "tool_calls": [
-            {"id": "functions.Bash:0", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}
+            {
+                "id": "functions.Bash:0",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "ls"}'},
+            }
         ],
     },
     {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "README.md"},
@@ -4899,10 +4908,19 @@ _DONE_MESSAGE: Final = {
 def _done_stream() -> bytes:
     events: Final = (
         ("message_start", {"type": "message_start", "message": {**_DONE_MESSAGE, "content": []}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+        ),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        ),
         ("message_stop", {"type": "message_stop"}),
     )
     return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
@@ -4941,7 +4959,9 @@ def test_anthropic_chat_renames_tool_call_ids_only_for_an_upstream_that_enforces
 ) -> None:
     monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(return_value=httpx.Response(200, json=_DONE_MESSAGE))
+    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
 
     litellm.completion(
         model="anthropic/kimi-k2", messages=messages, tools=[_BASH_TOOL], api_base=api_base, api_key="sk-test"
@@ -5057,10 +5077,23 @@ class _UsageRecorder(CustomLogger):
         self.log_success_event(kwargs, response_obj, start_time, end_time)
 
 
+class _ConnectionDropsAfterBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self.body: Final = body
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+        raise httpx.ReadError("connection dropped after message_stop")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        raise httpx.ReadError("connection dropped after message_stop")
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("include_usage", [False, True])
 @pytest.mark.asyncio
-async def test_streamed_usage_is_the_last_message_delta_usage(
+async def test_streamed_usage_is_the_last_message_delta_usage_and_reading_ends_at_message_stop(
     is_async: bool, include_usage: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -5072,24 +5105,26 @@ async def test_streamed_usage_is_the_last_message_delta_usage(
         return_value=httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=_anthropic_sse(
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_two_deltas",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-haiku-4-5",
-                        "content": [],
-                        "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+            stream=_ConnectionDropsAfterBody(
+                _anthropic_sse(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_two_deltas",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-haiku-4-5",
+                            "content": [],
+                            "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+                        },
                     },
-                },
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
-                {"type": "content_block_stop", "index": 0},
-                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
-                {"type": "message_delta", "delta": {}, "usage": {"output_tokens": final_output_tokens}},
-                {"type": "message_stop"},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+                    {"type": "message_delta", "delta": {}, "usage": {"output_tokens": final_output_tokens}},
+                    {"type": "message_stop"},
+                ),
             ),
         )
     )
