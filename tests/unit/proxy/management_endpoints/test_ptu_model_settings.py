@@ -1328,7 +1328,7 @@ class TestPtuDeploymentsAreNotBilledPerToken:
         )
 
         assert not json.loads(patched["litellm_params"]).get("input_cost_per_token")
-        assert legacy_update_model_info_prices(_deployment_with_stored_ptu(), price, ()) == {}
+        assert legacy_update_model_info_prices(_deployment_with_stored_ptu(), price, updateLiteLLMParams()) == {}
 
     def test_a_patch_pricing_a_ptu_deployment_is_refused(self):
         with pytest.raises(HTTPException) as exc:

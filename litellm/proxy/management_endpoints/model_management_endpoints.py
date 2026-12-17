@@ -1692,6 +1692,27 @@ def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapp
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
 
 
+def _unlisted_wildcard_entries(
+    db_model: Deployment, listed_row: _ListedRow, loaded_catalog: LoadedCatalog
+) -> tuple[Mapping[str, object], ...]:
+    """Every cost map entry a wildcard deployment can show, for a save that does not say which row it showed."""
+    stored_model: Final = _decrypted_model(db_model.litellm_params.model)
+    if stored_model is None or "*" not in stored_model or listed_row.name is not None:
+        return ()
+    provider, _, pattern = stored_model.partition("/")
+    return tuple(
+        entry
+        for key, entry in loaded_catalog().items()
+        if fnmatchcase(key, stored_model) or (entry.get("litellm_provider") == provider and fnmatchcase(key, pattern))
+    )
+
+
+def _requested_model_entry(litellm_params: BaseModel | None) -> Mapping[str, object]:
+    """The cost map entry of a model the same request moves the deployment to, whose prices a client also shows."""
+    model: Final = getattr(litellm_params, "model", None)
+    return model_info_cost_map_entry(model) if isinstance(model, str) and "*" not in model else MappingProxyType({})
+
+
 def _prices_typed_on_model_info(
     incoming_model_info: Mapping[str, object],
     cost_map_entries: Sequence[Mapping[str, object]],
@@ -1774,15 +1795,19 @@ def _legacy_update_cost_map_entries(
 def legacy_update_model_info_prices(
     db_model: Deployment,
     incoming_model_info: ModelInfo,
-    sent_litellm_params: Collection[str],
+    sent_litellm_params: BaseModel,
     loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
     listed_row: _ListedRow = _NO_LISTED_ROW,
 ) -> Mapping[str, int | float]:
     requested: Final = _requested_legacy_model_info(incoming_model_info)
     return _prices_typed_on_model_info(
         requested,
-        _legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row),
-        sent_litellm_params,
+        (
+            *_legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row),
+            *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+            _requested_model_entry(sent_litellm_params),
+        ),
+        sent_litellm_params.model_dump(exclude_unset=True),
         {**db_model.model_info.model_dump(exclude_none=True), **requested},
     )
 
@@ -1926,7 +1951,11 @@ def update_db_model(
         merged_litellm_params.update(
             _prices_typed_on_model_info(
                 incoming_model_info,
-                cost_map_entries,
+                (
+                    *cost_map_entries,
+                    *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+                    _requested_model_entry(updated_patch.litellm_params),
+                ),
                 updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else (),
                 {
                     k: v
@@ -4030,10 +4059,7 @@ async def update_model(
             )
             _new_litellm_params_dict: Final = {
                 **legacy_update_model_info_prices(
-                    deployment,
-                    _model_info,
-                    model_params.litellm_params.model_dump(exclude_unset=True),
-                    listed_row=listed_row,
+                    deployment, _model_info, model_params.litellm_params, listed_row=listed_row
                 ),
                 **_defaults_for_declared_nulls(model_params.litellm_params),
                 **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),

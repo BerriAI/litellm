@@ -5111,6 +5111,56 @@ class TestModelInfoServerDerivedPricingFilter:
 
         assert "input_cost_per_token" not in json.loads(result["litellm_params"])
 
+    def test_a_price_shown_for_the_model_the_same_request_switches_to_is_not_stored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            legacy_update_model_info_prices,
+            update_db_model,
+        )
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo(id="dep-switch-0"),
+        )
+        price: Final = ModelInfo.model_validate({"id": "dep-switch-0", "input_cost_per_token": shown})
+        switch: Final = updateLiteLLMParams(model="openai/gpt-5.6")
+        monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-switch-salt")
+
+        patched: Final = update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(litellm_params=switch, model_info=price)
+        )
+
+        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+        assert legacy_update_model_info_prices(db_model, price, switch) == {}
+
+    def test_a_price_shown_for_any_model_of_a_wildcard_is_not_stored_when_the_save_names_no_row(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            legacy_update_model_info_prices,
+            update_db_model,
+        )
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model: Final = Deployment(
+            model_name="my-openai/*",
+            litellm_params=LiteLLM_Params(model="openai/*"),
+            model_info=ModelInfo(id="dep-wild-0"),
+        )
+        echoed: Final = ModelInfo.model_validate({"id": "dep-wild-0", "input_cost_per_token": shown})
+        typed: Final = ModelInfo.model_validate({"id": "dep-wild-0", "input_cost_per_token": shown * 3.7})
+
+        patched: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed))
+
+        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+        assert legacy_update_model_info_prices(db_model, echoed, updateLiteLLMParams()) == {}
+        assert legacy_update_model_info_prices(db_model, typed, updateLiteLLMParams()) == {
+            "input_cost_per_token": shown * 3.7
+        }
+
     def test_legacy_update_stores_a_price_sent_only_in_model_info_unless_litellm_params_sets_it(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import legacy_update_model_info_prices
 
@@ -5123,11 +5173,11 @@ class TestModelInfoServerDerivedPricingFilter:
             {"id": "dep-legacy-price-0", "input_cost_per_token": 0.5, "output_cost_per_token_above_200k_tokens": 0.75}
         )
 
-        assert legacy_update_model_info_prices(db_model, sent, ()) == {
+        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams()) == {
             "input_cost_per_token": 0.5,
             "output_cost_per_token_above_200k_tokens": 0.75,
         }
-        assert legacy_update_model_info_prices(db_model, sent, ("input_cost_per_token",)) == {
+        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=0.25)) == {
             "output_cost_per_token_above_200k_tokens": 0.75
         }
 
