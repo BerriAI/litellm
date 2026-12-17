@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.ptu_pricing import (
     parsed_ptu_shares,
     ptu_config_error,
 )
+from litellm.litellm_core_utils.routing_metrics import routing_metric_error
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import (
@@ -1402,6 +1403,12 @@ def _raise_if_ptu_cost_attribution_disabled(incoming_model_info: Mapping[str, ob
     )
 
 
+def _raise_if_routing_metric_invalid(litellm_params: Mapping[str, object]) -> None:
+    error: Final = routing_metric_error(litellm_params)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=f"litellm_params.{error}")
+
+
 def _validate_ptu_model_info(model_info: Mapping[str, object]) -> None:
     """Enforce the PTU cross-field invariant on the effective model_info.
 
@@ -1610,6 +1617,8 @@ def update_db_model(
 ) -> PrismaCompatibleUpdateDBModel:
     if updated_patch.model_info is not None:
         _raise_if_ptu_cost_attribution_disabled(updated_patch.model_info.model_dump(exclude_none=True))
+    if updated_patch.litellm_params is not None:
+        _raise_if_routing_metric_invalid(updated_patch.litellm_params.model_dump(exclude_none=True))
     merged_model_name: Final = updated_patch.model_name or db_model.model_name
     stored_litellm_params: Final = db_model.litellm_params.model_dump(exclude_none=True, exclude_unset=True)
     merged_litellm_params: Final = dict(stored_litellm_params)
@@ -3551,6 +3560,7 @@ async def add_new_model(
         model_response: prisma_models.LiteLLM_ProxyModelTable | LiteLLM_ProxyModelTable | None = None
         # update DB
         incoming_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
+        _raise_if_routing_metric_invalid(model_params.litellm_params.model_dump(exclude_none=True))
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(incoming_model_info)
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))

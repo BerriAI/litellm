@@ -4105,6 +4105,24 @@ class TestDeleteTeamModels:
         assert any(e[0] == "delete_many" for e in prisma.events)
 
 
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+def test_editing_a_stored_model_to_a_negative_routing_metric_answers_400(metric: str):
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+    with pytest.raises(HTTPException) as refused:
+        update_db_model(
+            db_model=Deployment(
+                model_name="weighted",
+                litellm_params=LiteLLM_Params.model_validate({"model": "openai/test-model", metric: 1}),
+                model_info=ModelInfo(id="weighted"),
+            ),
+            updated_patch=updateDeployment.model_validate({"litellm_params": {metric: -1}}),
+        )
+
+    assert refused.value.status_code == 400
+    assert f"litellm_params.{metric} is -1" in str(refused.value.detail)
+
+
 @pytest.mark.parametrize(
     ("model_info_patch", "expected_gate"),
     [
@@ -11380,6 +11398,31 @@ class TestModelManagementActorEdges:
         assert response.status_code == 403
         assert "permission" in response.text.lower()
         prisma.db.litellm_proxymodeltable.create.assert_not_called()
+
+    @pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+    def test_post_model_new_answers_400_for_a_negative_routing_metric_and_stores_nothing(self, metric: str):
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        prisma: Final = MagicMock()
+        prisma.db.litellm_proxymodeltable.create = AsyncMock()
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            self._client_for(actor) as client,
+        ):
+            response: Final = client.post(
+                "/model/new",
+                json={
+                    "model_name": "negative-metric-model",
+                    "litellm_params": {"model": "openai/test-model", metric: -1},
+                    "model_info": {"id": "negative-metric-model-id"},
+                },
+            )
+
+        assert response.status_code == 400, response.text
+        assert f"litellm_params.{metric} is -1" in response.text
+        prisma.db.litellm_proxymodeltable.create.assert_not_awaited()
 
     def test_post_legacy_model_update_binds_to_persistence(self):
         model_id: Final = "legacy-route-model-id"

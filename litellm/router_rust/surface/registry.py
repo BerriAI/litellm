@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -121,7 +122,10 @@ from litellm.router_rust.surface.model_info import HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
-from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
+from litellm.router_utils.deployment_numbers import (
+    refuse_unservable_numbers,
+    refuse_wide_numbers,
+)
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
 from litellm.types.router import (
@@ -1535,7 +1539,7 @@ class HostRegistry(HostModelInfo):
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
-        refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
+        self._refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
         register_deployment_pricing(self._host, deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
@@ -1553,6 +1557,23 @@ class HostRegistry(HostModelInfo):
                     f"Invalid regex in tag_regex for model '{deployment.model_name}': {pattern!r} — {exc}"
                 ) from exc
         return deployment
+
+    def _refuse_unservable_numbers(self, stored: Mapping[str, object]) -> None:
+        """``refuse_unservable_numbers``, except that a router that ignores invalid deployments keeps
+        one with a negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` as it is stored, so it
+        answers as it did before, and simple-shuffle counts that value as 0."""
+        refuse_unservable_numbers(stored, routing_metrics=not self.ignore_invalid_deployments)
+        for params in (stored, as_str_mapping(stored.get("litellm_params")) or {}):
+            for metric in invalid_routing_metrics(params):
+                if isinstance(params[metric], str):
+                    continue
+                verbose_router_logger.warning(
+                    "Deployment %r has %s=%r, and the router only balances load with finite values of 0 or more. "
+                    "simple-shuffle counts it as 0. Set it to 0 or more, or remove it.",
+                    stored.get("model_name"),
+                    metric,
+                    params[metric],
+                )
 
     def _validate_added_deployment(self, build: _Build) -> Mapping[str, object]:
         """``add_deployment`` up to ``_add_deployment``: an id the registry holds is skipped."""
@@ -1576,7 +1597,7 @@ class HostRegistry(HostModelInfo):
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
-        refuse_unservable_numbers(build.stored)
+        self._refuse_unservable_numbers(build.stored)
         return {"entry": build.stored}
 
     def _build_provider(self, build: _Build) -> str | None:
