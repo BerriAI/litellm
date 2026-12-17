@@ -38980,7 +38980,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "chatgpt/gpt-5.5": {
-        "successor_model": "chatgpt/gpt-6.1-sol",
+        "successor_model": "chatgpt/gpt-6.2-sol",
         "deprecation_date": "2026-10-14",
         "deprecation_source": "https://learn.chatgpt.com/docs/models",
         "litellm_provider": "chatgpt",
