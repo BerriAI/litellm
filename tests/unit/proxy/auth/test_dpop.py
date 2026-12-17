@@ -110,8 +110,11 @@ def _request(headers):
     )
 
 
+_DPOP_MASTER_KEY = "test-dpop-master-key"
+
+
 async def _authenticate(monkeypatch, credential, scheme, proof):
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _DPOP_MASTER_KEY)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     authorization = f"{scheme} {credential}"
@@ -121,7 +124,7 @@ async def _authenticate(monkeypatch, credential, scheme, proof):
 
 @pytest.fixture
 def bound_credential(monkeypatch):
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _DPOP_MASTER_KEY)
     admin = LiteLLM_UserTable(user_id="moyai-admin", user_role=LitellmUserRoles.PROXY_ADMIN.value, models=[])
     return ExperimentalUIJWTToken.get_cli_jwt_auth_token(
         admin, team_id="team-a", dpop_jkt=rfc7638_thumbprint(KEY.public_key())
