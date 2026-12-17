@@ -631,6 +631,27 @@ def test_semantic_cache_end_user_scope_keeps_a_caller_chosen_cache_key_per_end_u
     assert cache.get_cache(cache_key="release-notes", **bob) is None
 
 
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+async def test_semantic_cache_writes_an_empty_cache_key_inside_the_callers_tenant(
+    cache_type: LiteLLMCacheType,
+) -> None:
+    cache: Final = _semantic_cache_over_a_keyed_backend(cache_type)
+
+    def empty_key(identity: Mapping[str, object]) -> dict[str, object]:
+        return {"model": "gpt-5.6", "messages": _SKY_QUESTION, "cache_key": "", "metadata": dict(identity)}
+
+    team_a: Final = _identity("hash-a", "team-a")
+    team_b: Final = _identity("hash-b", "team-b")
+    await cache.async_add_cache({"answer": "team a"}, **empty_key(team_a))
+    assert cache.get_cache(**empty_key(team_b)) is None
+    assert await cache.async_get_cache(**empty_key(team_b)) is None
+    assert cache.get_cache(**empty_key(team_a)) == {"answer": "team a"}
+
+    cache.add_cache({"answer": "team b"}, **empty_key(team_b))
+    assert await cache.async_get_cache(**empty_key(team_b)) == {"answer": "team b"}
+    assert await cache.async_get_cache(**empty_key(team_a)) == {"answer": "team a"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
 async def test_semantic_cache_never_answers_one_model_with_another_models_reply_for_an_empty_cache_key(

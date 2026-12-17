@@ -844,7 +844,7 @@ class Cache:
     def resolve_cache_key(self, kwargs: Mapping[str, object]) -> object:
         if self._exact_cache_withheld(kwargs):
             return None
-        if "cache_key" not in kwargs:
+        if "cache_key" not in kwargs or (kwargs["cache_key"] == "" and self._is_semantic_cache()):
             return self.get_cache_key(**kwargs)
         caller_key: Final = kwargs["cache_key"]
         return caller_key if caller_key is None else self.scoped_cache_key(str(caller_key), kwargs)
