@@ -358,6 +358,10 @@ def test_a_call_without_an_id_that_runs_into_the_next_half_hour_settles_what_it_
 
     assert shared.in_flight("dep-a") == 1
 
+    worker.log_success_event(_call_kwargs("dep-a", "newer"), None, None, None)
+
+    assert shared.in_flight("dep-a") == 0
+
 
 def test_a_shared_counter_that_expired_mid_request_cannot_go_negative() -> None:
     shared: Final = SharedRedisCounters()
