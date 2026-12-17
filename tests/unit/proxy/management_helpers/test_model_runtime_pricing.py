@@ -134,10 +134,24 @@ def test_a_deployment_that_sets_only_a_cache_price_lists_the_cost_map_rates_its_
     assert row["model_info"]["output_cost_per_token"] == CATALOG_OUTPUT
 
 
-def test_a_cache_only_deployment_lists_its_own_model_rates_over_its_base_model(catalog: None) -> None:
+def test_a_cache_only_deployment_with_a_base_model_lists_the_input_rate_its_calls_bill(catalog: None) -> None:
     row: Final = _listed({"cache_read_input_token_cost": 0.005}, {"id": "rp-cache-base", "base_model": "acme-other"})
+    prompt_tokens: Final = 1000
+    billed: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(
+            model="acme-chat",
+            usage=litellm.Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens),
+        ),
+        model="openai/acme-chat",
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        base_model="acme-other",
+        router_model_id="rp-cache-base",
+    )
 
-    assert _sources(row)["input_cost_per_token"] == (CATALOG_INPUT, "cost_map")
+    rate, source = _sources(row)["input_cost_per_token"]
+    assert source == "cost_map"
+    assert billed == pytest.approx(rate * prompt_tokens)
 
 
 def test_a_price_the_row_listed_as_zero_stays_zero_when_no_rate_bills_it(catalog: None) -> None:
