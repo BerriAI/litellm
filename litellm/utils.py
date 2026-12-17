@@ -417,7 +417,7 @@ if TYPE_CHECKING:
         get_litellm_params,
     )
     from litellm.litellm_core_utils.get_llm_provider_logic import (
-        get_llm_provider,
+        get_llm_provider,  # pyright: ignore[reportUnusedImport]  # typed re-export of the lazy attribute
         is_non_openai_azure_model,
     )
     from litellm.litellm_core_utils.get_retry_from_policy import (
@@ -7525,8 +7525,9 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens

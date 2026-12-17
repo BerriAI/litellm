@@ -8164,6 +8164,22 @@ def test_validate_environment_answers_for_an_oauth_provider_without_starting_its
 
 
 @pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+def test_get_max_tokens_reports_an_unmapped_oauth_provider_model_without_starting_its_device_login(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logins_started: Final = _refuse_oauth_device_login(monkeypatch)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{provider}/login-free-embedding-model",
+        {"litellm_provider": provider, "mode": "embedding"},
+    )
+
+    with pytest.raises(Exception, match="login-free-embedding-model isn't mapped yet"):
+        litellm.get_max_tokens(f"{provider}/login-free-embedding-model")
+    assert logins_started == []
+
+
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
 @pytest.mark.parametrize("declared_in_row", [True, False])
 def test_supports_response_schema_reads_the_cost_map_for_an_oauth_provider_without_starting_its_device_login(
     provider: str, declared_in_row: bool, monkeypatch: pytest.MonkeyPatch
