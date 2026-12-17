@@ -1088,15 +1088,17 @@ async def test_streaming_events_share_the_chat_completion_response_id():
     assert decoded["custom_llm_provider"] == "anthropic"
 
 
-class _ThreadRecordingIterator(LiteLLMCompletionStreamingIterator):
+class _AssemblyWaitsForTheLoopIterator(LiteLLMCompletionStreamingIterator):
     def create_litellm_model_response(self) -> ModelResponse | None:
-        self.assembly_thread = threading.get_ident()
+        loop_ran: Final = threading.Event()
+        self.loop.call_soon_threadsafe(loop_ran.set)
+        self.loop_ran_during_assembly = loop_ran.wait(timeout=5)
         return super().create_litellm_model_response()
 
 
 @pytest.mark.asyncio
-async def test_async_stream_assembles_the_final_response_off_the_event_loop():
-    iterator: Final = _ThreadRecordingIterator(
+async def test_event_loop_keeps_running_while_an_async_stream_assembles_its_final_response():
+    iterator: Final = _AssemblyWaitsForTheLoopIterator(
         model="claude-haiku-4-5",
         litellm_custom_stream_wrapper=_FakeStreamWrapper([_chunk("Hello"), _chunk("!", finish_reason="stop")]),
         request_input="Say hello",
@@ -1104,12 +1106,13 @@ async def test_async_stream_assembles_the_final_response_off_the_event_loop():
         custom_llm_provider="anthropic",
         litellm_metadata={},
     )
+    iterator.loop = asyncio.get_running_loop()
 
     events: Final = [event async for event in iterator]
 
+    assert iterator.loop_ran_during_assembly, "the event loop ran nothing until the final response was assembled"
     assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     assert events[-1].response.output_text == "Hello!"
-    assert iterator.assembly_thread != threading.get_ident(), "the final response was assembled on the event loop"
 
 
 class _ClosableStreamWrapper(_FakeStreamWrapper):
