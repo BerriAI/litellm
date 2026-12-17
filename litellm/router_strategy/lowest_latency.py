@@ -167,6 +167,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         clock: Callable[[], datetime] = _local_now,
     ):
         self.router_cache = router_cache
+        self.router_cache_id = str(id(router_cache))
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
 

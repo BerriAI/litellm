@@ -236,6 +236,41 @@ def test_two_routers_in_one_process_each_count_their_own_requests(monkeypatch):
     assert second.cache.get_cache("filtered-model_request_count:deploy-1") == 0
 
 
+@pytest.mark.parametrize(
+    ("routing_strategy", "usage_key_prefix"),
+    [
+        ("latency-based-routing", "filtered-model_map"),
+        ("cost-based-routing", "cost_map:filtered-model"),
+        ("usage-based-routing", "filtered-model:rpm:"),
+    ],
+)
+def test_second_router_in_one_process_records_its_own_usage(monkeypatch, routing_strategy, usage_key_prefix):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    Router(model_list=_model_list(), routing_strategy=routing_strategy)
+    second = Router(model_list=_model_list(), routing_strategy=routing_strategy)
+    kwargs = {
+        "litellm_params": {
+            "metadata": {"model_group": "filtered-model"},
+            "model_info": {"id": "deploy-1"},
+        }
+    }
+    response = litellm.ModelResponse(usage=litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2))
+    start_time = datetime.datetime(2026, 1, 1, 12, 0, 0)
+
+    for callback in litellm.callbacks:
+        if isinstance(callback, CustomLogger):
+            callback.log_success_event(kwargs, response, start_time, start_time + datetime.timedelta(seconds=1))
+
+    recorded = [
+        usage
+        for key, usage in second.cache.in_memory_cache.cache_dict.items()
+        if key.startswith(usage_key_prefix)
+    ]
+    assert len(recorded) == 1 and "deploy-1" in recorded[0], (
+        f"second {routing_strategy} router recorded {recorded} for a successful call to deploy-1"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Direct helper coverage
 # ---------------------------------------------------------------------------
