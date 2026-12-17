@@ -34,6 +34,16 @@ def _rewritten(tool_calls: JsonValue) -> list[JsonValue]:
     ]
 
 
+def _as_text_parts(row: JsonValue) -> JsonValue:
+    fields: Final = object_value(row)
+    content: Final = fields.get("content")
+    return (
+        {**fields, "content": [{"type": "text", "text": content}]}
+        if fields.get("role") == "tool" and isinstance(content, str)
+        else row
+    )
+
+
 def _vendor(request: Request) -> Reply:
     vendor: Final = request.target.split("/")[1]
     body: Final = _JSON.validate_json(request.body)
@@ -41,6 +51,10 @@ def _vendor(request: Request) -> Reply:
         "generic": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))},
         "generic-fewer": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))[:1]},
         "generic-rows": {"action": "NONE", "structured_messages": _rewritten(body.get("structured_messages"))},
+        "generic-rows-parts": {
+            "action": "NONE",
+            "structured_messages": [_as_text_parts(row) for row in _rewritten(body.get("structured_messages"))],
+        },
         "generic-rows-added": {
             "action": "NONE",
             "structured_messages": [
@@ -99,7 +113,7 @@ def _config(directory: Path, provider: Wire, vendor: Wire) -> Path:
             _guardrail(
                 name, guardrail="generic_guardrail_api", api_base=f"{vendor.url}/{name}", api_key="synthetic-generic"
             )
-            for name in ("generic", "generic-fewer", "generic-rows", "generic-rows-added")
+            for name in ("generic", "generic-fewer", "generic-rows", "generic-rows-parts", "generic-rows-added")
         ),
         *(
             _guardrail(
@@ -326,6 +340,29 @@ def test_a_vendor_row_rewrite_lands_on_the_earlier_mcp_call_it_came_from(rig: Ri
     assert rig.provider_input() == [
         _user("go"),
         {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_of_an_mcp_result_as_text_parts_lands_on_its_mcp_call(rig: Rig) -> None:
+    status, text = rig.responses("generic-rows-parts", {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_tool_call_rewrite_lands_on_two_earlier_mcp_calls_without_ids(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic", unnamed, {**unnamed, "output": "second"})
+    assert status == 200, text
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_input() == [
+        _user("go"),
+        {**unnamed, "arguments": rewritten},
+        {**unnamed, "arguments": rewritten, "output": "second"},
         _user("and now?"),
     ]
 
