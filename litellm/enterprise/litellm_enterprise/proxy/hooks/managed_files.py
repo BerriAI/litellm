@@ -1134,8 +1134,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         than overwriting it with whichever deployment served the retrieve.
 
         persist_attribution is set only by the batch and background response creates,
-        the callers that can speak for the creator; it gates the api_key, request_tags, and,
-        for a response, end_user_id columns that the cost poll jobs bill against, so a later poll or
+        the callers that can speak for the creator; it gates the api_key, request_tags, and
+        end_user_id columns that the cost poll jobs bill against, so a later poll or
         retrieve of the same object cannot record itself as the paying key. Like created_by and team_id,
         they are written only in the upsert create branch, never on update.
 
@@ -1182,7 +1182,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         from prisma import Json
 
         api_key = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict) or None
-        end_user_id: Final = user_api_key_dict.end_user_id if file_purpose == "response" else None
+        end_user_id: Final = user_api_key_dict.end_user_id
         billing_context: Final = creator_billing_context(user_api_key_dict) if persist_attribution else None
         attribution_columns = (
             {
