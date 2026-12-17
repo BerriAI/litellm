@@ -186,13 +186,21 @@ pub struct GeminiModelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_thought_signature: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_continuation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_function_call_id: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_integer_enums: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_media_in_tool_response: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_part_media_resolution: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_penalty_parameters: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_response_json_schema: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_sampling_params: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uses_thinking_level: Option<bool>,
 }
@@ -203,16 +211,38 @@ pub struct GeminiModelConfig {
 #[serde(deny_unknown_fields)]
 pub struct GeminiProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_search_tools_with_functions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_speech_metadata: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_url_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uses_v1alpha_api: Option<bool>,
 }
 
 /// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
 #[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Default, Eq, Hash)]
+#[derive(Default, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct VertexAiProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_api: Option<VertexAiAudioApi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_audio_formats: Option<Vec<AudioFormat>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_mid_conversation_system: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_search_tools_with_functions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_speech_metadata: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_url_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses_embed_content: Option<bool>,
 }
 
 /// Free grounded search requests per period, shared across the models of one group.
@@ -433,6 +463,41 @@ mod tests {
     #[case::gemini_provider_config("gemini_provider_config", json!({"uses_v1alpha_api": true}), true)]
     #[case::gemini_provider_config_model_key("gemini_provider_config", json!({"uses_thinking_level": true}), false)]
     #[case::vertex_ai_provider_config("vertex_ai_provider_config", json!({"audio_api": "lyria_predict"}), true)]
+    #[case::gemini_model_config_flat_named_key(
+        "gemini_model_config",
+        json!({"supports_part_media_resolution": true, "supports_sampling_params": false}),
+        true
+    )]
+    #[case::gemini_model_config_provider_key(
+        "gemini_model_config",
+        json!({"supports_logprobs": false}),
+        false
+    )]
+    #[case::gemini_provider_config_shared_key(
+        "gemini_provider_config",
+        json!({"supports_speech_metadata": false, "supports_url_context": true}),
+        true
+    )]
+    #[case::gemini_provider_config_vertex_key(
+        "gemini_provider_config",
+        json!({"uses_embed_content": true}),
+        false
+    )]
+    #[case::vertex_ai_provider_config_shared_key(
+        "vertex_ai_provider_config",
+        json!({"supports_speech_metadata": true, "supports_mid_conversation_system": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_audio_formats(
+        "vertex_ai_provider_config",
+        json!({"supported_audio_formats": ["mp3", "wav"], "uses_embed_content": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_unknown_audio_format(
+        "vertex_ai_provider_config",
+        json!({"supported_audio_formats": ["flac_x"]}),
+        false
+    )]
     #[case::vertex_ai_provider_config_unknown_api("vertex_ai_provider_config", json!({"audio_api": "lyria"}), false)]
     #[case::vertex_ai_provider_config_gemini_key("vertex_ai_provider_config", json!({"uses_v1alpha_api": true}), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
