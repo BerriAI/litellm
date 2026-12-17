@@ -900,6 +900,9 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (  # n
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     router as model_management_router,
 )
+from litellm.proxy.management_endpoints.oci_key_file_fallback_endpoints import (
+    router as oci_key_file_fallback_router,
+)
 from litellm.proxy.management_endpoints.organization_endpoints import (
     router as organization_router,
 )
@@ -23281,6 +23284,7 @@ include_router(app, cost_tracking_settings_router, RouteCategory.DATAPLANE_LOCAL
 include_router(app, subscription_accounts_router, RouteCategory.MANAGEMENT)
 include_router(app, prompt_caching_requests_router, RouteCategory.MANAGEMENT)
 include_router(app, router_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, oci_key_file_fallback_router, RouteCategory.MANAGEMENT)
 include_router(app, fallback_management_router, RouteCategory.MANAGEMENT)
 include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
