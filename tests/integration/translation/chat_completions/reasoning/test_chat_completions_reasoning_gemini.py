@@ -747,7 +747,12 @@ GEMINI_4_HYDROGEN_XHIGH_THOUGHT_SIGNATURE: Final = (
 GEMINI_4_HYDROGEN_XHIGH_TEST_CASE: Final = replace(
     GEMINI_3_8_FLASH_TEST_CASE,
     scenario="xhigh_reasoning_effort",
-    litellm_request={**THINKING_REQUEST, "model": "gemini/gemini-4-hydrogen", "reasoning_effort": "xhigh"},
+    litellm_request={
+        **THINKING_REQUEST,
+        "model": "gemini/gemini-4-hydrogen",
+        "reasoning_effort": "xhigh",
+        "use_interactions": False,
+    },
     expected_provider_endpoint="/models/gemini-4-hydrogen:generateContent",
     expected_provider_request=with_thinking_config(
         GEMINI_3_8_FLASH_TEST_CASE.expected_provider_request, {"thinkingLevel": "xhigh", "includeThoughts": True}

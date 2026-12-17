@@ -72,6 +72,7 @@ class _Rig:
 def _vertex_model(gateway: Gateway, api_base: str) -> dict[str, JsonValue]:
     return {
         "model": f"vertex_ai/{_BACKEND}",
+        "use_interactions": False,
         "api_base": f"{api_base}{_MODEL_PATH}",
         "api_key": None,
         "vertex_project": _PROJECT,
@@ -85,11 +86,21 @@ def rig(session_gateway: Gateway) -> Iterator[_Rig]:
     with wire_server(_respond) as wire, session_gateway.scenario() as scenario:
         primary: Final[Mapping[Provider, str]] = MappingProxyType(
             {
-                "gemini": scenario.model(model=f"gemini/{_BACKEND}", api_base=f"{wire.url}/primary", api_key=_API_KEY),
+                "gemini": scenario.model(
+                    model=f"gemini/{_BACKEND}",
+                    api_base=f"{wire.url}/primary",
+                    api_key=_API_KEY,
+                    use_interactions=False,
+                ),
                 "vertex_ai": scenario.model(**_vertex_model(session_gateway, f"{wire.url}/primary")),
             }
         )
-        backup: Final = scenario.model(model=f"gemini/{_BACKEND}", api_base=f"{wire.url}/backup", api_key=_API_KEY)
+        backup: Final = scenario.model(
+            model=f"gemini/{_BACKEND}",
+            api_base=f"{wire.url}/backup",
+            api_key=_API_KEY,
+            use_interactions=False,
+        )
         yield _Rig(session_gateway, wire, primary, backup)
 
 

@@ -23,7 +23,7 @@ from typing_extensions import assert_never
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
-_MODEL: Final = "gemini-4-argon"
+_MODEL: Final = "gemini-3.8-flash"
 _PROJECT: Final = "scripted-project"
 _LOCATION: Final = "us-east5"
 _COUNT: Final = 777

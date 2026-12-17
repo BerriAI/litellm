@@ -135,9 +135,12 @@ def _deployment(scenario: Scenario, wire: Wire, model: str, deployment_fields: M
             vertex_location=_LOCATION,
             vertex_credentials=service_account_json(_PROJECT, wire.url),
             num_retries=0,
+            use_interactions=False,
             **deployment_fields,
         )
-    return scenario.model(model=model, api_base=wire.url, api_key=_GEMINI_KEY, num_retries=0, **deployment_fields)
+    return scenario.model(
+        model=model, api_base=wire.url, api_key=_GEMINI_KEY, num_retries=0, use_interactions=False, **deployment_fields
+    )
 
 
 def _request_body(route: str, alias: str, fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:

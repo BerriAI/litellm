@@ -171,7 +171,7 @@ def register_vertex(
         output_cost_per_token=OUTPUT_COST,
         extra_headers=extra_headers,
         model_info=None,
-        **settings,
+        **{"use_interactions": False, **settings},
     )
 
 
@@ -192,7 +192,7 @@ def register(
             input_cost_per_token=INPUT_COST,
             output_cost_per_token=OUTPUT_COST,
             model_info=None,
-            **settings,
+            **{"use_interactions": False, **settings},
         )
     return register_vertex(scenario, wire, gateway.upstream_url.rstrip("/"), backend=backend, settings=settings)
 

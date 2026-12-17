@@ -2668,6 +2668,7 @@ async def _gemini_calls(
     if use_async:
         await litellm.acompletion(
             model=model,
+            use_interactions=False,
             messages=messages,
             api_key="test-key",
             client=AsyncHTTPHandler(transport=transport),
@@ -2675,6 +2676,7 @@ async def _gemini_calls(
     else:
         litellm.completion(
             model=model,
+            use_interactions=False,
             messages=messages,
             api_key="test-key",
             client=HTTPHandler(client=httpx.Client(transport=transport)),

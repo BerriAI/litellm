@@ -14731,6 +14731,7 @@ async def _ask_gemini_4_carbon(
         ModelResponse,
         await litellm.acompletion(
             model="gemini/gemini-4-carbon",
+            use_interactions=False,
             messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
             api_key="test-api-key",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))),
@@ -14787,6 +14788,7 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
     with pytest.raises(litellm.InternalServerError) as raised:
         await litellm.acompletion(
             model="gemini/gemini-4-carbon",
+            use_interactions=False,
             messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
             api_key="test-api-key",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: reply)),

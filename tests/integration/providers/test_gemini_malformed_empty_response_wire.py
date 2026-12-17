@@ -157,9 +157,12 @@ def rig(session_gateway: Gateway) -> Iterator[_Rig]:
     with wire_server(_respond) as wire, session_gateway.scenario() as scenario:
         models: Final[Mapping[Provider, str]] = MappingProxyType(
             {
-                "gemini": scenario.model(model=f"gemini/{_BACKEND}", api_base=wire.url, api_key=_API_KEY),
+                "gemini": scenario.model(
+                    model=f"gemini/{_BACKEND}", api_base=wire.url, api_key=_API_KEY, use_interactions=False
+                ),
                 "vertex_ai": scenario.model(
                     model=f"vertex_ai/{_BACKEND}",
+                    use_interactions=False,
                     api_base=f"{wire.url}{_MODEL_PATH}",
                     api_key=None,
                     vertex_project=_PROJECT,

@@ -176,9 +176,10 @@ def _vendor(response_ids: Sequence[str], stream: bool) -> Callable[[Request], Re
 
 def _register(gateway: Gateway, scenario: Scenario, provider: Provider, wire: Wire, backend: str = _BACKEND) -> str:
     if provider == "gemini":
-        return scenario.model(model=f"gemini/{backend}", api_base=wire.url, api_key=_API_KEY)
+        return scenario.model(model=f"gemini/{backend}", api_base=wire.url, api_key=_API_KEY, use_interactions=False)
     return scenario.model(
         model=f"vertex_ai/{backend}",
+        use_interactions=False,
         api_base=f"{wire.url}{_model_path(backend)}",
         api_key=None,
         vertex_project=_PROJECT,

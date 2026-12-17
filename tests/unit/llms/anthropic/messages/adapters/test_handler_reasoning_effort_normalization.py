@@ -1263,7 +1263,7 @@ _EFFORT_TARGETS: Final = [
     pytest.param(_SELF_HOSTED, {}, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm"),
     pytest.param(_SELF_HOSTED, _EVERY_LEVEL, _VLLM_CHAT_URL, _CHAT_COMPLETION, id="hosted_vllm-declaring-every-level"),
     pytest.param(
-        {"model": "gemini/gemini-4-hydrogen", "api_key": "fake-key"},
+        {"model": "gemini/gemini-4-hydrogen", "api_key": "fake-key", "use_interactions": False},
         {},
         r"https://generativelanguage\.googleapis\.com/.*",
         _GEMINI_RESPONSE,
@@ -1791,7 +1791,12 @@ class TestABareEffortOnGemini:
             side_effect=_gemini_reply_with_thoughts_only_when_asked
         )
         router: Final = Router(
-            model_list=[{"model_name": "group", "litellm_params": {"model": model, "api_key": "fake-key"}}]
+            model_list=[
+                {
+                    "model_name": "group",
+                    "litellm_params": {"model": model, "api_key": "fake-key", "use_interactions": False},
+                }
+            ]
         )
         thinking_param: Final = {} if thinking is None else {"thinking": thinking}
 

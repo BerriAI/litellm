@@ -1305,7 +1305,13 @@ async def test_request_with_no_output_limit_keeps_continuing_until_the_env_budge
             httpx.Response(200, json=HOP_2),
         )
     )
-    kwargs: Final = {"model": ARGON, "messages": list(MESSAGES), "stream": stream, "api_key": "fake-gemini-key"}
+    kwargs: Final = {
+        "model": ARGON,
+        "messages": list(MESSAGES),
+        "stream": stream,
+        "api_key": "fake-gemini-key",
+        "use_interactions": False,
+    }
     transport: Final = httpx.MockTransport(_replay(hops, sent))
 
     response: Final = (
@@ -1362,6 +1368,7 @@ async def test_env_budget_applies_only_to_a_request_that_sets_no_output_limit_of
 
     await litellm.acompletion(
         model=model,
+        use_interactions=False,
         messages=list(MESSAGES),
         api_key="fake-gemini-key",
         client=AsyncHTTPHandler(transport=httpx.MockTransport(_replay((httpx.Response(200, json=HOP_2),), sent))),
@@ -1389,6 +1396,7 @@ async def test_env_budget_applies_only_to_a_request_asking_for_text_output(
 
     await litellm.acompletion(
         model=ARGON,
+        use_interactions=False,
         messages=list(MESSAGES),
         modalities=modalities,
         api_key="fake-gemini-key",
@@ -1416,6 +1424,7 @@ async def test_env_budget_skips_a_model_the_cost_map_does_not_list_as_a_chat_mod
 
     await litellm.acompletion(
         model=_ai_studio_model_in_mode(mode),
+        use_interactions=False,
         messages=list(MESSAGES),
         api_key="fake-gemini-key",
         client=AsyncHTTPHandler(transport=httpx.MockTransport(_replay((httpx.Response(200, json=HOP_2),), sent))),
@@ -1453,6 +1462,7 @@ async def test_env_budget_applies_only_to_a_chat_model_the_cost_map_lists_as_ans
 
     await litellm.acompletion(
         model=UNMAPPED_GEMINI,
+        use_interactions=False,
         messages=list(MESSAGES),
         api_key="fake-gemini-key",
         client=AsyncHTTPHandler(transport=httpx.MockTransport(_replay((httpx.Response(200, json=HOP_2),), sent))),
@@ -1478,6 +1488,7 @@ async def test_env_budget_leaves_a_snake_case_generation_config_from_extra_body_
 
     await litellm.acompletion(
         model=ARGON,
+        use_interactions=False,
         messages=list(MESSAGES),
         extra_body=dict(extra_body),
         api_key="fake-gemini-key",
@@ -1498,6 +1509,7 @@ async def test_env_budget_leaves_a_continuation_token_resume_with_no_limit_alone
 
     response: Final = await litellm.acompletion(
         model=ARGON,
+        use_interactions=False,
         messages=list(MESSAGES),
         continuation_token="dG9rLTE=",
         stream=stream,
@@ -1619,6 +1631,7 @@ async def test_env_budget_on_a_direct_call_never_goes_above_the_cost_map_limit_a
 
     await litellm.acompletion(
         model=model,
+        use_interactions=False,
         messages=list(MESSAGES),
         api_key="fake-gemini-key",
         client=AsyncHTTPHandler(transport=httpx.MockTransport(_replay((httpx.Response(200, json=HOP_2),), sent))),
@@ -1639,6 +1652,7 @@ async def test_env_budget_on_a_direct_call_follows_a_lower_limit_set_with_regist
 
     await litellm.acompletion(
         model=model,
+        use_interactions=False,
         messages=list(MESSAGES),
         api_key="fake-gemini-key",
         client=AsyncHTTPHandler(transport=httpx.MockTransport(_replay((httpx.Response(200, json=HOP_2),), sent))),
@@ -1660,6 +1674,7 @@ async def test_env_budget_sends_a_generation_config_of_an_unexpected_shape_as_it
 
     await litellm.acompletion(
         model=ARGON,
+        use_interactions=False,
         messages=list(MESSAGES),
         extra_body={"generationConfig": generation_config},
         api_key="fake-gemini-key",
