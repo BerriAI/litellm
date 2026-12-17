@@ -26,9 +26,7 @@ def _metric_weight(deployment: Mapping[str, object], metric: str) -> float:
         return 0.0
     if not isinstance(value, (int, float)):
         raise TypeError(f"Deployment {metric} must be numeric")
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"Deployment {metric} must be a finite number >= 0, got {value!r}")
-    return float(value)
+    return float(value) if math.isfinite(value) and value > 0 else 0.0
 
 
 def _scoped_weights(

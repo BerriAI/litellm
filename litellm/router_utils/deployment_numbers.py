@@ -111,17 +111,17 @@ def refuse_wide_numbers(entry: object) -> None:
             )
 
 
-def refuse_unservable_numbers(entry: object) -> None:
-    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost, or with a negative,
-    infinite or NaN ``weight``, ``rpm`` or ``tpm``."""
+def refuse_unservable_numbers(entry: object, *, routing_metrics: bool = True) -> None:
+    """``refuse_wide_numbers``, and a deployment with an infinite or NaN cost, or, unless
+    ``routing_metrics`` is off, with a negative, infinite or NaN ``weight``, ``rpm`` or ``tpm``."""
     refuse_wide_numbers(entry)
     deployment: Final = as_str_mapping(entry)
     if deployment is None:
         return
-    metric_error: Final = routing_metric_error(deployment) or routing_metric_error(
-        as_str_mapping(deployment.get("litellm_params")) or {}
+    metric_error: Final = routing_metrics and (
+        routing_metric_error(deployment) or routing_metric_error(as_str_mapping(deployment.get("litellm_params")) or {})
     )
-    if metric_error is not None:
+    if metric_error:
         raise _refusal(deployment, metric_error)
     for path, value, cost in _number_leaves(deployment):
         if cost and _reads_as_non_finite(value):

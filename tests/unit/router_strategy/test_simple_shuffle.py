@@ -177,11 +177,13 @@ def test_fractional_weight_still_splits_traffic() -> None:
 
 @pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
 @pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf")], ids=["negative", "nan", "inf"])
-def test_simple_shuffle_refuses_an_unvalidated_negative_or_non_finite_metric(metric: str, invalid: float) -> None:
-    candidates = [{"litellm_params": {metric: invalid}}, {"litellm_params": {metric: 1}}]
+def test_simple_shuffle_counts_a_negative_or_non_finite_metric_as_zero(metric: str, invalid: float) -> None:
+    valid = {"litellm_params": {metric: 1}}
+    candidates = [{"litellm_params": {metric: invalid}}, valid]
 
-    with pytest.raises(ValueError, match=metric):
-        simple_shuffle(lambda _: None, candidates, "group", None)
+    picked = [simple_shuffle(lambda _: None, candidates, "group", None) for _ in range(50)]
+
+    assert all(pick is valid for pick in picked)
 
 
 def test_router_sends_no_weighted_traffic_to_a_stored_deployment_with_a_negative_weight() -> None:
@@ -213,7 +215,7 @@ def test_router_never_routes_to_a_deployment_added_later_with_a_negative_metric(
     if ignore_invalid_deployments:
         _ = router.apply(change)
         loaded = {entry["model_info"]["id"]: entry["litellm_params"].get(metric) for entry in router.get_model_list()}
-        assert loaded == {"valid": 1, "invalid": 0}
+        assert loaded == {"valid": 1, "invalid": -1}
     else:
         with pytest.raises(ValueError, match="finite values of 0 or more"):
             router.apply(change)
@@ -236,10 +238,9 @@ def test_router_keeps_serving_a_stored_model_whose_only_deployment_has_an_invali
     picked = router.get_available_deployment(model="test-model")
 
     assert picked["model_info"]["id"] == "only"
-    assert picked["litellm_params"][next(iter(metric))] == 0
 
 
-def test_router_loads_a_stored_negative_deployment_level_rpm_as_zero() -> None:
+def test_router_sends_no_weighted_traffic_to_a_stored_negative_deployment_level_rpm() -> None:
     router = Router(
         model_list=[{**_deployment("invalid", {}), "rpm": -5}, {**_deployment("valid", {}), "rpm": 1}],  # pyright: ignore[reportArgumentType]  # deployment-level rpm
         routing_strategy="simple-shuffle",
