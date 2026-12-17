@@ -93,6 +93,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
+from litellm.cost.shared.ptu import additional_headers_of, call_is_covered_by_ptu, deployment_model_info
 from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
@@ -3275,6 +3276,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def route_prices_call(self) -> bool:
         return self._route_prices
 
+    def _only_additional_response_cost(self) -> float:
+        self.cost_breakdown = None
+        additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
+        return additional_cost if isinstance(additional_cost, (int, float)) and additional_cost > 0 else 0.0
+
     def response_cost_calculator(
         self,
         result: object,
@@ -3298,13 +3304,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
         if claude_subscription_covers_cost(subscription_usage):
-            self.cost_breakdown = None
-            subscription_additional_cost: Final[object] = self.model_call_details.get("additional_response_cost")
-            return (
-                subscription_additional_cost
-                if isinstance(subscription_additional_cost, (int, float)) and subscription_additional_cost > 0
-                else 0.0
-            )
+            return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
             return None
@@ -3313,6 +3313,9 @@ class Logging(LiteLLMLoggingBaseClass):
             self.call_type, StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params), result
         ):
             return 0.0
+
+        if call_is_covered_by_ptu(self, result):
+            return self._only_additional_response_cost()
 
         transformed_result: Final = self._generate_content_result_as_model_response(result)
         response_result: Final[object] = (
@@ -3631,6 +3634,8 @@ class Logging(LiteLLMLoggingBaseClass):
         return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
+        if call_is_covered_by_ptu(self, result):
+            return True
         return self._usage_matches_pricing(result, is_explicitly_free_usage, self.model)
 
     def prices_zero_token_usage(self, result: object) -> bool:
@@ -3663,16 +3668,10 @@ class Logging(LiteLLMLoggingBaseClass):
         return matches(usage, pricing[1])
 
     def spilled_over_ptu_for(self, result: object) -> bool:
-        result_hidden_params: Final = getattr(result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
-        additional_headers: Final = (
-            result_hidden_params.get("additional_headers")
-            if isinstance(result_hidden_params, dict)
-            else getattr(result_hidden_params, "additional_headers", None)
-        )
         return is_spilled_over_ptu_request(
-            model_info=_deployment_model_info(getattr(self, "litellm_params", None)),
+            model_info=deployment_model_info(getattr(self, "litellm_params", None)),
             response_headers=self.model_call_details.get("response_headers"),
-            additional_headers=additional_headers,
+            additional_headers=additional_headers_of(result),
         )
 
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
@@ -8977,18 +8976,6 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     return {}
 
 
-def _deployment_model_info(litellm_params: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The router-stamped deployment model_info from whichever metadata field carries it."""
-    if litellm_params is None:
-        return MappingProxyType({})
-    for metadata_key in ("metadata", "litellm_metadata"):
-        if not isinstance(metadata := litellm_params.get(metadata_key), Mapping):
-            continue
-        if model_info := metadata.get("model_info"):
-            return model_info
-    return MappingProxyType({})
-
-
 def use_custom_pricing_for_model(litellm_params: object) -> bool:
     """
     Check if the model uses custom pricing
@@ -10137,7 +10124,7 @@ def get_standard_logging_object_payload(
         # The router overrides completion_response.model to the model-group alias before this payload is
         # built, so cost-map lookup via that alias misses and the deployment model stands in for base_model.
         # A PTU request Azure spilled onto pay-as-you-go capacity is billed at the served model's rates,
-        # which the deployment's zeroed PTU entry would misreport, so that fallback is skipped there.
+        # not the deployment's own entry, so that fallback is skipped there.
         base_model: Final = (
             metadata.get("deployment") if configured_base_model is None and not spilled_over else configured_base_model
         )
