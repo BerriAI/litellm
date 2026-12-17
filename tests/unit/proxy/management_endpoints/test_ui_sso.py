@@ -12011,6 +12011,32 @@ async def test_sso_login_still_joins_the_team_and_warns_when_creating_it_fails(
     assert len(warnings) == 1 and "finance" in warnings[0] and str(create_error.detail) in warnings[0]
 
 
+@pytest.mark.asyncio
+async def test_sso_login_warns_naming_the_user_and_every_claimed_group_that_has_no_team(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import add_missing_team_member
+
+    events: Final[list[tuple[str, str]]] = []  # mutable-ok: records call order across awaited tasks
+    add, create = _recording_team_calls(events)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        await add_missing_team_member(
+            NewUserResponse(user_id="alice", key="sk-x", teams=["g-held"]),
+            ["g-held", "ops-team", "g1", "finance", "sales-team"],
+            add_team_member=add,
+            existing_team_ids=_only_group_teams_exist,
+            team_id_to_upsert="finance",
+            create_team=create,
+        )
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert events == [("join", "g1"), ("create", "finance"), ("join", "finance")]
+    assert len(warnings) == 1, warnings
+    assert all(named in warnings[0] for named in ("alice", "ops-team", "sales-team")), warnings[0]
+    assert not any(team in warnings[0] for team in ("g-held", "g1", "finance")), warnings[0]
+
+
 @pytest.mark.parametrize("value, expected", [(False, False), ("false", False), ("true", True), (None, None)])
 def test_generic_response_convertor_carries_email_verified(value: object, expected: bool | None) -> None:
     from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
