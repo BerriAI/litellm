@@ -554,13 +554,29 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     # fmt: on
 
+    def _strips_thinking_blocks(self) -> bool:
+        return True
+
+    @staticmethod
+    def _without_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
+        if "thinking_blocks" not in message:
+            return message
+        return cast(  # cast-ok: same message dict without LiteLLM's Anthropic-only thinking_blocks field
+            AllMessageValues, {key: value for key, value in message.items() if key != "thinking_blocks"}
+        )
+
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
+        cleaned_messages: Final = (
+            [self._without_thinking_blocks(message) for message in filled_messages]
+            if self._strips_thinking_blocks()
+            else filled_messages
+        )
+        hoisted_messages: Final = hoist_images_from_tool_messages(cleaned_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]

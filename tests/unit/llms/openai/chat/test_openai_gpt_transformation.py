@@ -3078,7 +3078,48 @@ def test_a_reasoning_only_assistant_turn_reaches_the_server_with_empty_content(
 
     assert isinstance(sent, dict)
     assert sent["content"] == ""
-    assert sent[reasoning_field] == assistant_message[reasoning_field]
+    if reasoning_field == "thinking_blocks":
+        assert "thinking_blocks" not in sent
+    else:
+        assert sent[reasoning_field] == assistant_message[reasoning_field]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_thinking_blocks_are_stripped_from_openai_chat_messages_while_preserving_reasoning_content(
+    respx_mock: respx.MockRouter,
+) -> None:
+    tool_calls: Final = [
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+    ]
+    sent: Final = _assistant_message_sent_for(
+        respx_mock,
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": _REPLAYED_REASONING,
+            "thinking_blocks": [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}],
+            "tool_calls": tool_calls,
+        },
+    )
+
+    assert sent == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": _REPLAYED_REASONING,
+        "tool_calls": tool_calls,
+    }
+
+
+def test_litellm_proxy_preserves_thinking_blocks_for_downstream_proxy() -> None:
+    from litellm.llms.litellm_proxy.chat.transformation import LiteLLMProxyChatConfig
+
+    blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
+    transformed: Final = LiteLLMProxyChatConfig().transform_messages(
+        [{"role": "assistant", "content": "Four", "thinking_blocks": blocks}],
+        model="claude-sonnet-4-6",
+    )
+
+    assert transformed == [{"role": "assistant", "content": "Four", "thinking_blocks": blocks}]
 
 
 @pytest.mark.respx(assert_all_called=True)

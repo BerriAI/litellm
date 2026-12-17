@@ -1535,7 +1535,31 @@ class TestFunctionCallTransformation:
             index=0,
         )
 
-        assert chunk["function"]["arguments"] == "{}"
+        assert chunk == {
+            "id": "call_789",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }
+
+    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self):
+        """Outbound chat assistant tool_calls from Responses function_call items must not include streaming index."""
+        messages: Final = LiteLLMCompletionResponsesConfig._transform_responses_api_function_call_to_chat_completion_message(
+            {
+                "type": "function_call",
+                "call_id": "call_123",
+                "name": "shell",
+                "arguments": '{"command": "pytest"}',
+            }
+        )
+        assert len(messages) == 1
+        tool_calls: Final = messages[0].get("tool_calls") if isinstance(messages[0], dict) else messages[0].tool_calls
+        assert tool_calls == [
+            {
+                "id": "call_123",
+                "type": "function",
+                "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+            }
+        ]
 
     def test_complete_input_transformation_with_function_calls(self):
         """Test the complete transformation with the exact input from the issue"""
