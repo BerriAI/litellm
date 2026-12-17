@@ -487,14 +487,19 @@ async def _sign_in(
 
         # Share one account-level failed-attempt counter across email and alias logins for the same user
         # in a dedicated "account" namespace so submitted usernames cannot collide with or clear it.
-        account_attempt: Final = (
-            await attempt.throttle.attempt(user_id, key_namespace="account")
-            if isinstance(getattr(attempt, "throttle", None), LoginThrottle)
+        if (
+            isinstance(getattr(attempt, "throttle", None), LoginThrottle)
             and isinstance(user_id, str)
             and user_id
             and user_id != "unknown"
-            else attempt
-        )
+        ):
+            try:
+                account_attempt = await attempt.throttle.attempt(user_id, key_namespace="account")
+            except ProxyException:
+                await attempt.failed(count_source=False)
+                raise
+        else:
+            account_attempt = attempt
 
         if await _password_matches(password, _password, attempt, account_attempt):
             await _rehash_password_if_needed(_user_row.user_id, password, _password)
@@ -546,6 +551,8 @@ async def _sign_in(
             )
         else:
             await account_attempt.failed()
+            if account_attempt is not attempt:
+                await attempt.failed(count_source=False)
             raise ProxyException(
                 message=_invalid_credentials_message(general_settings),
                 type=ProxyErrorTypes.auth_error,

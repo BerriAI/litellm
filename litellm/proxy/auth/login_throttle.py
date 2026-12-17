@@ -371,9 +371,15 @@ class LoginThrottle:
         return max(math.ceil(expires_at - time.time()), 0)
 
     @with_service_target("login_throttle")
-    async def record_failure(self, username: str, *, key_namespace: Literal["user", "account"] = "user") -> _BlockTtls:
+    async def record_failure(
+        self,
+        username: str,
+        *,
+        key_namespace: Literal["user", "account"] = "user",
+        count_source: bool = True,
+    ) -> _BlockTtls:
         keys: Final = self._keys(username, key_namespace=key_namespace)
-        source_limit: Final = self.source_limit or 0
+        source_limit: Final = (self.source_limit or 0) if count_source else 0
         if self.redis_cache is not None:
             try:
                 return _LUA_BLOCK_TTLS.validate_python(
@@ -441,10 +447,12 @@ class LoginAttempt:
             return
         await self.throttle.clear_pair(self.username, key_namespace=self.key_namespace)
 
-    async def failed(self) -> None:
+    async def failed(self, *, count_source: bool = True) -> None:
         if not self.throttle.enabled:
             return
-        user_block, source_block = await self.throttle.record_failure(self.username, key_namespace=self.key_namespace)
+        user_block, source_block = await self.throttle.record_failure(
+            self.username, key_namespace=self.key_namespace, count_source=count_source
+        )
         if user_block == 0 and source_block == 0:
             return
         verbose_proxy_logger.warning(

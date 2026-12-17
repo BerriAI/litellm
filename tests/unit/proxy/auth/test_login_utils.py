@@ -2699,3 +2699,72 @@ async def test_crafted_submitted_username_cannot_clear_another_accounts_throttle
                 general_settings=_POLICY_NO_BREACH_CHECK,
             )
         assert blocked.value.code == "429"
+
+
+@pytest.mark.asyncio
+async def test_db_user_with_env_admin_alias_cannot_bypass_env_admin_lockout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.login_utils import authenticate_user
+    from litellm.proxy.utils import hash_password
+
+    db_row: Final = SimpleNamespace(
+        user_id="db-admin-alias-user",
+        user_email="db-user@example.com",
+        user_alias="admin",
+        user_role="internal_user",
+        password=hash_password("DbUserPass1!"),
+        last_breach_check_at=None,
+        password_reset_required=False,
+    )
+
+    async def _find_first(*, where: dict[str, object]) -> object | None:
+        return None
+
+    async def _find_many(*, where: dict[str, object], take: int = 2) -> list[object]:
+        return [db_row]
+
+    table = MagicMock()
+    table.find_first = AsyncMock(side_effect=_find_first)
+    table.find_many = AsyncMock(side_effect=_find_many)
+    repo_cls = MagicMock()
+    repo_cls.return_value.table = table
+
+    throttle: Final = _throttle(user_limit=2)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    monkeypatch.setenv("UI_USERNAME", "admin")
+    monkeypatch.setenv("UI_PASSWORD", "RealEnvAdminPass1!")
+
+    with (
+        patch("litellm.proxy.auth.login_utils.UserRepository", repo_cls),
+        patch(
+            "litellm.proxy.auth.login_utils.generate_key_helper_fn",
+            new_callable=AsyncMock,
+            return_value={"token": "ui-session-token"},
+        ),
+    ):
+        # 3 failed guesses with username="admin" must block the submitted "admin" key as well as the DB account
+        for _ in range(3):
+            with pytest.raises(ProxyException) as exc:
+                await authenticate_user(
+                    username="admin",
+                    password="WrongPassword1!",
+                    master_key="test-master-key",
+                    prisma_client=MagicMock(),
+                    throttle=throttle,
+                    general_settings=_POLICY_NO_BREACH_CHECK,
+                )
+            assert exc.value.code == "401"
+
+        # Even the real env-admin password must now be refused with 429 before credential comparison
+        with pytest.raises(ProxyException) as blocked:
+            await authenticate_user(
+                username="admin",
+                password="RealEnvAdminPass1!",
+                master_key="test-master-key",
+                prisma_client=MagicMock(),
+                throttle=throttle,
+                general_settings=_POLICY_NO_BREACH_CHECK,
+            )
+        assert blocked.value.code == "429"
