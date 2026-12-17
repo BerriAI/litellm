@@ -2084,6 +2084,22 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token_above_272k_tokens");
     });
 
+    it("saves with Custom pricing turned off even when a hidden price box held a negative value", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: { ...defaultModelData.litellm_params, input_cost_per_token: 0.000004 },
+        model_info: { ...defaultModelData.model_info, pricing_overrides: ["input_cost_per_token"] },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByPlaceholderText("Enter input cost"), { target: { value: "-1" } });
+      await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
+      const payload = await save(user);
+
+      expect(payload.litellm_params_to_remove).toEqual(["input_cost_per_token"]);
+    });
+
     it("saves an edited long context price under its own LiteLLM param", async () => {
       const tiered = {
         ...defaultModelData,

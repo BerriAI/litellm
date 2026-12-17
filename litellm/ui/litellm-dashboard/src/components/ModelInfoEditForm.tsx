@@ -46,6 +46,8 @@ import {
   longContextTiers,
 } from "./model-edit/customPricing";
 import { toModelEditFormValues } from "./model-edit/mapper";
+
+const BASE_PRICING_FIELDS = Object.keys(BASE_PRICING_PARAMS) as (keyof typeof BASE_PRICING_PARAMS)[];
 import {
   buildModelEditSchema,
   type ModelEditFieldName,
@@ -208,10 +210,16 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     clearTouched();
   }, [isEditing, localModelData, isWildcardModel, form, clearTouched]);
 
-  const submit = (event: React.FormEvent<HTMLFormElement>) =>
-    form.handleSubmit(async (values) => {
+  const submit = (event: React.FormEvent<HTMLFormElement>) => {
+    // With Custom pricing off the price boxes are hidden, so a value left in one must not fail the save unseen.
+    if (!form.getValues("custom_pricing")) {
+      for (const field of BASE_PRICING_FIELDS) form.resetField(field);
+      form.resetField("long_context_costs");
+    }
+    return form.handleSubmit(async (values) => {
       await onSubmit(values, isFieldTouched);
     })(event);
+  };
 
   const cancel = () => {
     form.reset(toModelEditFormValues(localModelData, isWildcardModel));

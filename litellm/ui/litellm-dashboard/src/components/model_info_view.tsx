@@ -379,7 +379,9 @@ export default function ModelInfoView({
 
       await modelPatchUpdateCall(accessToken, updateData, modelId);
       const refreshed = await refetchModel?.();
-      const savedModelInfo: Record<string, unknown> | undefined = refreshed?.data?.data?.[0]?.model_info;
+      const savedModelInfo: Record<string, unknown> | undefined = refreshed?.isError
+        ? undefined
+        : refreshed?.data?.data?.[0]?.model_info;
       const updatedModelData = {
         ...localModelData,
         model_name: values.model_name,
