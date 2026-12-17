@@ -22,6 +22,7 @@ class PeriodClock:
     reset: BudgetResetSettings
     default_customer_budget_id: str | None
     now: Callable[[], datetime]
+    carries_overage: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,15 @@ _TIER_CLOCK: Final = "b.budget_duration AS budget_duration, b.budget_reset_at AS
 _OWN_CLOCK: Final = "e.budget_duration AS budget_duration, e.budget_reset_at AS budget_reset_at"
 
 
+def _without_rollover_credit(alias: str) -> str:
+    """A reset grants credit from the spend the closed period ended with, so a row whose budget grants credit keeps
+    counting a late charge toward its current period, as it always has, rather than lose it from that credit."""
+    return (
+        f"NOT COALESCE({alias}.max_budget > 0 AND {alias}.rollover_max_budget > {alias}.max_budget "
+        f"AND {alias}.rollover_max_budget < 'Infinity'::double precision, false)"
+    )
+
+
 def _customer_scope_clock(table: str, id_column: str) -> str:
     """The tier the reset job resets a customer team or member with: an unexpired override that has its own duration,
     else the template, and only while the row has a finite limit to reset against."""
@@ -99,7 +109,8 @@ _CLOCKED_TABLES: Final = (
         ("user_id",),
         'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) '
         'ORDER BY user_id COLLATE "C" FOR UPDATE',
-        f'SELECT e.user_id AS k0, {_OWN_CLOCK} FROM "LiteLLM_UserTable" e WHERE e.user_id = ANY($1::text[])',
+        f'SELECT e.user_id AS k0, {_OWN_CLOCK} FROM "LiteLLM_UserTable" e WHERE e.user_id = ANY($1::text[]) '
+        f"AND {_without_rollover_credit('e')}",
     ),
     _ClockedTable(
         "LiteLLM_EndUserTable",
@@ -120,7 +131,8 @@ _CLOCKED_TABLES: Final = (
         "WHERE (team_id, user_id) IN (SELECT * FROM unnest($1::text[], $2::text[])) "
         'ORDER BY team_id COLLATE "C", user_id COLLATE "C" FOR UPDATE',
         f'SELECT e.team_id AS k0, e.user_id AS k1, {_TIER_CLOCK} FROM "LiteLLM_TeamMembership" e {_TIER_JOIN} '
-        "WHERE (e.team_id, e.user_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+        "WHERE (e.team_id, e.user_id) IN (SELECT * FROM unnest($1::text[], $2::text[])) "
+        f"AND {_without_rollover_credit('b')}",
     ),
     _ClockedTable(
         "LiteLLM_VerificationToken",
@@ -310,7 +322,10 @@ async def current_period_starts(
     """Locks every charged row that carries a budget clock, in the order the spend writer locks them, then reads
     when each one's current budget period started. The clock is read after the lock, so a budget reset either
     commits before it or waits for this transaction. A customer charged through keys with different default
-    budgets starts its period at the latest of their starts."""
+    budgets starts its period at the latest of their starts. With rollover on, every reset carries over the spend
+    the closed period ended with, so no period start is read and late charges keep counting as they always have."""
+    if clock.carries_overage:
+        return MappingProxyType({})
     contributions: Final = tuple(chain.from_iterable(delivery.contributions for delivery in projected))
     customer_keys: Final = _customer_keys(projected)
     tables: Final = tuple((table, _keys_of(table, contributions)) for table in _CLOCKED_TABLES)

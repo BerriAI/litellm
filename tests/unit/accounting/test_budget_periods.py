@@ -21,7 +21,7 @@ _PERIOD_START: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
 _KEY: Final = ("LiteLLM_VerificationToken", (("token", "key"),))
 _TEAM: Final = ("LiteLLM_TeamTable", (("team_id", "team"),))
 _CUSTOMER: Final = ("LiteLLM_EndUserTable", (("user_id", "customer"),))
-_CLOCK: Final = PeriodClock(BudgetResetSettings(), None, lambda: _PERIOD_START + timedelta(hours=1))
+_CLOCK: Final = PeriodClock(BudgetResetSettings(), None, lambda: _PERIOD_START + timedelta(hours=1), False)
 
 
 def _delivery(served: datetime | None, spend: float, key: str = "key") -> ProjectedDelivery:

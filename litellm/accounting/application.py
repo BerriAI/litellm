@@ -40,7 +40,9 @@ def _utc_now() -> datetime:
 
 
 def live_period_clock() -> PeriodClock:
-    return PeriodClock(get_budget_reset_settings(), litellm.max_end_user_budget_id, _utc_now)
+    return PeriodClock(
+        get_budget_reset_settings(), litellm.max_end_user_budget_id, _utc_now, litellm.budget_rollover is True
+    )
 
 
 @dataclass(frozen=True, slots=True)

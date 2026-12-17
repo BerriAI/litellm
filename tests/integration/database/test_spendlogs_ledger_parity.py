@@ -16,7 +16,7 @@ from psycopg import sql
 import pytest
 import litellm
 
-from litellm.accounting.application import apply_deliveries
+from litellm.accounting.application import apply_deliveries, live_period_clock
 from litellm.accounting.budget_periods import PeriodClock
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 from litellm.caching.dual_cache import DualCache
@@ -735,30 +735,19 @@ def _customer_period_spend(scenario: str) -> dict[str, list[tuple[float]]]:
     return {table: [(0.75,)] if table in lifetime else [(0.5,)] for table in _CUSTOMER_TABLES}
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "own_key_clock",
-        "key_budget_tier",
-        "reset_due",
-        "default_customer_budget",
-        "key_customer_budget",
-        "customer_override",
-        "customer_override_expired",
-        "uncapped_customer_budget",
-        "infinite_customer_budget",
-    ],
-)
-@pytest.mark.asyncio
-async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_lifetime_and_daily_spend(
+_USER_ROLLOVER_BUDGETS: Final = {
+    "user_rollover_credit": (100, 200),
+    "user_rollover_ceiling_infinite": (100, float("inf")),
+    "user_rollover_ceiling_at_budget": (100, 100),
+    "user_rollover_without_budget": (0, 200),
+}
+
+
+async def _apply_deliveries_served_around_a_reset(
     parity_database: str, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    """Every budgeted row's period and the key's budget window started at _NOW, so of two deliveries applied
-    together, the request served an hour before belongs to the closed period and the one served an hour after to the
-    current one. A due reset the reset job has not advanced yet started the period too, and a customer without a
-    budget of its own follows the proxy's default customer budget or its key's. A customer member follows its
-    unexpired override's clock, and customer rows the reset job never resets, with no finite limit, keep every
-    charge."""
+    """Every budgeted row's period and the key's budget window start at _NOW, and of the two deliveries applied
+    together one was served an hour before and the other an hour after."""
     monkeypatch.setenv("DATABASE_URL", parity_database)
     _seed_customer_hierarchy(parity_database)
     clock: Final = {"duration": "1d", "reset_at": _NOW if scenario == "reset_due" else _NOW + timedelta(days=1)}
@@ -820,11 +809,19 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
                 "UPDATE \"LiteLLM_VerificationToken\" "
                 "SET metadata = metadata || '{\"end_user_budget_id\": \"budget\"}'::jsonb"
             )
+        if scenario in _USER_ROLLOVER_BUDGETS:
+            connection.execute(
+                'UPDATE "LiteLLM_UserTable" SET max_budget=%s, rollover_max_budget=%s', _USER_ROLLOVER_BUDGETS[scenario]
+            )
+        if scenario == "member_rollover_credit":
+            connection.execute("UPDATE \"LiteLLM_BudgetTable\" SET rollover_max_budget=200 WHERE budget_id='budget'")
     period_clock: Final = PeriodClock(
         BudgetResetSettings(),
         "budget" if scenario == "default_customer_budget" else None,
         lambda: _NOW + timedelta(hours=2),
+        False,
     )
+    monkeypatch.setattr(litellm, "budget_rollover", scenario == "global_rollover")
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     await client.db.connect()
     try:
@@ -838,10 +835,40 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
                 prisma_client=client,
                 writer=DBSpendUpdateWriter(),
                 proxy_logging_obj=proxy_server.proxy_logging_obj,
-                period_clock=lambda: period_clock,
+                period_clock=live_period_clock if scenario == "global_rollover" else lambda: period_clock,
             )
     finally:
         await client.db.disconnect()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "own_key_clock",
+        "key_budget_tier",
+        "reset_due",
+        "default_customer_budget",
+        "key_customer_budget",
+        "customer_override",
+        "customer_override_expired",
+        "uncapped_customer_budget",
+        "infinite_customer_budget",
+        "user_rollover_ceiling_infinite",
+        "user_rollover_ceiling_at_budget",
+        "user_rollover_without_budget",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_lifetime_and_daily_spend(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """The request served an hour before the period start belongs to the closed period and the one served an hour
+    after to the current one. A due reset the reset job has not advanced yet started the period too, and a customer
+    without a budget of its own follows the proxy's default customer budget or its key's. A customer member follows
+    its unexpired override's clock, and customer rows the reset job never resets, with no finite limit, keep every
+    charge. A user whose rollover settings earn no credit, with an infinite ceiling, one at its budget or no budget,
+    keeps an exact period too."""
+    await _apply_deliveries_served_around_a_reset(parity_database, monkeypatch, scenario)
 
     with psycopg.connect(parity_database) as connection:
         period_spend: Final = {
@@ -861,6 +888,35 @@ async def test_a_delivery_served_before_the_current_budget_period_adds_only_to_l
         assert connection.execute(
             'SELECT date, spend FROM "LiteLLM_DailyUserSpend" ORDER BY date'
         ).fetchall() == [("2026-11-01", 0.25), ("2026-11-02", 0.5)]
+
+
+_TABLES_CARRYING_THE_CLOSED_PERIOD: Final = {
+    "global_rollover": (*_BUDGETED_TABLES, *_CUSTOMER_TABLES),
+    "user_rollover_credit": ("LiteLLM_UserTable",),
+    "member_rollover_credit": ("LiteLLM_TeamMembership",),
+}
+
+
+@pytest.mark.parametrize("scenario", list(_TABLES_CARRYING_THE_CLOSED_PERIOD))
+@pytest.mark.asyncio
+async def test_a_late_delivery_keeps_counting_where_the_reset_carries_the_closed_period_forward(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Rollover carries the closed period's overage into the next one, and rollover credit is granted from the spend
+    the closed period ended with, so those rows keep counting the late charge toward the current period as before,
+    while every other row and the key's budget window still leave it out."""
+    await _apply_deliveries_served_around_a_reset(parity_database, monkeypatch, scenario)
+
+    carrying: Final = _TABLES_CARRYING_THE_CLOSED_PERIOD[scenario]
+    with psycopg.connect(parity_database) as connection:
+        period_spend: Final = {
+            table: connection.execute(sql.SQL("SELECT spend FROM {}").format(sql.Identifier(table))).fetchall()
+            for table in (*_BUDGETED_TABLES, *_CUSTOMER_TABLES)
+        }
+        assert period_spend == {table: [(0.75,)] if table in carrying else [(0.5,)] for table in period_spend}
+        assert connection.execute('SELECT spend FROM "LiteLLM_BudgetWindowSpend"').fetchall() == [(0.5,)]
+        assert connection.execute('SELECT total_spend FROM "LiteLLM_VerificationToken"').fetchall() == [(0.75,)]
+        assert connection.execute('SELECT total_spend FROM "LiteLLM_TeamMembership"').fetchall() == [(0.75,)]
 
 
 @pytest.mark.parametrize("correction_order", ["before", "after"])
