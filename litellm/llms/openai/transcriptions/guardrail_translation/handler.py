@@ -629,9 +629,11 @@ def _glue_changes(runs: Iterator[tuple[tuple[str, str], ...]]) -> Mapping[str, s
     )
 
 
-def _symbol_glue(glue: str, glue_changes: Mapping[str, str], symbol_characters: frozenset[str]) -> str:
+def _symbol_glue(glue: str, glue_changes: Mapping[str, str], symbol_characters: frozenset[str], rewritten: bool) -> str:
     if glue in glue_changes:
         return glue_changes[glue]
+    if rewritten:
+        return ""
     return "".join(character for character in glue if character not in symbol_characters)
 
 
@@ -650,17 +652,25 @@ def _reglued(
     copy: str, original: str, change: str, glue: tuple[Mapping[str, str], Mapping[str, str]], symbols: frozenset[str]
 ) -> str | None:
     copy_lead, copy_trail = _punctuation_around(copy)
-    original_lead, original_trail = _punctuation_around(original)
+    (original_lead, change_lead), (original_trail, change_trail) = _edges(original, change)
     if not (copy_lead.endswith(original_lead) and copy_trail.startswith(original_trail)):
         return None if _glues_a_symbol(copy, original, symbols) else _carried_token(copy, original, change)
     before, after = glue
     lead_glue: Final = copy_lead.removesuffix(original_lead)
     trail_glue: Final = copy_trail.removeprefix(original_trail)
     symbol_characters: Final = frozenset("".join(symbols))
+    carried: Final = _carried_token(copy[len(lead_glue) : len(copy) - len(trail_glue)], original, change)
+    repunctuated: Final = not _changed(original, change)
+    lead_written: Final = (repunctuated and change_lead != original_lead) or (
+        carried.startswith(lead_glue) and not original.startswith(lead_glue)
+    )
+    trail_written: Final = (repunctuated and change_trail != original_trail) or (
+        carried.endswith(trail_glue) and not original.endswith(trail_glue)
+    )
     return (
-        _symbol_glue(lead_glue, before, symbol_characters)
-        + _carried_token(copy[len(lead_glue) : len(copy) - len(trail_glue)], original, change)
-        + _symbol_glue(trail_glue, after, symbol_characters)
+        _symbol_glue(lead_glue, before, symbol_characters, lead_written)
+        + carried
+        + _symbol_glue(trail_glue, after, symbol_characters, trail_written)
     )
 
 

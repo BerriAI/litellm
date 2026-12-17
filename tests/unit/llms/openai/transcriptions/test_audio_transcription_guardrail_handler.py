@@ -2397,6 +2397,47 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "changes",
+        [
+            (("-", " "),),
+            (("-", " "), (",", ";")),
+            (("-", " "), ("free", "[X]")),
+            (("-", " "), ('"', "'")),
+        ],
+    )
+    async def test_respacing_hyphens_the_words_split_on_never_doubles_the_punctuation_in_text(
+        self, changes: tuple[tuple[str, str], ...]
+    ):
+        class FirstTextOnlyReplacements(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [reduce(lambda text, change: text.replace(*change), changes, inputs["texts"][0])]}
+
+        text: Final = (
+            'This program is "free", non-commercially licensed, open source, and well-known so a self-employed '
+            "person can run it, reuse it, and share it."
+        )
+        spoken: Final = re.sub(r"[^\w\s]", "", text.replace("-", " ")).split()
+        reply: Final = reduce(lambda edited, change: edited.replace(*change), changes, text)
+        response: Final = TranscriptionResponse(
+            text=text,
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyReplacements(guardrail_name="first_text_replacements")
+        )
+
+        assert result.text.replace("-", " ") == reply
+        assert " ".join(word["word"] for word in result.words) == reply
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("sentences", "spoken", "name", "mask", "expected"),
         [
             (
