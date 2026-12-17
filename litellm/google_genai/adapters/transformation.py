@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
