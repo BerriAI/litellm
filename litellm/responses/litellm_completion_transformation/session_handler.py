@@ -689,10 +689,41 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 
-async def _spend_logs_along(
-    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[object], path: tuple[str, ...]
+def _end_time(spend_log: Mapping[str, object]) -> str:
+    return str(spend_log.get("endTime") or "")
+
+
+def _rows_the_path_names(
+    spend_logs: Sequence[Mapping[str, object]], path: Sequence[str], continued_by: Mapping[str, object]
 ) -> Sequence[Mapping[str, object]]:
-    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+    """One row per id in the path. An id that is a row's ``request_id`` names that row alone, so a path stored before
+    the provider's id had a column of its own never picks up a later row whose provider repeated the id. Any other id
+    is a provider's, and names the newest row carrying it that ended no later than the turn continuing the path."""
+    by_request_id: Final = {spend_log.get("request_id"): spend_log for spend_log in spend_logs}
+    latest_end: Final = _end_time(continued_by)
+    carrying_provider_id: Final = [spend_log for spend_log in spend_logs if _end_time(spend_log) <= latest_end]
+    named: Final = (
+        by_request_id.get(row_id)
+        or max(
+            (spend_log for spend_log in carrying_provider_id if spend_log.get("provider_response_id") == row_id),
+            key=_end_time,
+            default=None,
+        )
+        for row_id in path
+    )
+    return list({id(spend_log): spend_log for spend_log in named if spend_log is not None}.values())
+
+
+async def _spend_logs_along(
+    read_spend_logs: _ReadSpendLogs,
+    request_ids: Sequence[object],
+    path: tuple[str, ...],
+    continued_by: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
+    return _in_path_order(
+        _rows_the_path_names(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path, continued_by),
+        path,
+    )
 
 
 async def _with_session_turns_before(
@@ -722,7 +753,7 @@ async def _with_turns_before_missed_lookups(
             read_spend_logs,
             request_ids,
             (*unread_path, *path),
-            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path, spend_logs[0]), *spend_logs),
             depth + 1,
         )
     if first_turns_path is not None:
@@ -1179,7 +1210,10 @@ class ResponsesSessionHandler:
             path = _path_through_referenced_rows([referenced_row], [str(key) for key in row_keys])
             spend_logs = (
                 await _with_turns_before_missed_lookups(
-                    read_spend_logs, row_keys, path, await _spend_logs_along(read_spend_logs, row_keys, path)
+                    read_spend_logs,
+                    row_keys,
+                    path,
+                    await _spend_logs_along(read_spend_logs, row_keys, path, referenced_row),
                 )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, row_keys)

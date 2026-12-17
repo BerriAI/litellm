@@ -1800,6 +1800,55 @@ async def test_a_response_id_one_owner_received_twice_replays_only_the_newest_co
 
 
 @pytest.mark.asyncio
+async def test_a_path_stored_before_the_upgrade_replays_only_the_rows_it_names():
+    """An old path names its turns by the provider's id, which was their request_id. A newer row of the same owner
+    whose provider repeated that id is another conversation's turn."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("resp_old_root", "key", "old-session", "2026-01-01T00:00:01", "", ""),
+            ("resp_old_child", "key", "old-session", "2026-01-01T00:00:02", "", ""),
+            ("row-unrelated", "key", "new-session", "2026-01-01T00:00:03", "", ""),
+        ],
+        metadata={
+            "resp_old_root": _stored_path(),
+            "resp_old_child": _stored_path("resp_old_root"),
+            "row-unrelated": _stored_path(),
+        },
+        provider_response_ids={"row-unrelated": "resp_old_root"},
+    )
+
+    assert await _history_request_ids(sqlite_db, "resp_old_child") == ["resp_old_root", "resp_old_child"]
+
+
+@pytest.mark.asyncio
+async def test_a_path_naming_a_missed_turn_by_a_repeated_provider_id_replays_the_newest_turn_before_its_end():
+    """A turn whose lookup missed is named by its provider id. When the provider repeated that id, the turn the path
+    means is the newest one carrying it that ended no later than the turn being continued."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-earlier", "key", "earlier-session", "2026-01-01T00:00:01", "", ""),
+            ("row-root", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ("row-later", "key", "later-session", "2026-01-01T00:00:04", "", ""),
+        ],
+        metadata={
+            "row-earlier": _stored_path(),
+            "row-root": _stored_path(),
+            "row-child": _stored_path("resp_static"),
+            "row-later": _stored_path(),
+        },
+        provider_response_ids={
+            "row-earlier": "resp_static",
+            "row-root": "resp_static",
+            "row-child": "resp_child",
+            "row-later": "resp_static",
+        },
+    )
+
+    assert await _history_request_ids(sqlite_db, "resp_child") == ["row-root", "row-child"]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_continuing_a_session_stored_before_paths_existed_records_every_turn_it_replayed():
     """The legacy replay feeds the whole session to the model, so the new turn's path must name all of it."""
     fake_prisma_client: Final = _FakePrismaClient(
