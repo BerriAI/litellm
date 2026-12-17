@@ -32,7 +32,9 @@ class ZscalerAIGuardStreamingParams(BaseModel):
         default=None,
         description=(
             "Hold streamed text until Zscaler AI Guard allows it, so a blocked response never reaches the client. "
-            "Off by default, which streams text live and scans it every streaming_sampling_rate chunks."
+            "Off by default, which streams text live and scans it every streaming_sampling_rate chunks. A policy "
+            "pipeline step holds the stream unless this is false. List this guardrail before any live guardrail, "
+            "because a live one that blocks partway leaves only the cut-off text for this one to scan."
         ),
     )
     streaming_buffer_release_on_scan: bool | None = Field(
