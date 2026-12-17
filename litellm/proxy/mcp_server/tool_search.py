@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final, Protocol, SupportsIndex, SupportsInt, T
 import anyio
 from anyio import to_process
 from anyio.lowlevel import RunVar
-from pydantic import JsonValue, SecretStr, ValidationError
+from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import Buffer, ReadOnly, Required, assert_never
 
 import litellm
@@ -530,12 +530,18 @@ _MCP_TOOL_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
 
 _MCP_TOOL_CALL_DEFINITION: Final[VirtualToolDefinition] = {
     "name": MCP_TOOL_CALL_TOOL_NAME,
-    "description": "Call an MCP tool by name with the given arguments.",
+    "description": (
+        "Fallback discovery invoker: call an MCP tool by name with its flat, "
+        "tool-specific arguments. Prefer direct tool calls when the tool is already exposed."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "tool_name": {"type": "string", "description": "The exact name of the MCP tool to call."},
-            "arguments": {"type": "object", "description": "Arguments to pass to the tool."},
+            "arguments": {
+                "type": "object",
+                "description": "Flat, tool-specific arguments matching the target tool's inputSchema.",
+            },
         },
         "required": _json_array("tool_name"),
     },
@@ -601,16 +607,60 @@ _MCP_PROXY_SCHEMA_DEFINITION: Final[VirtualToolDefinition] = {
 
 _MCP_PROXY_CALL_DEFINITION: Final[VirtualToolDefinition] = {
     "name": MCP_PROXY_CALL_TOOL_NAME,
-    "description": "Call an accessible MCP tool by opaque ID with schema-valid arguments.",
+    "description": (
+        "Fallback discovery invoker: call an accessible MCP tool by opaque ID with schema-valid, "
+        "flat tool-specific arguments."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "tool_id": {"type": "string", "description": "Opaque ID from search_tools."},
-            "arguments": {"type": "object", "description": "Arguments validated against the selected tool schema."},
+            "arguments": {
+                "type": "object",
+                "description": "Flat, tool-specific arguments validated against the selected tool schema.",
+            },
         },
         "required": _json_array("tool_id"),
     },
 }
+
+
+_TOOL_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def extract_forwarded_tool_arguments(
+    raw_args: Mapping[str, object],
+    id_key: str,
+) -> object:
+    """Return tool arguments from a virtual invocation payload.
+
+    Canonical callers pass ``arguments`` as an object. If ``arguments`` is
+    omitted (or ``None``) and tool-specific parameters were supplied directly
+    at top level alongside ``id_key``, forward those flat parameters.
+    """
+    if "arguments" in raw_args:
+        nested: Final = raw_args["arguments"]
+        if nested is not None:
+            return nested
+    flat_args: Final = {k: v for k, v in raw_args.items() if k not in {id_key, "arguments"}}
+    if flat_args:
+        return flat_args
+    if "arguments" in raw_args:
+        return raw_args["arguments"]
+    return {}
+
+
+def validate_forwarded_tool_arguments(
+    raw_args: Mapping[str, object],
+    id_key: str,
+) -> Mapping[str, JsonValue] | None:
+    extracted: Final = extract_forwarded_tool_arguments(raw_args, id_key=id_key)
+    if not isinstance(extracted, dict):
+        return None
+    try:
+        return _TOOL_ARGUMENTS_ADAPTER.validate_python(extracted)
+    except ValidationError:
+        return None
 
 
 def get_virtual_tool_definitions() -> tuple[VirtualToolDefinition, ...]:
@@ -850,8 +900,8 @@ async def handle_mcp_proxy_tool(
     if name != MCP_PROXY_CALL_TOOL_NAME:
         raise HTTPException(status_code=400, detail=f"Unknown MCP proxy tool: {name}")
 
-    tool_arguments: Final = arguments.get("arguments", {})
-    if not isinstance(tool_arguments, dict):
+    tool_arguments: Final = validate_forwarded_tool_arguments(arguments, id_key="tool_id")
+    if tool_arguments is None:
         return _text_tool_result("arguments must be an object", is_error=True)
     validation_error: Final = await _tool_argument_validation_error(tool.input_schema, tool_arguments)
     if validation_error is not None:

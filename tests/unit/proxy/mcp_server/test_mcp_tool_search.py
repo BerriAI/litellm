@@ -193,12 +193,11 @@ FAKE_VECTORS: dict[str, Vector] = {
 }
 
 
-
-
 def _paged_params():
     from mcp.types import PaginatedRequestParams
 
     return PaginatedRequestParams()
+
 
 class RecordingEmbedder:
     def __init__(self) -> None:
@@ -1484,7 +1483,8 @@ class TestDispatchVirtualMcpTool:
         sentinel_logging_obj = object()
         with (
             patch.object(
-                mcp_operations, "_build_virtual_call_logging_obj",
+                mcp_operations,
+                "_build_virtual_call_logging_obj",
                 new_callable=AsyncMock,
                 return_value=sentinel_logging_obj,
             ) as mock_build,
@@ -1617,7 +1617,9 @@ class TestCaptureHostProgressCallback:
     @pytest.mark.parametrize("token", ["tok12345", 12345, 0])
     @pytest.mark.parametrize("message", [None, "halfway"])
     @pytest.mark.parametrize("delivery_error", [None, RuntimeError("request stream closed")])
-    async def test_forwards_progress_on_originating_request(self, _mcp_request_ctx, token, message, delivery_error) -> None:
+    async def test_forwards_progress_on_originating_request(
+        self, _mcp_request_ctx, token, message, delivery_error
+    ) -> None:
         from mcp.server.connection import Connection
         from mcp.server.session import ServerSession
         from mcp.shared.dispatcher import DispatchContext
@@ -1830,7 +1832,9 @@ def _caller(
             _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
         ),
         pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
-        pytest.param(_PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"
+        ),
         pytest.param(
             _PROXY_KEYWORD,
             _ranking(model="key-emb"),
@@ -1886,7 +1890,9 @@ async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
     )
 
 
-def _catalog_for(**kwargs: object) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+def _catalog_for(
+    **kwargs: object,
+) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
     tools: Final = (
         [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
     )
@@ -1975,6 +1981,7 @@ async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_eithe
     search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "mcp_tool_search", {})
+
     async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
         raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
 
@@ -2196,10 +2203,15 @@ async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_mod
         None
         if agent_models is None
         else AgentResponse(
-            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(agent_models)}
+            agent_id="agent-1",
+            agent_name="agent",
+            agent_card_params={},
+            object_permission={"models": list(agent_models)},
         )
     )
-    caller: Final = key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    caller: Final = (
+        key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    )
     with (
         patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
             "litellm.proxy.proxy_server.llm_router", router
@@ -2256,3 +2268,85 @@ async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
         "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
         "on the key, its team or litellm_settings.mcp_tool_search",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "id_key", "expected"),
+    [
+        ({"tool_name": "math-add", "arguments": {"a": 1, "b": 2}}, "tool_name", {"a": 1, "b": 2}),
+        ({"tool_name": "math-add", "a": 1, "b": 2}, "tool_name", {"a": 1, "b": 2}),
+        ({"tool_name": "math-add", "arguments": None, "a": 0, "flag": False}, "tool_name", {"a": 0, "flag": False}),
+        ({"tool_id": "opaque-1", "x": "hello"}, "tool_id", {"x": "hello"}),
+        ({"tool_id": "opaque-1", "arguments": "not-an-object"}, "tool_id", "not-an-object"),
+        ({"tool_id": "opaque-1", "arguments": None}, "tool_id", None),
+        ({"tool_id": "opaque-1"}, "tool_id", {}),
+    ],
+)
+def test_extract_forwarded_tool_arguments_supports_canonical_and_flat_payloads(
+    raw_args: dict[str, object], id_key: str, expected: object
+) -> None:
+    from litellm.proxy.mcp_server.tool_search import extract_forwarded_tool_arguments
+
+    assert extract_forwarded_tool_arguments(raw_args, id_key=id_key) == expected
+
+
+@pytest.mark.asyncio
+async def test_virtual_mcp_tool_call_forwards_flat_top_level_arguments() -> None:
+    uak = UserAPIKeyAuth(api_key="k", object_permission=_make_perm(mcp_tool_search_enabled=True))
+    with patch(  # test-quality-ok: dispatch routing is the subject; handle_mcp_tool_call is faked like sibling tests
+        "litellm.proxy.mcp_server.tool_search.handle_mcp_tool_call",
+        new_callable=AsyncMock,
+        return_value="CALL_RESULT",
+    ) as mock_call:
+        result = await mcp_operations._dispatch_virtual_mcp_tool(
+            name=MCP_TOOL_CALL_TOOL_NAME,
+            arguments={"tool_name": "math-add", "a": 3, "b": 4},
+            user_api_key_auth=uak,
+            client_ip=None,
+        )
+
+    assert result == "CALL_RESULT"
+    assert mock_call.await_args is not None
+    assert mock_call.await_args.kwargs["tool_name"] == "math-add"
+    assert mock_call.await_args.kwargs["arguments"] == {"a": 3, "b": 4}
+
+
+@pytest.mark.asyncio
+async def test_mcp_proxy_call_tool_accepts_flat_arguments_and_validates_against_schema() -> None:
+    from mcp.types import TextContent
+
+    from litellm.proxy.mcp_server.tool_search import (
+        MCP_PROXY_CALL_TOOL_NAME,
+        handle_mcp_proxy_tool,
+        mcp_proxy_tool_id,
+        with_mcp_proxy_identity,
+    )
+
+    tool = with_mcp_proxy_identity(
+        Tool(
+            name="statsig-get_gate",
+            description="Get a Statsig gate by ID",
+            inputSchema={
+                "type": "object",
+                "properties": {"gate_id": {"type": "string"}},
+                "required": ["gate_id"],
+            },
+        ),
+        server_id="srv-statsig",
+    )
+    uak = UserAPIKeyAuth(api_key="k", object_permission=_make_perm(mcp_tool_search_enabled=True))
+    with patch(  # test-quality-ok: proxy call argument extraction and schema validation are under test
+        "litellm.proxy.mcp_server.tool_search.handle_mcp_tool_call",
+        new_callable=AsyncMock,
+        return_value=CallToolResult(content=[TextContent(type="text", text="gate-ok")], is_error=False),
+    ) as mock_call:
+        result = await handle_mcp_proxy_tool(
+            name=MCP_PROXY_CALL_TOOL_NAME,
+            arguments={"tool_id": mcp_proxy_tool_id(tool), "gate_id": "checkout_v2"},
+            user_api_key_dict=uak,
+            resolved_tool=tool,
+        )
+
+    assert result.is_error is False
+    assert mock_call.await_args is not None
+    assert mock_call.await_args.kwargs["arguments"] == {"gate_id": "checkout_v2"}
