@@ -6629,8 +6629,8 @@ class ProxyConfig:
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
-        if bucket_config is not None and isinstance(last_good_bucket_config, RunningBucketConfig):
-            save_synced_bucket_config(os.environ, last_good_bucket_config, bucket_config)
+        if bucket_config is not None and self._running_bucket_config is not None:
+            save_synced_bucket_config(os.environ, self._running_bucket_config, bucket_config)
         if bucket_config is not None:
             self._running_bucket_config = RunningBucketConfig(bucket_config)
 

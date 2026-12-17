@@ -2072,9 +2072,21 @@ async def test_a_running_worker_keeps_the_bucket_config_it_last_synced_when_the_
     assert "v2_callback" in litellm.success_callback
 
 
+async def _database_sync(worker):
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+
+async def _admin_ui_config_read(worker):
+    await worker.get_config()
+
+
 @pytest.mark.asyncio
-async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_running_worker_synced(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    "running_worker_read",
+    [pytest.param(_database_sync, id="database-sync"), pytest.param(_admin_ui_config_read, id="admin-ui-read")],
+)
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_running_worker_read_last(
+    monkeypatch, tmp_path, running_worker_read
 ):
     objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
     _serve_bucket_config(monkeypatch, tmp_path, objects)
@@ -2085,9 +2097,10 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_runn
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
-    await running_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    await running_worker_read(running_worker)
+    await _database_sync(running_worker)
     objects.clear()
-    await running_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    await _database_sync(running_worker)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
 
