@@ -3104,7 +3104,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     else:
                         parts.append({"type": "text", "content": str(part)})
 
-            tool_call_parts = tuple(
+            tool_call_parts: Final = tuple(
                 OpenTelemetry._tool_call_part(tool_call) for tool_call in tool_calls_with_server_tool_calls(msg)
             )
 
