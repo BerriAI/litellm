@@ -463,6 +463,7 @@ version = "1.115.0"
 version_files = [
     "pyproject.toml:^version",
     "litellm/packaging/litellm-proxy/pyproject.toml:^version",
+    "litellm/packaging/litellm-runtime/pyproject.toml:^version",
 ]
 
 [tool.pytest.ini_options]
