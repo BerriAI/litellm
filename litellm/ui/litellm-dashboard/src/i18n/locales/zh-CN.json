@@ -21179,7 +21179,8 @@
       },
       "modelInfo": {
         "label": "模型信息",
-        "readOnly": "只读。这是代理为该模型保存的全部数据字段。请在上方的自定义定价中设置价格。"
+        "readOnlyBadge": "只读",
+        "readOnly": "这是代理为该模型保存的全部数据字段，无法在此处编辑。请在上方的自定义定价中设置价格。"
       },
       "litellmParams": {
         "label": "LiteLLM 参数",

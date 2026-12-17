@@ -21571,7 +21571,8 @@
       },
       "modelInfo": {
         "label": "Model Info",
-        "readOnly": "Read only. These are all of the data fields the proxy holds for this model. Set prices under Custom pricing above."
+        "readOnlyBadge": "Read only",
+        "readOnly": "These are all of the data fields the proxy holds for this model. They cannot be edited here. Set prices under Custom pricing above."
       },
       "litellmParams": {
         "label": "LiteLLM Params",

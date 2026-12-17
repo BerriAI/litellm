@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleHelp, TriangleAlert } from "lucide-react";
+import { CircleHelp, Lock, TriangleAlert } from "lucide-react";
 import type { Dayjs } from "dayjs";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
@@ -700,12 +700,18 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             )}
 
             <div>
-              <FieldLabel>{t("modelInfoEditForm.fields.modelInfo.label")}</FieldLabel>
+              <FieldLabel>
+                {t("modelInfoEditForm.fields.modelInfo.label")}
+                <Badge variant="secondary" className="ml-2 gap-1">
+                  <Lock className="size-3" aria-hidden />
+                  {t("modelInfoEditForm.fields.modelInfo.readOnlyBadge")}
+                </Badge>
+              </FieldLabel>
               {isEditing && (
                 <p className="text-sm text-muted-foreground">{t("modelInfoEditForm.fields.modelInfo.readOnly")}</p>
               )}
               <Display>
-                <pre className="mt-1 overflow-auto rounded-sm bg-muted p-2 text-xs">
+                <pre className="mt-1 max-h-96 cursor-default overflow-auto rounded-sm border border-dashed bg-muted p-2 text-xs text-muted-foreground">
                   {JSON.stringify(localModelData.model_info, null, 2)}
                 </pre>
               </Display>
@@ -733,7 +739,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                 </FormField>
               ) : (
                 <Display>
-                  <pre className="mt-1 overflow-auto rounded-sm bg-muted p-2 text-xs">
+                  <pre className="mt-1 max-h-96 cursor-default overflow-auto rounded-sm border border-dashed bg-muted p-2 text-xs text-muted-foreground">
                     {JSON.stringify(localModelData.litellm_params, null, 2)}
                   </pre>
                 </Display>

@@ -203,7 +203,8 @@ describe("ModelInfoEditForm custom pricing toggle", () => {
   it("shows Model Info as text with no editable box", () => {
     renderForm({ modelInfo: { ...costMapPrices, mode: "chat" } });
 
-    expect(screen.getByText(/Read only\. These are all of the data fields/)).toBeInTheDocument();
+    expect(screen.getByText("Read only")).toBeInTheDocument();
+    expect(screen.getByText(/They cannot be edited here/)).toBeInTheDocument();
     expect(screen.getByText(/"mode": "chat"/)).toBeInTheDocument();
     expect(screen.queryByDisplayValue(/"mode": "chat"/)).not.toBeInTheDocument();
   });
