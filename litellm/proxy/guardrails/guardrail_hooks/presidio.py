@@ -2140,7 +2140,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         return "\n".join(result_lines).encode("utf-8")
 
-    def _unmask_responses_api_completed_chunk(self, chunk: object, pii_tokens: dict[str, str]) -> None:
+    def _unmask_responses_api_completed_chunk(
+        self, chunk: object, pii_tokens: Mapping[str, str], reused: _TokenCounts
+    ) -> None:
         """
         Unmask PII tokens in-place for a ``response.completed`` / ``response.incomplete`` Responses API event.
 
@@ -2159,9 +2161,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for content_block in content:
                 if isinstance(content_block, dict):
                     if isinstance(content_block.get("text"), str):
-                        content_block["text"] = self._unmask_pii_text(content_block["text"], pii_tokens)
+                        content_block["text"] = self._unmask_pii_text(content_block["text"], pii_tokens, reused)
                 elif hasattr(content_block, "text") and isinstance(content_block.text, str):
-                    content_block.text = self._unmask_pii_text(content_block.text, pii_tokens)
+                    content_block.text = self._unmask_pii_text(content_block.text, pii_tokens, reused)
 
     def _unmasked_text_chunk(
         self,
@@ -2310,7 +2312,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         held_text = {}
                     chunk_type = getattr(chunk, "type", None)
                     if chunk_type in ("response.completed", "response.incomplete") and pii_tokens:
-                        self._unmask_responses_api_completed_chunk(chunk, dict(pii_tokens))
+                        self._unmask_responses_api_completed_chunk(chunk, pii_tokens, reused)
                     saw_non_chat_chunk = True
                     yield chunk
 
