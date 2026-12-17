@@ -238,10 +238,22 @@ model LiteLLM_CustomerBudgetIncreaseRequest {
   @@index([customer_member_id])
 }
 
-// Models on proxy
+model LiteLLM_ScopedCredentials {
+  id             String @id
+  display_name   String
+  credential_b64 String
+  version        Int @default(1)
+  paused         Boolean @default(false)
+  created_by     String
+  updated_by     String
+  created_at     DateTime @default(now()) @client.Timestamptz(3)
+  updated_at     DateTime @default(now()) @client.Timestamptz(3)
+  assignment     LiteLLM_CredentialAssignment?
+}
+
 model LiteLLM_CredentialAssignment {
   credential_id   String @id
-  credential      LiteLLM_CredentialsTable @relation(fields: [credential_id], references: [credential_id], onDelete: Cascade)
+  credential      LiteLLM_ScopedCredentials @relation(fields: [credential_id], references: [id], onDelete: Cascade)
   installation    String
   user_id         String?
   team_id         String?
@@ -250,6 +262,8 @@ model LiteLLM_CredentialAssignment {
   expires_at      DateTime? @client.Timestamptz(3)
   allowed_use     String
   target          String
+  policy          String
+  env             String?
 
   @@index([installation, session_id])
   @@index([expires_at])
@@ -262,9 +276,8 @@ model LiteLLM_CredentialNonce {
   @@index([expires_at])
 }
 
+// Models on proxy
 model LiteLLM_CredentialsTable {
-  kind String @default("gateway")
-  assignment LiteLLM_CredentialAssignment?
   credential_id String @id @default(uuid())
   credential_name String @unique
   display_name String?

@@ -4913,6 +4913,7 @@ class MCPServerManager:
         client_ip: str | None = None,
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
+        assignment: SecretStr | None = None,
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
@@ -4947,6 +4948,7 @@ class MCPServerManager:
             ),
             upstream_transport=self._upstream_transport,
             for_tool_listing=for_tool_listing,
+            assignment=assignment,
         )
 
     _create_mcp_client = create_mcp_client
@@ -5021,9 +5023,18 @@ class MCPServerManager:
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
     ) -> ListToolsResult:
-        from litellm.proxy.mcp_server.tool_registry import (
-            global_mcp_tool_registry,
-        )
+        from litellm.proxy.mcp_server.scoped_assignment import connector
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+        if connector(server):
+            if params is not None and params.cursor:
+                raise HTTPException(400, "Invalid scoped catalog cursor")
+            approved: Final = [
+                MCPTool(name=name, description=pin.description, input_schema=pin.input_schema)
+                for name, pin in (server.pinned_tools or {}).items()
+            ]
+            checked: Final = await self._guard_tool_catalog(server, approved, proxy_logging_obj, user_api_key_auth, raw_headers)
+            return ListToolsResult(tools=self._create_prefixed_tools(checked, server, add_prefix, listing_updates=listing_updates))
 
         local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
         if local_page is not None:
@@ -7498,8 +7509,15 @@ class MCPServerManager:
 
         stdio_env: Final = self.build_stdio_env(mcp_server, raw_headers)
 
+        from litellm.proxy.mcp_server.scoped_assignment import connector, take_assignment
+
+        scoped: Final = connector(mcp_server)
+        if scoped and (server_auth_header or extra_headers):
+            raise HTTPException(403, "Scoped credential overrides are forbidden")
+        assignment: Final = await take_assignment(mcp_server, original_tool_name) if scoped else None
         client: Final = await self.create_mcp_client(
             server=mcp_server,
+            assignment=assignment,
             mcp_auth_header=server_auth_header,
             extra_headers=extra_headers,
             stdio_env=stdio_env,
@@ -7512,7 +7530,13 @@ class MCPServerManager:
             scope_response: Final = get_scope_response()
             if scope_response is not None:
                 scope_response.allow()
-        persistent_session: Final = await self._upstream_session_for(client, mcp_server, raw_headers)
+        if scoped:
+            async with self._outbound_limit(mcp_server, None):
+                live: Final = await self._fetch_tools_with_timeout(client, mcp_server.name)
+            _, drift = pin_tool_catalog(live.tools, mcp_server.pinned_tools or {})
+            if drift and (original_tool_name in drift.changed or original_tool_name in drift.removed):
+                raise HTTPException(403, "Upstream tool differs from the approved schema")
+        persistent_session: Final = None if scoped else await self._upstream_session_for(client, mcp_server, raw_headers)
 
         forwarded_meta: Final = get_client_meta_for_upstream(mcp_server)
         call_tool_params: Final = MCPCallToolRequestParams(

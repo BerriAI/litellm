@@ -738,8 +738,8 @@ from litellm.proxy.config_resolvers.settings_rules import (
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
+from litellm.proxy.credential_endpoints.exchange import router as scoped_credential_router
 from litellm.proxy.credential_endpoints.scoped import expire_scoped_credentials
-from litellm.proxy.credential_endpoints.scoped import router as scoped_credential_router
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
     rust_connections,

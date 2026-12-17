@@ -1279,17 +1279,6 @@ if MCP_AVAILABLE:
                 "message": f"An unexpected error occurred: {e}",
             }
 
-    async def _scoped_tool_token(request: Request, server: MCPServer | None) -> str | None:
-        if "x-scoped-assertion" not in request.headers:
-            return None
-        from fastapi import HTTPException
-
-        from litellm.proxy.credential_endpoints.scoped import tool_token
-
-        if server is None or server.auth_type != MCPAuth.true_passthrough:
-            raise HTTPException(403, "Scoped credentials require a pass-through server")
-        return await tool_token(request, server.server_id)
-
     async def _execute_rest_mcp_tool(
         request: Request,
         tool_name: str,
@@ -1331,7 +1320,6 @@ if MCP_AVAILABLE:
             if target_server is not None and target_server.auth_type in _CLIENT_FORWARDED_TOKEN_AUTH_TYPES
             else None
         )
-        scoped_token: Final = await _scoped_tool_token(request, target_server)
         tool_start_time: Final = datetime.now()
         executed: Final = await execute_mcp_tool(
             name=tool_name,
@@ -1341,15 +1329,11 @@ if MCP_AVAILABLE:
             user_api_key_auth=TypeAdapter(UserAPIKeyAuth | None).validate_python(
                 execution_data.get("user_api_key_auth")
             ),
-            mcp_auth_header=f"Bearer {scoped_token}"
-            if scoped_token
-            else TypeAdapter(str | None).validate_python(execution_data.get("mcp_auth_header")),
+            mcp_auth_header=TypeAdapter(str | None).validate_python(execution_data.get("mcp_auth_header")),
             mcp_server_auth_headers=TypeAdapter(dict[str, dict[str, str]] | None).validate_python(
                 execution_data.get("mcp_server_auth_headers")
             ),
-            oauth2_headers={"Authorization": f"Bearer {scoped_token}"}
-            if scoped_token
-            else user_oauth_extra_headers or caller_oauth2_headers,
+            oauth2_headers=user_oauth_extra_headers or caller_oauth2_headers,
             raw_headers=TypeAdapter(dict[str, str] | None).validate_python(execution_data.get("raw_headers")),
             client_ip=IPAddressUtils.get_mcp_client_ip(request),
             litellm_logging_obj=logging_obj,
@@ -1359,10 +1343,6 @@ if MCP_AVAILABLE:
             guardrail_auth=guardrail_auth,
             flatten_url_elicitation=True,
         )
-        if scoped_token and scoped_token in executed.model_dump_json():
-            from fastapi import HTTPException
-
-            raise HTTPException(502, "Tool returned protected content")
         return executed, tool_start_time
 
     async def _rest_tool_call_server_and_auth(

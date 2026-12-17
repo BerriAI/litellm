@@ -28,7 +28,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, TypeAlias
 
 import httpx2
 from expression import case, tag, tagged_union
@@ -400,7 +400,15 @@ class Byok(LiteLLMBaseModel):
     source: Literal["byok"] = "byok"
 
 
-ApiKeySource = Annotated[SharedKey | Byok, Field(discriminator="source")]
+class ScopedAssignment(LiteLLMBaseModel):
+    """A single-use bearer value resolved for one authorized tool dispatch."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    source: Literal["scoped_assignment"] = "scoped_assignment"
+    value: SecretStr = Field(exclude=True)
+
+
+ApiKeySource: TypeAlias = Annotated[SharedKey | Byok | ScopedAssignment, Field(discriminator="source")]
 
 
 class ApiKeyConfig(HeaderCarrier):

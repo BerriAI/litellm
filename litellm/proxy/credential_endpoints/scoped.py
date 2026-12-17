@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.credential_endpoints.targets import registered_targets, require_target
 from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
 
 router: Final = APIRouter()
@@ -30,18 +31,23 @@ class Principal(BaseModel):
     session: str | None = Field(default=None, min_length=1)
     run: str | None = Field(default=None, min_length=1)
     credential: str | None = Field(default=None, min_length=1)
+    sandbox: str | None = Field(default=None, min_length=1)
+    version: int | None = Field(default=None, ge=1)
     timestamp: int
     nonce: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class Operation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    action: Literal["list", "create", "remove", "end", "renew", "rotate", "delete", "shell", "check"]
+    action: Literal[
+        "list", "create", "remove", "end", "renew", "rotate", "pause", "resume", "delete", "targets", "check"
+    ]
     name: str | None = Field(default=None, min_length=1, max_length=100)
     value: SecretStr | None = Field(default=None, min_length=1, max_length=16384)
     scope: Literal["user", "team", "organization"] = "user"
     temporary: bool = True
     use: Literal["tool", "shell"] | None = None
+    env: str | None = Field(default=None, pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")
     target: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
 
 
@@ -90,6 +96,10 @@ def metadata(row: Mapping[str, object], actor: Principal) -> Mapping[str, object
         "name": row["name"],
         "scope": scope,
         "use": row["use"],
+        "version": row["version"],
+        "paused": row["paused"],
+        "policy": row["policy"],
+        "env": row["env"],
         "target": row["target"],
         "temporary": row["expires"] is not None,
         "expires": row["expires"],
@@ -124,18 +134,15 @@ async def resolve(actor: Principal, use: str, target: str) -> str:
         target,
         True,
     )
-    if not rows or not isinstance(rows[0]["encrypted"], str):
+    if not rows or rows[0]["version"] != actor.version or rows[0]["policy"] != require_target(use, target).revision:
+        raise HTTPException(403, "Credential unavailable")
+    if not isinstance(rows[0]["encrypted"], str):
         raise HTTPException(403, "Credential unavailable")
     value: Final = decrypt_value_helper(rows[0]["encrypted"], "scoped credential")
     if not value:
         raise HTTPException(403, "Credential unavailable")
     audit(actor, use, actor.credential, metadata(rows[0], actor)["scope"])
     return value
-
-
-async def tool_token(request: Request, server_id: str) -> str:
-    actor: Final = await authenticate(request, "tool")
-    return await resolve(actor, "tool", server_id)
 
 
 def encrypt(op: Operation) -> str:
@@ -159,14 +166,23 @@ async def scoped_credentials(request: Request) -> JSONResponse:
 
 
 async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op: Operation) -> Mapping[str, object]:
+    if op.action == "targets":
+        return {
+            "targets": [
+                dict(t.model_dump(), host=t.authority, policy=t.revision) for t in registered_targets().values()
+            ]
+        }
     if op.action == "create":
         if not actor.session:
             raise HTTPException(400, "Missing session")
         if not op.target or not op.use or not op.name:
             raise HTTPException(400, "Missing credential metadata")
+        target: Final = require_target(op.use, op.target)
+        if op.env and op.use != "shell":
+            raise HTTPException(400, "Invalid environment alias")
         if op.scope != "user":
             membership: Final = actor.team if op.scope == "team" else actor.organization
-            if not membership or (not op.temporary and not actor.admin):
+            if not membership or op.temporary or not actor.admin:
                 raise HTTPException(403, "Scope unavailable")
         created: Final = str(uuid.uuid4())
         await db.create(
@@ -181,9 +197,11 @@ async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op:
             actor.session if op.temporary else None,
             op.use,
             op.target,
+            target.revision,
+            op.env,
         )
         audit(actor, op.action, created, op.scope)
-        return {"id": created}
+        return {"id": created, "policy": target.revision, "version": 1}
     if op.action in ("remove", "end", "renew"):
         if not actor.session or (op.action == "remove" and not actor.credential):
             raise HTTPException(400, "Missing session or attachment")
@@ -196,10 +214,6 @@ async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op:
         )
         audit(actor, op.action, actor.credential)
         return {}
-    if op.action == "shell":
-        if op.use != "shell" or not op.target:
-            raise HTTPException(400, "Missing shell target")
-        return {"value": await resolve(actor, "shell", op.target)}
     rows: Final = await db.eligible(
         actor.installation,
         actor.user,
@@ -212,15 +226,21 @@ async def apply_operation(db: ScopedCredentialsRepository, actor: Principal, op:
         False,
     )
     if op.action == "list":
-        return {"items": [metadata(row, actor) for row in rows]}
+        entries: Final = (metadata(row, actor) for row in rows)
+        return {"items": [entry for entry in entries if not entry["paused"] or (not actor.session and entry["manage"])]}
     if not actor.credential or not rows:
         raise HTTPException(403, "Credential unavailable")
     item: Final = metadata(rows[0], actor)
     if op.action == "check":
+        if item["paused"] or require_target(str(item["use"]), str(item["target"])).revision != item["policy"]:
+            raise HTTPException(403, "Credential policy changed")
         return {"item": item}
     if not item["manage"] or item["temporary"]:
         raise HTTPException(403, "Cannot manage credential")
-    await db.manage(actor.credential, actor.user, encrypt(op) if op.action == "rotate" else None)
+    if op.action in ("pause", "resume"):
+        await db.set_paused(actor.credential, actor.user, op.action == "pause")
+    else:
+        await db.manage(actor.credential, actor.user, encrypt(op) if op.action == "rotate" else None)
     audit(actor, op.action, actor.credential, item["scope"])
     return {}
 

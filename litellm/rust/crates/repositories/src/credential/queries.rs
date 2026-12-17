@@ -1,4 +1,4 @@
-//! Reads gateway `LiteLLM_CredentialsTable` rows, the named credentials models refer to by
+//! Reads every `LiteLLM_CredentialsTable` row, the named credentials models refer to by
 //! `litellm_credential_name`.
 
 use sqlx::PgExecutor;
@@ -16,7 +16,7 @@ pub struct Credential {
     pub credential_info: Option<RawJson>,
 }
 
-/// Gateway rows, in no particular order.
+/// Every row, in no particular order.
 pub(super) async fn find_credentials(
     executor: impl PgExecutor<'_>,
 ) -> Result<Vec<Credential>, Error> {
@@ -56,13 +56,12 @@ mod tests {
         let result = sqlx::query(
             r#"
             INSERT INTO "LiteLLM_CredentialsTable" (
-                credential_id, credential_name, credential_values, credential_info, created_by, updated_by, kind
+                credential_id, credential_name, credential_values, credential_info, created_by, updated_by
             )
             VALUES ('credential-1', 'openai-shared', '{"api_key": "encrypted-key"}',
-                    '{"custom_llm_provider": "openai"}', 'admin', 'admin', 'gateway'),
+                    '{"custom_llm_provider": "openai"}', 'admin', 'admin'),
                    ('credential-2', 'azure-shared', '{"api_key": "encrypted-azure", "api_base": "encrypted-base"}',
-                    NULL, 'admin', 'admin', 'gateway'),
-                   ('credential-3', 'private', '{}', NULL, 'admin', 'admin', 'scoped')
+                    NULL, 'admin', 'admin')
             "#,
         )
         .execute(&mut **tx)
@@ -73,7 +72,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
-    async fn reads_only_gateway_credentials(
+    async fn reads_every_credential_row(
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;

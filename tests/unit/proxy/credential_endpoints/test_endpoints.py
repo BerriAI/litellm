@@ -3139,7 +3139,7 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"display_name": display_name, "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        assert table.update.await_args.kwargs["where"] == {"credential_name": "openai-prod", "kind": "gateway"}
+        assert table.update.await_args.kwargs["where"] == {"credential_name": "openai-prod"}
         assert table.update.await_args.kwargs["data"]["display_name"] == display_name
 
     def test_create_rejects_a_control_character_in_display_name(self, restore_credential_list):

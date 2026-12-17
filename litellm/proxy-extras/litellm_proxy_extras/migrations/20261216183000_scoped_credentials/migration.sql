@@ -1,9 +1,19 @@
 SET LOCAL lock_timeout = '10s';
 
-ALTER TABLE "LiteLLM_CredentialsTable" ADD COLUMN "kind" TEXT NOT NULL DEFAULT 'gateway';
+CREATE TABLE "LiteLLM_ScopedCredentials" (
+    "id" TEXT PRIMARY KEY,
+    "display_name" TEXT NOT NULL,
+    "credential_b64" TEXT NOT NULL,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "paused" BOOLEAN NOT NULL DEFAULT FALSE,
+    "created_by" TEXT NOT NULL,
+    "updated_by" TEXT NOT NULL,
+    "created_at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 
 CREATE TABLE "LiteLLM_CredentialAssignment" (
-    "credential_id" TEXT PRIMARY KEY REFERENCES "LiteLLM_CredentialsTable"("credential_id") ON DELETE CASCADE ON UPDATE CASCADE,
+    "credential_id" TEXT PRIMARY KEY REFERENCES "LiteLLM_ScopedCredentials"("id") ON DELETE CASCADE ON UPDATE CASCADE,
     "installation" TEXT NOT NULL,
     "user_id" TEXT,
     "team_id" TEXT,
@@ -12,6 +22,9 @@ CREATE TABLE "LiteLLM_CredentialAssignment" (
     "expires_at" TIMESTAMPTZ(3),
     "allowed_use" TEXT NOT NULL CHECK ("allowed_use" IN ('shell', 'tool')),
     "target" TEXT NOT NULL,
+    "policy" TEXT NOT NULL,
+    "env" TEXT,
+    CHECK ("session_id" IS NULL OR "user_id" IS NOT NULL),
     CHECK (num_nonnulls("user_id", "team_id", "organization_id") = 1),
     CHECK (("session_id" IS NULL) = ("expires_at" IS NULL))
 );
