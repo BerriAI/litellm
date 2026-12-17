@@ -3168,6 +3168,35 @@ async def test_apply_to_output_streaming_anthropic_sse_tool_input_without_pii_is
     assert collected == list(upstream)
 
 
+@pytest.mark.asyncio
+async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal_event_and_hands_back_the_event():
+    event: Final = ResponseCompletedEvent(
+        type="response.completed",
+        response=ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": f"Call {_PHONE}.", "annotations": []}],
+                    }
+                ],
+            }
+        ),
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        _, logged = await guardrail.async_logging_hook(kwargs={"input": "hi"}, result=event, call_type="aresponses")
+
+    assert isinstance(logged, ResponseCompletedEvent)
+    assert logged.response.output_text == "Call <PHONE_NUMBER>."
+    assert event.response.output_text == f"Call {_PHONE}."
+
+
 def _masked_phone(chunks: Iterable[bytes]) -> list[bytes]:
     return [chunk.replace(_PHONE.encode(), b"<PHONE_NUMBER>") for chunk in chunks]
 

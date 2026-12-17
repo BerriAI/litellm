@@ -3,6 +3,7 @@ Tests for litellm.litellm_core_utils.logging_utils — base64 truncation helpers
 """
 
 import asyncio, datetime, importlib, litellm, os, pytest_asyncio
+import copy
 import sys
 import threading
 from itertools import chain
@@ -16,6 +17,7 @@ from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
     _set_duration_in_model_call_details,
     _truncate_base64_in_string,
+    content_leaves,
     format_base64_size,
     truncate_base64_data_uris_in_messages,
     truncate_base64_in_messages,
@@ -1002,3 +1004,19 @@ def test_assemble_complete_response_from_streaming_chunks_4(is_async):
     print("list_streaming_chunks", list_streaming_chunks)
 
     assert len(list_streaming_chunks) == 1
+
+
+def test_content_leaves_tells_a_self_referencing_prompt_from_its_copy_without_recursing():
+    prompt = {"role": "user", "content": "hi"}
+    prompt["metadata"] = {"prompt": prompt}
+    copied = copy.deepcopy(prompt)
+
+    assert content_leaves(prompt) == content_leaves(prompt)
+    assert content_leaves(copied) != content_leaves(prompt)
+
+
+def test_content_leaves_tells_apart_prompts_that_repeat_different_parts():
+    first = {"type": "text", "text": "first"}
+    second = {"type": "text", "text": "second"}
+
+    assert content_leaves([first, second, first]) != content_leaves([second, second, first])
