@@ -867,7 +867,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     daily_reset_time: ReadOnly[str | None]
     tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None
