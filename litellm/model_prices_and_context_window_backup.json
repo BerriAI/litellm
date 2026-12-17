@@ -45833,7 +45833,6 @@
         "input_cost_per_token": 2.3e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 9.6e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45850,7 +45849,6 @@
         "input_cost_per_token": 1e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 8.9e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45867,7 +45865,6 @@
         "input_cost_per_token": 3.5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 2.5e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45884,7 +45881,6 @@
         "input_cost_per_token": 5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 161000,
-        "max_output_tokens": 161000,
         "mode": "chat",
         "output_cost_per_token": 1.5e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45893,6 +45889,7 @@
         "supports_reasoning": false,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_vision": false,
         "deprecation_date": "2027-01-11",
         "deprecation_source": "https://docs.coreweave.com/products/inference/serverless/lifecycle",
         "successor_model": "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1017"
@@ -45902,7 +45899,6 @@
         "input_cost_per_token": 6e-08,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 1.8e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45910,14 +45906,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/deepseek-ai/DeepSeek-V4-Pro-0813": {
         "cache_read_input_token_cost": 4.4e-08,
         "input_cost_per_token": 1.27e-06,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 3.96e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45925,14 +45921,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/deepseek-ai/DeepSeek-V4.1-Flash": {
         "cache_read_input_token_cost": 2e-09,
         "input_cost_per_token": 1.3e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 5.9e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45948,7 +45944,6 @@
         "input_cost_per_token": 3e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45964,11 +45959,11 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 6e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
         "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -45980,7 +45975,6 @@
         "input_cost_per_token": 1e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 3e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -45997,7 +45991,6 @@
         "input_cost_per_token": 1e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 3.4e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46014,7 +46007,6 @@
         "input_cost_per_token": 6e-08,
         "litellm_provider": "coreweave",
         "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 1.5e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46022,14 +46014,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/meta-llama/Llama-3.1-8B-Instruct": {
         "cache_read_input_token_cost": 2.2e-07,
         "input_cost_per_token": 2.2e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 2.2e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46037,14 +46029,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/meta-llama/Llama-3.3-70B-Instruct": {
         "cache_read_input_token_cost": 7.1e-07,
         "input_cost_per_token": 7.1e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 128000,
-        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 7.1e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46052,14 +46044,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/moonshotai/Kimi-K2.6": {
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 6.5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 3.41e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46076,7 +46068,6 @@
         "input_cost_per_token": 6e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 3e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46093,7 +46084,6 @@
         "input_cost_per_token": 5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 2.15e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46102,6 +46092,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_vision": false,
         "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.coreweave.com/products/inference/serverless/lifecycle",
         "successor_model": "coreweave/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B"
@@ -46111,7 +46102,6 @@
         "input_cost_per_token": 5e-08,
         "litellm_provider": "coreweave",
         "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 1.6e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46119,14 +46109,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": {
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 4.7e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46143,7 +46133,6 @@
         "input_cost_per_token": 3e-08,
         "litellm_provider": "coreweave",
         "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 1.7e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46151,14 +46140,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/openai/gpt-oss-20b": {
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-08,
         "litellm_provider": "coreweave",
         "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 1.3e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46166,14 +46155,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/reflection/Beam-1.0-501B-A23B": {
         "cache_read_input_token_cost": 4e-08,
         "input_cost_per_token": 2.6e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46181,14 +46170,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/zai-org/GLM-5.2": {
         "cache_read_input_token_cost": 1.4e-07,
         "input_cost_per_token": 6.2e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 2.42e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46196,14 +46185,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/zai-org/GLM-5.3": {
         "cache_read_input_token_cost": 1.9e-07,
         "input_cost_per_token": 7.5e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 3e-06,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -46211,14 +46200,14 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": false
     },
     "coreweave/zai-org/GLM-5.3-Flash": {
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "coreweave",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 3.8e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -62975,7 +62964,7 @@
     },
     "wandb/meta-llama/Llama-3.1-8B-Instruct": {
         "max_input_tokens": 131072,
-        "max_output_tokens": 131072,
+        "max_output_tokens": 128000,
         "input_cost_per_token": 2.2e-07,
         "output_cost_per_token": 2.2e-07,
         "litellm_provider": "wandb",
@@ -62990,7 +62979,7 @@
         "deprecation_source": "https://docs.wandb.ai/inference/lifecycle",
         "supports_reasoning": true,
         "max_input_tokens": 161000,
-        "max_output_tokens": 161000,
+        "max_output_tokens": 128000,
         "input_cost_per_token": 5e-07,
         "output_cost_per_token": 1.5e-06,
         "litellm_provider": "wandb",
@@ -76803,8 +76792,7 @@
         "cache_read_input_token_cost": 4.4e-08,
         "max_input_tokens": 1048576,
         "supports_prompt_caching": true,
-        "source": "https://trace.wandb.ai/inference/modelsdev/models",
-        "max_output_tokens": 1048576
+        "source": "https://trace.wandb.ai/inference/modelsdev/models"
     },
     "wandb/ibm-granite/granite-4.2-8b": {
         "litellm_provider": "wandb",
@@ -76815,12 +76803,11 @@
         "cache_read_input_token_cost": 1.5e-08,
         "max_input_tokens": 131072,
         "supports_prompt_caching": true,
-        "source": "https://trace.wandb.ai/inference/modelsdev/models",
-        "max_output_tokens": 131072
+        "source": "https://trace.wandb.ai/inference/modelsdev/models"
     },
     "wandb/zai-org/GLM-5.2": {
         "supports_reasoning": true,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 262144,
         "max_input_tokens": 1048576,
         "input_cost_per_token": 6.2e-07,
         "output_cost_per_token": 2.42e-06,
@@ -86069,8 +86056,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": true,
-        "max_output_tokens": 1048576
+        "supports_vision": true
     },
     "moonshotai.kimi-k3": {
         "supports_regex_lookaround": false,
@@ -92363,7 +92349,7 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "wandb",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 943718,
         "mode": "chat",
         "output_cost_per_token": 4.7e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
@@ -92745,8 +92731,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": false,
-        "max_output_tokens": 1048576
+        "supports_vision": false
     },
     "wandb/zai-org/GLM-5.3": {
         "cache_read_input_token_cost": 1.9e-07,
@@ -92761,8 +92746,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": false,
-        "max_output_tokens": 1048576
+        "supports_vision": false
     },
     "azure_ai/MAI-Code-1.1-Flash": {
         "cache_read_input_token_cost": 2e-08,
@@ -101125,11 +101109,11 @@
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "wandb",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 6e-07,
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
         "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
