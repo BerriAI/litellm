@@ -424,6 +424,52 @@ def test_redaction_hides_the_answer_of_a_responses_api_reply_the_client_gets_as_
     assert jsonable_encoder(served)["output"][0]["content"][0]["text"] == SECRET
 
 
+def test_redaction_logs_a_responses_api_reply_whose_tool_choice_lists_allowed_tools() -> None:
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "get_weather"}, {"type": "clock"}],
+    }
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "tool_choice": tool_choice,
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = _as_plain_data(perform_redaction({}, served))
+
+    assert SECRET not in json.dumps(logged), logged
+    assert isinstance(logged, dict) and logged["tool_choice"] == tool_choice
+    assert jsonable_encoder(served)["tool_choice"] == tool_choice
+
+
 def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:
     prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": f"<|im_start|>user\n{SECRET}"}
     chunk: Final = ModelResponseStream(
