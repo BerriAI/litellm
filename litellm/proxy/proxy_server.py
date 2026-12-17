@@ -208,6 +208,7 @@ from litellm.proxy.management_helpers.model_group_custom_fields import model_gro
 from litellm.proxy.management_helpers.model_runtime_pricing import (
     RUNTIME_PRICING_KEY,
     listed_row_runtime_pricing,
+    runtime_pricing,
     with_billed_prices,
 )
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
@@ -19042,6 +19043,12 @@ async def model_info_v1(
             deployment_dict=_deployment_info_dict,
             excluded_keys={"litellm_credential_name"},
         )
+        _deployment_info_dict[RUNTIME_PRICING_KEY] = runtime_pricing(
+            model_id=None,
+            litellm_params={"model": user_model if isinstance(user_model, str) else None},
+            model_info={},
+            find_deployment=None,
+        ).model_dump()
         return _model_info_json_response(_deployment_info_dict)
 
     if llm_model_list is None:
