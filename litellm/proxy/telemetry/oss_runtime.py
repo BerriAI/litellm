@@ -470,7 +470,7 @@ class OssTelemetryRuntime:
             await asyncio.sleep(interval_seconds)
             await self.send_heartbeat()
 
-    async def stop(self) -> None:
+    async def stop(self, *, flush_timeout: float | None = OSS_HTTP_TIMEOUT_SECONDS) -> None:
         task: Final = self._heartbeat_task
         self._heartbeat_task = None
         if task is not None:
@@ -479,6 +479,8 @@ class OssTelemetryRuntime:
                 await task
         if self._pending:
             await asyncio.gather(*self._pending, return_exceptions=True)
-        if self.active and self.activity.has_activity:
-            await self.send_heartbeat()
+        can_flush: Final = flush_timeout is None or flush_timeout > 0
+        if self.active and self.activity.has_activity and can_flush:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.send_heartbeat(), timeout=flush_timeout)
         self._enabled = False

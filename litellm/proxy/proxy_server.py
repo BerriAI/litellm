@@ -976,6 +976,7 @@ from litellm.proxy.spend_tracking.spend_event_producer import (
 from litellm.proxy.telemetry.endpoints import router as telemetry_router
 from litellm.proxy.telemetry.middleware import TelemetryMiddleware
 from litellm.proxy.telemetry.oss_runtime import (
+    OSS_HTTP_TIMEOUT_SECONDS,
     GatewayFeatureSnapshot,
     OssTelemetryRuntime,
     collect_gateway_feature_snapshot,
@@ -2340,9 +2341,6 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 telemetry_start.cancel()
                 await asyncio.gather(telemetry_start, return_exceptions=True)
             await telemetry_runtime.stop()
-            oss_telemetry_start.cancel()
-            await asyncio.gather(oss_telemetry_start, return_exceptions=True)
-            await oss_telemetry_runtime.stop()
 
             # Shutdown event - finish or cancel in-flight scheduled jobs before the shutdown flushes and the DB disconnect
             if scheduler is not None and scheduler_executor is not None:
@@ -2352,6 +2350,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     verbose_proxy_logger.error("Error stopping in-flight scheduled jobs: %s", e)
 
             await _flush_spend_around_logging_drain_on_shutdown()
+
+            oss_telemetry_start.cancel()
+            await asyncio.gather(oss_telemetry_start, return_exceptions=True)
+            await oss_telemetry_runtime.stop(flush_timeout=GracefulShutdownManager.remaining(OSS_HTTP_TIMEOUT_SECONDS))
 
             await close_proxy_callbacks(
                 (*startup_callbacks, *litellm.logging_callback_manager.get_all_callbacks()),
