@@ -3,7 +3,6 @@ package litellm
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 
@@ -110,6 +109,7 @@ func resourceLiteLLMUnifiedAccessGroup() *schema.Resource {
 func buildUnifiedAccessGroupData(d *schema.ResourceData) map[string]interface{} {
 	data := map[string]interface{}{
 		"access_group_name": d.Get("access_group_name").(string),
+		"description":       nil,
 	}
 	if v, ok := d.GetOk("description"); ok {
 		data["description"] = v
@@ -123,9 +123,11 @@ func buildUnifiedAccessGroupData(d *schema.ResourceData) map[string]interface{} 
 func setUnifiedAccessGroupFields(d *schema.ResourceData, group unifiedAccessGroupResponse) {
 	d.Set("access_group_id", group.AccessGroupID)
 	d.Set("access_group_name", group.AccessGroupName)
+	description := ""
 	if group.Description != nil {
-		d.Set("description", *group.Description)
+		description = *group.Description
 	}
+	d.Set("description", description)
 	d.Set("access_model_names", group.AccessModelNames)
 	d.Set("access_mcp_server_ids", group.AccessMCPServerIDs)
 	d.Set("access_agent_ids", group.AccessAgentIDs)
@@ -235,9 +237,10 @@ func resourceLiteLLMUnifiedAccessGroupDelete(d *schema.ResourceData, m interface
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("error deleting unified access group: %s - %s", resp.Status, string(body))
+	if resp.StatusCode != http.StatusNotFound {
+		if err := handleResponse(resp, "deleting unified access group"); err != nil {
+			return err
+		}
 	}
 
 	log.Printf("[INFO] Successfully deleted unified access group with ID: %s", d.Id())

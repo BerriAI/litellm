@@ -207,3 +207,94 @@ func TestUnifiedAccessGroupDelete(t *testing.T) {
 		t.Fatalf("expected ID to be cleared after delete, got %q", d.Id())
 	}
 }
+
+func TestUnifiedAccessGroupUpdateClearsRemovedDescription(t *testing.T) {
+	stored := map[string]interface{}{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": "before"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			var sent map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+				t.Errorf("failed to decode update payload: %v", err)
+			}
+			for field, value := range sent {
+				stored[field] = value
+			}
+		}
+		json.NewEncoder(w).Encode(stored)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	d := unifiedAccessGroupTestData(t, map[string]interface{}{"access_group_name": "prod-group"})
+	d.SetId("uag-123")
+
+	if err := resourceLiteLLMUnifiedAccessGroupUpdate(d, client); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+
+	if stored["description"] != nil {
+		t.Fatalf("expected the proxy's description to be cleared, got %v", stored["description"])
+	}
+	if got := d.Get("description").(string); got != "" {
+		t.Fatalf("expected an empty description in state, got %q", got)
+	}
+}
+
+func TestUnifiedAccessGroupReadClearsDescriptionRemovedOnProxy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": null}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	d := unifiedAccessGroupTestData(t, map[string]interface{}{
+		"access_group_name": "prod-group",
+		"description":       "managed",
+	})
+	d.SetId("uag-123")
+
+	if err := resourceLiteLLMUnifiedAccessGroupRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	if got := d.Get("description").(string); got != "" {
+		t.Fatalf("expected the cleared description to reach state, got %q", got)
+	}
+}
+
+func TestUnifiedAccessGroupDeleteAlreadyGone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"detail": "Access group 'uag-gone' not found"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	d := unifiedAccessGroupTestData(t, map[string]interface{}{})
+	d.SetId("uag-gone")
+
+	if err := resourceLiteLLMUnifiedAccessGroupDelete(d, client); err != nil {
+		t.Fatalf("expected deleting a missing group to succeed, got: %v", err)
+	}
+	if d.Id() != "" {
+		t.Fatalf("expected ID to be cleared, got %q", d.Id())
+	}
+}
+
+func TestUnifiedAccessGroupDeleteServerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	d := unifiedAccessGroupTestData(t, map[string]interface{}{})
+	d.SetId("uag-123")
+
+	if err := resourceLiteLLMUnifiedAccessGroupDelete(d, client); err == nil {
+		t.Fatal("expected a 500 on delete to fail")
+	}
+	if d.Id() != "uag-123" {
+		t.Fatalf("expected the group to stay in state after a failed delete, got ID %q", d.Id())
+	}
+}
