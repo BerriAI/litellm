@@ -133,7 +133,12 @@ class DeploymentHeartbeatProperties(BaseModel):
     has_budgets: bool = False
     has_jwt_auth: bool = False
     has_sso: bool = False
+    window_seconds: int = Field(default=0, ge=0)
     volume_bucket: VolumeBucket
+    endpoint_volume_buckets: Mapping[Annotated[str, Field(min_length=1, max_length=64)], VolumeBucket] = Field(
+        default_factory=dict,
+        max_length=64,
+    )
     used_in_last_24h: UsedInLast24h
 
 

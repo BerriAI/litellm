@@ -15,6 +15,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy.telemetry.store import Database, TelemetryStore, store_read_errors
 from litellm.telemetry.oss import (
+    DEFAULT_OSS_WARMUP_INTERVAL_SECONDS,
     JsonValue,
     OssActivityTracker,
     OssEventName,
@@ -331,6 +332,7 @@ class OssTelemetryRuntime:
         http_client: Callable[[], httpx.AsyncClient] = _shared_http_client,
         env: Mapping[str, str] | None = None,
         interval_seconds: float | None = None,
+        warmup_seconds: float = DEFAULT_OSS_WARMUP_INTERVAL_SECONDS,
         emit_notice: Callable[[str], None] | None = None,
         register_callback: Callable[[CustomLogger], None] | None = None,
     ) -> None:
@@ -363,7 +365,7 @@ class OssTelemetryRuntime:
 
         await self.send_heartbeat()
         period: Final = oss_heartbeat_interval_seconds(env) if interval_seconds is None else interval_seconds
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(period))
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(period, warmup_seconds))
 
     async def _resolve_distinct_id(self, database: Database | None) -> tuple[str, bool]:
         if database is not None:
@@ -422,13 +424,15 @@ class OssTelemetryRuntime:
             snapshot: Final = self._snapshot_provider()
             self._last_callback_types = snapshot.callback_types
             feature_props: Final = snapshot.to_properties()
-            bucket, activity = self.activity.snapshot_and_reset()
+            window: Final = self.activity.snapshot_and_reset()
             properties: Final[Mapping[str, JsonValue]] = {
                 **runtime_props,
                 **feature_props,
                 "ephemeral": self._ephemeral,
-                "volume_bucket": bucket,
-                "used_in_last_24h": activity,
+                "window_seconds": window.window_seconds,
+                "volume_bucket": window.volume_bucket,
+                "endpoint_volume_buckets": dict(window.endpoint_volume_buckets),
+                "used_in_last_24h": window.used_in_last_24h,
             }
             await self._send_event("deployment_heartbeat", properties)
         except Exception:  # noqa: BLE001 -- OSS telemetry must always fail silently
@@ -458,7 +462,10 @@ class OssTelemetryRuntime:
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
 
-    async def _heartbeat_loop(self, interval_seconds: float) -> None:
+    async def _heartbeat_loop(self, interval_seconds: float, warmup_seconds: float) -> None:
+        if 0 < warmup_seconds < interval_seconds:
+            await asyncio.sleep(warmup_seconds)
+            await self.send_heartbeat()
         while True:
             await asyncio.sleep(interval_seconds)
             await self.send_heartbeat()
@@ -472,4 +479,6 @@ class OssTelemetryRuntime:
                 await task
         if self._pending:
             await asyncio.gather(*self._pending, return_exceptions=True)
+        if self.active and self.activity.has_activity:
+            await self.send_heartbeat()
         self._enabled = False

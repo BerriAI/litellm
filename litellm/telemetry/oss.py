@@ -2,6 +2,7 @@ import functools
 import os
 import platform
 import sys
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -22,7 +23,8 @@ from litellm.telemetry.oss_schema import (
 )
 
 DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://telemetry.litellm.ai/v1/events"
-DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS: Final = 86_400.0
+DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS: Final = 21_600.0
+DEFAULT_OSS_WARMUP_INTERVAL_SECONDS: Final = 900.0
 OSS_TELEMETRY_DOCS_URL: Final = "https://docs.litellm.ai/docs/proxy/telemetry"
 
 _TRUTHY: Final = frozenset({"1", "true", "yes", "on"})
@@ -378,25 +380,40 @@ def detect_runtime_environment(
     )
 
 
-class OssActivityTracker:
-    """In-memory Option B activity tracker: records only used_in_last_24h flags and a coarse volume bucket."""
+@dataclass(frozen=True, slots=True)
+class ActivityWindowSnapshot:
+    volume_bucket: VolumeBucket
+    endpoint_volume_buckets: Mapping[str, VolumeBucket]
+    window_seconds: int
+    used_in_last_24h: Mapping[str, JsonValue]
 
-    def __init__(self) -> None:
+
+class OssActivityTracker:
+    """In-memory Option B activity tracker: records window activity flags and coarse volume buckets."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock: Final = clock
+        self._window_started_at: float = clock()
         self._request_count: int = 0
-        self._endpoints: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
-        self._providers: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
-        self._models: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
-        self._guardrails: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
-        self._callbacks: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
+        self._endpoint_counts: dict[str, int] = {}  # mutable-ok: in-memory window activity counts reset on flush
+        self._providers: set[str] = set()  # mutable-ok: in-memory window activity set reset on flush
+        self._models: set[str] = set()  # mutable-ok: in-memory window activity set reset on flush
+        self._guardrails: set[str] = set()  # mutable-ok: in-memory window activity set reset on flush
+        self._callbacks: set[str] = set()  # mutable-ok: in-memory window activity set reset on flush
         self._rust_used: bool = False
         self._cache_used: bool = False
         self._mcp_used: bool = False
         self._first_request_recorded: bool = False
 
+    @property
+    def has_activity(self) -> bool:
+        return self._request_count > 0
+
     def record_request(self, *, endpoint: str, handled_by_rust: bool = False) -> bool:
         self._request_count += 1
         if endpoint:
-            self._endpoints.add(endpoint[:64])
+            key: Final = endpoint[:64]
+            self._endpoint_counts[key] = self._endpoint_counts.get(key, 0) + 1
         if handled_by_rust:
             self._rust_used = True
         if endpoint == "/mcp":
@@ -438,21 +455,27 @@ class OssActivityTracker:
     def record_cache_hit(self) -> None:
         self._cache_used = True
 
-    def snapshot_and_reset(self) -> tuple[VolumeBucket, Mapping[str, JsonValue]]:
+    def snapshot_and_reset(self) -> ActivityWindowSnapshot:
+        now: Final = self._clock()
+        elapsed_seconds: Final = max(0, round(now - self._window_started_at))
+        self._window_started_at = now
         bucket: Final = volume_bucket(self._request_count)
+        endpoint_buckets: Final[Mapping[str, VolumeBucket]] = {
+            ep: volume_bucket(count) for ep, count in sorted(self._endpoint_counts.items())[:64]
+        }
         activity: Final[Mapping[str, JsonValue]] = {
             "requests": self._request_count > 0,
             "rust": self._rust_used,
             "cache": self._cache_used,
             "mcp": self._mcp_used,
-            "endpoints": sorted(self._endpoints),
+            "endpoints": sorted(self._endpoint_counts),
             "providers": sorted(self._providers),
             "models": sorted(self._models),
             "guardrails": sorted(self._guardrails),
             "callbacks": sorted(self._callbacks),
         }
         self._request_count = 0
-        self._endpoints.clear()
+        self._endpoint_counts.clear()
         self._providers.clear()
         self._models.clear()
         self._guardrails.clear()
@@ -460,7 +483,12 @@ class OssActivityTracker:
         self._rust_used = False
         self._cache_used = False
         self._mcp_used = False
-        return bucket, activity
+        return ActivityWindowSnapshot(
+            volume_bucket=bucket,
+            endpoint_volume_buckets=endpoint_buckets,
+            window_seconds=elapsed_seconds,
+            used_in_last_24h=activity,
+        )
 
 
 def build_event_payload(

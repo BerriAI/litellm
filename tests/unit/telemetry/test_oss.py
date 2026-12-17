@@ -139,18 +139,29 @@ def test_first_run_notice_emits_only_once(tmp_path: Path) -> None:
 
 
 def test_activity_tracker_reports_coarse_bucket_and_resets() -> None:
-    tracker = OssActivityTracker()
+    now: list[float] = [100.0]
+    tracker = OssActivityTracker(clock=lambda: now[0])
+    assert tracker.has_activity is False
     assert tracker.record_request(endpoint="/chat/completions", handled_by_rust=True) is True
+    for _ in range(100):
+        assert tracker.record_request(endpoint="/chat/completions", handled_by_rust=False) is False
     assert tracker.record_request(endpoint="/mcp", handled_by_rust=False) is False
+    assert tracker.has_activity is True
     tracker.record_guardrail("presidio")
     tracker.record_guardrail("my-secret-guardrail")
     tracker.record_callback("otel_v2")
     tracker.record_provider("Anthropic")
     tracker.record_cache_hit()
 
-    bucket, activity = tracker.snapshot_and_reset()
-    assert bucket == "1-100"
-    assert activity == {
+    now[0] = 1000.0
+    window = tracker.snapshot_and_reset()
+    assert window.volume_bucket == "100-10k"
+    assert window.endpoint_volume_buckets == {
+        "/chat/completions": "100-10k",
+        "/mcp": "1-100",
+    }
+    assert window.window_seconds == 900
+    assert window.used_in_last_24h == {
         "requests": True,
         "rust": True,
         "cache": True,
@@ -161,10 +172,14 @@ def test_activity_tracker_reports_coarse_bucket_and_resets() -> None:
         "guardrails": ["custom", "presidio"],
         "callbacks": ["otel_v2"],
     }
+    assert tracker.has_activity is False
 
-    next_bucket, next_activity = tracker.snapshot_and_reset()
-    assert next_bucket == "0"
-    assert next_activity["requests"] is False
+    now[0] = 1060.0
+    next_window = tracker.snapshot_and_reset()
+    assert next_window.volume_bucket == "0"
+    assert next_window.endpoint_volume_buckets == {}
+    assert next_window.window_seconds == 60
+    assert next_window.used_in_last_24h["requests"] is False
 
 
 def test_detect_runtime_environment_marks_ci_and_k8s() -> None:
@@ -298,12 +313,12 @@ def test_activity_tracker_records_and_sanitizes_provider_model_usage() -> None:
     tracker.record_model_usage(provider="openai", model="gpt-4o")
     tracker.record_model_usage(provider="openai", model="my-private-ft-model")
     tracker.record_model_usage(provider="acme-internal", model="gpt-4o")
-    _, activity = tracker.snapshot_and_reset()
-    assert activity["providers"] == ["custom", "openai"]
-    assert activity["models"] == ["custom", "openai/gpt-4o"]
-    _, reset_activity = tracker.snapshot_and_reset()
-    assert reset_activity["providers"] == []
-    assert reset_activity["models"] == []
+    window = tracker.snapshot_and_reset()
+    assert window.used_in_last_24h["providers"] == ["custom", "openai"]
+    assert window.used_in_last_24h["models"] == ["custom", "openai/gpt-4o"]
+    reset_window = tracker.snapshot_and_reset()
+    assert reset_window.used_in_last_24h["providers"] == []
+    assert reset_window.used_in_last_24h["models"] == []
 
 
 def test_dockerfile_supports_telemetry_build_arg_and_disables_fips() -> None:

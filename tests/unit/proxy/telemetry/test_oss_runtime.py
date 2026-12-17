@@ -117,6 +117,11 @@ async def test_oss_runtime_sends_heartbeat_and_first_request_milestone_once() ->
     second_heartbeat = captured[2]["properties"]
     assert isinstance(second_heartbeat, dict)
     assert second_heartbeat["volume_bucket"] == "1-100"
+    assert second_heartbeat["endpoint_volume_buckets"] == {
+        "/chat/completions": "1-100",
+        "/v1/responses": "1-100",
+    }
+    assert isinstance(second_heartbeat["window_seconds"], int)
     assert second_heartbeat["rust_router_enabled"] is True
     used = second_heartbeat["used_in_last_24h"]
     assert isinstance(used, dict)
@@ -215,3 +220,62 @@ async def test_oss_runtime_heartbeat_failure_does_not_abort_start_or_loop() -> N
 
     assert len(captured) == 1
     assert captured[0]["event"] == "deployment_heartbeat"
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_flushes_activity_on_graceful_shutdown() -> None:
+    captured: Final[list[dict[str, object]]] = []
+    client: Final = _capturing_client(captured)
+    runtime: Final = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=21_600.0,
+            warmup_seconds=900.0,
+        )
+        runtime.record_request("/chat/completions", handled_by_rust=False)
+        runtime.record_request("/mcp", handled_by_rust=False)
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    events: Final = [item["event"] for item in captured]
+    assert events == ["deployment_heartbeat", "feature_milestone", "deployment_heartbeat"]
+    shutdown_props: Final = captured[-1]["properties"]
+    assert isinstance(shutdown_props, dict)
+    assert shutdown_props["volume_bucket"] == "1-100"
+    assert shutdown_props["endpoint_volume_buckets"] == {"/chat/completions": "1-100", "/mcp": "1-100"}
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_sends_early_warmup_heartbeat_before_steady_interval() -> None:
+    captured: Final[list[dict[str, object]]] = []
+    client: Final = _capturing_client(captured)
+    runtime: Final = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=60.0,
+            warmup_seconds=0.01,
+        )
+        runtime.record_request("/responses", handled_by_rust=False)
+        await asyncio.sleep(0.05)
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    heartbeats: Final = [item for item in captured if item["event"] == "deployment_heartbeat"]
+    assert len(heartbeats) == 2
+    warmup_props: Final = heartbeats[1]["properties"]
+    assert isinstance(warmup_props, dict)
+    assert warmup_props["endpoint_volume_buckets"] == {"/responses": "1-100"}
