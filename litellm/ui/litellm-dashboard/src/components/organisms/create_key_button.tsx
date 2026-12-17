@@ -540,9 +540,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     }
   }, [autoOpenCreate, prefillData, teams, hasPrefilled, form, userRole, filterTeam]);
 
-  const { data: currentUser } = useCurrentUser();
-  const isTeamSelectionRequired =
-    !isProxyAdminRole(userRole ?? "") && (currentUser?.models ?? []).includes(NO_DEFAULT_MODELS);
+  const { data: currentUser, isLoading: isCurrentUserLoading } = useCurrentUser();
+  const isOwnModelGrantEnforced = !isProxyAdminRole(userRole ?? "");
+  const isTeamSelectionRequired = isOwnModelGrantEnforced && (currentUser?.models ?? []).includes(NO_DEFAULT_MODELS);
+  const isTeamRequirementUnknown = isOwnModelGrantEnforced && isCurrentUserLoading;
   const isFormDisabled = isTeamSelectionRequired && !selectedCreateKeyTeam;
   const ownerUnavailable = Boolean(controlPlane && (keyOwner === "service_account" || keyOwner === "agent"));
 
@@ -2105,7 +2106,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
 
               <div style={{ textAlign: "right", marginTop: "10px" }}>
                 <ControlPlaneActionTooltip reason={ownerUnavailable ? t("controlPlane.actionUnavailable") : undefined}>
-                  <Button type="submit" disabled={isFormDisabled || ownerUnavailable}>
+                  <Button type="submit" disabled={isFormDisabled || isTeamRequirementUnknown || ownerUnavailable}>
                     {t("createKey.submit")}
                   </Button>
                 </ControlPlaneActionTooltip>

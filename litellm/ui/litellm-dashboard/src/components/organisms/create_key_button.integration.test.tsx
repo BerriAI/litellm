@@ -1871,6 +1871,16 @@ describe("CreateKey", () => {
       expect(screen.queryByRole("button", { name: /Optional Settings/i })).not.toBeInTheDocument();
     });
 
+    it("keeps Create Key disabled while a non-admin's own model grant is still loading", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      vi.mocked(userGetInfoV2).mockReturnValue(new Promise<UserInfoV2Response>(() => {}));
+      renderCreateKey();
+      await userEvent.click(screen.getByTestId("create-key-button"));
+
+      expect(await screen.findByLabelText(/Key Name/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create Key" })).toBeDisabled();
+    });
+
     it("lets a proxy admin with no default models create a key without a team", async () => {
       vi.mocked(userGetInfoV2).mockResolvedValue(userInfoWithModels(["no-default-models"]));
       renderCreateKey();
@@ -1878,6 +1888,7 @@ describe("CreateKey", () => {
 
       expect(await screen.findByLabelText(/Key Name/)).toBeInTheDocument();
       expect(screen.queryByText(/Please select a team to continue/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create Key" })).toBeEnabled();
     });
   });
 
