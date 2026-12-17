@@ -236,7 +236,55 @@ describe("Settings", () => {
     );
   });
 
-  it("turns Slack alerting on with a save before Slack is set up, keeping destinations added since the page loaded", async () => {
+  it.each([
+    ["os.environ/HOOK_A, os.environ/HOOK_B", ["os.environ/HOOK_A", "os.environ/HOOK_B"]],
+    ["https://example.invalid/a,", "https://example.invalid/a"],
+  ])("saves the webhook text %s as %j", async (typed, saved) => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const exceptions = await screen.findByDisplayValue("https://example.invalid/x");
+    fireEvent.input(exceptions, { target: { value: typed } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: { alert_to_webhook_url: { llm_exceptions: saved } },
+      }),
+    );
+  });
+
+  it("saves a webhook with a comma in its query as one URL", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const exceptions = await screen.findByDisplayValue("https://example.invalid/x");
+    fireEvent.input(exceptions, { target: { value: "https://example.invalid/hook?channels=ops,dev" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: {
+          alert_to_webhook_url: { llm_exceptions: "https://example.invalid/hook?channels=ops,dev" },
+        },
+      }),
+    );
+  });
+
+  it("turns Slack alerting on with a save when no alert destination is on", async () => {
+    mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await findAlertSwitch("Model Deprecation Warnings", true));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
+    expect(payload.general_settings.alerting).toEqual(["slack"]);
+  });
+
+  it("leaves Slack off with a save when MS Teams was turned on after the page loaded", async () => {
     mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
@@ -250,7 +298,8 @@ describe("Settings", () => {
 
     await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
     const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
-    expect(payload.general_settings.alerting).toEqual(["ms_teams", "slack"]);
+    expect(payload.general_settings).not.toHaveProperty("alerting");
+    expect(new Set(payload.general_settings.alert_types)).toEqual(new Set(["llm_exceptions", "spend_reports"]));
   });
 
   it("shows the alert types the proxy fires before Slack is set up and turns one off on click", async () => {

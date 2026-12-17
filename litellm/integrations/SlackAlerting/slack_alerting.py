@@ -7,6 +7,7 @@ import html
 import json
 import os
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
@@ -107,10 +108,13 @@ def _destination_digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _is_webhook(configured: str | Sequence[str] | None) -> bool:
-    if isinstance(configured, str):
-        return urlparse(configured).scheme in ("http", "https")
-    return bool(configured)
+_JOINED_WEBHOOKS: Final = re.compile(r",\s*(?=https?://)")
+
+
+def _usable_webhooks(configured: str | Sequence[str] | None) -> tuple[str, ...]:
+    candidates: Final = _JOINED_WEBHOOKS.split(configured) if isinstance(configured, str) else configured or ()
+    stripped: Final = (url.strip() for url in candidates)
+    return tuple(url for url in stripped if urlparse(url).scheme in ("http", "https"))
 
 
 class _SupportsLookup(Protocol):
@@ -189,7 +193,10 @@ class SlackAlerting(CustomBatchLogger):
         self.async_http_handler = async_http_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.LoggingCallback
         )
-        self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
+        self.saved_alert_to_webhook_url = None if alert_to_webhook_url is None else dict(alert_to_webhook_url)
+        self.alert_to_webhook_url = process_slack_alerting_variables(
+            alert_to_webhook_url=None if alert_to_webhook_url is None else dict(alert_to_webhook_url)
+        )
         self.is_running = False
         self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
@@ -255,12 +262,9 @@ class SlackAlerting(CustomBatchLogger):
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
 
         if alert_to_webhook_url is not None:
-            # update the dict
-            if self.alert_to_webhook_url is None:
-                self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
-            else:
-                _new_values: Final = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url) or {}
-                self.alert_to_webhook_url.update(_new_values)
+            self.saved_alert_to_webhook_url = {**(self.saved_alert_to_webhook_url or {}), **alert_to_webhook_url}
+            _new_values: Final = process_slack_alerting_variables(alert_to_webhook_url=dict(alert_to_webhook_url)) or {}
+            self.alert_to_webhook_url = {**(self.alert_to_webhook_url or {}), **_new_values}
         if llm_router is not None:
             self.llm_router = llm_router
 
@@ -1739,14 +1743,16 @@ Model Info:
     ) -> None:
         from datetime import datetime
 
+        slack_webhook_url: Final = self._slack_webhook_url(alert_type)
+        if slack_webhook_url is None:
+            verbose_proxy_logger.error(
+                "Slack alerting is enabled but no Slack webhook URL is set. Dropping alert type=%s", alert_type
+            )
+            return
         # Check if digest mode is enabled for this alert type
         alert_type_name_str: Final = getattr(alert_type, "value", str(alert_type))
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
-            _digest_webhook: Final = self._slack_webhook_url(alert_type)
-            if _digest_webhook is None:
-                raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
-
             digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
@@ -1763,13 +1769,10 @@ Model Info:
                         count=1,
                         start_time=now,
                         last_time=now,
-                        webhook_url=_digest_webhook,
+                        webhook_url=slack_webhook_url,
                     )
             return  # Suppress immediate alert; will be emitted by _flush_digest_buckets
 
-        slack_webhook_url: Final = self._slack_webhook_url(alert_type)
-        if slack_webhook_url is None:
-            raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
         self._queue_slack_text(slack_webhook_url, formatted_message, alert_type)
 
     def _queue_slack_text(self, urls: Sequence[str], text: str, alert_type: str) -> None:
@@ -1782,10 +1785,10 @@ Model Info:
             )
 
     def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
-        configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
-        if _is_webhook(configured):
-            return configured
-        return self.default_webhook_url or os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
+        urls: Final = _usable_webhooks((self.alert_to_webhook_url or {}).get(alert_type))
+        if urls:
+            return urls[0] if len(urls) == 1 else list(urls)
+        return self.default_webhook_url or os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL") or None
 
     def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()

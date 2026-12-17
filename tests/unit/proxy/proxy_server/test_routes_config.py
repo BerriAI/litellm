@@ -1461,7 +1461,7 @@ def test_get_config_callbacks_redacts_slack_webhook_urls_for_view_only_admin(cli
     }
     monkeypatch.setattr(
         ps.proxy_logging_obj.slack_alerting_instance,
-        "alert_to_webhook_url",
+        "saved_alert_to_webhook_url",
         webhooks,
         raising=False,
     )
@@ -1571,8 +1571,11 @@ def test_get_config_callbacks_redacts_email_alerting_vars_for_view_only_admin(
 
 
 def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_up(
-    client, auth_as, mock_prisma, monkeypatch
-):
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import AlertType, LitellmUserRoles
 
@@ -1603,6 +1606,32 @@ def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_u
 
     assert body["alert_types"] == ["llm_exceptions", "spend_reports", "model_deprecation_warnings"]
     assert "slack" not in {alert["name"] for alert in body["alerts"]}
+
+
+def test_get_config_callbacks_returns_saved_webhook_env_references_instead_of_their_values(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import AlertType, LitellmUserRoles
+
+    _install_callbacks_config(monkeypatch, mock_prisma)
+    resolved_webhook: Final = "https://chat.example.com/hooks/exceptions-from-env"
+    monkeypatch.setenv("TEST_EXCEPTIONS_WEBHOOK", resolved_webhook)
+    slack_alerting: Final = SlackAlerting(alerting=["slack"])
+    slack_alerting.update_values(alert_to_webhook_url={AlertType.llm_exceptions: "os.environ/TEST_EXCEPTIONS_WEBHOOK"})
+    monkeypatch.setattr(ps.proxy_logging_obj, "slack_alerting_instance", slack_alerting)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+
+    assert response.status_code == 200
+    slack: Final = next(alert for alert in response.json()["alerts"] if alert["name"] == "slack")
+    assert slack["alerts_to_webhook"] == {"llm_exceptions": "os.environ/TEST_EXCEPTIONS_WEBHOOK"}
+    assert resolved_webhook not in response.text
 
 
 def test_get_config_callbacks_appends_runtime_only_callbacks(client, auth_as, mock_prisma, monkeypatch):

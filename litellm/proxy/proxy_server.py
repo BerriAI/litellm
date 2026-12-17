@@ -22455,7 +22455,7 @@ async def get_config(
 
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
-                proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
+                proxy_logging_obj.slack_alerting_instance.saved_alert_to_webhook_url, is_full_admin
             )
             alerting_data.append(
                 {

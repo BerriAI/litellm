@@ -49,8 +49,13 @@ export type SavedSlackAlerting = {
 export const webhookText = (webhook: SlackWebhook | undefined): string =>
   typeof webhook === "string" ? webhook : webhook?.join(",") ?? "";
 
-const toWebhook = (text: string): SlackWebhook =>
-  text.includes(",") ? text.split(",").map((url) => url.trim()) : text;
+const toWebhook = (text: string): SlackWebhook => {
+  const urls = text
+    .replace(/[\s,]+$/, "")
+    .split(/,\s*(?=https?:\/\/|os\.environ\/)/)
+    .map((url) => url.trim());
+  return urls.length > 1 ? urls : urls[0];
+};
 
 const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
   const leftSet = new Set(left);
@@ -82,7 +87,7 @@ export const slackToPayload = (
   const webhooks = changedWebhooks(webhookUrls, rows, saved);
   return {
     general_settings: {
-      ...(saved.destinations.includes("slack") ? {} : { alerting: [...saved.destinations, "slack"] }),
+      ...(saved.destinations.length === 0 ? { alerting: ["slack"] } : {}),
       ...(webhooks === undefined ? {} : { alert_to_webhook_url: webhooks }),
       ...(sameAlertTypes(activeAlerts, saved.alertTypes) ? {} : { alert_types: activeAlerts }),
     },
