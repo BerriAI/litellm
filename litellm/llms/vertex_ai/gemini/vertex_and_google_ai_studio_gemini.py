@@ -2104,9 +2104,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
 
     @staticmethod
-    def _supports_xhigh_thinking_level(model: str) -> bool:
-        return any(
-            supports_factory(model=model, custom_llm_provider=provider, key="supports_xhigh_reasoning_effort")
+    def _supports_opt_in_thinking_level(model: str | None, level: Literal["xhigh", "max"]) -> bool:
+        return bool(model) and any(
+            supports_factory(model=model, custom_llm_provider=provider, key=f"supports_{level}_reasoning_effort")
             for provider in ("gemini", "vertex_ai")
         )
 
@@ -2138,8 +2138,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             return {"thinkingLevel": "medium", "includeThoughts": sends_thoughts}
         elif reasoning_effort == "high":
             return {"thinkingLevel": "high", "includeThoughts": sends_thoughts}
-        elif reasoning_effort == "xhigh" and model and VertexGeminiConfig._supports_xhigh_thinking_level(model):
+        elif reasoning_effort == "xhigh" and VertexGeminiConfig._supports_opt_in_thinking_level(model, "xhigh"):
             return {"thinkingLevel": "xhigh", "includeThoughts": sends_thoughts}
+        elif reasoning_effort == "max" and VertexGeminiConfig._supports_opt_in_thinking_level(model, "max"):
+            return {"thinkingLevel": "max", "includeThoughts": sends_thoughts}
         elif reasoning_effort in ("disable", "none"):
             return {
                 "thinkingLevel": "minimal" if supports_minimal else "low",
@@ -2926,10 +2928,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     merged["response_thought_signature"] = resp["thought_signature"]
             invocations.append(merged)
 
-        # Any orphan responses (shouldn't happen, but be safe)
-        for resp_id, resp_entry in tool_responses_by_id.items():
-            if "thought_signature" in resp_entry:
-                resp_entry["response_thought_signature"] = resp_entry["thought_signature"]
+        # A streamed toolResponse arrives in a later chunk than its toolCall, and its signature
+        # must not overwrite the call's when the chunks are joined by id.
+        for resp_entry in tool_responses_by_id.values():
+            signature = resp_entry.pop("thought_signature", None)
+            if signature is not None:
+                resp_entry["response_thought_signature"] = signature
             invocations.append(resp_entry)
 
         return invocations if invocations else None
