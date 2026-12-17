@@ -394,25 +394,7 @@ def _intersect_key_and_team_models(
         else None
     )
     base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
-    team_alias_names: Final = (
-        tuple(
-            alias
-            for alias, target in str_team_aliases.items()
-            if alias in base_team_model_set
-            or target in base_team_model_set
-            or (
-                bool(team_wildcard_patterns)
-                and (
-                    model_matches_any_wildcard_pattern_in_list(model=alias, allowed_model_list=team_wildcard_patterns)
-                    or model_matches_any_wildcard_pattern_in_list(
-                        model=target, allowed_model_list=team_wildcard_patterns
-                    )
-                )
-            )
-        )
-        if str_team_aliases
-        else ()
-    )
+    team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
     team_model_set: Final = frozenset((*base_team_model_set, *team_alias_names))
 
     def _owning_team_names(model: str) -> tuple[str, ...]:
@@ -427,13 +409,15 @@ def _intersect_key_and_team_models(
 
     def _allowed_by_team(model: str) -> bool:
         resolved: Final = _resolve_router_alias(model, llm_router)
+        direct_candidates: Final = tuple(dict.fromkeys((model, resolved)))
         owning_names: Final = _owning_team_names(model)
-        candidates: Final = tuple(dict.fromkeys((model, resolved, *owning_names)))
-        if any(candidate in team_model_set for candidate in candidates):
+        if any(candidate in team_model_set for candidate in direct_candidates) or any(
+            name in base_team_model_set for name in owning_names
+        ):
             return True
         return bool(team_wildcard_patterns) and any(
             model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcard_patterns)
-            for candidate in candidates
+            for candidate in (*direct_candidates, *owning_names)
         )
 
     keep_wildcards: Final = bool(return_wildcard_routes)

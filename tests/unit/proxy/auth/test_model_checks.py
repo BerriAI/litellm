@@ -3602,6 +3602,19 @@ def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_nam
     )
     assert dropped_with_stale_alias_result == []
 
+    callable_team_alias_result: Final = get_complete_model_list(
+        key_models=["fast"],
+        team_models=["other-model"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"fast": "gpt-4.1"},
+    )
+    assert callable_team_alias_result == ["fast"]
+
 
 def test_get_complete_model_list_keeps_global_model_alias_granted_by_target(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.auth.model_checks import get_complete_model_list
