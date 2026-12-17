@@ -1228,7 +1228,7 @@ class TestStreamingTransform:
             pytest.param(
                 {"error": {"message": "Prompt blocked by policy", "category": "policy"}, "guardrail_name": "g"},
                 "Prompt blocked by policy",
-                {"category": "policy", "guardrail_name": "g"},
+                {"guardrail_name": "g", "error": {"category": "policy"}},
                 id="nested-object-with-message",
             ),
             pytest.param(
@@ -1242,25 +1242,31 @@ class TestStreamingTransform:
                     "guardrail_name": "g",
                 },
                 "Prompt blocked by policy",
-                {"error": False, "errors": [], "category": "policy", "guardrail_name": "g"},
+                {"guardrail_name": "g", "error": {"error": False, "errors": [], "category": "policy"}},
                 id="nested-object-with-its-own-error-flag",
             ),
             pytest.param(
                 {"error": {"error": "profile not found", "message": "Blocked"}},
                 "Blocked",
-                {"error": "profile not found"},
+                {"error": {"error": "profile not found"}},
                 id="nested-object-with-its-own-error-text",
             ),
             pytest.param(
                 {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
                 "Blocked",
+                {"guardrail_name": "g", "error": {"guardrail_name": "inner"}},
+                id="both-values-kept-on-a-key-clash",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked"}, "guardrail_name": "g"},
+                "Blocked",
                 {"guardrail_name": "g"},
-                id="top-level-field-kept-on-a-key-clash",
+                id="nested-object-with-only-a-message",
             ),
             pytest.param(
                 {"error": {"category": "policy"}, "guardrail_name": "g"},
                 '{"error": {"category": "policy"}, "guardrail_name": "g"}',
-                {"category": "policy", "guardrail_name": "g"},
+                {"guardrail_name": "g", "error": {"category": "policy"}},
                 id="nested-object-without-message",
             ),
             pytest.param(
@@ -1276,14 +1282,21 @@ class TestStreamingTransform:
                 {"guardrail_name": "g"},
                 id="read-only-mapping",
             ),
+            pytest.param(
+                MappingProxyType({"error": MappingProxyType({"message": "Blocked", "category": "policy"})}),
+                "Blocked",
+                {"error": {"category": "policy"}},
+                id="read-only-nested-object",
+            ),
         ],
     )
     async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
         self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
     ):
         """JSON-RPC requires a string `message`. A nested error object gives its own message, and its other
-        fields, its own `error` included, move into `data` next to the top-level ones, which keep their values
-        on a clash. Any shape without a string message falls back to the detail as JSON text."""
+        fields, its own `error` included, stay together under `data.error` beside the top-level ones, so a
+        shared field name loses neither value. Any shape without a string message falls back to the detail
+        as JSON text."""
         exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
 
         emitted: Final = [

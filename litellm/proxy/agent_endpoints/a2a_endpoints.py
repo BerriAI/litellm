@@ -28,6 +28,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
@@ -143,7 +144,7 @@ def _post_url(url: object) -> str:
 
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
-    return f"data: {json.dumps(payload)}\n\n"
+    return f"data: {json.dumps(payload, default=jsonable_or_str)}\n\n"
 
 
 def _to_jsonrpc_object(chunk: object) -> object:

@@ -246,8 +246,8 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     """
     from litellm.proxy.common_request_processing import serialize_http_exception_detail
 
-    detail: Final = as_str_mapping(exc.detail)
-    message: Final = serialize_http_exception_detail(exc.detail if detail is None else dict(detail))[0]
+    detail: Final = _plain_error_detail(exc.detail)
+    message: Final = serialize_http_exception_detail(exc.detail if detail is None else detail)[0]
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -259,14 +259,21 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     }
 
 
+def _plain_error_detail(detail: object) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(detail)
+    if mapping is None:
+        return None
+    nested_error: Final = as_str_mapping(mapping.get("error"))
+    return dict(mapping) if nested_error is None else {**mapping, "error": dict(nested_error)}
+
+
 def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None) -> Mapping[str, object]:
     if detail is None:
         return {}
-    nested_error: Final = as_str_mapping(detail.get("error"))
-    if nested_error is None:
-        return {key: value for key, value in detail.items() if key not in ("error", "message")}
-    top_level: Final = {key: value for key, value in detail.items() if key != "error"}
-    return {key: value for key, value in {**nested_error, **top_level}.items() if key != "message"}
+    top_level: Final = {key: value for key, value in detail.items() if key not in ("error", "message")}
+    nested_error: Final = as_str_mapping(detail.get("error")) or {}
+    nested_fields: Final = {key: value for key, value in nested_error.items() if key != "message"}
+    return {**top_level, "error": nested_fields} if nested_fields else top_level
 
 
 def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:

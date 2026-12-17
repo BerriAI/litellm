@@ -1302,17 +1302,15 @@ async def test_subscribe_to_task_streaming_hook_sees_the_reply_so_far(event_resu
     assert guardrail.seen == ("Agatha", "Agatha Christie")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
-async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook_blocks_mid_reply(
-    event_result: Callable[[str], object],
-):
+async def _frames_after_a_mid_reply_block(
+    detail: Mapping[str, object], event_result: Callable[[str], object]
+) -> list[Mapping[str, object]]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
 
     class _KumquatBlocker(CustomGuardrail):
         async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
             if "kumquat" in response:
-                raise HTTPException(status_code=400, detail={"error": "Keyword banned. Keyword=kumquat"})
+                raise HTTPException(status_code=400, detail=detail)
 
     guardrail: Final = _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call")
     agent_events: Final = tuple(
@@ -1342,7 +1340,15 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
             fastapi_response=MagicMock(),
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
         )
-        served: Final = [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+        return [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
+async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook_blocks_mid_reply(
+    event_result: Callable[[str], object],
+):
+    served: Final = await _frames_after_a_mid_reply_block({"error": "Keyword banned. Keyword=kumquat"}, event_result)
 
     assert len(served) == 2
     assert "I love kum" in json.dumps(served[0]["result"])
@@ -1351,6 +1357,22 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
         "id": "req-1",
         "error": {"code": -32000, "message": "Keyword banned. Keyword=kumquat", "data": {}},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail_type", [dict, MappingProxyType], ids=["dict", "read-only"])
+async def test_a_mid_reply_block_whose_detail_holds_a_datetime_still_ends_with_a_jsonrpc_error(
+    detail_type: Callable[[Mapping[str, object]], Mapping[str, object]],
+):
+    blocked_at: Final = datetime(2026, 12, 17, 21, 0, 0)
+    served: Final = await _frames_after_a_mid_reply_block(
+        detail_type({"error": {"message": "Keyword banned", "blocked_at": blocked_at}}), _v03_message_result
+    )
+
+    assert len(served) == 2
+    error: Final = served[1]["error"]
+    assert error["message"] == "Keyword banned"
+    assert datetime.fromisoformat(error["data"]["error"]["blocked_at"]) == blocked_at
 
 
 @pytest.mark.asyncio
