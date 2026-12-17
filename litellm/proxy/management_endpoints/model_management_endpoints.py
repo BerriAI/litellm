@@ -468,8 +468,11 @@ def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedMod
     return _DumpedModelRow(fields=fields, deployment=_stored_deployment(fields))
 
 
-async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
-    db_model: Final = await _proxy_model_table(prisma_client).find_unique(where={"model_id": model_id})
+async def get_db_model(model_id: str, prisma_client: PrismaClient, *, from_writer: bool = False) -> Deployment | None:
+    table: Final = (
+        ModelRepository(WriterPinnedClient(prisma_client.db)).table if from_writer else _proxy_model_table(prisma_client)
+    )
+    db_model: Final = await table.find_unique(where={"model_id": model_id})
 
     if not db_model:
         return None
@@ -2007,7 +2010,7 @@ async def _patch_model_once(
             )
 
         # Fetch existing model
-        db_model: Final = await get_db_model(model_id=model_id, prisma_client=prisma_client)
+        db_model: Final = await get_db_model(model_id=model_id, prisma_client=prisma_client, from_writer=True)
 
         if db_model is None:
             # Check if model exists in config but not DB

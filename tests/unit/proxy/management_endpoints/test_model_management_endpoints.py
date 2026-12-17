@@ -33,6 +33,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     KubernetesPodsResponse,
     ModelManagementAuthChecks,
@@ -1829,6 +1830,51 @@ class TestUpdateModel:
             )
 
         assert conflict.value.code == "409"
+
+    @pytest.mark.asyncio
+    async def test_update_model_succeeds_when_the_read_replica_lags_behind_the_writer(self):
+        def stored(note: str) -> _StoredModelDb:
+            db: Final = _StoredModelDb(
+                LiteLLM_ProxyModelTable(
+                    model_id="m1",
+                    model_name="my-model",
+                    litellm_params=dict(_AZURE_DEPLOYMENT_PARAMS),
+                    model_info={"id": "m1", "note_a": note},
+                )
+            )
+            db.find_many = db.create = None  # RoutingPrismaWrapper only routes reads of tables that have both
+            return db
+
+        writer: Final = stored("current")
+        prisma: Final = SimpleNamespace(db=RoutingPrismaWrapper(writer=writer, reader=stored("lagging")))
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),
+            patch(
+                "litellm.proxy.proxy_server.llm_router",
+                Router(
+                    model_list=[
+                        {
+                            "model_name": "my-model",
+                            "litellm_params": dict(_AZURE_DEPLOYMENT_PARAMS),
+                            "model_info": {"id": "m1"},
+                        }
+                    ]
+                ),
+            ),
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),
+            patch("litellm.proxy.proxy_server.premium_user", True),
+            patch(  # test-quality-ok: [TQ008] the route reloads the proxy-global router with no seam to inject
+                "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+                new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
+            ),
+        ):
+            await patch_model(
+                model_id="m1",
+                patch_data=PatchModelRequest(model_info=ModelInfo(id="m1", note_b="mine")),
+                user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+
+        assert (writer.row.model_info["note_a"], writer.row.model_info["note_b"]) == ("current", "mine")
 
     @pytest.mark.asyncio
     async def test_update_model_keeps_stored_litellm_params_the_request_does_not_send(self):
