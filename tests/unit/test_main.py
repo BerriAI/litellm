@@ -2985,6 +2985,46 @@ def test_responses_bridge_preserves_reasoning_effort_with_drop_params(
     assert request_body["reasoning"] == {"effort": "high"}
 
 
+@pytest.mark.parametrize("agent_api_model", ["perplexity/sonar", "vendor/model-missing-from-cost-map"])
+def test_perplexity_agent_api_model_completes_on_responses_endpoint(
+    agent_api_model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chat_route: Final = respx_mock.post("https://api.perplexity.ai/chat/completions").respond(
+        status_code=400, json={"error": {"message": f"Invalid model '{agent_api_model}'."}}
+    )
+    responses_route: Final = respx_mock.post("https://api.perplexity.ai/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": agent_api_model,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_test",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    response: Final = litellm.completion(
+        model=f"perplexity/{agent_api_model}",
+        messages=[{"role": "user", "content": "ping"}],
+        api_key="fake-key",
+        api_base="https://api.perplexity.ai",
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(responses_route.calls[0].request.content)["model"] == agent_api_model
+    assert chat_route.call_count == 0
+
+
 @pytest.fixture
 def openai_responses_route(
     restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
