@@ -616,6 +616,7 @@ async def test_a_chat_fallback_from_an_opted_in_deployment_is_billed_at_its_own_
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     recorder: Final = _BilledCost()
     proxy_logger, _ = litellm.utils.function_setup(

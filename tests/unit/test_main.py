@@ -16170,6 +16170,7 @@ async def test_a_transcription_fallback_from_an_opted_in_deployment_is_billed_at
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     audio: Final = {"file": ("speech.mp3", b"fake-audio-bytes", "audio/mpeg")}
     proxy_logger, _ = litellm.utils.function_setup(
