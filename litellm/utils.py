@@ -418,7 +418,7 @@ if TYPE_CHECKING:
         get_litellm_params,
     )
     from litellm.litellm_core_utils.get_llm_provider_logic import (
-        get_llm_provider,
+        get_llm_provider,  # pyright: ignore[reportUnusedImport]  # typed re-export of the lazy attribute
         is_non_openai_azure_model,
     )
     from litellm.litellm_core_utils.get_retry_from_policy import (
@@ -3958,10 +3958,12 @@ def supports_response_schema(model: str, custom_llm_provider: str | None = None)
 
     Does not raise error. Defaults to 'False'. Outputs logging.error.
     """
-    ## GET LLM PROVIDER ##
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model, custom_llm_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
     except Exception as e:
         verbose_logger.debug(
             "Model not found or error in checking response schema support. You passed model=%s, custom_llm_provider=%s. Error: %s",
@@ -4408,8 +4410,10 @@ def get_supported_regions(model: str, custom_llm_provider: str | None = None) ->
     model (str): The model name to be checked.
     custom_llm_provider (Optional[str]): The provider to be checked.
     """
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(
             model=model, custom_llm_provider=custom_llm_provider
         )
 
@@ -7536,8 +7540,9 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
@@ -7812,10 +7817,10 @@ def _strip_mantle_region_prefix(model: str) -> str:
 
 def get_potential_model_names(model: str, custom_llm_provider: str | None) -> PotentialModelNamesAndCustomLLMProvider:
     if custom_llm_provider is None:
-        # Get custom_llm_provider
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
         try:
-            get_llm_provider: Final = litellm_utils.get_llm_provider
-            split_model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+            split_model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         except Exception:
             split_model = model
         combined_model_name = model
@@ -8957,10 +8962,10 @@ def validate_environment(
             "keys_in_environment": keys_in_environment,
             "missing_keys": missing_keys,
         }
-    ## EXTRACT LLM PROVIDER - if model name provided
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        _, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        _, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
     except Exception:
         custom_llm_provider = None
 
@@ -9536,9 +9541,10 @@ def register_prompt_template(
     """
     complete_model: Final = model
     potential_models: Final = [complete_model]
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model = get_llm_provider(model=model)[0]
+        model = resolve_model_and_provider_for_metadata(model=model)[0]
         potential_models.append(model)
     except Exception:
         pass
