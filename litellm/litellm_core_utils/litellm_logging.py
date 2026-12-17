@@ -93,7 +93,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
-from litellm.cost.shared.response_costs import billed_flat_cost
+from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
@@ -204,6 +204,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_covered_by_ptu, is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
@@ -3432,7 +3433,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not custom_pricing
+                and not provider_stated_cost_is_overridden(
+                    custom_pricing=custom_pricing,
+                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+                    call_type=str(self.call_type),
+                )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
             )
@@ -9608,8 +9616,11 @@ class StandardLoggingPayloadSetup:
         budget_error: Final = original_exception if isinstance(original_exception, BudgetExceededError) else None
         router_error: Final = original_exception if isinstance(original_exception, RouterRateLimitError) else None
         provider_request_id: Final = _get_provider_request_id(original_exception) if original_exception else None
+        provider_specific_fields: Final = (
+            relayed_provider_specific_fields(original_exception) if original_exception else None
+        )
 
-        return StandardLoggingPayloadErrorInformation(
+        error_information: Final = StandardLoggingPayloadErrorInformation(
             error_code=error_status,
             error_class=error_class,
             llm_provider=_llm_provider_in_exception,
@@ -9625,6 +9636,9 @@ class StandardLoggingPayloadSetup:
             error_cooldown_deployments=router_error.cooldown_deployments if router_error else None,
             normalized_error=normalize_error(original_exception, error_status, error_message),
         )
+        if provider_specific_fields:
+            return {**error_information, "provider_specific_fields": provider_specific_fields}
+        return error_information
 
     @staticmethod
     def get_error_information_for_logging_payload(

@@ -1,5 +1,6 @@
 """Provider / exporter factory + the Baggage span processor."""
 
+import json
 import queue
 import threading
 import time
@@ -88,6 +89,7 @@ from litellm.integrations.otel.plumbing.context import (
 from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
@@ -484,13 +486,36 @@ def _is_message_content(key: str) -> bool:
     return key in _MESSAGE_CONTENT_KEYS or key.startswith(_INDEXED_MESSAGE_PREFIXES)
 
 
+def _redacted_provider_error_attribute(value: AttributeValue) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed: Final[object] = json.loads(value)
+    except ValueError:
+        return None
+    redacted: Final = redact_prompt_fields_from_provider_error(parsed)
+    if not isinstance(redacted, Mapping):
+        return None
+    return json.dumps(redacted, default=str)
+
+
 def without_message_content(span: ReadableSpan) -> ReadableSpan:
     """``span`` without its prompt and response content, everything else left as it was."""
     attributes: Final = span.attributes or _NO_ATTRIBUTES
-    if not any(_is_message_content(key) for key in attributes):
+    has_content: Final = any(_is_message_content(key) for key in attributes)
+    has_provider_fields: Final = LiteLLMError.PROVIDER_SPECIFIC_FIELDS in attributes
+    if not has_content and not has_provider_fields:
         return span
-    kept: Final = MappingProxyType({key: value for key, value in attributes.items() if not _is_message_content(key)})
-    return _CountedSpanView(span, kept)
+    kept: Final[dict[str, AttributeValue]] = {  # mutable-ok: built once then wrapped in MappingProxyType
+        key: value
+        for key, value in attributes.items()
+        if not _is_message_content(key) and key != LiteLLMError.PROVIDER_SPECIFIC_FIELDS
+    }
+    if has_provider_fields:
+        redacted_fields: Final = _redacted_provider_error_attribute(attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS])
+        if redacted_fields is not None:
+            kept[LiteLLMError.PROVIDER_SPECIFIC_FIELDS] = redacted_fields
+    return _CountedSpanView(span, MappingProxyType(kept))
 
 
 class _CountedSpanView(_SpanView):
