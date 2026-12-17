@@ -3,8 +3,7 @@ import re
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
@@ -401,7 +400,8 @@ def _nested_containers(containers: tuple[object, ...]) -> tuple[object, ...]:
 
 def _nested_deeper_than_limit(value: object) -> bool:
     outermost: Final = (value,) if _is_json_container(value) else ()
-    return bool(reduce(lambda level, _: _nested_containers(level), range(MAX_JSON_NESTING), outermost))
+    levels: Final = accumulate(range(MAX_JSON_NESTING), lambda level, _: _nested_containers(level), initial=outermost)
+    return all(levels)
 
 
 def decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
@@ -411,7 +411,7 @@ def decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
     except RecursionError:
         return JsonNestedTooDeep()
-    except json.JSONDecodeError as e:
+    except ValueError as e:
         return UndecodableJson(str(e))
     if _nested_deeper_than_limit(decoded):
         return JsonNestedTooDeep()
@@ -447,6 +447,8 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
         return dict(_decode_json_object(body))
     except (meteorjson.JSONDecodeError, ValidationError):
         pass
+    if isinstance(decode_json_within_nesting_limit(body.decode("utf-8", errors="replace")), JsonNestedTooDeep):
+        raise _invalid_json_payload(JsonNestedTooDeep().reason)
     return {}
 
 

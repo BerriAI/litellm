@@ -154,6 +154,34 @@ async def test_json_body_nested_past_the_limit_is_rejected_by_the_fallback_parse
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/x-protobuf", "application/protobuf"])
+@pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
+async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejected(depth: int, content_type: str) -> None:
+    """Routes that decode the raw body themselves would otherwise get the deep body the binary path reads as empty."""
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_starlette_request(_json_body_nested(depth), content_type))
+    assert exc_info.value.code == "400"
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
+async def test_form_data_metadata_holding_a_number_python_cannot_convert_is_rejected() -> None:
+    mock_request = MagicMock()
+    mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" + "7" * 5000 + "]"}))
+    mock_request.headers = {"content-type": "multipart/form-data"}
+    mock_request.scope = {}
+    mock_request.state._cached_headers = None
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(mock_request)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "metadata"
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(
     sys.version_info < (3, 12),
     reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",

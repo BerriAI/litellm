@@ -791,6 +791,7 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
 
 
 _JSON_STRING_NESTED_3000_LEVELS: Final = '{"a":' * 3000 + "1" + "}" * 3000
+_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER: Final = '{"n":' + "7" * 5000 + "}"
 
 
 @pytest.mark.asyncio
@@ -814,16 +815,45 @@ async def test_metadata_string_nested_too_deep_answers_400_after_the_auth_tag_st
     assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
-def test_metadata_string_nested_too_deep_normalizes_to_an_empty_object(field):
-    data: dict[str, object] = {field: _JSON_STRING_NESTED_3000_LEVELS}
+async def test_metadata_string_holding_a_number_python_cannot_convert_answers_the_invalid_type_400(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER}
+    strip_caller_system_tags(data)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid type for '{field}': expected an object, but got a string instead."
+
+
+_UNUSABLE_METADATA_STRINGS: Final = (
+    pytest.param(_JSON_STRING_NESTED_3000_LEVELS, id="nested-too-deep"),
+    pytest.param(_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER, id="number-python-cannot-convert"),
+)
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_unusable_metadata_string_normalizes_to_an_empty_object(field, value):
+    data: dict[str, object] = {field: value}
 
     assert normalized_metadata_slot(data, field) == {}
     assert data[field] == {}
 
 
-def test_spend_logs_metadata_header_nested_too_deep_is_ignored():
-    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_NESTED_3000_LEVELS}
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+def test_unusable_spend_logs_metadata_header_is_ignored(value):
+    headers = {"x-litellm-spend-logs-metadata": value}
 
     assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
 
