@@ -1541,23 +1541,31 @@ class TestFunctionCallTransformation:
             "function": {"name": "shell", "arguments": "{}"},
         }
 
-    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self):
+    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self) -> None:
         """Outbound chat assistant tool_calls from Responses function_call items must not include streaming index."""
-        messages: Final = LiteLLMCompletionResponsesConfig._transform_responses_api_function_call_to_chat_completion_message(
-            {
-                "type": "function_call",
-                "call_id": "call_123",
-                "name": "shell",
-                "arguments": '{"command": "pytest"}',
-            }
+        chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="openai/gpt-4o",
+            input=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "shell",
+                    "arguments": '{"command": "pytest"}',
+                }
+            ],
+            responses_api_request={},
         )
-        assert len(messages) == 1
-        tool_calls: Final = messages[0].get("tool_calls") if isinstance(messages[0], dict) else messages[0].tool_calls
-        assert tool_calls == [
+        assert chat_request["messages"] == [
             {
-                "id": "call_123",
-                "type": "function",
-                "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                    }
+                ],
             }
         ]
 

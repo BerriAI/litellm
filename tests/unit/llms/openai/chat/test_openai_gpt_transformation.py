@@ -3111,11 +3111,18 @@ def test_thinking_blocks_are_stripped_from_openai_chat_messages_while_preserving
 
 
 def test_litellm_proxy_preserves_thinking_blocks_for_downstream_proxy() -> None:
+    from typing import cast
+
     from litellm.llms.litellm_proxy.chat.transformation import LiteLLMProxyChatConfig
+    from litellm.types.llms.openai import AllMessageValues
 
     blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
+    message: Final = cast(
+        AllMessageValues,
+        {"role": "assistant", "content": "Four", "thinking_blocks": blocks},
+    )
     transformed: Final = LiteLLMProxyChatConfig().transform_messages(
-        [{"role": "assistant", "content": "Four", "thinking_blocks": blocks}],
+        [message],
         model="claude-sonnet-4-6",
     )
 
