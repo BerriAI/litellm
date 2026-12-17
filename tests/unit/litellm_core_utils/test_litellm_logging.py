@@ -7000,7 +7000,9 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     }
 
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
-        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>"),)}
+        response_obj=raw,
+        init_response_obj=raw,
+        kwargs={SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>"),)},
     )
     untouched = StandardLoggingPayloadSetup.get_final_response_obj(response_obj=raw, init_response_obj=raw, kwargs={})
 
@@ -10277,7 +10279,7 @@ def _logging_obj_answered_by(
 
 
 def test_websearch_first_round_spend_row_keeps_its_own_id_when_the_follow_up_reply_is_served() -> None:
-    from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_provider_response_id
 
     first_round: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 10}, "msg_first_round")
     follow_up: Final = _upstream_messages_reply({"input_tokens": 300, "output_tokens": 30}, "msg_follow_up")
@@ -10291,12 +10293,12 @@ def test_websearch_first_round_spend_row_keeps_its_own_id_when_the_follow_up_rep
 
     first_usage: Final = first_row.model_dump()["usage"]
     assert (first_usage["prompt_tokens"], first_usage["completion_tokens"]) == (100, 10)
-    assert get_spend_logs_id("anthropic_messages", first_row.model_dump(), {"litellm_call_id": "first"}) == (
+    assert get_provider_response_id("anthropic_messages", first_row.model_dump(), {"litellm_call_id": "first"}) == (
         "msg_first_round"
     )
-    assert get_spend_logs_id("anthropic_messages", follow_up_row.model_dump(), {"litellm_call_id": "follow"}) == (
-        "msg_follow_up"
-    )
+    assert get_provider_response_id(
+        "anthropic_messages", follow_up_row.model_dump(), {"litellm_call_id": "follow"}
+    ) == ("msg_follow_up")
 
 
 @pytest.mark.parametrize(

@@ -1456,7 +1456,9 @@ class _SpendRowRecorder(CustomLogger):
         self.callback_response_ids = []
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        self.spend_row_ids.append(get_logging_payload(kwargs, response_obj, start_time, end_time)["request_id"])
+        self.spend_row_ids.append(
+            get_logging_payload(kwargs, response_obj, start_time, end_time)["provider_response_id"]
+        )
         self.callback_response_ids.append(response_obj.id)
         if "standard_logging_object" in kwargs:
             self.standard_logging_ids.append(kwargs["standard_logging_object"]["id"])
