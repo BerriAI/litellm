@@ -88,6 +88,7 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
       <div className="mt-1 text-xs text-muted-foreground">
         <p>{t("modelRuntimePricing.description")}</p>
         <BilledFrom pricing={pricing} />
+        {pricing.provider_cost_beats_custom_price && <p>{t("modelRuntimePricing.providerCostBeatsCustomPrice")}</p>}
         {pricing.base_model && <p>{t("modelRuntimePricing.baseModel", { value: pricing.base_model })}</p>}
         {pricing.pricing_provider && (
           <p>{t("modelRuntimePricing.pricingProvider", { value: pricing.pricing_provider })}</p>

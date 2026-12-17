@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from litellm.cost.shared.model_resolution import pricing_entry_for_cost_calc
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map_source_info
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -45,6 +46,7 @@ class RuntimePricingResponse(BaseModel):
     base_model: str | None
     pricing_provider: str | None
     request_dependent: bool
+    provider_cost_beats_custom_price: bool
     prices: tuple[RuntimePrice, ...]
     entry: Mapping[str, object]
     cost_map_source: Mapping[str, object]
@@ -93,6 +95,15 @@ def runtime_pricing(model_id: str, deployment: "Deployment") -> RuntimePricingRe
         base_model=base_model,
         pricing_provider=pricing_provider,
         request_dependent=not custom_pricing and base_model is None,
+        provider_cost_beats_custom_price=custom_pricing
+        and not provider_stated_cost_is_overridden(
+            custom_pricing=custom_pricing,
+            custom_cost_per_token=None,
+            custom_cost_per_second=None,
+            requested_model_info_override=None,
+            router_model_id=model_id,
+            call_type=None,
+        ),
         prices=tuple(
             RuntimePrice(field=field, value=value, source=_price_source(field, own_params, own_model_info))
             for field, value in sorted(entry.items())
@@ -126,6 +137,8 @@ async def model_runtime_pricing(
     - inherits_from: the model whose cost map rates fill the fields the deployment leaves unset
     - request_dependent: true when no price or base_model is set, so the row can change with the
       model, region, or service tier the provider reports on a response
+    - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
+      provider returns on a response is billed over it (image and video calls keep the deployment's price)
     - prices: every price in the billing row with its value and where it came from
     - entry: the complete billing row
     - cost_map_source: where this pod loaded its cost map from

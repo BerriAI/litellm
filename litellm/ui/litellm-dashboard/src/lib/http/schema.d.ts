@@ -11985,6 +11985,8 @@ export interface paths {
          *     - inherits_from: the model whose cost map rates fill the fields the deployment leaves unset
          *     - request_dependent: true when no price or base_model is set, so the row can change with the
          *       model, region, or service tier the provider reports on a response
+         *     - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
+         *       provider returns on a response is billed over it (image and video calls keep the deployment's price)
          *     - prices: every price in the billing row with its value and where it came from
          *     - entry: the complete billing row
          *     - cost_map_source: where this pod loaded its cost map from
@@ -50868,6 +50870,8 @@ export interface components {
             prices: components["schemas"]["RuntimePrice"][];
             /** Pricing Provider */
             pricing_provider: string | null;
+            /** Provider Cost Beats Custom Price */
+            provider_cost_beats_custom_price: boolean;
             /** Request Dependent */
             request_dependent: boolean;
         };

@@ -83,3 +83,21 @@ def test_the_reported_prices_are_what_completion_cost_bills():
     )
     assert billed == pytest.approx(10 * sources["input_cost_per_token"][0] + 20 * sources["output_cost_per_token"][0])
     assert billed == pytest.approx(10 * 0.001 + 20 * 0.002)
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "custom_price_wins", "provider_cost_beats_custom_price"),
+    [
+        ({"input_cost_per_token": 0.001}, False, True),
+        ({"input_cost_per_token": 0.001}, True, False),
+        ({}, False, False),
+    ],
+)
+def test_reports_whether_a_provider_returned_total_is_billed_over_the_models_own_price(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: dict[str, object],
+    custom_price_wins: bool,
+    provider_cost_beats_custom_price: bool,
+):
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_cost", custom_price_wins)
+    assert _runtime_pricing(litellm_params, {}).provider_cost_beats_custom_price is provider_cost_beats_custom_price

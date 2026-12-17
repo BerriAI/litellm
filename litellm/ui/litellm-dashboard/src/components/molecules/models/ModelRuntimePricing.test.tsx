@@ -12,6 +12,7 @@ const deploymentPriced: RuntimePricing = {
   base_model: null,
   pricing_provider: null,
   request_dependent: false,
+  provider_cost_beats_custom_price: false,
   prices: [
     { field: "cache_read_input_token_cost", value: 0.000000075, source: "cost_map" },
     { field: "input_cost_per_token", value: 0.001, source: "litellm_params" },
@@ -54,6 +55,14 @@ describe("ModelRuntimePricing", () => {
   it("warns that the billing row can change per response when nothing pins it", () => {
     render(<ModelRuntimePricing pricing={{ ...costMapPriced, base_model: null, request_dependent: true }} />);
     expect(screen.getByText(/The row can change with the model, region, or service tier/)).toBeInTheDocument();
+  });
+
+  it("says a provider returned total is billed over the model's own prices only when the proxy reports it", () => {
+    const notice = /that total is billed instead of these prices/;
+    const { rerender } = render(<ModelRuntimePricing pricing={deploymentPriced} />);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    rerender(<ModelRuntimePricing pricing={{ ...deploymentPriced, provider_cost_beats_custom_price: true }} />);
+    expect(screen.getByText(notice)).toBeInTheDocument();
   });
 
   it("says an unpriced model bills at $0", () => {

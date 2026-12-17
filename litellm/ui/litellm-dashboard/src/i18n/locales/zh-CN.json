@@ -21359,6 +21359,7 @@
     "billedFromDeployment": "此模型设置了自己的价格。未设置的字段取自 {{row}} 的成本表条目，此表中缺失的费率按 $0 计费。",
     "billedFromCostMap": "按成本表条目 {{row}} 计费。",
     "requestDependent": "该条目可能随提供商在响应中返回的模型、区域或服务层级而变化。",
+    "providerCostBeatsCustomPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费，图像和视频调用除外。在 litellm_settings 下设置 custom_pricing_overrides_provider_cost: true 可改为按这些价格计费。",
     "unpriced": "此模型没有任何定价，其调用按 $0 计费。",
     "baseModel": "base_model: {{value}}",
     "pricingProvider": "pricing_provider: {{value}}",
