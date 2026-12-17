@@ -8039,19 +8039,25 @@ class TestMCPServerManager:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("server_updates", "expected_min_remaining", "expected_max_remaining"),
+        ("server_updates", "expected_remaining", "expected_pending"),
         [
             pytest.param(
                 {"timeout": 240.0},
-                0.0,
                 30.0,
+                False,
                 id="non-held-server-keeps-default-30s",
             ),
             pytest.param(
                 {"auth_type": MCPAuth.oauth2, "oauth2_flow": "authorization_code", "timeout": 240.0},
-                235.0,
                 240.0,
+                True,
                 id="managed-per-user-oauth2-extends-to-server-timeout",
+            ),
+            pytest.param(
+                {"auth_type": MCPAuth.oauth2, "oauth2_flow": "authorization_code", "timeout": None},
+                95.0,
+                True,
+                id="managed-per-user-oauth2-falls-back-to-mcp-client-timeout",
             ),
             pytest.param(
                 {
@@ -8059,17 +8065,18 @@ class TestMCPServerManager:
                     "required_scopes": ("reports:read",),
                     "timeout": 180.0,
                 },
-                175.0,
                 180.0,
+                True,
                 id="forwarded-token-claim-check-extends-to-server-timeout",
             ),
         ],
     )
     async def test_call_tool_extends_header_deadline_when_scope_response_holds_headers(
         self,
+        monkeypatch: pytest.MonkeyPatch,
         server_updates: dict[str, object],
-        expected_min_remaining: float,
-        expected_max_remaining: float,
+        expected_remaining: float,
+        expected_pending: bool,
     ) -> None:
         import asyncio
 
@@ -8082,6 +8089,10 @@ class TestMCPServerManager:
             MCPHeaderDeadline,
             OAuthScopeResponse,
         )
+
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: 1000.0)
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.MCP_CLIENT_TIMEOUT", 95.0)
 
         auth = UserAPIKeyAuth(api_key="<API_KEY>")
         manager, logging = self._manager_ready_for_call_tool(
@@ -8105,10 +8116,10 @@ class TestMCPServerManager:
             request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}),
         )
         token = active_mcp_request_ctx_var.set(context)
-        observed_remaining: list[float] = []
+        observed_state: list[tuple[float, bool]] = []
 
         async def upstream_call(*_args: object, **_kwargs: object) -> CallToolResult:
-            observed_remaining.append(deadline.remaining())
+            observed_state.append((deadline.remaining(), gate.pending))
             return CallToolResult(content=[], is_error=False)
 
         manager.create_mcp_client.return_value.call_tool.side_effect = upstream_call
@@ -8121,8 +8132,7 @@ class TestMCPServerManager:
                 proxy_logging_obj=logging,
             )
             assert not result.is_error
-            assert len(observed_remaining) == 1
-            assert expected_min_remaining <= observed_remaining[0] <= expected_max_remaining
+            assert observed_state == [(expected_remaining, expected_pending)]
         finally:
             gate.allow()
             active_mcp_request_ctx_var.reset(token)

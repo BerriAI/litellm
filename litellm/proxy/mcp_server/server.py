@@ -31,6 +31,7 @@ from starlette.types import Message, Receive, Scope, Send
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS,
+    MCP_CLIENT_TIMEOUT,
     MCP_GATEWAY_SESSION_ID_PREFIX_LENGTH,
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
@@ -2653,8 +2654,8 @@ if MCP_AVAILABLE:
         scoped_server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
             mcp_servers[0], client_ip=client_ip
         )
-        if scoped_server is not None and scoped_server.timeout is not None:
-            header_deadline.extend(scoped_server.timeout)
+        if scoped_server is not None:
+            header_deadline.extend(scoped_server.timeout if scoped_server.timeout is not None else MCP_CLIENT_TIMEOUT)
         return header_deadline
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:

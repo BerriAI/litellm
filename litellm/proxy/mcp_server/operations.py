@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_CLIENT_TIMEOUT,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -2426,8 +2427,10 @@ async def _execute_mcp_tool(
         raw_headers=raw_headers,
     )
     pending_scope_response: Final = get_scope_response()
-    if pending_scope_response is not None and first_call_target is not None and first_call_target.timeout is not None:
-        pending_scope_response.extend_deadline(first_call_target.timeout)
+    if pending_scope_response is not None and first_call_target is not None:
+        pending_scope_response.extend_deadline(
+            first_call_target.timeout if first_call_target.timeout is not None else MCP_CLIENT_TIMEOUT
+        )
     first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,

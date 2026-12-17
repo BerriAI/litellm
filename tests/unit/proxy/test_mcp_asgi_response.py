@@ -466,8 +466,18 @@ async def test_stream_mcp_asgi_response_keeps_default_30s_fast_failure_without_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_timeout", "client_timeout", "elapsed_seconds"),
+    [
+        pytest.param(150.0, 60.0, 60.0, id="explicit-server-timeout"),
+        pytest.param(None, 120.0, 75.0, id="fallback-to-mcp-client-timeout"),
+    ],
+)
 async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_http_handler(
     monkeypatch: pytest.MonkeyPatch,
+    server_timeout: float | None,
+    client_timeout: float,
+    elapsed_seconds: float,
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -485,6 +495,7 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
     real_time: Final = loop.time
     elapsed: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed[0])
+    monkeypatch.setattr(server_module, "MCP_CLIENT_TIMEOUT", client_timeout)
 
     manager: Final = MCPServerManager()
     scoped_server: Final = MCPServer(
@@ -494,7 +505,7 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
         alias="analytics",
         url="https://upstream.example/mcp",
         transport=MCPTransport.http,
-        timeout=150.0,
+        timeout=server_timeout,
     )
     manager.registry = {"analytics": scoped_server}
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
@@ -547,7 +558,7 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
 
     forward_task: Final = asyncio.create_task(_mcp_forward_as_path("analytics", request))
     await asyncio.wait_for(handler_waiting.wait(), timeout=2.0)
-    elapsed[0] = 60.0
+    elapsed[0] = elapsed_seconds
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert not forward_task.done()
@@ -556,3 +567,24 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
     chunks: Final = [chunk async for chunk in response.body_iterator]
     assert response.status_code == 200
     assert chunks == [b"scoped-ok"]
+
+
+@pytest.mark.asyncio
+async def test_header_deadline_returns_result_when_future_completes_on_timeout_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline
+
+    loop: Final = asyncio.get_running_loop()
+    real_time: Final = loop.time
+    elapsed: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed[0])
+
+    deadline: Final = MCPHeaderDeadline(30.0)
+    ready: Final[asyncio.Future[str]] = loop.create_future()
+    wait_task: Final = asyncio.create_task(deadline.wait(ready))
+    await asyncio.sleep(0)
+
+    ready.set_result("headers-arrived")
+    elapsed[0] = 31.0
+    assert await asyncio.wait_for(wait_task, timeout=1.0) == "headers-arrived"
