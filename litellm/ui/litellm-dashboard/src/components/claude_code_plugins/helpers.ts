@@ -439,15 +439,19 @@ export const parseSkillSource = (rawUrl: string, subPath?: string, ref?: string)
  * Build the `~/.claude/settings.json` snippet that registers the proxy as a marketplace.
  * Claude Code expects `extraKnownMarketplaces.<name>.source` to be a source object, not a
  * bare `"url"` string, so the url/source pair is nested one level deeper. The key must be
- * "litellm" to match the name the proxy returns in marketplace.json.
+ * the name the proxy returns in marketplace.json.
  */
 export const MARKETPLACE_KEY_PLACEHOLDER = "<your-litellm-key>";
 
-export const buildMarketplaceSettingsSnippet = (proxyOrigin: string, requiresKey: boolean): string =>
+export const buildMarketplaceSettingsSnippet = (
+  proxyOrigin: string,
+  requiresKey: boolean,
+  marketplaceName: string,
+): string =>
   JSON.stringify(
     {
       extraKnownMarketplaces: {
-        litellm: {
+        [marketplaceName]: {
           source: {
             source: "url",
             url: `${proxyOrigin}/claude-code/marketplace.json`,
@@ -462,9 +466,10 @@ export const buildMarketplaceSettingsSnippet = (proxyOrigin: string, requiresKey
 
 /**
  * Generate install command for Claude Code CLI.
- * Installs the named plugin from the "litellm" marketplace registered in settings.json.
+ * Installs the named plugin from the proxy's marketplace registered in settings.json.
  */
-export const formatInstallCommand = (plugin: { name: string }): string => `/plugin install ${plugin.name}@litellm`;
+export const formatInstallCommand = (plugin: { name: string }, marketplaceName: string): string =>
+  `/plugin install ${plugin.name}@${marketplaceName}`;
 
 /**
  * Validate plugin name format (kebab-case)

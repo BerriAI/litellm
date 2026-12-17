@@ -553,3 +553,31 @@ def test_ui_config_reports_whether_the_marketplace_requires_a_key_as_the_marketp
 
     assert response.status_code == 200
     assert response.json()["claude_code_marketplace_auth_required"] is expected
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({}, "litellm"),
+        ({"claude_code_marketplace_name": "acme-internal"}, "acme-internal"),
+        ({"claude_code_marketplace_name": "acme internal"}, "litellm"),
+    ],
+)
+def test_ui_config_reports_the_marketplace_name_the_marketplace_serves(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, object], expected: str
+) -> None:
+    import litellm.proxy.proxy_server
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
+    app: Final[FastAPI] = FastAPI()
+    app.include_router(router)
+
+    with (
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+        patch("litellm.proxy.utils.get_proxy_base_url", return_value=None),
+        patch("litellm.proxy.auth.auth_utils.has_user_setup_sso", return_value=False),
+    ):
+        response: Final = TestClient(app).get("/.well-known/litellm-ui-config")
+
+    assert response.status_code == 200
+    assert response.json()["claude_code_marketplace_name"] == expected

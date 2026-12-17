@@ -103,6 +103,7 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.proxy.carried_budget_state import (
     UserBudgetSnapshot as UserBudgetSnapshot,  # noqa: PLC0414  # public re-export
 )
+from litellm.types.proxy.claude_code_endpoints import DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME, ClaudeCodeMarketplaceName
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
@@ -2666,10 +2667,6 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
-ClaudeCodeMarketplaceName: TypeAlias = Annotated[str, Field(pattern=r"^[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?$")]
-CLAUDE_CODE_MARKETPLACE_NAME_SETTING: Final = "claude_code_marketplace_name"
-DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME: Final = "litellm"
-CLAUDE_CODE_MARKETPLACE_NAME_ADAPTER: Final = TypeAdapter[ClaudeCodeMarketplaceName](ClaudeCodeMarketplaceName)
 CLAUDE_CODE_GATEWAY_SETTING: Final = "claude_code_gateway"
 CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
 CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"

@@ -55698,6 +55698,11 @@ export interface components {
              * @default false
              */
             claude_code_marketplace_auth_required: boolean;
+            /**
+             * Claude Code Marketplace Name
+             * @default litellm
+             */
+            claude_code_marketplace_name: string;
             /** Gateway Base Url */
             gateway_base_url?: string | null;
             /**

@@ -201,6 +201,30 @@ it("keeps an external archive as a link while retaining stored download history"
   expect(screen.getByText(/External downloads are not tracked/)).toBeInTheDocument();
 });
 
+it("installs from and registers the marketplace under the name the proxy reports", async () => {
+  fetchMock.mockImplementation((input, init) => {
+    const requestUrl = input instanceof Request ? input.url : String(input);
+    if (requestUrl.includes("/.well-known/litellm-ui-config")) {
+      return Promise.resolve(
+        Response.json({ claude_code_marketplace_auth_required: true, claude_code_marketplace_name: "acme-internal" }),
+      );
+    }
+    return skillRequestMock(input, init);
+  });
+  renderSkill();
+  fireEvent.click(screen.getByRole("tab", { name: "How to Use" }));
+
+  expect(await screen.findByText("/plugin install my-skill@acme-internal")).toBeInTheDocument();
+  expect(screen.getByText("/plugin marketplace update acme-internal")).toBeInTheDocument();
+  expect(screen.queryByText(/@litellm|marketplace update litellm/)).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByText("See one-time setup →"));
+
+  expect(await screen.findByText("/plugin marketplace remove acme-internal")).toBeInTheDocument();
+  expect(screen.getByText(/"acme-internal": \{/)).toBeInTheDocument();
+  expect(screen.queryByText(/"litellm": \{|marketplace remove litellm/)).not.toBeInTheDocument();
+});
+
 it("renders the stored GitLab ref and subdirectory as the source link", () => {
   const source = {
     source: "git-subdir",

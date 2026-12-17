@@ -44,15 +44,7 @@ from litellm.models.plugin_upload import (
     PluginPublicationError,
     has_agent_skill_metadata,
 )
-from litellm.proxy._types import (
-    CLAUDE_CODE_MARKETPLACE_NAME_ADAPTER,
-    CLAUDE_CODE_MARKETPLACE_NAME_SETTING,
-    DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME,
-    CommonProxyErrors,
-    ProxyErrorTypes,
-    ProxyException,
-    UserAPIKeyAuth,
-)
+from litellm.proxy._types import CommonProxyErrors, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
     SkillVisibility,
     resolve_skill_visibility,
@@ -67,6 +59,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_auth_required,
     marketplace_key_header_present,
 )
+from litellm.proxy.common_utils.claude_code_marketplace_name import marketplace_name
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_import import read_import_source
@@ -205,24 +198,6 @@ async def _marketplace_caller(request: Request, key: str | None) -> UserAPIKeyAu
     if key:
         return await user_api_key_auth(request=request, api_key=f"Bearer {key}")
     return None
-
-
-def marketplace_name() -> str:
-    from litellm.proxy.proxy_server import general_settings_view
-
-    configured: Final = general_settings_view().get(CLAUDE_CODE_MARKETPLACE_NAME_SETTING)
-    if configured is None:
-        return DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME
-    try:
-        return CLAUDE_CODE_MARKETPLACE_NAME_ADAPTER.validate_python(configured)
-    except ValidationError:
-        verbose_proxy_logger.warning(
-            "general_settings.%s %r is not a valid marketplace name, serving %r",
-            CLAUDE_CODE_MARKETPLACE_NAME_SETTING,
-            configured,
-            DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME,
-        )
-        return DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME
 
 
 @router.post(
