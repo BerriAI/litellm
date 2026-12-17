@@ -247,12 +247,24 @@ def get_key_models(
     return all_models
 
 
+def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
+    if team_id is None:
+        return False
+    return any(
+        _deployment_team_id(deployment) == team_id
+        and not _model_info_field(deployment, "team_public_model_name")
+        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
+        and group in groups
+        for deployment in registry.deployments(name, source="named") or ()
+    )
+
+
 def team_visible_model_access_groups(
     llm_router: Router, team_id: str | None
 ) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
     """
     Each model access group with the member names `team_id` may see: the models that belong to
-    no team, then that team's own models under their public names
+    no team and that team's own models under their public names or, if absent, their configured names
     """
     registry: Final = llm_router.registry()
     shared_names: Final = frozenset(registry.names())
@@ -262,7 +274,11 @@ def team_visible_model_access_groups(
         group: list(
             dict.fromkeys(
                 (
-                    *(member for member in members if member in shared_names),
+                    *(
+                        member
+                        for member in members
+                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                    ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
                 )
             )
