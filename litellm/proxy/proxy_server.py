@@ -354,7 +354,7 @@ def generate_feedback_box():
 import contextlib
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 
 import litellm
 import litellm._redis
@@ -6634,7 +6634,7 @@ class ProxyConfig:
 
         self.update_config_state(config=config)
         if isinstance(bucket_config, FreshBucketConfig) and self._running_bucket_config is not None:
-            save_synced_bucket_config(os.environ, self._running_bucket_config, bucket_config)
+            save_synced_bucket_config(self._last_good_bucket_config_store, self._running_bucket_config, bucket_config)
         if bucket_config is not None:
             self._running_bucket_config = RunningBucketConfig(bucket_config.config)
 
@@ -6845,7 +6845,7 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
 
-        last_good_bucket_config: Final = last_good_bucket_config_store(os.environ)
+        last_good_bucket_config: Final = self._last_good_bucket_config_store
         config: Final[dict] = await self.get_config(
             config_file_path=config_file_path, last_good_bucket_config=last_good_bucket_config
         )
@@ -8865,6 +8865,10 @@ class ProxyConfig:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
         return self._environment_before_db
+
+    @cached_property
+    def _last_good_bucket_config_store(self) -> LastGoodBucketConfigStore | None:
+        return last_good_bucket_config_store(os.environ)
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         self.litellm_settings.apply_db_row("litellm_settings", db_values)

@@ -337,12 +337,9 @@ def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBu
 
 
 def save_synced_bucket_config(
-    environ: Mapping[str, str], running: RunningBucketConfig, synced: FreshBucketConfig
+    store: LastGoodBucketConfigStore | None, running: RunningBucketConfig, synced: FreshBucketConfig
 ) -> None:
-    if synced.config == running.config:
-        return
-    store: Final = last_good_bucket_config_store(environ)
-    if store is not None:
+    if store is not None and synced.config != running.config:
         save_last_good_bucket_config(store, synced)
 
 
