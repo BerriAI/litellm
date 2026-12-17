@@ -43,11 +43,11 @@ def latest_alias_versioned_models(
     The models a request for ``model`` is served and counted as, in config order. A config model whose every
     deployment points at one latest alias becomes the config models that point only at the alias's versioned
     model, and stays itself when there are none. A latest alias no config model is named after becomes its
-    versioned name.
+    versioned name, unless the name is a model_group_alias, which routes it as configured.
     """
     registry: Final = llm_router.registry()
     if not registry.deployments(model, source="named"):
-        return expand_model_latest_alias(model)[1:]
+        return () if model in registry.aliases() else expand_model_latest_alias(model)[1:]
     target: Final = _sole_latest_alias_target(
         underlying for _, underlying in _underlying_models(registry.deployments(model, team_id=team_id))
     )
