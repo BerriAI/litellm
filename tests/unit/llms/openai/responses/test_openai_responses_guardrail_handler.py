@@ -4583,6 +4583,13 @@ class TestProvenancePatching:
             ),
             pytest.param(
                 lambda call_id: [
+                    {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "*** Begin Patch"},
+                    {"type": "custom_tool_call_output", "call_id": call_id, "output": "Done"},
+                ],
+                id="custom-tool-call",
+            ),
+            pytest.param(
+                lambda call_id: [
                     {"type": "function_call_output", "call_id": call_id, "output": "pending"},
                     {"type": "function_call_output", "call_id": call_id, "output": "active"},
                 ],
