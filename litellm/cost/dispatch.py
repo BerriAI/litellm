@@ -45,6 +45,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
@@ -366,7 +367,7 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
     model_is_str: Final = isinstance(model, str)
 
     if custom_llm_provider is None:
-        _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
+        _, inferred_provider = resolve_model_and_provider_for_metadata(model=model)
         return _resolved_cost_map_key(None, model, model, inferred_provider)
 
     prefix: Final = f"{custom_llm_provider}/"
