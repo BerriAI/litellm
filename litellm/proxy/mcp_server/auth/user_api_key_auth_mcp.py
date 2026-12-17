@@ -2344,7 +2344,7 @@ class MCPRequestHandler:
                 require_key_access: Final = (
                     general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
                 )
-                base = team_set if not require_key_access else set()
+                base = team_set if not require_key_access else set[str]()
             else:
                 base = key_set & team_set  # both restrict → intersect
 
@@ -2352,7 +2352,9 @@ class MCPRequestHandler:
             # attaching a group to the key grants its servers regardless of the
             # team ceiling.
             jwt_user_grants: Final = await MCPRequestHandler._direct_jwt_user_grants(user_api_key_auth)
-            allowed_mcp_servers: list[str] = list((base | grants_set) if jwt_user_grants is None else jwt_user_grants)
+            allowed_mcp_servers: Sequence[str] = tuple(
+                (base | grants_set) if jwt_user_grants is None else jwt_user_grants
+            )
 
             # A DECLARED toolset restricts even when it resolves to no servers: the org
             # ceiling below may only cap it, never substitute the org's full server list.
@@ -2379,11 +2381,9 @@ class MCPRequestHandler:
 
                     # Always apply intersection: key/team AND end_user
                     # This ensures end_user can only access servers that both they AND their key/team are authorized for
-                    filtered_servers: Final = []
-                    for _mcp_server in allowed_mcp_servers:
-                        if _mcp_server in allowed_mcp_servers_for_end_user:
-                            filtered_servers.append(_mcp_server)
-                    allowed_mcp_servers = filtered_servers
+                    allowed_mcp_servers = tuple(
+                        server_id for server_id in allowed_mcp_servers if server_id in allowed_mcp_servers_for_end_user
+                    )
                     verbose_logger.debug(
                         "Applied end_user intersection filter. Final allowed servers: %s", allowed_mcp_servers
                     )
@@ -2434,7 +2434,10 @@ class MCPRequestHandler:
                 allowed_mcp_servers,
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
-                keyless_source=keyless_source,
+                keyless_source=keyless_source or bool(jwt_user_grants),
+                additional_org=(
+                    await MCPRequestHandler._direct_jwt_home_org(user_api_key_auth) if jwt_user_grants else None
+                ),
             )
 
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None
@@ -2478,12 +2481,33 @@ class MCPRequestHandler:
         return grants
 
     @staticmethod
+    async def _direct_jwt_home_org(auth: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
+        from litellm.proxy.auth.auth_checks import get_user_object
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        if auth is None or not auth.user_id:
+            raise UnloadableEntitlementError("Direct JWT MCP grant has no user")
+        user: Final = await get_user_object(
+            user_id=auth.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            check_db_only=auth.requires_fresh_policy,
+        )
+        if user is None:
+            raise UnloadableEntitlementError(f"MCP grant owner unresolvable for user_id={auth.user_id!r}")
+        if not user.organization_id or user.organization_id == auth.org_id:
+            return None
+        return auth.model_copy(update={"org_id": user.organization_id})
+
+    @staticmethod
     async def _apply_primary_org_ceiling(
-        allowed_mcp_servers: list[str],
+        allowed_mcp_servers: Sequence[str],
         user_api_key_auth: UserAPIKeyAuth | None,
         has_lower_level_mcp_restrictions: bool,
         keyless_source: bool = False,
-    ) -> tuple[list[str], bool]:
+        additional_org: UserAPIKeyAuth | None = None,
+    ) -> tuple[Sequence[str], bool]:
         """Cap the resolved server list by this caller's org ceiling: an explicit org list intersects
         lower-level restrictions (else becomes the ceiling); no org or an empty list leaves it unchanged.
 
@@ -2496,6 +2520,23 @@ class MCPRequestHandler:
         The fail-open arm is reached only for an INDETERMINATE fault: a ceiling the org NAMES but that
         cannot be read raises out of ``_get_allowed_mcp_servers_for_org`` and never arrives here as
         ``None``, so key auth cannot silently shed a ceiling an operator did configure."""
+        capped, primary_restricts = await MCPRequestHandler._apply_org_server_ceiling(
+            allowed_mcp_servers, user_api_key_auth, has_lower_level_mcp_restrictions, keyless_source
+        )
+        if additional_org is None:
+            return capped, primary_restricts
+        home_capped, home_restricts = await MCPRequestHandler._apply_org_server_ceiling(
+            capped, additional_org, has_lower_level_mcp_restrictions, keyless_source
+        )
+        return home_capped, primary_restricts or home_restricts
+
+    @staticmethod
+    async def _apply_org_server_ceiling(
+        allowed_mcp_servers: Sequence[str],
+        user_api_key_auth: UserAPIKeyAuth | None,
+        has_lower_level_mcp_restrictions: bool,
+        keyless_source: bool,
+    ) -> tuple[Sequence[str], bool]:
         if not (user_api_key_auth and user_api_key_auth.org_id):
             return allowed_mcp_servers, False
         allowed_mcp_servers_for_org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(user_api_key_auth)
@@ -3631,9 +3672,32 @@ class MCPRequestHandler:
         caller_allowed_tools: Final = _as_list(
             await MCPRequestHandler.apply_agent_caller_tool_ceiling(user_allowed_tools, server_id, user_api_key_auth)
         )
+        if await MCPRequestHandler._direct_jwt_user_grants(user_api_key_auth):
+            return _as_list(
+                await MCPRequestHandler._apply_direct_jwt_org_tool_ceilings(
+                    caller_allowed_tools, server_id, user_api_key_auth
+                )
+            )
         return await MCPRequestHandler._apply_agent_and_org_tool_ceilings(
             caller_allowed_tools, server_id, user_api_key_auth, keyless_source=keyless_source
         )
+
+    @staticmethod
+    async def _apply_direct_jwt_org_tool_ceilings(
+        allowed_tools: Sequence[str] | None, server_id: str, auth: UserAPIKeyAuth
+    ) -> Sequence[str] | None:
+        try:
+            home_org: Final = await MCPRequestHandler._direct_jwt_home_org(auth)
+            capped: Final = await MCPRequestHandler._apply_agent_and_org_tool_ceilings(
+                _as_list(allowed_tools), server_id, auth, keyless_source=True
+            )
+            if home_org is None:
+                return capped
+            return await MCPRequestHandler._apply_agent_and_org_tool_ceilings(
+                capped, server_id, home_org, keyless_source=True
+            )
+        except Exception as e:  # noqa: BLE001  # an unreadable org ceiling must deny a direct user grant
+            raise UnloadableEntitlementError("Direct JWT MCP organization ceiling is unreadable") from e
 
     @staticmethod
     async def _apply_agent_and_org_tool_ceilings(
