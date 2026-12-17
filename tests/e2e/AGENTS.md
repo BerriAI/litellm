@@ -67,6 +67,12 @@ Except for the Atlassian checks below, every test under `tests/e2e/mcp/` must ex
 
 Only the six-hour `litellm-e2e` schedule on `main` can opt into the Rovo v1 read in CI. Set `E2E_ATLASSIAN_V1=1` on that schedule only. The `e2e-atlassian` step runs the test marked `mcp_hosted("atlassian_read")` once in live mode. PR, release, and retry jobs exclude hosted reads. Pagination stays manual even if a catalog is present.
 
+The Buildkite runner sets two additional variables before it starts pytest. Do not add them to the schedule. Ordinary manual reads need neither.
+
+`E2E_MCP_ATLASSIAN_ISSUE_ID` comes from the numeric `id` in the direct Jira response, not the issue `key`. The test compares this ID with the one MCP returns.
+
+`E2E_MCP_ATLASSIAN_WRITTEN_AT` must come from `time.monotonic()` on the same runner host as pytest. Record it immediately after `/key/generate` returns the member key. The test uses elapsed time to wait for the key to reach all proxy replicas. Do not use a Unix timestamp.
+
 For a manual read outside CI, use a pre-provisioned, read-only Rovo connection. Set `LITELLM_PROXY_URL` and the harness's `LITELLM_MASTER_KEY`. The tests use a separate member key to verify the server ID and alias through the shared transport and to list and call tools with the MCP SDK.
 
 Set `E2E_MCP_ATLASSIAN_KEY` to the member key. Set the matching `E2E_MCP_ATLASSIAN_SERVER_ID` and `E2E_MCP_ATLASSIAN_ALIAS`. From an independent Jira read, set `E2E_MCP_ATLASSIAN_CLOUD_ID` to the lowercase cloud UUID, `E2E_MCP_ATLASSIAN_ISSUE_KEY` to the canonical key, and `E2E_MCP_ATLASSIAN_SUMMARY_MARKER` to the exact summary. The test checks the site in Jira's `https://api.atlassian.com/ex/jira/<cloud ID>/` issue URL. It never edits Jira.
