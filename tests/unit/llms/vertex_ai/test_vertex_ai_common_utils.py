@@ -4166,3 +4166,17 @@ def test_enum_budget_answers_fast_when_one_huge_enum_value_repeats_across_branch
     huge: Final = "x" * (8 * 1024 * 1024)
 
     assert enums_fit({"anyOf": [{"type": "string", "enum": [huge]} for _ in range(20_000)]}) is False
+
+
+def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False

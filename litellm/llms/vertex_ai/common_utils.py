@@ -73,7 +73,8 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
-        isinstance(row, AliasedCostEntry)
+        key.startswith("gemini_")
+        and isinstance(row, AliasedCostEntry)
         and bool(row.names)
         and name != row.names[0]
         and key not in row.registered_fields
