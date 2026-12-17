@@ -11902,7 +11902,12 @@ async def _agent_access_group_visible_models(
 ) -> frozenset[str] | None:
     """Models an agent key may still list once its attached access groups cap it, ``None`` when
     nothing caps it, so ``/v1/models`` never advertises a model the same key would be denied on."""
-    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models, run_model_listing
+    from litellm.proxy.auth.model_checks import (
+        get_complete_model_list,
+        get_team_models,
+        run_model_listing,
+        team_visible_model_access_groups,
+    )
 
     if not user_api_key_dict.agent_id:
         return None
@@ -11913,7 +11918,7 @@ async def _agent_access_group_visible_models(
         return ceiling.models
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
-    model_access_groups: Final = registry.access_groups()
+    model_access_groups: Final = team_visible_model_access_groups(llm_router, team_id)
     granted: Final = get_team_models(
         team_models=sorted(ceiling.models),
         proxy_model_list=proxy_model_list,
@@ -11984,7 +11989,10 @@ async def get_available_models_for_user(
         get_key_models,
         get_team_models,
         run_model_listing,
+        team_visible_model_access_groups,
     )
+
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
 
     # Get proxy model list and access groups
     if llm_router is None:
@@ -11992,7 +12000,7 @@ async def get_available_models_for_user(
         model_access_groups = {}
     else:
         proxy_model_list = llm_router.registry().names()
-        model_access_groups = llm_router.registry().access_groups()
+        model_access_groups = team_visible_model_access_groups(llm_router, effective_team_id)
 
     requested_team_object: Final = (
         await _get_validated_team_object(
@@ -12026,8 +12034,6 @@ async def get_available_models_for_user(
         include_model_access_groups=include_model_access_groups,
     )
 
-    effective_team_id: Final = team_id or user_api_key_dict.team_id
-
     access_group_models: Final = (
         await _get_access_group_models(
             user_api_key_dict=user_api_key_dict,
@@ -12046,19 +12052,36 @@ async def get_available_models_for_user(
         else _AccessGroupModels()
     )
 
+    key_access_group_models: Final = get_team_models(
+        team_models=[
+            model
+            for model in access_group_models.key
+            if user_api_key_dict.team_id is not None or model != SpecialModelNames.all_team_models.value
+        ],
+        proxy_model_list=proxy_model_list,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+    )
+    team_access_group_models: Final = get_team_models(
+        team_models=list(access_group_models.team),
+        proxy_model_list=proxy_model_list,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+    )
+
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
     key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
-            *access_group_models.key,
-            *(access_group_models.team if key_model_check_skipped else ()),
+            *key_access_group_models,
+            *(team_access_group_models if key_model_check_skipped else ()),
         )
         if key_models
         else key_models
     )
     granted_team_models: Final = (
-        (*team_models, *access_group_models.team, *access_group_models.key) if team_models else team_models
+        (*team_models, *team_access_group_models, *key_access_group_models) if team_models else team_models
     )
 
     # Get complete model list

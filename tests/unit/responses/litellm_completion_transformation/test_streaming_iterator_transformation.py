@@ -2933,3 +2933,52 @@ async def test_every_progress_note_streams_into_the_commentary_message_the_compl
     ] == [notes]
     assert done_notes == [[notes]]
     assert completed_notes == [(note_ids[0], [notes])]
+
+
+def _thinking_text_chunk(thinking: str) -> ModelResponseStream:
+    chunk: Final = _reasoning_chunk(thinking)
+    delta: Final = Delta(
+        **{**chunk.choices[0].delta.model_dump(), "thinking_blocks": [{"type": "thinking", "thinking": thinking}]}
+    )
+    return chunk.model_copy(update={"choices": [StreamingChoices(index=0, delta=delta, finish_reason=None)]})
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_reasoning_item_done_carries_the_signed_thinking_the_completed_response_carries(sync_mode: bool):
+    iterator: Final = _build_iterator(
+        [
+            _thinking_text_chunk("let me "),
+            _thinking_text_chunk("think"),
+            _signature_only_thinking_chunk("sig_streamed"),
+            _tool_call_chunk(),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_items: Final = [
+        event.item.model_dump()
+        for event in events
+        if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    completed_items: Final = [item for item in events[-1].response.output if item.type == "reasoning"]
+    assert [json.loads(item["encrypted_content"]) for item in done_items] == [
+        [{"type": "thinking", "thinking": "let me think", "signature": "sig_streamed"}]
+    ]
+    assert [item["encrypted_content"] for item in done_items] == [item.encrypted_content for item in completed_items]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: bool):
+    events: Final = await _collect_events(_build_iterator(_reasoning_then_text_chunks()), sync_mode)
+
+    done_items: Final = [
+        event.item.model_dump()
+        for event in events
+        if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    assert len(done_items) == 1
+    assert "encrypted_content" not in done_items[0]
