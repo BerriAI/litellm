@@ -45,6 +45,11 @@ _DEADLINE_SECONDS: Final = 120
 _CANDIDATES: Final = 3
 _REASON_LENGTH: Final = 400
 SILENT: Final = "LiteLLM answered without sending the provider a request"
+FIXED_HOST: Final = "LiteLLM sends this provider's requests to a fixed host that no injected peer can observe"
+_OWN_HOST_ONLY: Final = (
+    "LiteLLM sends this parameter only when the request goes to the provider's own host, which no injected peer "
+    "can stand in for"
+)
 _ELSEWHERE: Final = "LiteLLM sent the request to {hosts} instead of the api_base it was given"
 _HANDLED_BY_LITELLM: Final = PROVIDER_UNVALIDATED_PARAMS | {"metadata"}
 _PROMPT_CONTENT: Final = frozenset({"instructions", "system"})
@@ -178,6 +183,7 @@ class Unbuildable:
 @dataclass(frozen=True, slots=True)
 class Unobservable:
     model: Model
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,7 +508,7 @@ def baseline(rig: Rig, group: Group, drop_params: bool) -> Baseline | Unobservab
         )
     first_model, first = attempts[0]
     if any(attempt.strayed and fixed_host(group, tried) for tried, attempt in attempts):
-        return Unobservable(model=first_model)
+        return Unobservable(model=first_model, reason=FIXED_HOST)
     return Unbuildable(model=first_model, reason=first.failure.reason if first.failure is not None else SILENT)
 
 
@@ -569,7 +575,7 @@ def verdict(rig: Rig, cell: Cell) -> Outcome:
         cell.group.endpoint is Endpoint.CHAT
         and (cell.group.provider, cell.attribute) in _SENT_ONLY_TO_THE_PROVIDERS_OWN_HOST
     ):
-        return Unobservable(model=found.model)
+        return Unobservable(model=found.model, reason=_OWN_HOST_ONLY)
     first: Final = _observe(rig, cell, found, 0, sample.value)
     expected_drop: Final = cell.drop_params and cell.attribute not in cell.group.supported
     if isinstance(first, Forwarded) or (expected_drop and isinstance(first, Dropped)):
@@ -586,6 +592,16 @@ def _claim(cell: Cell) -> str:
     return (
         f"LiteLLM bridges {where} to chat completions, where it lists the parameter {cell.attribute} becomes as "
         f"supported for {cell.group.provider}"
+    )
+
+
+def _no_claim(cell: Cell) -> str:
+    where: Final = f"{cell.group.provider} on {cell.group.endpoint.value}"
+    if cell.group.native:
+        return f"LiteLLM does not list {cell.attribute} as supported for {where}"
+    return (
+        f"LiteLLM bridges {where} to chat completions, where no parameter it lists as supported for "
+        f"{cell.group.provider} carries {cell.attribute}"
     )
 
 
@@ -613,9 +629,8 @@ def _dropped(cell: Cell) -> Gap | None:
         return None
     return Gap(
         GapKind.UNLISTED_VANISHES,
-        f"LiteLLM does not list {attribute} as supported for {cell.group.provider} on {cell.group.endpoint.value}, "
-        f"and with drop_params off it neither raised its unsupported-parameter error nor sent {attribute} to the "
-        "provider",
+        f"{_no_claim(cell)}, and with drop_params off it neither raised its unsupported-parameter error nor sent "
+        f"{attribute} to the provider",
     )
 
 

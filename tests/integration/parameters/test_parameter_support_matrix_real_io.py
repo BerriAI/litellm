@@ -16,6 +16,7 @@ from integration._support.parameter_matrix_known_gaps import (
     covered,
 )
 from integration._support.parameter_matrix_rig import (
+    FIXED_HOST,
     SILENT,
     Rig,
     Unbuildable,
@@ -30,20 +31,23 @@ from integration._support.parameter_matrix_rig import (
 
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map_source_info
 
-_FIXED_HOST: Final = "LiteLLM sends this provider's requests to a fixed host that no injected peer can observe"
 _NO_PLAIN_REQUEST: Final = (
     "No plain request for this group reaches the provider, which "
     "test_a_plain_request_for_every_listed_model_reaches_the_provider reports"
 )
 _LOCAL_MAP: Final = (
     "The matrix is derived from the model cost map in this checkout, run with LITELLM_LOCAL_MODEL_COST_MAP=True "
-    "PYTHONPATH=.:tests python -m pytest tests/integration/providers/test_parameter_support_matrix_real_io.py"
+    "PYTHONPATH=.:tests python -m pytest tests/integration/parameters/test_parameter_support_matrix_real_io.py"
 )
 _LEDGER: Final = "tests/integration/_support/parameter_matrix_known_gaps.json"
 _FIXED: Final = f"is fixed, remove it from {_LEDGER}"
 _GONE: Final = (
     f"no longer shows with that drop_params setting. In {_LEDGER}, take the setting off its row, or remove the row "
     "when no setting is left"
+)
+_UNMATCHED: Final = (
+    f"matches no model group LiteLLM lists now, so its model was renamed or removed or its parameter list changed. "
+    f"In {_LEDGER}, point the row at a model that still shows the gap, or remove the row"
 )
 _NARROW: Final = (
     f"no longer shows with that drop_params setting for every model group it covers. In {_LEDGER}, give the "
@@ -87,7 +91,7 @@ def rig(wires: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
 def test_litellm_sends_drops_or_refuses_a_request_parameter_as_its_supported_list_says(rig: Rig, cell: Cell) -> None:
     outcome: Final = verdict(rig, cell)
     if isinstance(outcome, Unobservable):
-        pytest.skip(_FIXED_HOST)
+        pytest.skip(outcome.reason)
     if isinstance(outcome, Unbuildable):
         pytest.skip(_NO_PLAIN_REQUEST)
 
@@ -107,7 +111,7 @@ def test_a_plain_request_for_every_listed_model_reaches_the_provider(
 ) -> None:
     sent: Final = plain(rig, group, model, drop_params)
     if sent.strayed and not sent.requests and fixed_host(group, model):
-        pytest.skip(_FIXED_HOST)
+        pytest.skip(FIXED_HOST)
 
     reason: Final = sent.failure.reason if sent.failure is not None else SILENT
     setting: Final = "on" if drop_params else "off"
@@ -140,6 +144,7 @@ def test_every_known_parameter_gap_still_reproduces(rig: Rig, known: KnownGap) -
     seen: Final = tuple((cell.group, _shows(rig, known, cell)) for cell in candidates(known))
     stopped: Final = sorted(group.models[0].key for group, shows in seen if shows is False)
 
+    assert seen, f"The ledger row {known.id} {_UNMATCHED}"
     assert any(shows for _, shows in seen), f"The ledger row {known.id} {_GONE}"
     assert not stopped, f"The ledger row {known.id} {_NARROW} {', '.join(stopped)}"
 

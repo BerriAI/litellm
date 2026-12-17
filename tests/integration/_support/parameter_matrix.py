@@ -55,7 +55,8 @@ ATTRIBUTES: Final[Mapping[Endpoint, tuple[str, ...]]] = MappingProxyType(
 )
 
 _PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
-AMBIENT: Final = re.compile(r"_API_KEY$|_API_BASE$|_TOKEN$|^AWS_|^AZURE_|^GOOGLE_|^VERTEX")
+_PROVIDER_PREFIXES: Final = "|".join(sorted(re.sub(r"\W", "_", provider).upper() for provider in _PROVIDERS))
+AMBIENT: Final = re.compile(rf"_API_KEY$|_API_BASE$|_TOKEN$|^AWS_|^GOOGLE_|^VERTEX|^(?:{_PROVIDER_PREFIXES})_")
 _MODES: Final = frozenset({"chat", "responses"})
 
 _RESPONSES_BRIDGE: Final[Mapping[str, str]] = MappingProxyType(
