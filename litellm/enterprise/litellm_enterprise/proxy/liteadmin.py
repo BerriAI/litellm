@@ -152,7 +152,7 @@ async def _load_user(user_id: str) -> LiteLLM_UserTable | None:
 
 def mint_admin_session(user: LiteLLM_UserTable) -> AdminSession:
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
 
     expires: Final = datetime.now(timezone.utc) + timedelta(hours=24)
     auth: Final = UserAPIKeyAuth(
@@ -168,7 +168,7 @@ def mint_admin_session(user: LiteLLM_UserTable) -> AdminSession:
     return AdminSession(
         user_id=user.user_id,
         credential=SecretStr(
-            encrypt_bearer_token(auth.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
+            encrypt_session_token(auth.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
         ),
         expires_at=expires.timestamp(),
     )

@@ -672,7 +672,7 @@ def _viewer_session(
 ) -> str:
     user_id: Final = scenario.user(user_role=user_role, teams=list(team_ids), models=list(models))
     with pytest.MonkeyPatch.context() as environment:
-        environment.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        environment.setenv("LITELLM_MASTER_KEY", os.environ["INTEGRATION_MASTER_KEY"])
         return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
             LiteLLM_UserTable(user_id=user_id, user_role=user_role, models=list(models))
         )

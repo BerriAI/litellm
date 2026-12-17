@@ -449,7 +449,7 @@ def test_ui_session_lists_and_fetches_team_granted_config_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", gateway.key)
     with mcp_peer() as peer, gateway.scenario() as scenario:
         alias: Final = "lit3974_config_" + uuid.uuid4().hex[:8]
         server_id: Final = "lit3974-" + uuid.uuid4().hex[:12]

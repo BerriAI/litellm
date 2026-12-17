@@ -7136,6 +7136,7 @@ async def test_cli_session_token_org_backfilled_from_team(monkeypatch):
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-lit4688")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-master-lit4688")
 
     cli_user = LiteLLM_UserTable(user_id="cli-user", user_role="internal_user", teams=["t-cli"], models=[])
     blob = ExperimentalUIJWTToken.get_cli_jwt_auth_token(user_info=cli_user, team_id="t-cli", team_alias="cli-team")
@@ -7862,6 +7863,7 @@ def _mint_cli_session_token(monkeypatch, *, user_id="cli-admin"):
     """Mint a CLI session token for a PROXY_ADMIN user so auth resolves on the
     admin early-return path (no prisma/common_checks needed)."""
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(
@@ -7910,6 +7912,7 @@ async def test_random_non_sk_token_is_rejected(monkeypatch):
     the real rejection path (before any DB lookup) is exercised."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
 
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
@@ -7938,6 +7941,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     on the shared validation path, not only for DB-backed keys."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
 
     from litellm.proxy.auth import auth_checks
 
@@ -7981,6 +7985,8 @@ async def test_non_admin_cli_session_token_reaches_production_auth_path(monkeypa
     return_user_api_key_auth_obj is called with the correct identity."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    attrs = _proxy_attrs_for_db_lookup()
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", attrs["master_key"])
 
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -7996,7 +8002,6 @@ async def test_non_admin_cli_session_token_reaches_production_auth_path(monkeypa
     from fastapi import Request
     from starlette.datastructures import URL
 
-    attrs = _proxy_attrs_for_db_lookup()
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
         for k, v in attrs.items():
@@ -8049,6 +8054,7 @@ def _mint_session_token(
     """Mint a ``lite login`` token carrying the grants as they were at login time."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(
@@ -8258,6 +8264,7 @@ async def test_real_jwt_still_requires_license_when_jwt_auth_enabled(monkeypatch
     is_jwt branch must not open JWT auth to non-premium deployments."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
 
     jwt_token = _signed_jwt({"sub": "user1"})
     mock_request = MagicMock()

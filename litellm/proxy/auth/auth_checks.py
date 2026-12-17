@@ -4336,7 +4336,7 @@ class ExperimentalUIJWTToken:
         from datetime import timedelta
 
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
-            encrypt_bearer_token,
+            encrypt_session_token,
         )
 
         if user_info.user_role is None:
@@ -4362,7 +4362,9 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
         )
 
-        return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+        return encrypt_session_token(
+            valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX
+        )
 
     @staticmethod
     def get_cli_jwt_auth_token(
@@ -4401,7 +4403,7 @@ class ExperimentalUIJWTToken:
         from datetime import timedelta
 
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
-            encrypt_bearer_token,
+            encrypt_session_token,
         )
 
         if user_info.user_role is None:
@@ -4447,7 +4449,9 @@ class ExperimentalUIJWTToken:
             agent_binding_revision=agent.binding_revision if agent is not None else None,
         )
 
-        return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+        return encrypt_session_token(
+            valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX
+        )
 
     @staticmethod
     def get_key_object_from_ui_hash_key(
@@ -4457,10 +4461,10 @@ class ExperimentalUIJWTToken:
 
         from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
-            decrypt_bearer_token,
+            decrypt_session_token,
         )
 
-        decrypted_token: Final = decrypt_bearer_token(hashed_token, prefix=LITELLM_SESSION_TOKEN_PREFIX)
+        decrypted_token: Final = decrypt_session_token(hashed_token, prefix=LITELLM_SESSION_TOKEN_PREFIX)
         if decrypted_token is None:
             return None
         try:

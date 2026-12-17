@@ -313,40 +313,75 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
     return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=None)
 
 
-def encrypt_bearer_token(value: str, prefix: str) -> str:
-    """AES-256-GCM as unpadded base64url behind ``prefix``, which binds the token to its kind as the AAD, or with
-    fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
-    salt_key: Final = get_salt_key()
-    if not isinstance(salt_key, str):
-        raise ValueError("Set LITELLM_SALT_KEY or a master key to mint bearer tokens")
+def _get_session_token_signing_key() -> str | None:
+    from litellm.proxy.proxy_server import master_key
+
+    if isinstance(master_key, str) and master_key:
+        return master_key
+    env_master_key: Final = os.getenv("LITELLM_MASTER_KEY")
+    if isinstance(env_master_key, str) and env_master_key:
+        return env_master_key
+    return None
+
+
+def _seal_bearer_token(value: str, prefix: str, signing_key: str) -> str:
     sealed: Final = (
         fips_seal_with_derived_key(
-            salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
+            signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
         )
         if fips_mode_active()
-        else _seal_aes_gcm(value=value, signing_key=salt_key, aad=prefix.encode("utf-8"))
+        else _seal_aes_gcm(value=value, signing_key=signing_key, aad=prefix.encode("utf-8"))
     )
     if sealed is None:
         raise ValueError("The FIPS provider could not encrypt the bearer token")
     return prefix + base64.urlsafe_b64encode(sealed).decode("ascii").rstrip("=")
 
 
-def decrypt_bearer_token(token: str, prefix: str) -> str | None:
-    """None unless ``token`` came from :func:`encrypt_bearer_token` with the same ``prefix``."""
-    salt_key: Final = get_salt_key()
-    if not isinstance(salt_key, str) or not token.startswith(prefix):
+def _open_bearer_token(token: str, prefix: str, signing_key: str) -> str | None:
+    if not token.startswith(prefix):
         return None
     encoded: Final = token.removeprefix(prefix)
     try:
         sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
         if fips_mode_active():
             opened: Final = fips_open_with_derived_key(
-                salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
+                signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
             )
             return opened.decode("utf-8")
-        return _open_aes_gcm(sealed=sealed, signing_key=salt_key, aad=prefix.encode("utf-8"))
+        return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=prefix.encode("utf-8"))
     except Exception:  # noqa: BLE001  # base64 and AES-GCM each raise their own "not a token" type
         return None
+
+
+def encrypt_bearer_token(value: str, prefix: str) -> str:
+    """AES-256-GCM as unpadded base64url behind ``prefix``, which binds the token to its kind as the AAD, or with
+    fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
+    salt_key: Final = get_salt_key()
+    if not isinstance(salt_key, str):
+        raise ValueError("Set LITELLM_SALT_KEY or a master key to mint bearer tokens")
+    return _seal_bearer_token(value=value, prefix=prefix, signing_key=salt_key)
+
+
+def decrypt_bearer_token(token: str, prefix: str) -> str | None:
+    """None unless ``token`` came from :func:`encrypt_bearer_token` with the same ``prefix``."""
+    salt_key: Final = get_salt_key()
+    if not isinstance(salt_key, str):
+        return None
+    return _open_bearer_token(token=token, prefix=prefix, signing_key=salt_key)
+
+
+def encrypt_session_token(value: str, prefix: str) -> str:
+    signing_key: Final = _get_session_token_signing_key()
+    if signing_key is None:
+        raise ValueError("Set LITELLM_MASTER_KEY to mint session tokens")
+    return _seal_bearer_token(value=value, prefix=prefix, signing_key=signing_key)
+
+
+def decrypt_session_token(token: str, prefix: str) -> str | None:
+    signing_key: Final = _get_session_token_signing_key()
+    if signing_key is None:
+        return None
+    return _open_bearer_token(token=token, prefix=prefix, signing_key=signing_key)
 
 
 _Passthrough = TypeVar("_Passthrough")

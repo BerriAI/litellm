@@ -240,8 +240,9 @@ def _rust_stores_over_prisma(stores: RustAuthStores, prisma: MagicMock) -> None:
 
 @pytest.fixture(autouse=True)
 def set_salt_key(monkeypatch):
-    """Automatically set LITELLM_SALT_KEY for all tests"""
+    """Automatically set LITELLM_SALT_KEY and LITELLM_MASTER_KEY for all tests"""
     monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
 
 
 @pytest.fixture
