@@ -13,7 +13,11 @@ CODE_MODE_GPT_GAP: Final = (
     "Codex's bundled entry for this GPT model, which LiteLLM's model list serves, turns on use_responses_lite,"
     " and in that mode Codex sends no web search tool."
 )
-IDENTITY_MAY_NOT_SEARCH: Final = ("not authorized for this identity", "Access denied for action bedrock-websearch:")
+IDENTITY_MAY_NOT_SEARCH: Final = (
+    "not authorized for this identity",
+    "Access denied for action bedrock-websearch:",
+    '"code": "access_denied"',
+)
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
         "openai": CODE_MODE_GPT_GAP,
