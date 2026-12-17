@@ -12222,6 +12222,36 @@ async def test_stream_wrapper_keeps_the_proxy_cost_headers_at_stream_start() -> 
     )
 
 
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_charges_the_fixed_margin_with_the_final_cost_not_at_stream_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_margin: Final = 0.001
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"percentage": 0.1, "fixed_amount": fixed_margin}})
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    stream: Final = await litellm.acompletion(
+        model=f"openai/{_CUSTOM_PRICING_MODEL}",
+        messages=[{"role": "user", "content": "Hi"}],
+        api_key="unused",
+        stream=True,
+        stream_options={"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    )
+
+    headers_at_start: Final = cost_headers(
+        stream_response_cost_header_value(False, stream._hidden_params, stream.logging_obj), stream.logging_obj
+    )
+    _ = [chunk async for chunk in stream]
+
+    assert (
+        float(headers_at_start["x-litellm-response-cost"] or 0),
+        float(headers_at_start["x-litellm-response-cost-margin-amount"] or 0),
+        stream._hidden_params["response_cost"],
+    ) == (0.0, 0.0, pytest.approx(_CUSTOM_PRICING_EXPECTED_COST * 1.1 + fixed_margin))
+
+
 def _primary_overloaded(request: httpx.Request) -> httpx.Response:
     return httpx.Response(500, json={"error": {"message": "overloaded", "type": "server_error", "code": "500"}})
 

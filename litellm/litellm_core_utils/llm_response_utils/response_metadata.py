@@ -167,13 +167,15 @@ def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject
     return _origin(called)
 
 
-def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
+def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> bool:
     if (
         isinstance(result, CustomStreamWrapper)
         and cache_hit is not True
         and result.hidden_params.get("response_cost") is None
     ):
         result.defer_response_cost_to_stream_end()
+        return True
+    return False
 
 
 class ResponseMetadata:
@@ -204,10 +206,16 @@ class ResponseMetadata:
         otherwise price the cached response as a fresh call.
         """
 
-        _defer_fresh_stream_cost(self.result, cache_hit)
+        cost_deferred_to_stream_end: Final = _defer_fresh_stream_cost(self.result, cache_hit)
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
+        response_cost: Final = logging_obj.response_cost_calculator(
+            result=self.result,
+            litellm_model_name=model,
+            router_model_id=model_id,
+            cache_hit=cache_hit,
+        )
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
@@ -215,12 +223,9 @@ class ResponseMetadata:
                 logging_obj,
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.response_cost_calculator(
-                result=self.result,
-                litellm_model_name=model,
-                router_model_id=model_id,
-                cache_hit=cache_hit,
-            ),
+            "response_cost": logging_obj.defer_fixed_margin_to_stream_end(response_cost)
+            if cost_deferred_to_stream_end
+            else response_cost,
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
                 preserve_litellm_internal_headers=True,

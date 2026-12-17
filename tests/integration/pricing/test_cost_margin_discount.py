@@ -306,10 +306,6 @@ def test_discount_and_margin_reprice_a_request_and_survive_rejection(gateway: Ga
 
 
 def test_streamed_response_cost_header_matches_billed_spend(gateway: Gateway) -> None:
-    pytest.skip(
-        "BUG: a streamed chat with a fixed cost margin returns x-litellm-response-cost equal to the fixed amount "
-        "(computed before usage is known) while LiteLLM_SpendLogs bills the full margined cost"
-    )
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
