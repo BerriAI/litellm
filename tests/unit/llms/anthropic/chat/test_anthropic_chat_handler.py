@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import sys
@@ -16,6 +17,7 @@ from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
@@ -5034,3 +5036,76 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+class _UsageRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_tokens: tuple[int, int] | None = None
+        self.logged: Final = threading.Event()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        payload: Final = kwargs["standard_logging_object"]
+        self.logged_tokens = (payload["prompt_tokens"], payload["completion_tokens"])
+        self.logged.set()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.asyncio
+async def test_streamed_usage_is_the_last_message_delta_usage(
+    is_async: bool, include_usage: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _UsageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    prompt_tokens: Final = 1234
+    final_output_tokens: Final = 2702
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_anthropic_sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_two_deltas",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-haiku-4-5",
+                        "content": [],
+                        "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+                    },
+                },
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "epsilon"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+                {"type": "message_delta", "delta": {}, "usage": {"output_tokens": final_output_tokens}},
+                {"type": "message_stop"},
+            ),
+        )
+    )
+    request: Final = {
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "mock_api_key",
+        "messages": [{"role": "user", "content": "count these input tokens please"}],
+        "stream": True,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+
+    if is_async:
+        chunks = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        chunks = list(litellm.completion(**request))
+
+    streamed_usages: Final = [
+        (chunk.usage.prompt_tokens, chunk.usage.completion_tokens) for chunk in chunks if getattr(chunk, "usage", None)
+    ]
+    assert streamed_usages == ([(prompt_tokens, final_output_tokens)] if include_usage else [])
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "stop"
+    assert await asyncio.to_thread(recorder.logged.wait, 10)
+    assert recorder.logged_tokens == (prompt_tokens, final_output_tokens)
