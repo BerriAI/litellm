@@ -125,9 +125,13 @@ def _feature_fragment(app: "FastAPI", feat: "LazyFeature", used_operation_ids: s
     from fastapi.openapi.utils import get_openapi
 
     from litellm.litellm_core_utils.core_helpers import as_str_mapping
+    from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute
     from litellm.proxy.proxy_server import ensure_unique_openapi_operation_ids
 
-    feat_routes: Final = [r for r in app.routes if feat.matches(getattr(r, "path", ""))]
+    # Rollback shares the agents prefix but mounts eagerly. Only the running proxy knows its visibility.
+    feat_routes: Final = [
+        r for r in app.routes if feat.matches(getattr(r, "path", "")) and not isinstance(r, ChangeRequestGatedRoute)
+    ]
     if not feat_routes:
         return None
     _stabilize_multi_method_route_ids(feat_routes)

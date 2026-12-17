@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator, Mapping
 from typing import Final
 
@@ -15,11 +16,13 @@ from litellm.proxy.agent_endpoints.change_request_flag import (
     ChangeRequestOperation,
     change_requests_enabled,
     classify_change_request_route,
+    filter_change_request_openapi_schema,
     is_change_request_path,
     is_change_request_route,
     parse_enable_change_requests,
     require_change_requests_enabled,
 )
+from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.config_resolvers.settings_store import SettingsStore
 
 
@@ -267,3 +270,147 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.status_code == 404
     assert "allow" not in rollback_wrong_method.headers
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
+
+
+def _sample_openapi_schema() -> JsonObject:
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "LiteLLM", "version": "1.0"},
+        "tags": [
+            {"name": "agents", "description": "Agents"},
+            {"name": "change_requests", "description": "Agent change requests"},
+        ],
+        "paths": {
+            "/v1/agents": {
+                "get": {
+                    "tags": ["agents"],
+                    "responses": {
+                        "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Agent"}}}},
+                        "422": {
+                            "content": {
+                                "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
+                            }
+                        },
+                    },
+                }
+            },
+            "/v1/change_requests": {
+                "post": {
+                    "tags": ["change_requests"],
+                    "requestBody": {
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProposeRequest"}}}
+                    },
+                    "responses": {
+                        "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Proposal"}}}},
+                        "422": {
+                            "content": {
+                                "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
+                            }
+                        },
+                    },
+                },
+                "get": {
+                    "tags": ["change_requests"],
+                    "responses": {
+                        "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Proposal"}}}},
+                    },
+                },
+            },
+            "/v1/change_requests/{id}": {
+                "get": {
+                    "tags": ["change_requests"],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/change_requests/{id}/decide": {
+                "post": {
+                    "tags": ["change_requests"],
+                    "requestBody": {
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DecideRequest"}}}
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/change_requests/{id}/withdraw": {
+                "post": {
+                    "tags": ["change_requests"],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+            "/v1/agents/{id}/rollback": {
+                "post": {
+                    "tags": ["change_requests"],
+                    "requestBody": {
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RollbackRequest"}}}
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+        },
+        "components": {
+            "schemas": {
+                "Agent": {"type": "object"},
+                "HTTPValidationError": {
+                    "type": "object",
+                    "properties": {"detail": {"$ref": "#/components/schemas/ValidationError"}},
+                },
+                "ValidationError": {"type": "object"},
+                "ProposeRequest": {
+                    "type": "object",
+                    "properties": {"change": {"$ref": "#/components/schemas/AgentChangeInput"}},
+                },
+                "AgentChangeInput": {
+                    "type": "object",
+                    "properties": {"nested": {"$ref": "#/components/schemas/AgentChangeInput"}},
+                },
+                "Proposal": {"type": "object"},
+                "DecideRequest": {"type": "object"},
+                "RollbackRequest": {"type": "object"},
+            }
+        },
+    }
+
+
+def test_filter_openapi_schema_omits_paths_orphaned_components_and_tags_when_off() -> None:
+    original: Final = _sample_openapi_schema()
+    snapshot: Final = copy.deepcopy(original)
+
+    filtered: Final = filter_change_request_openapi_schema(original, enabled=False)
+
+    assert original == snapshot
+    paths: Final = filtered["paths"]
+    assert isinstance(paths, Mapping)
+    assert list(paths.keys()) == ["/v1/agents"]
+    components: Final = filtered["components"]
+    assert isinstance(components, Mapping)
+    schemas: Final = components["schemas"]
+    assert isinstance(schemas, Mapping)
+    assert set(schemas.keys()) == {"Agent", "HTTPValidationError", "ValidationError"}
+    assert filtered["tags"] == [{"name": "agents", "description": "Agents"}]
+
+    passthrough: Final = filter_change_request_openapi_schema(original, enabled=True)
+    assert passthrough is original
+
+
+def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() -> None:
+    from litellm.proxy import proxy_server
+
+    previous_store: Final = proxy_server.general_settings
+    previous_schema: Final = proxy_server.app.openapi_schema
+    previous_flag: Final[object] = getattr(proxy_server.app.state, "_change_requests_enabled", False)
+    try:
+        store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({ENABLE_CHANGE_REQUESTS_SETTING}))
+        proxy_server._bind_general_settings_store(store)
+        proxy_server.app.openapi_schema = {"openapi": "3.1.0", "paths": {}}
+
+        proxy_server._bind_general_settings_store(store)
+        assert proxy_server.app.openapi_schema is not None
+
+        store.apply_db_row("general_settings", {ENABLE_CHANGE_REQUESTS_SETTING: True})
+        proxy_server._bind_general_settings_store(store)
+        assert proxy_server.app.openapi_schema is None
+        assert proxy_server._openapi_inputs().change_requests_enabled is True
+    finally:
+        proxy_server.general_settings = previous_store
+        proxy_server.app.openapi_schema = previous_schema
+        proxy_server.app.state._change_requests_enabled = previous_flag

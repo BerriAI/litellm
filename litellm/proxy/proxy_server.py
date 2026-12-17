@@ -2559,12 +2559,18 @@ def _inject_websocket_stubs_into_openapi_schema(openapi_schema: dict, websocket_
 class _OpenAPIInputs:
     routes: tuple[BaseRoute, ...]
     loaded_lazy_modules: frozenset[str]
+    change_requests_enabled: bool = False
 
 
 def _openapi_inputs() -> _OpenAPIInputs:
     from litellm.proxy._lazy_features import loaded_lazy_modules
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 
-    return _OpenAPIInputs(routes=tuple(app.routes), loaded_lazy_modules=loaded_lazy_modules(app))
+    return _OpenAPIInputs(
+        routes=tuple(app.routes),
+        loaded_lazy_modules=loaded_lazy_modules(app),
+        change_requests_enabled=change_requests_enabled(),
+    )
 
 
 def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
@@ -2595,9 +2601,12 @@ def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
 
     # Stub unloaded lazy features so they appear as Swagger sections.
     from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy.agent_endpoints.change_request_flag import filter_change_request_openapi_schema
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
-    openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
+    inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = ensure_unique_openapi_operation_ids(
+        filter_change_request_openapi_schema(openapi_schema, enabled=inputs.change_requests_enabled)
+    )
 
     # Fix Swagger UI execute path error when server_root_path is set
     if server_root_path:
@@ -2630,9 +2639,12 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
 
     # Stub unloaded lazy features so they appear as Swagger sections.
     from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy.agent_endpoints.change_request_flag import filter_change_request_openapi_schema
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
-    openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
+    inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = ensure_unique_openapi_operation_ids(
+        filter_change_request_openapi_schema(openapi_schema, enabled=inputs.change_requests_enabled)
+    )
 
     # Fix Swagger UI execute path error when server_root_path is set
     if server_root_path:
@@ -5684,10 +5696,20 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             )
 
 
+def _sync_change_requests_openapi_cache(settings: Mapping[str, object]) -> None:
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+    current_change_requests: Final = change_requests_enabled(settings)
+    if current_change_requests != getattr(app.state, "_change_requests_enabled", False):
+        app.openapi_schema = None
+        app.state._change_requests_enabled = current_change_requests
+
+
 def _bind_general_settings_store(settings: SettingsStore) -> None:
     global general_settings, disable_spend_logs
     general_settings = settings  # pyright: ignore[reportAssignmentType]  # legacy global accepts mappings
     disable_spend_logs = coerce_bool(settings.get("disable_spend_logs")) is True
+    _sync_change_requests_openapi_cache(settings)
 
 
 def current_general_settings() -> Mapping[str, object]:
@@ -6116,6 +6138,8 @@ class ProxyConfig:
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is not None:
             store.apply_db_row(cast(DbRow, section_name), wrote_section)
+            if section_name == "general_settings":
+                _sync_change_requests_openapi_cache(store)
         await invalidate_config_param(section_name)
 
     def reject_config_owned_deletes(self, *, section_name: str, keys: tuple[str, ...]) -> None:
@@ -8630,6 +8654,7 @@ class ProxyConfig:
             else _EMPTY_SETTINGS_MAPPING
         )
         self._settings_stores["general_settings"].apply_db_row("general_settings", general_settings_value)
+        _sync_change_requests_openapi_cache(self._settings_stores["general_settings"])
 
         response: _ConfigParamValueRow | None
         for section, response in zip(sections, responses):
