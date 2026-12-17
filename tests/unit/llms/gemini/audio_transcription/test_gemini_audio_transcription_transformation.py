@@ -1,6 +1,7 @@
 import base64
 import json
 import traceback
+from typing import Final
 
 import httpx
 import pytest
@@ -187,7 +188,7 @@ class TestTransformRequest:
             }
         }
 
-    @pytest.mark.parametrize("response_format", ["json", "text", "verbose_json"])
+    @pytest.mark.parametrize("response_format", ["json", "text"])
     def test_non_subtitle_response_format_sends_no_mode(self, config, response_format):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe",
@@ -196,6 +197,22 @@ class TestTransformRequest:
             litellm_params={},
         )
         assert "generation_config" not in request_data.data
+
+    def test_verbose_json_requests_word_timestamps(self, config):
+        request_data: Final = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe",
+            audio_file=("sample.wav", AUDIO_BYTES, "audio/wav"),
+            optional_params={"response_format": "verbose_json"},
+            litellm_params={},
+        )
+        transcription_config: Final = request_data.data["generation_config"]["transcription_config"]
+        assert json.loads(json.dumps(transcription_config)) == {
+            "mode": {
+                "type": "verbatim",
+                "timestamp_granularities": ["word"],
+                "diarization_mode": "speaker",
+            }
+        }
 
     def test_non_string_response_format_sends_no_mode(self, config):
         request_data = config.transform_audio_transcription_request(
@@ -206,14 +223,21 @@ class TestTransformRequest:
         )
         assert "generation_config" not in request_data.data
 
-    def test_segment_granularity_sends_no_mode(self, config):
-        request_data = config.transform_audio_transcription_request(
+    def test_segment_granularity_requests_word_timestamps(self, config):
+        request_data: Final = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe",
             audio_file=("sample.wav", AUDIO_BYTES, "audio/wav"),
             optional_params={"timestamp_granularities": ["segment"]},
             litellm_params={},
         )
-        assert "generation_config" not in request_data.data
+        transcription_config: Final = request_data.data["generation_config"]["transcription_config"]
+        assert json.loads(json.dumps(transcription_config)) == {
+            "mode": {
+                "type": "verbatim",
+                "timestamp_granularities": ["word"],
+                "diarization_mode": "speaker",
+            }
+        }
 
 
 class TestTransformResponse:
@@ -224,6 +248,17 @@ class TestTransformResponse:
         assert response["words"] == [
             {"word": "Hello", "start": 0.1, "end": 0.4, "speaker": "spk:0"},
             {"word": "world.", "start": 0.5, "end": 0.9, "speaker": "spk:1"},
+        ]
+        assert response["segments"] == [
+            {
+                "start": 0.1,
+                "end": 0.9,
+                "text": "Hello world.",
+                "words": [
+                    {"word": "Hello", "start": 0.1, "end": 0.4, "speaker": "spk:0"},
+                    {"word": "world.", "start": 0.5, "end": 0.9, "speaker": "spk:1"},
+                ],
+            }
         ]
         assert response["duration"] == 0.9
         assert response.usage.input_tokens == 200
@@ -258,13 +293,58 @@ class TestTransformResponse:
             config.transform_audio_transcription_response(raw)
         assert "sensitive body" not in str(excinfo.value)
 
+    def test_segments_keep_per_block_boundaries(self, config):
+        payload: Final = json.loads(json.dumps(COMPLETED_RESPONSE))
+        payload["steps"][0]["content"] = [
+            {
+                "type": "text",
+                "text": "First block.",
+                "annotations": [
+                    {"type": "word_info", "text": "First", "start_offset": "0.100s", "end_offset": "0.300s"},
+                    {"type": "word_info", "text": "block.", "start_offset": "0.400s", "end_offset": "0.700s"},
+                ],
+            },
+            {
+                "type": "text",
+                "text": "Second block.",
+                "annotations": [
+                    {"type": "word_info", "text": "Second", "start_offset": "1.200s", "end_offset": "1.500s"},
+                    {"type": "word_info", "text": "block.", "start_offset": "1.600s", "end_offset": "2.000s"},
+                ],
+            },
+        ]
+        response: Final = config.transform_audio_transcription_response(make_response(payload))
+
+        assert response.text == "First block. Second block."
+        assert response["segments"] == [
+            {
+                "start": 0.1,
+                "end": 0.7,
+                "text": "First block.",
+                "words": [
+                    {"word": "First", "start": 0.1, "end": 0.3},
+                    {"word": "block.", "start": 0.4, "end": 0.7},
+                ],
+            },
+            {
+                "start": 1.2,
+                "end": 2.0,
+                "text": "Second block.",
+                "words": [
+                    {"word": "Second", "start": 1.2, "end": 1.5},
+                    {"word": "block.", "start": 1.6, "end": 2.0},
+                ],
+            },
+        ]
+        assert response["duration"] == 2.0
+
     def test_word_without_offsets_survives(self, config):
         payload = json.loads(json.dumps(COMPLETED_RESPONSE))
         payload["steps"][0]["content"][0]["annotations"] = [{"type": "word_info", "text": "Hello"}]
         response = config.transform_audio_transcription_response(make_response(payload))
         assert response["words"] == [{"word": "Hello"}]
+        assert response["segments"] == [{"text": "Hello world.", "words": [{"word": "Hello"}]}]
         assert response.get("duration") is None
-
 
 
 class TestNonCompletedInteractionThroughRouter:

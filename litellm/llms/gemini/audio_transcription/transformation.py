@@ -21,6 +21,7 @@ from litellm.llms.gemini.common_utils import GeminiError, GeminiModelInfo
 from litellm.types.llms.gemini_audio_transcription import (
     GeminiTranscriptionAudioInput,
     GeminiTranscriptionConfig,
+    GeminiTranscriptionContent,
     GeminiTranscriptionInteractionRequest,
     GeminiTranscriptionInteractionResponse,
     GeminiTranscriptionWordAnnotation,
@@ -141,13 +142,15 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 status_code=raw_response.status_code,
                 message="Received non-JSON response from Gemini Interactions API",
             )
-        parsed: Final = GeminiTranscriptionInteractionResponse.model_validate(response_json)
+        parsed: Final[GeminiTranscriptionInteractionResponse] = GeminiTranscriptionInteractionResponse.model_validate(
+            response_json
+        )
         if parsed.status != "completed":
             raise GeminiError(
                 status_code=raw_response.status_code,
                 message=f"Gemini transcription interaction did not complete (status={parsed.status})",
             )
-        text_contents: Final = tuple(
+        text_contents: Final[tuple[GeminiTranscriptionContent, ...]] = tuple(
             content
             for step in parsed.steps
             for content in step.content
@@ -163,6 +166,8 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         )
         if words:
             response["words"] = list(words)
+            segments: Final = tuple(_content_segment(content) for content in text_contents)
+            response["segments"] = list(segments)
             last_word_end: Final = words[-1].get("end")
             if last_word_end is not None:
                 response["duration"] = last_word_end
@@ -223,10 +228,20 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
     return language_config
 
 
+def _wants_word_granularity(timestamp_granularities: object) -> bool:
+    if not isinstance(timestamp_granularities, list):
+        return False
+    for granularity in timestamp_granularities:  # pyright: ignore[reportUnknownVariableType]  # runtime list check
+        if isinstance(granularity, str) and granularity in ("word", "segment"):
+            return True
+    return False
+
+
 def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
-    wants_word_timestamps: Final = (
-        isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
-    ) or (isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS)
+    wants_word_timestamps: Final = _wants_word_granularity(timestamp_granularities) or (
+        isinstance(response_format, str)
+        and (response_format in SUBTITLE_RESPONSE_FORMATS or response_format == "verbose_json")
+    )
     return _WORD_TIMESTAMP_CONFIG if wants_word_timestamps else _EMPTY_TRANSCRIPTION_CONFIG
 
 
@@ -248,3 +263,39 @@ def _annotation_to_word(annotation: GeminiTranscriptionWordAnnotation) -> Mappin
         ("speaker", annotation.speaker),
     )
     return {key: value for key, value in entries if value is not None}
+
+
+def _content_words(content: GeminiTranscriptionContent) -> tuple[Mapping[str, str | float], ...]:
+    return tuple(word for annotation in content.annotations if (word := _annotation_to_word(annotation)) is not None)
+
+
+def _word_times(words: tuple[Mapping[str, str | float], ...], key: str) -> tuple[float, ...]:
+    values: Final = tuple(word.get(key) for word in words)
+    return tuple(value for value in values if isinstance(value, float))
+
+
+def _timed_fields(starts: tuple[float, ...], ends: tuple[float, ...]) -> Mapping[str, object]:
+    if starts and ends:
+        return {"start": min(starts), "end": max(ends)}
+    if starts:
+        return {"start": min(starts)}
+    if ends:
+        return {"end": max(ends)}
+    return {}
+
+
+def _words_field(words: tuple[Mapping[str, str | float], ...]) -> Mapping[str, object]:
+    if not words:
+        return {}
+    return {"words": list(words)}
+
+
+def _content_segment(content: GeminiTranscriptionContent) -> Mapping[str, object]:
+    content_words: Final = _content_words(content)
+    timings: Final[Mapping[str, object]] = _timed_fields(
+        _word_times(content_words, "start"),
+        _word_times(content_words, "end"),
+    )
+    word_fields: Final[Mapping[str, object]] = _words_field(content_words)
+    segment: Final[Mapping[str, object]] = {"text": content.text or "", **timings, **word_fields}
+    return segment
