@@ -1,5 +1,5 @@
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Annotated, Final, Literal
 
@@ -27,6 +27,15 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_a
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
+from litellm.proxy.discovery_endpoints.skill_scope import (
+    SkillScope,
+    SkillScopeError,
+    SkillScopeManager,
+    SkillScopeTarget,
+    default_skill_scope_manager,
+    read_skill_scope_record,
+    stamp_scope_manifest,
+)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, charge_skill_hub_publish
 from litellm.repositories.plugin_publication import resolve_plugin_version
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -122,28 +131,64 @@ def publication_error(error: PluginPublicationError) -> SkillMutationError:
     return SkillMutationError({"invalid_version": 400, "conflict": 409, "not_found": 404}[error.kind], error.message)
 
 
+async def _resolve_scoped_publication(
+    publication: PluginPublication,
+    existing: PluginSnapshot | None,
+    caller: UserAPIKeyAuth,
+    scope: SkillScope | None,
+    team_id: str | None,
+    scope_manager: SkillScopeManager,
+) -> tuple[PluginPublication, SkillScopeTarget | None] | SkillMutationError:
+    if scope is None and (existing is None or read_skill_scope_record(existing.manifest) is None):
+        return publication, None
+    resolved: Final = await scope_manager.resolve(scope, caller, team_id=team_id, existing=existing)
+    if isinstance(resolved, SkillScopeError):
+        return SkillMutationError(resolved.status, resolved.message)
+    return (
+        replace(
+            publication,
+            manifest=stamp_scope_manifest(publication.manifest, resolved),
+            enabled=resolved.enabled,
+        ),
+        resolved,
+    )
+
+
 async def write_skill(
     publication: PluginPublication,
     existing: PluginSnapshot | None,
     uploads: PluginUploadStore,
     submissions: SkillSubmissionStore | None,
     caller: UserAPIKeyAuth,
+    *,
+    scope: SkillScope | None = None,
+    team_id: str | None = None,
+    scope_manager: SkillScopeManager = default_skill_scope_manager,
 ) -> PublishedPlugin | SkillSubmission | SkillMutationError:
     error: Final = writer_error(caller)
     if error is not None:
         return error
+    scoped: Final = await _resolve_scoped_publication(publication, existing, caller, scope, team_id, scope_manager)
+    if isinstance(scoped, SkillMutationError):
+        return scoped
+    effective_publication, scope_target = scoped
     validation: Final = resolve_plugin_version(
-        publication.version, None if existing is None else existing.version, updating=existing is not None
+        effective_publication.version, None if existing is None else existing.version, updating=existing is not None
     )
     if isinstance(validation, PluginPublicationError):
         return publication_error(validation)
     expected: Final = None if existing is None else PluginPublicationBase(existing.id, existing.updated_at)
-    if is_proxy_admin(caller):
-        published: Final = await uploads.publish(publication, expected)
-        return publication_error(published) if isinstance(published, PluginPublicationError) else published
+    immediate: Final = scope_target.immediate_publish if scope_target is not None else is_proxy_admin(caller)
+    if immediate:
+        published: Final = await uploads.publish(effective_publication, expected)
+        if isinstance(published, PluginPublicationError):
+            return publication_error(published)
+        if scope_target is not None:
+            await scope_manager.apply_grant(published.name, scope_target)
+        return published
     if submissions is None or not caller.user_id:
         return SkillMutationError(503, "Skills Hub requires a connected database")
-    submission: Final = await submissions.submit(publication, caller.user_id, expected)
+    submission: Final = await submissions.submit(effective_publication, caller.user_id, expected)
     return (
         SkillMutationError(429, submission.message) if isinstance(submission, SubmissionLimitExceeded) else submission
     )
@@ -157,6 +202,8 @@ async def review_skill(
     reason: str | None,
     publication_base_url: str | None = None,
     expected_revision: int | None = None,
+    *,
+    scope_manager: SkillScopeManager = default_skill_scope_manager,
 ) -> SubmissionReviewed | SkillMutationError:
     if not is_proxy_admin(caller):
         return SkillMutationError(403, "Only proxy admins may review skill submissions.")
@@ -180,6 +227,8 @@ async def review_skill(
         case PluginPublicationError(message=message):
             return SkillMutationError(409, message)
         case SubmissionReviewed():
+            if approve and result.plugin is not None:
+                await scope_manager.apply_grant_from_manifest(result.plugin.name, result.submission.proposal.manifest)
             return result
         case _:
             assert_never(result)
