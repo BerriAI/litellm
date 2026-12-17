@@ -43,7 +43,7 @@ export default function UsageStatStrip({
   return (
     <div className="grid grid-cols-1 overflow-hidden rounded-xl border bg-card sm:grid-cols-2 lg:grid-cols-4 lg:divide-x">
       <StatCell
-        trend={daily.length > 1 ? <Sparkline data={daily} dataKey="spend" color={BRAND} className="h-14" /> : undefined}
+        trend={daily.length > 1 ? <Sparkline data={daily} dataKey="spend" color={BRAND} className="h-10" /> : undefined}
       >
         <Stat
           label={t("usage.statStrip.spend")}
@@ -55,7 +55,7 @@ export default function UsageStatStrip({
       </StatCell>
       <StatCell
         trend={
-          daily.length > 1 ? <Sparkline data={daily} dataKey="requests" color={BRAND} className="h-14" /> : undefined
+          daily.length > 1 ? <Sparkline data={daily} dataKey="requests" color={BRAND} className="h-10" /> : undefined
         }
       >
         <Stat
@@ -92,7 +92,7 @@ export default function UsageStatStrip({
       </StatCell>
       <StatCell
         trend={
-          daily.length > 1 ? <Sparkline data={daily} dataKey="tokens" color={BRAND} className="h-14" /> : undefined
+          daily.length > 1 ? <Sparkline data={daily} dataKey="tokens" color={BRAND} className="h-10" /> : undefined
         }
       >
         <Stat
@@ -178,7 +178,7 @@ function StatCell({ children, trend }: { children: React.ReactNode; trend?: Reac
   return (
     <div
       className={cn(
-        "flex min-w-0 flex-col justify-between gap-3 border-b py-4 last:border-b-0 lg:border-b-0",
+        "flex min-w-0 flex-col justify-between gap-2 border-b py-3 last:border-b-0 lg:border-b-0",
         PANEL_INSET_X,
       )}
     >

@@ -833,7 +833,8 @@ describe("UsagePage", () => {
     expect(overview().queryByText(/Client errors \(4xx\)/)).not.toBeInTheDocument();
     expect(overview().queryByRole("button", { name: /Failed Requests/ })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: "Errors" }));
+    await user.click(screen.getByRole("button", { name: "More" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Errors" }));
     const errorsTab = within(await screen.findByTestId("usage-errors-tab"));
     expect(await errorsTab.findByText("10.0%")).toBeInTheDocument();
     expect(errorsTab.getByRole("list", { name: "Failed requests by status code" })).toHaveTextContent("429");
@@ -1428,15 +1429,16 @@ describe("UsagePage", () => {
   });
 
   describe("MCP Server Activity tab", () => {
-    it("should render MCP Server Activity tab", async () => {
+    it("should render MCP Server Activity in the More menu", async () => {
+      const user = userEvent.setup();
       renderWithProviders(<UsagePage {...defaultProps} />);
 
       await waitFor(() => {
         expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
       });
 
-      // The tab list should contain MCP Server Activity
-      expect(screen.getByText("MCP Server Activity")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("menuitem", { name: "MCP Server Activity" })).toBeInTheDocument();
     });
   });
 
@@ -1701,19 +1703,36 @@ describe("UsagePage", () => {
   });
 
   describe("tab navigation in global view", () => {
-    it("should render all expected tabs", async () => {
+    it("should render primary tabs inline and group secondary tabs under More", async () => {
+      const user = userEvent.setup();
       renderWithProviders(<UsagePage {...defaultProps} />);
 
       await waitFor(() => {
         expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
       });
 
-      expect(screen.getByText("Overview")).toBeInTheDocument();
-      expect(screen.getByText("Model Activity")).toBeInTheDocument();
-      expect(screen.getByText("Key Activity")).toBeInTheDocument();
-      expect(screen.getByText("User Activity")).toBeInTheDocument();
-      expect(screen.getByText("MCP Server Activity")).toBeInTheDocument();
-      expect(screen.getByText("Endpoint Activity")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Overview" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Model Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Prompt Caching/ })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Key Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "User Activity" })).toBeInTheDocument();
+      expect(screen.queryByRole("tab", { name: "MCP Server Activity" })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("menuitem", { name: "MCP Server Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Endpoint Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation (Beta)" })).toBeInTheDocument();
+    });
+
+    it("does not render the Wrapped banner on Usage", async () => {
+      renderWithProviders(<UsagePage {...defaultProps} />);
+
+      await waitFor(() => {
+        expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
+      });
+
+      expect(screen.queryByRole("button", { name: /Open Wrapped/i })).not.toBeInTheDocument();
     });
   });
   describe("client scope wiring", () => {
@@ -1983,13 +2002,17 @@ describe("UsagePage", () => {
       });
     });
 
-    it.each([
-      ["users", "User Activity"],
-      ["errors", "Errors"],
-    ])("restores the %s tab from the URL", async (tab, label) => {
-      renderAt(`?tab=${tab}`);
+    it("restores a primary tab from the URL", async () => {
+      renderAt("?tab=users");
 
-      expect(await screen.findByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+      expect(await screen.findByRole("tab", { name: "User Activity" })).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("restores an overflow tab from the URL and shows its label on the More trigger", async () => {
+      renderAt("?tab=errors");
+
+      expect(await screen.findByRole("button", { name: "Errors" })).toBeInTheDocument();
+      expect(await screen.findByTestId("usage-errors-tab")).toBeInTheDocument();
     });
 
     it("renders User Agent Activity from the URL and writes selected tags back", async () => {

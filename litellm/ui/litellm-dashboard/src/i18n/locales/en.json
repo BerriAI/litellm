@@ -16634,12 +16634,14 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
+        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)",
+        "more": "More"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
         "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
         "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
+        "moreFlagged": "+{{count}} more",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",

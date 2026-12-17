@@ -41,8 +41,7 @@ export default function UsageOverview({
 }: UsageOverviewProps) {
   const { t } = useTranslation();
   return (
-    <div className="grid gap-3">
-      {promptCachingAlert}
+    <div className="flex flex-col gap-3">
       <UsageStatStrip
         results={results}
         totals={totals}
@@ -51,13 +50,13 @@ export default function UsageOverview({
         budget={budget}
         spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
       />
-
-      {subscriptionCosts}
+      {promptCachingAlert}
 
       <UsageBreakdownChart results={results} loading={loading} />
 
       {topAgents}
       {providerBreakdown}
+      {subscriptionCosts}
 
       <Panel icon={KeyRound} title={t("usage.overview.topVirtualKeys")}>
         {topKeys}
