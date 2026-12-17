@@ -22,6 +22,19 @@ SkillSortField: TypeAlias = Literal[
 ]
 
 
+class SkillImportSource(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: str = Field(description="Original HTTPS repository or skills.sh URL used to import this skill")
+    ref: str = Field(default="HEAD", description="Git commit, tag, or branch used to import this skill")
+    path: str | None = Field(default=None, description="Repository-relative skill directory, if specified")
+    skill: str | None = Field(default=None, description="Selected skill name in a multi-skill repository, if specified")
+    git_host: SkillHostKind | None = Field(
+        default=None,
+        description="Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified",
+    )
+
+
 class SkillHubSkill(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -37,6 +50,7 @@ class SkillHubSkill(LiteLLMBaseModel):
     security_scan_passed: bool = False
     visibility: Literal["public", "private"]
     source: Mapping[str, str]
+    import_source: SkillImportSource | None = None
     download_url: str | None = None
     content_url: str | None = None
     domain: str | None = None
@@ -103,6 +117,33 @@ class ImportSkillRequest(LiteLLMBaseModel):
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
 
 
+class RefreshSkillRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ref: str | None = Field(default=None, description="Optional git commit, tag, or branch override for this refresh")
+    git_host: SkillHostKind | None = Field(
+        default=None,
+        description=(
+            "Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, "
+            "useful for legacy GitHub Enterprise imports that did not store git_host"
+        ),
+    )
+    access_token: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional read-only access token used only for this refresh download. "
+            "Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned."
+        ),
+        json_schema_extra={"format": "password", "writeOnly": True},
+    )
+    version: str | None = Field(
+        default=None, description="Explicit higher SemVer, or omit/null for an automatic patch bump"
+    )
+    expected_updated_at: datetime | None = Field(
+        default=None, description="Published updated_at read by the caller. A stale value returns 409"
+    )
+
+
 class SkillHubMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -158,6 +199,39 @@ class SkillHubVersions(LiteLLMBaseModel):
     next_offset: int | None
 
 
+class SkillHubRefreshScheduleRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    interval_hours: int = Field(ge=1, le=168, description="Hours between refreshes of the cached skills")
+
+
+class SkillHubRefreshSkip(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    reason: str = Field(description="Why the skill was not refreshed")
+
+
+class SkillHubRefreshResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    refreshed: tuple[str, ...] = Field(default=(), description="Skills that got a new version")
+    unchanged: tuple[str, ...] = Field(default=(), description="Skills whose source had not changed")
+    skipped: tuple[SkillHubRefreshSkip, ...] = Field(default=(), description="Skills that could not be refreshed")
+
+
+class SkillHubRefreshSchedule(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scheduled: bool = Field(description="Whether cached skills are refreshed from their sources on an interval")
+    interval_hours: int | None = Field(description="Hours between refreshes, or null when no refresh is scheduled")
+    last_run: datetime | None = Field(description="When the most recent scheduled refresh started")
+    next_run: datetime | None = Field(description="When the next scheduled refresh is due")
+    last_result: SkillHubRefreshResult | None = Field(
+        description="What the most recent finished scheduled refresh did with each cached skill"
+    )
+
+
 class SkillHubAgentSkill(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -165,6 +239,7 @@ class SkillHubAgentSkill(LiteLLMBaseModel):
     description: str
     digest: str
     origin: str | None
+    import_source: SkillImportSource | None = None
 
 
 class SkillHubProposal(LiteLLMBaseModel):

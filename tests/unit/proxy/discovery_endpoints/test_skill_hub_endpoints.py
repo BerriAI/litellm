@@ -22,9 +22,11 @@ from prisma.errors import ForeignKeyViolationError, UniqueViolationError
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.types.proxy.skill_hub import SkillHubRefreshResult, SkillHubRefreshSkip
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.proxy_server import UserApiKeyCache
+from litellm.proxy.deps.database import get_database
 from litellm.proxy.deps.repositories import get_plugin_upload_repository, get_skill_submission_repository
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     MAX_ARCHIVE_ENTRIES,
@@ -1999,3 +2001,923 @@ async def test_local_gitlab_import_serves_cached_copy_from_litellm_without_expos
     assert downloaded.status_code == 200
     _assert_portable(downloaded)
     hub.upstream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_refresh_cached_skill_from_stored_source_updates_archive_and_preserves_metadata(
+    hub: HubClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils import url_utils
+
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (url_utils.socket.AF_INET, url_utils.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
+        ],
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    v1_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Initial upstream description.\n---\n\nVersion 1 body.\n"
+        ).encode(),
+        "scripts/run.py": b"print('v1')\n",
+    }
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Updated upstream description.\n---\n\nVersion 2 body.\n"
+        ).encode(),
+        "scripts/run.py": b"print('v2')\n",
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v1_files, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={
+            "url": "https://gitlab.local/team/sub/skills",
+            "ref": "main",
+            "metadata": {"name": NAME, "domain": "Engineering", "keywords": ["gitlab"]},
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    imported_payload: Final = imported.json()
+    assert imported_payload["version"] == "1.0.0"
+    assert imported_payload["import_source"] == {
+        "url": "https://gitlab.local/team/sub/skills",
+        "ref": "main",
+        "path": None,
+        "skill": NAME,
+        "git_host": "gitlab",
+    }
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    unchanged: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()["version"] == "1.0.0"
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "skills-main/"))
+    refresh_token: Final = "unit-test-" + "refresh-gitlab-token"
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"access_token": refresh_token, "expected_updated_at": imported_payload["updated_at"]},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    refreshed_payload: Final = refreshed.json()
+    assert refreshed_payload["version"] == "1.0.1"
+    assert refreshed_payload["description"] == "Updated upstream description."
+    assert refreshed_payload["domain"] == "Engineering"
+    assert refreshed_payload["keywords"] == ["gitlab"]
+    assert refreshed_payload["import_source"]["url"] == "https://gitlab.local/team/sub/skills"
+    assert refresh_token not in refreshed.text
+    assert hub.upstream.call_args.args[0].headers["private-token"] == refresh_token
+    updated_data: Final = hub.plugins.update.call_args.kwargs["data"]
+    assert refresh_token not in updated_data["manifest_json"]
+    upserted_content: Final = hub.archives.upsert.await_args.kwargs["data"]["update"]["content"]
+    hub.plugins.find_unique.return_value = _stored_upload(hub).model_copy(
+        update={
+            "version": updated_data["version"],
+            "description": updated_data["description"],
+            "manifest_json": updated_data["manifest_json"],
+        }
+    )
+    hub.archives.find_first.return_value = prisma_models.LiteLLM_ClaudeCodePluginUpload(
+        plugin_name=NAME,
+        content=upserted_content,
+    )
+    hub.archives.find_unique.return_value = hub.archives.find_first.return_value
+
+    content_resp: Final = await hub.client.get(f"{HUB}/{NAME}/content", headers=_headers(PLAIN_KEY))
+    assert content_resp.status_code == 200
+    assert "Version 2 body." in content_resp.text
+
+
+@pytest.mark.asyncio
+async def test_refresh_supports_legacy_origin_only_skill_and_ref_override(hub: HubClient) -> None:
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/example/skills"},
+    )
+    assert imported.status_code == 200, imported.text
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nRefreshed from tag.\n"
+        ).encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repository/"))
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"ref": "v2.0.0"},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["import_source"]["ref"] == "v2.0.0"
+    assert str(hub.upstream.call_args.args[0].url).endswith("/zip/v2.0.0")
+
+
+@pytest.mark.asyncio
+async def test_refresh_rejects_uploaded_skill_stale_timestamp_and_non_admin_creates_submission(
+    pending_hub: HubClient,
+) -> None:
+    hub: Final = pending_hub
+    uploaded: Final = await _upload(hub, _zip(FILES))
+    assert uploaded.status_code == 200, uploaded.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+    not_imported: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert not_imported.status_code == 409, not_imported.text
+    assert "not imported" in not_imported.json()["detail"]
+
+    hub.plugins.find_unique.return_value = None
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/example/skills"},
+    )
+    assert imported.status_code == 200, imported.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    stale: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"expected_updated_at": "2020-01-01T00:00:00Z"},
+    )
+    assert stale.status_code == 409, stale.text
+
+    v2_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Member refresh.\n---\n\nUpdated body.\n").encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repository/"))
+    submitted: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MEMBER_KEY))
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "pending_review"
+
+
+@pytest.mark.asyncio
+async def test_refresh_survives_second_skill_added_to_upstream_repo(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://gitlab.local/team/skills", "ref": "main"},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["import_source"]["skill"] == NAME
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    multi_skill_v2: Final = {
+        f"skills/{NAME}/SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Updated in multi-skill repo.\n---\n\nVersion 2 body.\n"
+        ).encode(),
+        "skills/second-skill/SKILL.md": (b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(multi_skill_v2, "skills-main/"))
+    refreshed: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["description"] == "Updated in multi-skill repo."
+
+
+@pytest.mark.asyncio
+async def test_refresh_legacy_github_enterprise_import_accepts_git_host_override(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://ghe.corp.example/org/skills", "git_host": "github"},
+    )
+    assert imported.status_code == 200, imported.text
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Updated on GHE.\n---\n\nGHE v2.\n").encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "skills-main/"))
+    ghe_token: Final = "unit-test-" + "ghe-refresh-token"
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"git_host": "github", "access_token": ghe_token},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["import_source"]["git_host"] == "github"
+    upstream_req: Final = hub.upstream.call_args.args[0]
+    assert "/api/v3/repos/org/skills/zipball/" in str(upstream_req.url)
+    assert upstream_req.headers["authorization"] == f"Bearer {ghe_token}"
+
+
+@pytest.mark.asyncio
+async def test_zip_replace_preserves_import_source_for_future_refresh(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://gitlab.local/team/skills", "ref": "main"},
+    )
+    assert imported.status_code == 200, imported.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    manual_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Temporary hotfix.\n---\n\nHotfix body.\n").encode(),
+    }
+    replaced: Final = await hub.client.put(
+        f"{HUB}/{NAME}/upload",
+        headers=_headers(MASTER_KEY),
+        files={"file": ("skill.zip", _zip(manual_files), "application/zip")},
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["import_source"]["url"] == "https://gitlab.local/team/skills"
+    assert replaced.json()["import_source"]["skill"] == NAME
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "expected_first_url", "expected_second_url", "archive_prefix"),
+    (
+        (
+            "https://gitlab.local/team/sub/skills/-/tree/release/v2/skills/pdf-summarizer",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://gitlab.local/team/sub/skills/-/blob/release/v2/skills/pdf-summarizer/SKILL.md",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://gitlab.local/team/sub/skills/-/tree/release/v2",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/",
+        ),
+        (
+            "https://github.com/author/repo/tree/release/v2/skills/pdf-summarizer",
+            "https://codeload.github.com/author/repo/zip/release",
+            "https://codeload.github.com/author/repo/zip/release%2Fv2",
+            "repo-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://github.com/author/repo/blob/release/v2/SKILL.md",
+            "https://codeload.github.com/author/repo/zip/release",
+            "https://codeload.github.com/author/repo/zip/release%2Fv2",
+            "repo-release-v2/",
+        ),
+    ),
+)
+async def test_import_resolves_slash_branch_refs_in_pasted_browser_urls(
+    hub: HubClient,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    expected_first_url: str,
+    expected_second_url: str,
+    archive_prefix: str,
+) -> None:
+    from litellm.litellm_core_utils import url_utils
+
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (url_utils.socket.AF_INET, url_utils.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
+        ],
+    )
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["gitlab.local"])
+    seen_urls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url) == expected_second_url:
+            return httpx.Response(200, content=_zip(FILES, archive_prefix))
+        return httpx.Response(404, text="not found")
+
+    hub.upstream.side_effect = respond
+    imported: Final = await hub.client.post(f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": url})
+    assert imported.status_code == 200, imported.text
+    assert seen_urls == [expected_first_url, expected_second_url]
+    _stored_upload(hub)
+    downloaded: Final = await hub.client.get(f"{HUB}/{NAME}/archive", headers=_headers(PLAIN_KEY))
+    assert downloaded.status_code == 200
+    _assert_portable(downloaded)
+
+
+@pytest.mark.asyncio
+async def test_refresh_browser_url_ref_override_persists_winning_candidate_path(hub: HubClient) -> None:
+    browser_url: Final = "https://github.com/author/repo/tree/release/v2/skills/pdf-summarizer"
+    hub.upstream.side_effect = lambda request: (
+        httpx.Response(200, content=_zip(FILES, "repo-release-v2/skills/pdf-summarizer/"))
+        if str(request.url) == "https://codeload.github.com/author/repo/zip/release%2Fv2"
+        else httpx.Response(404, text="not found")
+    )
+    imported: Final = await hub.client.post(f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": browser_url})
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["import_source"] == {
+        "url": "https://github.com/author/repo",
+        "ref": "release/v2",
+        "path": "skills/pdf-summarizer",
+        "skill": None,
+        "git_host": None,
+    }
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    manifest["agent_skill"]["origin"] = browser_url
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nRefreshed on hotfix.\n"
+        ).encode(),
+    }
+    hub.upstream.side_effect = None
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repo-hotfix/skills/pdf-summarizer/"))
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"ref": "hotfix"},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["import_source"] == {
+        "url": "https://github.com/author/repo",
+        "ref": "hotfix",
+        "path": "skills/pdf-summarizer",
+        "skill": None,
+        "git_host": None,
+    }
+
+    updated_data: Final = hub.plugins.update.await_args.kwargs["data"]
+    updated_record: Final = record.model_copy(
+        update={
+            "version": updated_data["version"],
+            "manifest_json": updated_data["manifest_json"],
+        }
+    )
+    v3_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nSecond refresh on hotfix.\n"
+        ).encode(),
+    }
+    hub.plugins.find_unique.return_value = updated_record
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v3_files, "repo-hotfix/skills/pdf-summarizer/"))
+    second_refresh: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={},
+    )
+    assert second_refresh.status_code == 200, second_refresh.text
+    assert second_refresh.json()["version"] == "1.0.2"
+
+
+REFRESH_SCHEDULE: Final = "/skill-hub/refresh-schedule"
+REFRESH_NOW: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def _skill_files(body: str) -> Mapping[str, bytes]:
+    return {"SKILL.md": f"---\nname: {NAME}\ndescription: {body} description.\n---\n\n{body} body.\n".encode()}
+
+
+@pytest.fixture
+async def scheduled_hub(hub: HubClient, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[HubClient]:
+    from litellm.proxy.discovery_endpoints import skill_hub_auto_refresh, skill_hub_endpoints
+    from tests.unit.proxy.common_utils.test_periodic_reload_schedule import _FakeConfigTable
+
+    hub.database.litellm_config = _FakeConfigTable()
+    monkeypatch.setattr(skill_hub_auto_refresh, "utc_now", lambda: REFRESH_NOW)
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides, get_database, lambda: MagicMock(prisma=proxy_server.prisma_client)
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("First"), "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": "https://github.com/example/skills"}
+    )
+    assert imported.status_code == 200, imported.text
+    _stored_upload(hub)
+    hub.upstream.reset_mock()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(hub.upstream), trust_env=False) as source_client:
+        monkeypatch.setattr(skill_hub_endpoints, "import_http_client", lambda: source_client)
+        yield hub
+
+
+async def _make_refresh_overdue(hub: HubClient) -> None:
+    from litellm.proxy.common_utils.periodic_reload_schedule import record_reload_run
+
+    await record_reload_run(proxy_server.prisma_client, "skill_hub_refresh_config", REFRESH_NOW - timedelta(hours=7))
+
+
+@pytest.mark.asyncio
+async def test_refresh_schedule_is_admin_only_and_bounded(scheduled_hub: HubClient) -> None:
+    hub: Final = scheduled_hub
+    for method, path, key in (
+        ("GET", REFRESH_SCHEDULE, MEMBER_KEY),
+        ("POST", REFRESH_SCHEDULE, VIEWER_KEY),
+        ("DELETE", REFRESH_SCHEDULE, MEMBER_KEY),
+    ):
+        assert (await hub.client.request(method, path, headers=_headers(key))).status_code in {401, 403}
+    for hours in (0, 169):
+        assert (
+            await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": hours})
+        ).status_code == 422
+    unscheduled: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert unscheduled.json() == {
+        "scheduled": False,
+        "interval_hours": None,
+        "last_run": None,
+        "next_run": None,
+        "last_result": None,
+    }
+
+    scheduled: Final = await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json() == {
+        "scheduled": True,
+        "interval_hours": 6,
+        "last_run": None,
+        "next_run": None,
+        "last_result": None,
+    }
+    assert (await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))).json() == scheduled.json()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_publishes_changed_sources_once_per_interval_without_credentials(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        AUTO_REFRESH_PUBLISHER,
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.upstream.assert_not_called()
+
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    hub.plugins.update.assert_not_awaited()
+    sent: Final = hub.upstream.call_args.args[0]
+    assert "authorization" not in sent.headers
+    assert "private-token" not in sent.headers
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.plugins.update.assert_not_awaited()
+
+    await _make_refresh_overdue(hub)
+    previous_source: Final = json.loads(hub.plugins.find_unique.return_value.manifest_json)["source"]
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    published: Final = hub.plugins.update.await_args.kwargs["data"]
+    manifest: Final = json.loads(published["manifest_json"])
+    assert published["version"] == "1.0.1"
+    assert published["description"] == "Second description."
+    assert manifest["_litellm_published_by"] == AUTO_REFRESH_PUBLISHER
+    assert manifest["agent_skill"]["import_source"]["url"] == "https://github.com/example/skills"
+    assert manifest["source"]["sha256"] != previous_source["sha256"]
+    assert manifest["source"]["url"] == previous_source["url"].replace(
+        previous_source["sha256"], manifest["source"]["sha256"]
+    )
+    status: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert datetime.fromisoformat(status.json()["last_run"]) == REFRESH_NOW
+    assert datetime.fromisoformat(status.json()["next_run"]) == REFRESH_NOW + timedelta(hours=6)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_leaves_unreadable_uploaded_and_cancelled_skills_untouched(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    hub.upstream.return_value = httpx.Response(401)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="Unable to download the repository at the requested ref. If it is private, provide a read-only access token.",
+            ),
+        )
+    )
+
+    imported_record: Final = hub.plugins.find_unique.return_value
+    manifest: Final = json.loads(imported_record.manifest_json)
+    manifest["agent_skill"].pop("import_source")
+    manifest["agent_skill"]["origin"] = None
+    uploaded_record: Final = imported_record.model_copy(update={"manifest_json": json.dumps(manifest)})
+    hub.plugins.find_unique.return_value = uploaded_record
+    hub.plugins.find_many.return_value = [uploaded_record]
+    hub.upstream.reset_mock()
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult()
+    hub.upstream.assert_not_called()
+
+    hub.plugins.find_unique.return_value = imported_record
+    hub.plugins.find_many.return_value = [imported_record]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    cancelled: Final = await hub.client.delete(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert cancelled.json()["scheduled"] is False
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.upstream.assert_not_called()
+    hub.plugins.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_from_a_submission(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    record: Final = hub.plugins.find_unique.return_value
+    manifest: Final = json.loads(record.manifest_json) | {
+        "_litellm_review": {"approved_by": "reviewer@example.test", "security_scan_passed": True}
+    }
+    approved: Final = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+    hub.plugins.find_unique.return_value = approved
+    hub.plugins.find_many.return_value = [approved]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="it was approved from a submission, so a change to its source needs an admin review",
+            ),
+        )
+    )
+    hub.upstream.assert_not_called()
+    hub.plugins.update.assert_not_awaited()
+
+
+def _published_update(hub: HubClient, updated_at: datetime) -> prisma_models.LiteLLM_ClaudeCodePluginTable:
+    published: Final = hub.plugins.find_unique.return_value.model_copy(
+        update={**hub.plugins.update.await_args.kwargs["data"], "updated_at": updated_at}
+    )
+    hub.plugins.find_unique.return_value = published
+    hub.plugins.find_many.return_value = [published]
+    return published
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_does_not_undo_a_restore_until_the_source_changes_again(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    history: Final = hub.database.litellm_claudecodepluginversion
+    first: Final = prisma_models.LiteLLM_ClaudeCodePluginVersion.model_validate(
+        {"id": "first", **history.create.await_args.kwargs["data"]}
+    )
+    second_source: Final = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    hub.upstream.return_value = second_source
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    _published_update(hub, datetime(2026, 1, 2))
+
+    history.find_first.return_value = first
+    hub.database.query_raw.return_value = [
+        {
+            "id": first.id,
+            "version": first.version,
+            "description": first.description,
+            "manifest": json.loads(first.manifest_json),
+            "published_at": first.published_at,
+            "published_by": first.published_by,
+            "archive_available": True,
+        }
+    ]
+    restored: Final = await hub.client.post(
+        f"{HUB}/{NAME}/versions/first/restore", headers=_headers(MASTER_KEY), json=_restore_body()
+    )
+    assert restored.status_code == 200, restored.text
+    assert _published_update(hub, datetime(2026, 1, 2)).description == "First description."
+    restored_again: Final = await hub.client.post(
+        f"{HUB}/{NAME}/versions/first/restore", headers=_headers(MASTER_KEY), json=_restore_body()
+    )
+    assert restored_again.status_code == 200, restored_again.text
+    republished: Final = _published_update(hub, datetime(2026, 1, 3))
+    hub.database.query_raw.return_value = [
+        {**hub.database.query_raw.return_value[0], "manifest": json.loads(republished.manifest_json)}
+    ]
+    listed: Final = await hub.client.get(f"{HUB}/{NAME}/versions", headers=_headers(MASTER_KEY))
+    assert listed.status_code == 200, listed.text
+    stored_manifest: Final = json.loads(republished.manifest_json)
+    assert listed.json()["versions"][0]["manifest"] == {
+        key: value for key, value in stored_manifest.items() if key != "_litellm_restored_over_digest"
+    }
+    assert "_litellm_restored_over_digest" in stored_manifest
+    edited: Final = await hub.client.put(
+        f"{HUB}/{NAME}",
+        headers=_headers(MASTER_KEY),
+        json={"description": "Edited after the restore", "expected_updated_at": "2026-01-03T00:00:00"},
+    )
+    assert edited.status_code == 200, edited.text
+    _published_update(hub, datetime(2026, 1, 5))
+    updates_after_restore: Final = hub.plugins.update.await_count
+
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="an admin restored or uploaded other content and the source has not changed since, so refresh it by hand to follow the source again",
+            ),
+        )
+    )
+    assert hub.plugins.update.await_count == updates_after_restore
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    _published_update(hub, datetime(2026, 1, 6))
+
+    hub.upstream.return_value = second_source
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_does_not_undo_an_uploaded_replacement_until_the_source_changes(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    uploaded: Final = await hub.client.put(
+        f"{HUB}/{NAME}/upload",
+        headers=_headers(MASTER_KEY),
+        files={"file": ("skill.zip", _zip(_skill_files("Hotfix")), "application/zip")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert _published_update(hub, datetime(2026, 1, 2)).description == "Hotfix description."
+    updates_after_upload: Final = hub.plugins.update.await_count
+
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="an admin restored or uploaded other content and the source has not changed since, so refresh it by hand to follow the source again",
+            ),
+        )
+    )
+    assert hub.plugins.update.await_count == updates_after_upload
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    assert _published_update(hub, datetime(2026, 1, 3)).description == "Second description."
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_follows_the_source_again_once_it_matched_an_uploaded_replacement(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    first_source: Final = hub.upstream.return_value
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    uploaded: Final = await hub.client.put(
+        f"{HUB}/{NAME}/upload",
+        headers=_headers(MASTER_KEY),
+        files={"file": ("skill.zip", _zip(_skill_files("Hotfix")), "application/zip")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    held: Final = _published_update(hub, datetime(2026, 1, 2))
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Hotfix"), "repository/"))
+    hub.plugins.update_many = AsyncMock(return_value=1)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    released: Final = hub.plugins.update_many.await_args.kwargs
+    assert released["where"] == {"id": held.id, "updated_at": held.updated_at}
+    assert released["data"]["updated_at"] != held.updated_at
+    hub.plugins.find_unique.return_value = held.model_copy(update=released["data"])
+    hub.plugins.find_many.return_value = [hub.plugins.find_unique.return_value]
+
+    hub.upstream.return_value = first_source
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    assert _published_update(hub, datetime(2026, 1, 3)).description == "First description."
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_host(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    host_token: Final = "unit-test-" + "scheduled-host-token"
+    literal_token: Final = "SKILL_HUB_TEST_HOST_TOKEN"
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+
+    monkeypatch.setenv("SKILL_HUB_TEST_HOST_TOKEN", host_token)
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "skill_hub_refresh_tokens",
+        {"gitlab.example.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"},
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    other_host_request: Final = hub.upstream.call_args.args[0]
+    assert other_host_request.url.host == "codeload.github.com"
+    assert "authorization" not in other_host_request.headers
+    assert "private-token" not in other_host_request.headers
+
+    _stored_upload(hub)
+    await _make_refresh_overdue(hub)
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "skill_hub_refresh_tokens", {"GitHub.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"}
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    own_host_request: Final = hub.upstream.call_args.args[0]
+    assert own_host_request.url.host == "api.github.com"
+    assert own_host_request.headers["authorization"] == f"Bearer {host_token}"
+
+    await _make_refresh_overdue(hub)
+    hub.upstream.return_value = httpx.Response(401)
+    rejected: Final = await run_scheduled_skill_refresh(prisma)
+    assert rejected is not None
+    assert [skip.name for skip in rejected.skipped] == [NAME]
+    assert host_token not in rejected.skipped[0].reason
+
+    for unusable in ("os.environ/SKILL_HUB_TEST_UNSET_TOKEN", "", None, 12345678):
+        await _make_refresh_overdue(hub)
+        monkeypatch.setattr(proxy_server.proxy_config, "skill_hub_refresh_tokens", {"github.com": unusable})
+        hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+        assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+        assert "authorization" not in hub.upstream.call_args.args[0].headers
+
+    await _make_refresh_overdue(hub)
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "skill_hub_refresh_tokens", {"github.com": "SKILL_HUB_TEST_HOST_TOKEN"}
+    )
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    assert hub.upstream.call_args.args[0].headers["authorization"] == f"Bearer {literal_token}"
+
+    await _make_refresh_overdue(hub)
+    monkeypatch.setenv("SKILL_HUB_TEST_HOST_TOKEN", f" {host_token}\n")
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "skill_hub_refresh_tokens",
+        {"gitlab.example.com": None, "github.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"},
+    )
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    assert hub.upstream.call_args.args[0].headers["authorization"] == f"Bearer {host_token}"
+
+    await _make_refresh_overdue(hub)
+    monkeypatch.setattr(proxy_server.proxy_config, "skill_hub_refresh_tokens", ["not", "a", "mapping"])
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    assert "authorization" not in hub.upstream.call_args.args[0].headers
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_reads_host_token_secrets_off_the_event_loop(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.discovery_endpoints import skill_hub_auto_refresh
+
+    hub: Final = scheduled_hub
+    lookup_threads: Final[list[int]] = []  # mutable-ok: records the thread each secret read ran on
+
+    def read_secret(reference: str) -> str:
+        lookup_threads.append(threading.get_ident())
+        return "unit-test-" + reference.removeprefix("os.environ/").lower()
+
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    monkeypatch.setattr(skill_hub_auto_refresh, "get_secret_str", read_secret)
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "skill_hub_refresh_tokens", {"github.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"}
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+
+    assert await skill_hub_auto_refresh.run_scheduled_skill_refresh(
+        proxy_server.prisma_client
+    ) == SkillHubRefreshResult(refreshed=(NAME,))
+    assert hub.upstream.call_args.args[0].headers["authorization"] == "Bearer unit-test-skill_hub_test_host_token"
+    assert lookup_threads and threading.get_ident() not in lookup_threads, (
+        "a secret manager read on the event loop thread stalls every other request on the worker"
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    readable: Final = hub.plugins.find_unique.return_value
+    unreadable: Final = readable.model_copy(update={"name": "unreadable-skill"})
+
+    async def find_plugin(*, where: dict[str, str], **_: object) -> object:
+        if where["name"] == unreadable.name:
+            raise RuntimeError("database unavailable")
+        return readable
+
+    hub.plugins.find_many.return_value = [unreadable, readable]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    hub.plugins.find_unique.side_effect = find_plugin
+
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(
+        refreshed=(NAME,),
+        skipped=(SkillHubRefreshSkip(name=unreadable.name, reason="RuntimeError: database unavailable"),),
+    )
+    assert hub.plugins.update.await_args.kwargs["data"]["version"] == "1.0.1"
+    hub.plugins.find_unique.side_effect = None
+    status: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert status.json()["last_result"] == {
+        "refreshed": [NAME],
+        "unchanged": [],
+        "skipped": [{"name": unreadable.name, "reason": "RuntimeError: database unavailable"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_that_finishes_after_a_later_run_does_not_replace_the_later_result(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.discovery_endpoints import skill_hub_auto_refresh
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    later_runs: Final[list[SkillHubRefreshResult | None]] = []
+
+    async def a_later_run_starts_and_finishes_during_the_first_download(_request: httpx.Request) -> httpx.Response:
+        hub.upstream.side_effect = None
+        hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+        monkeypatch.setattr(skill_hub_auto_refresh, "utc_now", lambda: REFRESH_NOW + timedelta(hours=6))
+        later_runs.append(await skill_hub_auto_refresh.run_scheduled_skill_refresh(prisma))
+        return httpx.Response(503)
+
+    hub.upstream.side_effect = a_later_run_starts_and_finishes_during_the_first_download
+    first_run: Final = await skill_hub_auto_refresh.run_scheduled_skill_refresh(prisma)
+
+    assert later_runs == [SkillHubRefreshResult(refreshed=(NAME,))]
+    assert first_run is not None and [skip.name for skip in first_run.skipped] == [NAME], first_run
+    status: Final = (await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))).json()
+    assert status["last_result"] == {"refreshed": [NAME], "unchanged": [], "skipped": []}, status
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_updates_a_private_skill_and_keeps_it_private(scheduled_hub: HubClient) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    private: Final = hub.plugins.find_unique.return_value.model_copy(update={"enabled": False})
+    hub.plugins.find_unique.return_value = private
+    hub.plugins.find_many.return_value = [private]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(refreshed=(NAME,))
+    published: Final = hub.plugins.update.await_args.kwargs["data"]
+    assert published["version"] == "1.0.1"
+    assert "enabled" not in published
+    assert hub.plugins.find_many.await_args.kwargs["where"] == {}

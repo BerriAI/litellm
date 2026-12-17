@@ -1172,7 +1172,7 @@ async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_toke
 @pytest.mark.asyncio
 async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeypatch):
     from litellm.caching.caching import DualCache
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
     monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("MASK")])
@@ -1200,13 +1200,13 @@ async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeyp
             delivered_text += choice.delta.content or ""
 
     assert "zebra" not in delivered_text
-    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (delivered_text,)
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (ServedChoiceText(delivered_text),)
 
 
 @pytest.mark.asyncio
 async def test_post_call_stream_records_the_served_text_when_the_client_disconnects(monkeypatch):
     from litellm.caching.caching import DualCache
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
     monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("MASK")])
@@ -1227,7 +1227,7 @@ async def test_post_call_stream_records_the_served_text_when_the_client_disconne
 
     delivered_text = "".join(choice.delta.content or "" for choice in first.choices)
     assert "zebra" not in delivered_text
-    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (delivered_text,)
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText(delivered_text),)
 
 
 @pytest.mark.asyncio
