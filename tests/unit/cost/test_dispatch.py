@@ -9,7 +9,7 @@ import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Literal, cast
+from typing import Final, Literal, NoReturn, cast
 
 import httpx
 import pytest
@@ -7879,6 +7879,42 @@ def test_base_model_prices_deployment_whose_provider_row_has_no_rates(
     )
 
     assert cost == pytest.approx(1000 * row["input_cost_per_token"] + 100 * row["output_cost_per_token"])
+
+
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+def test_bare_oauth_provider_model_is_priced_without_starting_its_device_login(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    from litellm.llms.chatgpt.chat.transformation import ChatGPTConfig
+    from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
+
+    logins_started: Final[list[str]] = []
+
+    def _start_login(self: object, *args: object, **kwargs: object) -> NoReturn:
+        logins_started.append(provider)
+        raise RuntimeError("the OAuth device login must not start for a cost lookup")
+
+    monkeypatch.setattr(ChatGPTConfig, "get_openai_compatible_provider_info", _start_login)
+    monkeypatch.setattr(GithubCopilotConfig, "get_openai_compatible_provider_info", _start_login)
+    model: Final = f"{provider}/login-free-priced-model"
+    row: Final = {
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 6e-6,
+        "litellm_provider": provider,
+        "mode": "chat",
+    }
+    monkeypatch.setitem(litellm.model_cost, model, row)
+    response: Final = litellm.ModelResponse(
+        model="login-free-priced-model",
+        usage={"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100},
+    )
+
+    rates: Final = cost_per_token(model=model, prompt_tokens=1000, completion_tokens=100)
+    total: Final = completion_cost(completion_response=response, model=model)
+
+    assert rates == pytest.approx((1000 * row["input_cost_per_token"], 100 * row["output_cost_per_token"]))
+    assert total == pytest.approx(sum(rates))
+    assert logins_started == []
 
 
 def _azure_responses_result(deployment: str, served_model: str) -> ResponsesAPIResponse:
