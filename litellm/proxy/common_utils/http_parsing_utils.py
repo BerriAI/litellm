@@ -411,7 +411,7 @@ def decode_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
     except RecursionError:
         return JsonNestedTooDeep()
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         return UndecodableJson(str(e))
     if _nested_deeper_than_limit(decoded):
         return JsonNestedTooDeep()
