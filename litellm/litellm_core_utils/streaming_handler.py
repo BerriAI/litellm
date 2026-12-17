@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     has_attributes,
     json_contains,
+    provider_reported_body_cost,
     provider_reported_usage_cost,
     require_attributes,
     stamp_litellm_bill_on_usage,
@@ -618,6 +619,7 @@ def _provider_hidden_params(
     chunk: object,
     provider_response_model: str | None,
     upstream_provider: str | None,
+    custom_llm_provider: str | None,
 ) -> Mapping[str, object] | None:
     hidden: Final = get_hidden_params(chunk)
     parsed: Final = _parsed_provider_hidden_params(hidden)
@@ -635,6 +637,7 @@ def _provider_hidden_params(
                     parsed.upstream_provider if parsed is not None and parsed.upstream_provider else upstream_provider,
                 ),
                 ("anthropic_message_start", True if parsed is not None and parsed.anthropic_message_start else None),
+                (UPSTREAM_USAGE_COST, provider_reported_body_cost(chunk, custom_llm_provider)),
             )
             if value is not None
         }
@@ -2275,6 +2278,7 @@ class CustomStreamWrapper:
                 chunk,
                 self._provider_response_model,
                 self._upstream_provider,
+                self._cached_logging_llm_provider,
             ),
             delta=prebuilt_delta,
         )

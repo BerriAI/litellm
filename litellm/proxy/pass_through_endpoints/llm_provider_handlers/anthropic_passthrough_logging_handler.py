@@ -96,10 +96,10 @@ def _bedrock_trace_payload(all_chunks: Sequence[str | bytes]) -> Mapping[str, ob
     )
 
 
-def _message_delta_usages(all_chunks: Sequence[str | bytes]) -> Iterator[object]:
+def _message_delta_events(all_chunks: Sequence[str | bytes]) -> Iterator[Mapping[str, object]]:
     for chunk in reversed(all_chunks):
         yield from (
-            payload.get("usage")
+            payload
             for payload in map(_event_payload, reversed(split_sse_chunk_into_events(chunk)))
             if payload is not None and payload.get("type") == "message_delta"
         )
@@ -125,7 +125,7 @@ def _stamp_reported_stream_cost(
 ) -> None:
     """The final ``message_delta`` is where a provider that prices its own responses reports the cost."""
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    costs: Final = (native_messages_reported_cost(usage, provider) for usage in _message_delta_usages(all_chunks))
+    costs: Final = (native_messages_reported_cost(event, provider) for event in _message_delta_events(all_chunks))
     reported: Final = next((cost for cost in costs if cost is not None), None)
     if reported is not None:
         override_stamped_response_cost(response, reported)

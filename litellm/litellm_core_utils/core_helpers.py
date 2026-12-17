@@ -11,6 +11,7 @@ from http import HTTPStatus
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -22,7 +23,7 @@ from typing import (
 )
 
 import httpx
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -1403,7 +1404,7 @@ def billed_usage_cost(response: object, custom_llm_provider: str | None) -> floa
     cost: Final = (
         _numeric(hidden[UPSTREAM_USAGE_COST])
         if hidden is not None and UPSTREAM_USAGE_COST in hidden
-        else provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+        else provider_reported_response_cost(response, custom_llm_provider)
     )
     return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
 
@@ -1412,7 +1413,33 @@ def _billed_usage_block(response: object) -> object:
     return response.provider_usage if isinstance(response, RerankResponse) else _usage_field(response, "usage")
 
 
-_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
+_MICRO_USD_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
+_MICRO_USD_PER_USD: Final = 1_000_000
+
+
+def provider_reported_body_cost(payload: object, custom_llm_provider: object) -> float | None:
+    """0G bills the provider that served the request, not the cheapest one its cost map row lists, and states that
+    charge in micro-dollars outside the usage block, on every body, final chat chunk, and ``message_delta`` event."""
+    if custom_llm_provider != "0g":
+        return None
+    billing: Final = _usage_field(_usage_field(payload, "x_0g_trace"), "billing")
+    micro_usd: Final = _usage_field(billing, "total_cost_usd_micro")
+    if isinstance(micro_usd, bool):
+        return None
+    try:
+        return _MICRO_USD_ADAPTER.validate_python(micro_usd) / _MICRO_USD_PER_USD
+    except ValidationError:
+        return None
+
+
+def provider_reported_response_cost(response: object, custom_llm_provider: str | None) -> float | None:
+    stated: Final = provider_reported_body_cost(response, custom_llm_provider)
+    if stated is not None:
+        return stated
+    return provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+
+
+_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go", "0g"})
 
 
 def reports_native_messages_cost(custom_llm_provider: object) -> bool:
@@ -1420,11 +1447,12 @@ def reports_native_messages_cost(custom_llm_provider: object) -> bool:
     return isinstance(custom_llm_provider, str) and custom_llm_provider in _MESSAGES_REPORTED_COST_PROVIDERS
 
 
-def native_messages_reported_cost(usage: object, custom_llm_provider: object) -> float | None:
-    """Only a Messages upstream known to price its own responses is trusted, every other one keeps the price map."""
+def native_messages_reported_cost(payload: object, custom_llm_provider: object) -> float | None:
+    """The cost stated on a Messages body or ``message_delta`` event. Only a Messages upstream known to price its own
+    responses is trusted, every other one keeps the price map."""
     if not isinstance(custom_llm_provider, str) or not reports_native_messages_cost(custom_llm_provider):
         return None
-    return provider_reported_usage_cost(usage, custom_llm_provider)
+    return provider_reported_response_cost(payload, custom_llm_provider)
 
 
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:

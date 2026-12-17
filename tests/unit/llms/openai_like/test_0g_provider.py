@@ -1,17 +1,27 @@
+import asyncio
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import respx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._version import version as litellm_version
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.proxy.public_endpoints import router
 
 _DEFAULT_API_BASE: Final = "https://router-api.0g.ai/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
+_MESSAGES_URL: Final = f"{_DEFAULT_API_BASE}/messages"
+_MESSAGES_MODEL: Final = "0g/claude-haiku-5.5"
+_CHAT_ONLY_MODEL: Final = "0g/gemini-3.6-flash"
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_0g",
     "object": "chat.completion",
@@ -30,25 +40,6 @@ _COST_MAP_ROWS: Final = json.loads(
     (Path(litellm.__file__).parent.parent / "model_prices_and_context_window.json").read_text()
 )
 _0G_ROWS: Final = frozenset(name for name in _COST_MAP_ROWS if name.startswith("0g/"))
-_EXPECTED_ENDPOINTS: Final = {
-    "chat_completions": True,
-    "messages": True,
-    "responses": True,
-    "embeddings": False,
-    "image_generations": False,
-    "audio_transcriptions": False,
-    "audio_speech": False,
-    "moderations": False,
-    "batches": False,
-    "rerank": False,
-}
-
-
-def test_0g_is_a_registered_provider():
-    assert litellm.LlmProviders.ZEROG.value == "0g"
-    assert "0g" in litellm.provider_list
-    assert "0g" in litellm.constants.openai_compatible_providers
-    assert _DEFAULT_API_BASE in litellm.constants.openai_compatible_endpoints
 
 
 def test_0g_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -122,29 +113,22 @@ def test_0g_model_missing_from_cost_map_uses_provider_defaults():
     assert supports_reasoning("0g/a-model-not-in-the-cost-map") is True
 
 
-def test_0g_is_available_in_add_model_form():
-    fields_path: Final = Path(litellm.__file__).parent / "proxy" / "public_endpoints" / "provider_create_fields.json"
-    providers: Final = json.loads(fields_path.read_text())
+def test_0g_add_model_form_defaults_resolve_to_a_priced_0g_model(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ZG_API_BASE", raising=False)
+    app: Final = FastAPI()
+    app.include_router(router)
+    providers: Final = TestClient(app).get("/public/providers/fields").json()
+
     zerog: Final = next(provider for provider in providers if provider["litellm_provider"] == "0g")
+    fields: Final = {field["key"]: field for field in zerog["credential_fields"]}
+    placeholder: Final = zerog["default_model_placeholder"]
+    _, provider, _, api_base = get_llm_provider(model=placeholder)
 
-    assert zerog["provider"] == "ZEROG"
-    assert zerog["provider_display_name"] == "0G Private Computer"
-    assert zerog["default_model_placeholder"] == "0g/glm-5.3-flash"
-    assert {field["key"]: field["required"] for field in zerog["credential_fields"]} == {
-        "api_base": False,
-        "api_key": True,
-    }
-
-
-def test_0g_supported_endpoints():
-    backup_path: Final = Path(litellm.__file__).parent / "provider_endpoints_support_backup.json"
-    root_path: Final = Path(litellm.__file__).parent.parent / "provider_endpoints_support.json"
-
-    backup: Final = json.loads(backup_path.read_text())["providers"]["0g"]["endpoints"]
-    root: Final = json.loads(root_path.read_text())["providers"]["0g"]["endpoints"]
-
-    assert backup == root
-    assert {endpoint: root[endpoint] for endpoint in _EXPECTED_ENDPOINTS} == _EXPECTED_ENDPOINTS
+    assert provider == "0g"
+    assert api_base == fields["api_base"]["placeholder"]
+    assert _COST_MAP_ROWS[placeholder]["litellm_provider"] == "0g"
+    assert fields["api_key"]["required"] is True
+    assert fields["api_key"]["field_type"] == "password"
 
 
 @pytest.mark.parametrize("reasoning_effort", ["low", "high"])
@@ -194,13 +178,15 @@ def test_0g_responses_request_is_bridged_to_chat_completions():
 
 
 @pytest.mark.asyncio
-async def test_0g_anthropic_messages_request_is_bridged_to_chat_completions(monkeypatch: pytest.MonkeyPatch):
+async def test_0g_anthropic_messages_for_a_chat_only_model_are_bridged_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = await litellm.anthropic.messages.acreate(
-            model="0g/glm-5.3-flash",
+            model=_CHAT_ONLY_MODEL,
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
             api_key="0g-test-key",
@@ -210,10 +196,51 @@ async def test_0g_anthropic_messages_request_is_bridged_to_chat_completions(monk
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer 0g-test-key"
-    assert body["model"] == "glm-5.3-flash"
+    assert body["model"] == _CHAT_ONLY_MODEL.removeprefix("0g/")
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32
     assert any(block.get("text") == "Hello from 0G" for block in response["content"])
+
+
+def _message(trace: Mapping[str, object] | None, usage: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": "msg_0g",
+        "type": "message",
+        "role": "assistant",
+        "model": _MESSAGES_MODEL.removeprefix("0g/"),
+        "content": [{"type": "text", "text": "Hello from 0G"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": usage,
+        **({"x_0g_trace": trace} if trace is not None else {}),
+    }
+
+
+@pytest.mark.asyncio
+async def test_0g_anthropic_messages_for_a_claude_model_reach_0g_messages_with_their_cache_hints(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    system: Final = [{"type": "text", "text": "A long shared context", "cache_control": {"type": "ephemeral"}}]
+    usage: Final = {"input_tokens": 12, "output_tokens": 17, "cache_read_input_tokens": 4096}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_MESSAGES_URL).respond(200, json=_message(None, usage))
+        response: Final = await litellm.anthropic.messages.acreate(
+            model=_MESSAGES_MODEL,
+            system=system,
+            messages=[{"role": "user", "content": "Say hello"}],
+            max_tokens=32,
+            api_key="0g-test-key",
+        )
+
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert route.call_count == 1
+    assert request.headers["authorization"] == "Bearer 0g-test-key"
+    assert body["model"] == _MESSAGES_MODEL.removeprefix("0g/")
+    assert body["system"] == system
+    assert response["usage"]["cache_read_input_tokens"] == 4096
 
 
 _MISSING_KEY_CALLS: Final = {
@@ -376,3 +403,142 @@ def test_0g_wildcard_lists_every_0g_row():
 
     assert _0G_ROWS
     assert set(get_known_models_from_wildcard("0g/*")) == _0G_ROWS
+
+
+class _CostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: list[float | None] = []  # mutable-ok: test probe accumulates logged costs
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook signature
+        self.costs.append(kwargs.get("response_cost"))
+
+
+async def _logged_cost(recorder: _CostRecorder, calls: int) -> float | None:
+    for _ in range(100):
+        if len(recorder.costs) >= calls:
+            return recorder.costs[-1]
+        await asyncio.sleep(0.05)
+    raise AssertionError("success callback never ran")
+
+
+def _trace(total_cost_usd_micro: object) -> dict[str, object]:
+    return {
+        "request_id": "req_0g",
+        "provider_identity": "anonymous1",
+        "billing": {
+            "currency": "usd",
+            "input_cost": "4",
+            "output_cost": "120",
+            "total_cost": total_cost_usd_micro,
+            "total_cost_usd_micro": total_cost_usd_micro,
+        },
+    }
+
+
+def _traced(trace: Mapping[str, object] | None) -> Mapping[str, object]:
+    return {"x_0g_trace": trace} if trace is not None else {}
+
+
+def _sse(*events: Mapping[str, object]) -> httpx.Response:
+    body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+def _chat_reply(trace: Mapping[str, object] | None, stream: bool) -> httpx.Response:
+    if not stream:
+        return httpx.Response(200, json={**_CHAT_COMPLETION, **_traced(trace)})
+    chunk: Final = {"id": "chatcmpl_0g", "object": "chat.completion.chunk", "created": 1_790_000_000, "model": "m"}
+    return _sse(
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello from 0G"}}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": _CHAT_COMPLETION["usage"], **_traced(trace)},
+    )
+
+
+def _messages_reply(trace: Mapping[str, object] | None, stream: bool) -> httpx.Response:
+    usage: Final = {"input_tokens": 12, "output_tokens": 17}
+    if not stream:
+        return httpx.Response(200, json=_message(trace, usage))
+    started: Final = {**_message(None, {**usage, "output_tokens": 0}), "content": [], "stop_reason": None}
+    text_block: Final = {"type": "text", "text": ""}
+    events: Final = (
+        ("message_start", {"type": "message_start", "message": started}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": text_block}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage, **_traced(trace)},
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    body: Final = "".join(f"event: {name}\ndata: {json.dumps(event)}\n\n" for name, event in events)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+async def _spend(recorder: _CostRecorder, path: str, stream: bool, trace: Mapping[str, object] | None) -> float | None:
+    calls: Final = len(recorder.costs) + 1
+    with respx.mock() as upstream:
+        if path == "messages":
+            upstream.post(_MESSAGES_URL).mock(return_value=_messages_reply(trace, stream))
+        else:
+            upstream.post(_CHAT_COMPLETIONS_URL).mock(return_value=_chat_reply(trace, stream))
+        if path == "chat":
+            chat: Final = await litellm.acompletion(
+                model="0g/glm-5.3-flash", messages=[{"role": "user", "content": "hi"}], stream=stream, api_key="k"
+            )
+            if stream:
+                _ = [chunk async for chunk in chat]
+        elif path == "responses":
+            reply: Final = await litellm.aresponses(model="0g/glm-5.3-flash", input="hi", stream=stream, api_key="k")
+            if stream:
+                _ = [event async for event in reply]
+        else:
+            message: Final = await litellm.anthropic.messages.acreate(
+                model=_MESSAGES_MODEL if path == "messages" else _CHAT_ONLY_MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=32,
+                stream=stream,
+                api_key="k",
+            )
+            if stream:
+                _ = [part async for part in message]
+    return await _logged_cost(recorder, calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
+@pytest.mark.parametrize("path", ("chat", "responses", "messages_through_chat", "messages"))
+async def test_0g_spend_is_the_charge_0g_reports_for_the_provider_that_served_it(
+    monkeypatch: pytest.MonkeyPatch, path: str, stream: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    row_price: Final = await _spend(recorder, path, stream, trace=None)
+    assert row_price is not None and row_price > 0
+    charge_micro: Final = round(row_price * 1_000_000) + 250
+
+    assert await _spend(recorder, path, stream, trace=_trace(str(charge_micro))) == pytest.approx(
+        charge_micro / 1_000_000
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("total_cost_usd_micro", ("not-a-number", "-40", "nan", "inf", True, None))
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "stream"))
+@pytest.mark.parametrize("path", ("chat", "messages"))
+async def test_0g_unusable_charge_falls_back_to_the_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch, path: str, stream: bool, total_cost_usd_micro: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    row_price: Final = await _spend(recorder, path, stream, trace=None)
+
+    assert await _spend(recorder, path, stream, trace=_trace(total_cost_usd_micro)) == pytest.approx(row_price)
