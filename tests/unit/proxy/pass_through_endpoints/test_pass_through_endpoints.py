@@ -15688,3 +15688,85 @@ async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
     assert response.status_code == status
     assert [request.headers["host"] for request in upstream_requests] == hosts
     assert all(r.content == upstream_requests[0].content for r in upstream_requests if r.method == "POST")
+
+
+@pytest.mark.parametrize(
+    ("headers", "body_metadata", "key_metadata", "team_metadata", "expected"),
+    [
+        (
+            [(b"x-litellm-spend-logs-metadata", b'{"feature": "elevenlabs-tts"}')],
+            None,
+            {},
+            {},
+            {"feature": "elevenlabs-tts"},
+        ),
+        (
+            [(b"x-litellm-spend-logs-metadata", b'{"feature": "tts", "cost_center": "from-header"}')],
+            {"spend_logs_metadata": {"cost_center": "from-body", "body_only": "dropped"}},
+            {"spend_logs_metadata": {"cost_center": "from-key", "key_field": "k1"}},
+            {"spend_logs_metadata": {"team_field": "t1", "cost_center": "from-team"}},
+            {"feature": "tts", "cost_center": "from-header", "key_field": "k1", "team_field": "t1"},
+        ),
+        (
+            [(b"x-litellm-spend-logs-metadata", b"not-valid-json")],
+            {"spend_logs_metadata": {"cost_center": "from-body"}},
+            {"spend_logs_metadata": {"key_field": "k1"}},
+            {"spend_logs_metadata": {"team_field": "t1"}},
+            {"cost_center": "from-body", "key_field": "k1", "team_field": "t1"},
+        ),
+        (
+            [],
+            None,
+            {},
+            {},
+            None,
+        ),
+    ],
+)
+def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
+    headers: list[tuple[bytes, bytes]],
+    body_metadata: dict[str, object] | None,
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    expected: dict[str, object] | None,
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/elevenlabs/v1/text-to-speech",
+            "query_string": b"",
+            "headers": headers,
+        }
+    )
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test-key-hash",
+        metadata=key_metadata,
+        team_metadata=team_metadata,
+    )
+    parsed_body: Final[dict[str, object]] = {"metadata": body_metadata} if body_metadata is not None else {}
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="fn-id",
+    )
+    passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
+        url="https://api.elevenlabs.io/v1/text-to-speech",
+        request_body={},
+        request_method="POST",
+    )
+
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        passthrough_logging_payload=passthrough_logging_payload,
+        logging_obj=logging_obj,
+        _parsed_body=parsed_body,
+    )
+
+    assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+

@@ -885,6 +885,12 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                     }
                 )
 
+        spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(
+            request.headers
+        )
+        if spend_logs_metadata is not None:
+            _metadata["spend_logs_metadata"] = spend_logs_metadata
+
         _metadata = _apply_key_team_project_controls(user_api_key_dict=user_api_key_dict, metadata=_metadata)
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
