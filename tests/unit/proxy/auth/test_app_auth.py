@@ -482,6 +482,61 @@ def test_app_duration_cap_uses_a_separate_current_window_not_lifetime_spend(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allow_requests", (True, "true", False))
+async def test_unreadable_app_definition_blocks_requests_only_without_the_db_unavailable_opt_in(
+    allow_requests: bool | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    cold, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cold)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": allow_requests})
+    hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+
+    async def resolve() -> CustomerHierarchyAuth | None:
+        return await resolve_app_hierarchy(
+            hierarchy,
+            {},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=UnavailableAppDatabase())),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat"),
+        )
+
+    if allow_requests is False:
+        with pytest.raises(ConnectionError):
+            await resolve()
+    else:
+        assert await resolve() is hierarchy
+
+
+@pytest.mark.asyncio
+async def test_db_unavailable_opt_in_does_not_admit_an_app_header_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = AppDatabase()
+    await seed_resources(database)
+    await AppStore(database, NOW).put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
+    cache, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    with pytest.raises(ProxyException) as rejected:
+        await resolve_app_hierarchy(
+            None,
+            {"x-litellm-app": "another-team"},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=database)),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat", team_alias="Chat"),
+        )
+    assert int(rejected.value.code) == 403
+
+
+@pytest.mark.asyncio
 async def test_no_app_returns_the_same_hierarchy_without_a_database() -> None:
     hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
     before: Final = hierarchy.model_dump_json()

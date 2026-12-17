@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, NoReturn
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -9,6 +10,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     customer_scope,
 )
 from litellm.proxy.auth.customer_spend import current_customer_spend
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.apps import AppStore, app_scope_id
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
@@ -91,6 +93,32 @@ def authenticated_resource_alias(
 
 
 async def resolve_app_hierarchy(
+    hierarchy: CustomerHierarchyAuth | None,
+    headers: Mapping[str, object],
+    metadata: Mapping[str, object],
+    prisma_client: "PrismaClient | None",
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+    authenticated: UserAPIKeyAuth,
+) -> CustomerHierarchyAuth | None:
+    try:
+        return await _resolve_app_hierarchy(
+            hierarchy, headers, metadata, prisma_client, llm_router, request_model, route, authenticated
+        )
+    except Exception as error:
+        if (
+            PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+            and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(error)
+        ):
+            verbose_proxy_logger.warning(
+                "Auth: DB unavailable, skipping app checks (allow_requests_on_db_unavailable=True)"
+            )
+            return hierarchy
+        raise
+
+
+async def _resolve_app_hierarchy(
     hierarchy: CustomerHierarchyAuth | None,
     headers: Mapping[str, object],
     metadata: Mapping[str, object],
