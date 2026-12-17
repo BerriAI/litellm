@@ -3435,6 +3435,10 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
                 "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
             },
             {
+                "model_name": "openai/gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+            },
+            {
                 "model_name": "anthropic/claude-3-5-sonnet",
                 "litellm_params": {"model": "anthropic/claude-3-5-sonnet", "api_key": "<API_KEY>"},
             },
@@ -3453,6 +3457,30 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
 
     disjoint_auth: Final = UserAPIKeyAuth(models=["openai/*"], team_models=["anthropic/*"], team_id="team-1")
     assert _accessible_provider_credentials(router, disjoint_auth, "openai") is None
+
+    narrow_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://account-a.example.com",
+                },
+            },
+            {
+                "model_name": "openai/gpt-4*",
+                "litellm_params": {
+                    "model": "openai/gpt-4*",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://account-b.example.com",
+                },
+            },
+        ]
+    )
+    narrow_auth: Final = UserAPIKeyAuth(models=["openai/*"], team_models=["openai/gpt-4*"], team_id="team-1")
+    narrow_creds: Final = _accessible_provider_credentials(narrow_router, narrow_auth, "openai")
+    assert narrow_creds is not None and narrow_creds.get("api_base") == "https://account-b.example.com"
 
 
 def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_model_cost_map: None) -> None:
