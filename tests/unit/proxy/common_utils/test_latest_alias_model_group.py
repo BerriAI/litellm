@@ -1,4 +1,5 @@
 import logging
+from typing import Final
 
 import meteorjson
 import pytest
@@ -115,9 +116,9 @@ def _router_aliasing(alias: str) -> litellm.Router:
 async def test_a_latest_name_the_model_group_alias_maps_is_left_to_the_alias(
     monkeypatch: pytest.MonkeyPatch, alias: str
 ) -> None:
-    router = _router_aliasing(alias)
-    other = ALIAS if alias != ALIAS else ALIAS.split("/", 1)[1]
-    key = UserAPIKeyAuth(token="t")
+    router: Final = _router_aliasing(alias)
+    other: Final = ALIAS if alias != ALIAS else ALIAS.split("/", 1)[1]
+    key: Final = UserAPIKeyAuth(token="t")
     assert latest_alias_versioned_models(alias, router) == ()
     assert await _model_auth_sees(monkeypatch, router, alias, key) == alias
     assert await _model_auth_sees(monkeypatch, router, other, key) == expand_model_latest_alias(other)[1]
