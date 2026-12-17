@@ -190,15 +190,8 @@ def _cost_request(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    provider_cost_is_overridden: bool,
 ) -> CostRequest:
-    provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
-        custom_pricing=custom_pricing,
-        custom_cost_per_token=custom_cost_per_token,
-        custom_cost_per_second=custom_cost_per_second,
-        requested_model_info_override=requested_model_info_override,
-        router_model_id=router_model_id,
-        call_type=call_type,
-    )
     cost_per_token_usage_object: Final[Usage | None] = (
         without_provider_stated_cost(provider_usage_object)
         if custom_pricing and provider_cost_is_overridden
@@ -380,14 +373,16 @@ def completion_cost(
     if cache_hit is True:
         return 0.0
 
-    if not provider_stated_cost_is_overridden(
+    # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
+    provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
         custom_pricing=custom_pricing,
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
-    ):
+    )
+    if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
             model=model,
@@ -481,6 +476,7 @@ def completion_cost(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
+        provider_cost_is_overridden=provider_cost_is_overridden,
     )
     match cost_route(request.call_type):
         case A2ARoute():
