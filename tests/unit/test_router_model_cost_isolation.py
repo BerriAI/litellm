@@ -4959,11 +4959,11 @@ def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_ou
             "model": "gpt-4o-ptu",
             "call_type": "acompletion",
             "litellm_params": {"metadata": {"model_group": "gpt-4o-ptu"}},
-            "response_headers": response_headers,
         },
         1000,
         deployment_id=_PTU_MODEL_INFO["id"],
         base_model=None,
+        response_headers=response_headers,
     )
 
     assert cost == pytest.approx(expected_cost)
@@ -6126,3 +6126,35 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
         after = shown()
 
     assert (before, after) == ((1.0, 1.0), (2.0, 2.0))
+
+
+def test_an_earlier_timed_out_attempt_on_a_ptu_deployment_is_not_billed_from_the_final_attempts_spillover(monkeypatch):
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    deployment_id = _PTU_MODEL_INFO["id"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "response_headers": {"x-ms-is-spilled-over": "true"},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "previous_models": (
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 0},
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 1},
+                ),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000),
+        base_model=None,
+        deployment_id=deployment_id,
+    )
+
+    assert [attempt.attempted_retries for attempt in attempts] == [0]
+    assert attempts[0].response_cost == 0.0
