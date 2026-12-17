@@ -37,6 +37,7 @@ _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "wor
 _SENTENCE_ENDS: Final = ".,;:!?"
 _FULLWIDTH_ENDS: Final = "。、，．！？；："
 _WORD_END_MARKS: Final = _SENTENCE_ENDS + "…" + _FULLWIDTH_ENDS
+_ASCII_MARKS: Final = str.maketrans("，、。．！？；：（）［］｛｝", ",,..!?;:()[]{}")
 _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
@@ -44,7 +45,6 @@ _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
 _SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
 _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
-_SPACE_AFTER_OPENING: Final = re.compile(r"(?<=[(\[{（［｛【「『〈《〔]) +")
 _ALNUM_RUN_OR_MARK: Final = re.compile(r"[^\W_]+|[\W_]")
 _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
@@ -53,6 +53,13 @@ _BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "
 _INNERMOST_BRACKETED: Final = re.compile(
     "|".join(
         f"{re.escape(opening)}[^{re.escape(''.join(_BRACKET_PAIRS))}]*{re.escape(closing)}"
+        for opening, closing in _BRACKET_PAIRS
+    )
+)
+_ONE_SIDED_OPENING_SPACE: Final = re.compile(
+    "|".join(
+        f"(?<={re.escape(opening)}) +(?=[^{re.escape(''.join(_BRACKET_PAIRS))}]*"
+        f"[^\\s{re.escape(''.join(_BRACKET_PAIRS))}]{re.escape(closing)})"
         for opening, closing in _BRACKET_PAIRS
     )
 )
@@ -192,7 +199,12 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     glued: Final = _joined(guardrailed)
     ends: Final = tuple(accumulate(map(len, originals)))
     opcodes: Final = _brackets_kept_whole(
-        tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0)), glued
+        tuple(
+            _anchored_opcodes(
+                tuple(glued.translate(_ASCII_MARKS)), tuple("".join(originals).translate(_ASCII_MARKS)), 0, 0, 0
+            )
+        ),
+        glued,
     )
     if not any(_spans_words(opcode, ends) for opcode in opcodes) and not _keeps_a_piece_of_each(
         opcodes, ends, "".join(originals)
@@ -340,6 +352,16 @@ def _long_anchor(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[int, 
     )
 
 
+def _strands_a_mark(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> bool:
+    return any(
+        len(change) == 1
+        and change in _FULLWIDTH_ENDS
+        and _letters_and_digits((original,))
+        and not _UNSPACED.search(original)
+        for original, change in zip(originals, guardrailed)
+    )
+
+
 def _splits_a_bracket_pair(tokens: tuple[str, ...]) -> bool:
     present: Final = frozenset(tokens)
     return any(opening in present and closing in present for opening, closing in _BRACKET_PAIRS)
@@ -357,7 +379,7 @@ def _anchored_texts(
     if anchor is None:
         return (
             guardrailed
-            if same_length and not _splits_a_bracket_pair(guardrailed)
+            if same_length and not _splits_a_bracket_pair(guardrailed) and not _strands_a_mark(originals, guardrailed)
             else _unanchored_texts(originals, guardrailed, depth, keep_added)
         )
     original_index, guardrailed_index, width = anchor
@@ -860,8 +882,40 @@ def _carried_opcode(
     )
 
 
+def _character_changes(original: str, change: str) -> tuple[str, ...]:
+    if len(change) == len(original):
+        return tuple(change)
+    return (change, *("" for _ in original[1:]))
+
+
+def _split_changes(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]
+) -> tuple[tuple[str, str], ...]:
+    boundaries: Final = frozenset(accumulate(map(len, copies)))
+    ends: Final = accumulate(map(len, originals))
+    return tuple(
+        (original, change)
+        for original, change, end in zip(originals, changes, ends)
+        if original != change and not boundaries.isdisjoint(range(end - len(original) + 1, end))
+    )
+
+
+def _swaps_split_characters(copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]) -> bool:
+    if "".join(copies) != "".join(originals):
+        return False
+    split: Final = _split_changes(copies, originals, changes)
+    return bool(split) and all(len(original) == len(change) for original, change in split)
+
+
+def _respaced_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
+    characters: Final = chain.from_iterable(map(_character_changes, originals, changes))
+    return re.sub(r"\S", lambda _: next(characters), copy)
+
+
 def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
     copies: Final = _tokens(copy)
+    if _swaps_split_characters(copies, originals, changes):
+        return _respaced_text(copy, originals, changes)
     masked: Final = frozenset(
         filter(
             None,
@@ -1117,11 +1171,12 @@ def _tidied(original: str, text: str, punctuated: bool) -> str:
     collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
     unspaced: Final = _UNSPACED.search(original) and not _SPACE_BY_UNSPACED.search(original)
     spaced: Final = _SPACE_BY_UNSPACED.sub("", collapsed) if unspaced else collapsed
-    opened: Final = spaced if _SPACE_AFTER_OPENING.search(original) else _SPACE_AFTER_OPENING.sub("", spaced)
+    opened: Final = _ONE_SIDED_OPENING_SPACE.sub("", spaced)
     trimmed: Final = opened if original[-1].isspace() else opened.rstrip()
     if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
         return trimmed
-    return trimmed.rstrip(_SENTENCE_ENDS) or trimmed
+    fullwidth_free: Final = frozenset(original).isdisjoint(_FULLWIDTH_ENDS)
+    return trimmed.rstrip(_SENTENCE_ENDS + _FULLWIDTH_ENDS if fullwidth_free else _SENTENCE_ENDS) or trimmed
 
 
 def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
