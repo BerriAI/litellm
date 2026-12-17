@@ -210,7 +210,11 @@ if MCP_AVAILABLE:
         MCPConnectorImportSkipped,
         convert_connector_entries,
     )
+    from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
+    from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
+    from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server import hosted_connectors
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -2049,6 +2053,14 @@ if MCP_AVAILABLE:
         """
         Allow users to add a new external mcp server.
         """
+        return await _create_admin_mcp_server(payload, user_api_key_dict)
+
+    async def _create_admin_mcp_server(
+        payload: AdminNewMCPServerRequest,
+        user_api_key_dict: UserAPIKeyAuth,
+        *,
+        personal: bool = False,
+    ) -> LiteLLM_MCPServerTable:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         # Validate and normalize payload fields
@@ -2088,11 +2100,10 @@ if MCP_AVAILABLE:
 
         # TODO: audit log for create
 
-        # Admin-created servers are always active — clear any submission lifecycle
-        # fields the caller may have provided to prevent fake entries appearing in
-        # the submissions queue.
+        # Only a gateway-created personal connector gets the existing creator grant.
+        # Never trust the payload for ownership or put admin creations in the review queue.
         payload.approval_status = MCPApprovalStatus.active
-        payload.submitted_by = None
+        payload.submitted_by = user_api_key_dict.user_id if personal else None
         payload.submitted_at = None
 
         # The database write is the commit point: if it fails nothing was
@@ -2127,6 +2138,76 @@ if MCP_AVAILABLE:
             )
 
         return _redact_mcp_credentials(new_mcp_server)
+
+    @router.get(
+        "/connectors",
+        description="List the connectors, pending submissions and setup permissions for the signed-in hosted app user.",
+        response_model=hosted_connectors.HostedConnectorCatalog,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
+    @catalog_operation(lambda: global_mcp_server_manager)
+    async def hosted_connector_catalog(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> hosted_connectors.HostedConnectorCatalog:
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
+        db: Final = get_prisma_client_or_throw("Database not connected.")
+        ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_dict)
+        servers: Final = tuple(
+            global_mcp_server_manager.resolve_oauth2_flow_for_request(server)
+            for server_id in ids
+            if (server := global_mcp_server_manager.get_mcp_server_by_id(server_id)) is not None
+        )
+        return await hosted_connectors.catalog(db, user_api_key_dict, servers, user_id)
+
+    @router.post(
+        "/connectors",
+        description="Submit a new connector for approval or configure a personal or shared connector as an administrator.",
+        response_model=hosted_connectors.HostedConnectorReceipt,
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    )
+    async def setup_hosted_connector(
+        payload: hosted_connectors.HostedConnectorSetup,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> hosted_connectors.HostedConnectorReceipt:
+        from prisma.errors import PrismaError
+
+        from litellm.proxy.auth.auth_checks import effective_user_role
+        from litellm.proxy.management_endpoints.access_group_endpoints import create_access_group
+        from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id
+        from litellm.types.access_group import AccessGroupCreateRequest
+
+        user_id: Final = hosted_connectors.require(hosted_connectors.hosted_user(user_api_key_dict))
+        user: Final = await load_active_user_by_id(user_id, source="database")
+        if isinstance(user, str) or (user_api_key_dict.team_id and user_api_key_dict.team_id not in user.teams):
+            raise HTTPException(403, "Sign in again.")
+        if effective_user_role(user.user_role) != user_api_key_dict.user_role:
+            raise HTTPException(403, "Your role changed. Sign in again.")
+        db: Final = get_prisma_client_or_throw("Database not connected.")
+        teams: Final = hosted_connectors.require(
+            hosted_connectors.audience(payload, await hosted_connectors.available_teams(db, user_api_key_dict))
+        )
+        server: Final = hosted_connectors.require(hosted_connectors.server_request(payload, user_api_key_dict, teams))
+        if payload.action == "request":
+            submission: Final = await register_mcp_server(server, user_api_key_dict)
+            return hosted_connectors.HostedConnectorReceipt(status="pending", id=submission.server_id)
+
+        personal: Final = payload.audience == "personal"
+        created: Final = await _create_admin_mcp_server(server, user_api_key_dict, personal=personal)
+        if personal:
+            await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(user_id)
+        if teams:
+            try:
+                await create_access_group(
+                    AccessGroupCreateRequest(
+                        access_group_name=f"Connector {created.alias} {created.server_id}",
+                        access_mcp_server_ids=[created.server_id],
+                        assigned_team_ids=list(teams),
+                    ),
+                    user_api_key_dict,
+                )
+            except (HTTPException, PrismaError, OSError, ValueError):
+                return hosted_connectors.HostedConnectorReceipt(status="sharing_failed", id=created.server_id)
+        return hosted_connectors.HostedConnectorReceipt(status="created", id=created.server_id)
 
     @router.post(
         "/server/import",
@@ -2611,6 +2692,23 @@ if MCP_AVAILABLE:
                 client_application_type=client_application_type,
             )
 
+    def _identifiers_only_this_server_answers_to(server: LiteLLM_MCPServerTable) -> tuple[str, ...]:
+        """Access groups may list a server by id, alias or name, and a name shared with another server stays."""
+        manager: Final = global_mcp_server_manager
+        others: Final = manager.with_artifacts_fallback(
+            manager.with_lens_fallback(
+                manager.config_mcp_servers
+                | {key: other for key, other in manager.registry.items() if key != server.server_id}
+            )
+        )
+        claimed: Final = frozenset(
+            chain.from_iterable(
+                (other.server_id, other.alias, other.server_name, other.name) for other in others.values()
+            )
+        )
+        candidates: Final = (server.server_id, server.alias, server.server_name)
+        return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
+
     @router.delete(
         "/server/{server_id}",
         description="Allows deleting mcp serves in the db",
@@ -2662,8 +2760,20 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
+
+        async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
+            nonlocal touched_access_group_ids
+            touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
+                tx, _identifiers_only_this_server_answers_to(deleted)
+            )
+
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client,
+            server_id,
+            drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+        )
+        await invalidate_access_group_caches(touched_access_group_ids)
 
         if mcp_server_record_deleted is None:
             raise HTTPException(

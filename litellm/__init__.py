@@ -372,6 +372,7 @@ banned_keywords_list: Optional[Union[str, List]] = None
 llm_guard_mode: Literal["all", "key-specific", "request-specific"] = "all"
 guardrail_name_config_map: Dict[str, GuardrailItem] = {}
 include_cost_in_streaming_usage: bool = False
+custom_pricing_overrides_provider_returned_cost: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
@@ -780,6 +781,7 @@ strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when th
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
+anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
 
 def is_bedrock_pricing_only_model(key: str) -> bool:
@@ -970,6 +972,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
             "bedrock_mantle": bedrock_mantle_models,
+            "anthropic_google_cloud": anthropic_google_cloud_models,
         }
     )
 
@@ -1303,6 +1306,7 @@ def _known_models() -> frozenset[str]:
         | parallel_ai_models
         | empiriolabs_models
         | bedrock_mantle_models
+        | anthropic_google_cloud_models
         | coralbricks_models
         | perplexity_orchestrator_models
         | aiand_models
@@ -1464,6 +1468,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
         "bedrock_mantle": bedrock_mantle_models,
+        "anthropic_google_cloud": anthropic_google_cloud_models,
     }
 
 
@@ -1879,6 +1884,12 @@ if TYPE_CHECKING:
     from .llms.anthropic.chat.transformation import AnthropicConfig as AnthropicConfig
     from .llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig as BedrockClaudePlatformConfig,
+    )
+    from .llms.anthropic_google_cloud.chat.transformation import (
+        AnthropicGoogleCloudConfig as AnthropicGoogleCloudConfig,
+    )
+    from .llms.anthropic_google_cloud.messages.transformation import (
+        AnthropicGoogleCloudMessagesConfig as AnthropicGoogleCloudMessagesConfig,
     )
     from .llms.bedrock.claude_platform.messages_transformation import (
         BedrockClaudePlatformMessagesConfig as BedrockClaudePlatformMessagesConfig,
@@ -2563,7 +2574,6 @@ if TYPE_CHECKING:
     cost_per_token: Callable[..., Tuple[float, float]]
     completion_cost: Callable[..., float]
     response_cost_calculator: Callable[..., float]
-    modify_integration: Callable[..., None]
 
     # Utils functions - type stubs for truly lazy loaded functions only
     # (functions NOT imported via "from .main import *")

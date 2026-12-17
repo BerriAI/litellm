@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { NO_MCP_SERVERS_SENTINEL } from "@/components/mcp_tools/constants";
 import { BadgeLink } from "@/components/shared/BadgeLink";
 import CopyButton from "@/components/shared/CopyButton";
 import { UserReference } from "@/components/shared/UserReference";
@@ -26,6 +27,7 @@ import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import type { components } from "@/lib/http/schema";
 import { keyDetailHref, teamDetailHref } from "@/utils/entityLinks";
 import { AccessGroupEditModal } from "./AccessGroupsModal/AccessGroupEditModal";
+import { blocksEveryMcpServer } from "./mcpServerScope";
 
 type AccessGroupResource = components["schemas"]["AccessGroupResource"];
 
@@ -145,7 +147,10 @@ export function AccessGroupDetail({ accessGroupId, onBack }: AccessGroupDetailPr
   }
 
   const models = accessGroup.access_model_names.map((id) => ({ id, name: null }));
-  const mcpServers = accessGroup.access_mcp_servers;
+  const mcpServers = accessGroup.access_mcp_servers.filter(({ id }) => id !== NO_MCP_SERVERS_SENTINEL);
+  const mcpServersEmptyMessage = blocksEveryMcpServer(accessGroup.access_mcp_server_ids)
+    ? t("accessGroups.detail.empty.mcpServersBlocked")
+    : t("accessGroups.detail.empty.mcpServers");
   const agents = accessGroup.access_agents;
   const skills = (accessGroup.access_skill_names ?? []).map((name) => ({ id: name, name: null }));
   const vectorStores =
@@ -311,7 +316,7 @@ export function AccessGroupDetail({ accessGroupId, onBack }: AccessGroupDetailPr
               <ResourceList items={models} emptyMessage={t("accessGroups.detail.empty.models")} />
             </TabsContent>
             <TabsContent value="mcp" className="pt-4">
-              <ResourceList items={mcpServers} emptyMessage={t("accessGroups.detail.empty.mcpServers")} />
+              <ResourceList items={mcpServers} emptyMessage={mcpServersEmptyMessage} />
               <MCPToolPermissionList servers={mcpServers} toolPermissions={accessGroup.mcp_tool_permissions ?? null} />
             </TabsContent>
             <TabsContent value="agents" className="pt-4">
