@@ -22,6 +22,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -70,6 +71,15 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 )
 
 
+def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
+    return (
+        isinstance(row, AliasedCostEntry)
+        and bool(row.names)
+        and name != row.names[0]
+        and key not in row.registered_fields
+    )
+
+
 def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
     name: Final = model.rsplit("/", 1)[-1]
     qualified_name: Final = f"gemini/{name}"
@@ -83,7 +93,7 @@ def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) 
     )
     for candidate in candidates:
         row = catalog.get(candidate)
-        if row is None:
+        if row is None or _is_served_under_an_alias(row, candidate, key):
             continue
         flag = row.get(key)
         if isinstance(flag, bool):

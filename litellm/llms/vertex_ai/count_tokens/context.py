@@ -81,7 +81,7 @@ def _map_function_tools(
     tools: object | None,
     model: str,
     allow_parameters_json_schema: bool,
-    custom_llm_provider: str,
+    custom_llm_provider: str | None = None,
 ) -> tuple[Mapping[str, object], ...] | None | VertexGeminiCountContextError:
     try:
         tool_values: Final = _TOOLS.validate_python(tools or ())

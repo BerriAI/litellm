@@ -276,7 +276,7 @@ def test_normalize_response_schema_sends_integer_enums_to_gemini_3(
         "responseSchema": {"type": "object", "properties": {"level": {"type": "integer", "enum": [1, 2, 5]}}}
     }
 
-    GoogleGenAIConfig._normalize_response_schema(config_dict, model, "gemini")
+    GoogleGenAIConfig._normalize_response_schema(config_dict, model)
 
     assert config_dict["responseSchema"]["properties"]["level"] == expected_level
 
@@ -324,7 +324,7 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
         "responseSchema": {"type": "object", "properties": {"level": {"type": "integer", "enum": values}}}
     }
 
-    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-flash-latest", "gemini")
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-flash-latest")
 
     assert config_dict["responseSchema"]["properties"]["level"] == (
         {"type": "integer", "enum": [str(value) for value in values]}

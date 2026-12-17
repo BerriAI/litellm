@@ -1712,7 +1712,7 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
 
 
 def _tools_fit_for_caller_tool_config(
-    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
 ) -> Tools:
     if tool_config is None:
         return tools

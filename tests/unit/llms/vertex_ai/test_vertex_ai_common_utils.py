@@ -688,6 +688,22 @@ def test_gemini_row_flag_wins_over_what_the_model_name_implies(
     assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
 
 
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    from_name: Final = gemini_row_flag(alias, key)
+    row: Final = AliasedCostEntry({key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
+
+
 @pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
 @pytest.mark.parametrize(
     "uses_thinking_level, expected",
