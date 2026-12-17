@@ -21352,6 +21352,21 @@
       "schedule": "设置计划"
     }
   },
+  "modelRuntimePricing": {
+    "title": "运行时定价",
+    "description": "此代理为该模型的调用计费所用的价格，读取自其正在运行的成本计算。",
+    "billedFromDeployment": "此模型设置了自己的价格。未设置的字段取自 {{row}} 的成本表条目，此表中缺失的费率按 $0 计费。",
+    "billedFromCostMap": "按成本表条目 {{row}} 计费。",
+    "requestDependent": "该条目可能随提供商在响应中返回的模型、区域或服务层级而变化。",
+    "unpriced": "此模型没有任何定价，其调用按 $0 计费。",
+    "baseModel": "base_model: {{value}}",
+    "pricingProvider": "pricing_provider: {{value}}",
+    "field": "字段",
+    "price": "价格",
+    "source": "来源",
+    "sourceCostMap": "成本表（{{row}}）",
+    "showEntry": "显示运行时成本表条目"
+  },
   "modelPricingSummary": {
     "followsCostMap": "沿用模型定价表",
     "customPricing": "自定义定价",

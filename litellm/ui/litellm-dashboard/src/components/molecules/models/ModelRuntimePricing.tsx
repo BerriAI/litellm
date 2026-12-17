@@ -1,0 +1,133 @@
+import { useTranslation } from "react-i18next";
+import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import {
+  useModelRuntimePricing,
+  type RuntimePrice,
+  type RuntimePricing,
+} from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
+import { ModelPricingSummary } from "./ModelPricingSummary";
+
+const PER_TOKEN_FIELD = /cost_per_(token|character)/;
+
+export function formatRuntimePrice({ field, value }: Pick<RuntimePrice, "field" | "value">): string {
+  if (typeof value !== "number") return JSON.stringify(value);
+  if (PER_TOKEN_FIELD.test(field)) {
+    const unit = field.includes("character") ? "1M characters" : "1M tokens";
+    return `$${Number((value * 1_000_000).toPrecision(12))} / ${unit}`;
+  }
+  return `$${value}`;
+}
+
+const perMillion = (pricing: RuntimePricing, field: string): string | null => {
+  const value = pricing.prices.find((price) => price.field === field)?.value;
+  return typeof value === "number" ? `${Number((value * 1_000_000).toPrecision(12))}` : null;
+};
+
+export function runtimePricingSummary(pricing: RuntimePricing) {
+  const perSecond = pricing.prices.find((price) => price.field === "output_cost_per_second")?.value;
+  return {
+    input_cost: perMillion(pricing, "input_cost_per_token"),
+    output_cost: perMillion(pricing, "output_cost_per_token"),
+    output_cost_per_second: typeof perSecond === "number" ? perSecond : null,
+  };
+}
+
+function SourceCell({ price, pricing }: { price: RuntimePrice; pricing: RuntimePricing }) {
+  const { t } = useTranslation();
+  if (price.source === "cost_map") {
+    const row = pricing.cost_map_key ?? pricing.inherits_from;
+    return <span>{t("modelRuntimePricing.sourceCostMap", { row })}</span>;
+  }
+  return (
+    <span>
+      <Badge variant="outline" className="mr-1">
+        {t("modelPricingSummary.customPricing")}
+      </Badge>
+      <code>{price.source}</code>
+    </span>
+  );
+}
+
+function BilledFrom({ pricing }: { pricing: RuntimePricing }) {
+  const { t } = useTranslation();
+  if (pricing.billed_from === "unpriced") return <p>{t("modelRuntimePricing.unpriced")}</p>;
+  if (pricing.billed_from === "deployment") {
+    return <p>{t("modelRuntimePricing.billedFromDeployment", { row: pricing.inherits_from })}</p>;
+  }
+  return (
+    <p>
+      {t("modelRuntimePricing.billedFromCostMap", { row: pricing.cost_map_key })}
+      {pricing.request_dependent && ` ${t("modelRuntimePricing.requestDependent")}`}
+    </p>
+  );
+}
+
+export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
+  const { t } = useTranslation();
+  return (
+    <Card className="block p-6 mb-6">
+      <p className="text-sm font-medium">{t("modelRuntimePricing.title")}</p>
+      <div className="mt-1 text-xs text-muted-foreground">
+        <p>{t("modelRuntimePricing.description")}</p>
+        <BilledFrom pricing={pricing} />
+        {pricing.base_model && <p>{t("modelRuntimePricing.baseModel", { value: pricing.base_model })}</p>}
+        {pricing.pricing_provider && (
+          <p>{t("modelRuntimePricing.pricingProvider", { value: pricing.pricing_provider })}</p>
+        )}
+      </div>
+      {pricing.prices.length > 0 && (
+        <Table className="mt-3">
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t("modelRuntimePricing.field")}</TableHead>
+              <TableHead>{t("modelRuntimePricing.price")}</TableHead>
+              <TableHead>{t("modelRuntimePricing.source")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {pricing.prices.map((price) => (
+              <TableRow key={price.field}>
+                <TableCell>
+                  <code>{price.field}</code>
+                </TableCell>
+                <TableCell>{formatRuntimePrice(price)}</TableCell>
+                <TableCell>
+                  <SourceCell price={price} pricing={pricing} />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+      <Collapsible className="mt-3">
+        <CollapsibleTrigger className="text-xs underline">{t("modelRuntimePricing.showEntry")}</CollapsibleTrigger>
+        <CollapsibleContent>
+          <pre className="mt-2 max-h-96 overflow-auto rounded bg-muted p-3 text-xs">
+            {JSON.stringify({ entry: pricing.entry, cost_map_source: pricing.cost_map_source }, null, 2)}
+          </pre>
+        </CollapsibleContent>
+      </Collapsible>
+    </Card>
+  );
+}
+
+type SummaryModel = Parameters<typeof ModelPricingSummary>[0]["model"];
+
+export function ModelPricingCard({ modelId, model }: { modelId: string; model: SummaryModel }) {
+  const { t } = useTranslation();
+  const { data } = useModelRuntimePricing(modelId);
+  return (
+    <Card className="block p-6">
+      <p className="text-sm">{t("modelInfoView.overview.pricing")}</p>
+      <ModelPricingSummary model={data ? runtimePricingSummary(data) : model} />
+    </Card>
+  );
+}
+
+export function ModelRuntimePricingSection({ modelId }: { modelId: string }) {
+  const { data } = useModelRuntimePricing(modelId);
+  return data ? <ModelRuntimePricing pricing={data} /> : null;
+}

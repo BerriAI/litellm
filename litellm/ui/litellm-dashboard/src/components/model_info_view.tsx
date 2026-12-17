@@ -50,7 +50,8 @@ import {
   testConnectionRequest,
 } from "./networking";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
-import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingSummary";
+import { ModelPricingCard, ModelRuntimePricingSection } from "@/components/molecules/models/ModelRuntimePricing";
+import { modelRuntimePricingKeys } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
 import UpdateModelCredentialsModal from "./update_model_credentials_modal";
 import ModelInfoEditForm from "./ModelInfoEditForm";
 import type { ModelEditSubmitValues, TouchedPricingField } from "./model-edit/schema";
@@ -382,6 +383,7 @@ export default function ModelInfoView({
 
       setLocalModelData(updatedModelData);
 
+      queryClient.invalidateQueries({ queryKey: modelRuntimePricingKeys.detail(modelId) });
       if (onModelUpdate) {
         onModelUpdate(updatedModelData);
       }
@@ -643,11 +645,9 @@ export default function ModelInfoView({
                   </SimpleTooltip>
                 </div>
               </Card>
-              <Card className="block p-6">
-                <p className="text-sm">{t("modelInfoView.overview.pricing")}</p>
-                <ModelPricingSummary model={modelData} />
-              </Card>
+              <ModelPricingCard modelId={modelId} model={modelData} />
             </div>
+            <ModelRuntimePricingSection modelId={modelId} />
 
             {/* Audit info shown as a subtle banner below the overview */}
             <div className="mb-6 text-sm text-muted-foreground flex items-center gap-x-6">

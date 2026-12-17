@@ -1,0 +1,84 @@
+import React from "react";
+import { describe, it, expect } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import type { RuntimePricing } from "@/app/(dashboard)/hooks/models/useModelRuntimePricing";
+import { ModelRuntimePricing, formatRuntimePrice, runtimePricingSummary } from "./ModelRuntimePricing";
+
+const deploymentPriced: RuntimePricing = {
+  model_id: "mixed",
+  billed_from: "deployment",
+  cost_map_key: null,
+  inherits_from: "openai/gpt-4o-mini",
+  base_model: null,
+  pricing_provider: null,
+  request_dependent: false,
+  prices: [
+    { field: "cache_read_input_token_cost", value: 0.000000075, source: "cost_map" },
+    { field: "input_cost_per_token", value: 0.001, source: "litellm_params" },
+    { field: "output_cost_per_token", value: 0.002, source: "model_info" },
+  ],
+  entry: { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+  cost_map_source: { source: "remote" },
+};
+
+const costMapPriced: RuntimePricing = {
+  ...deploymentPriced,
+  billed_from: "cost_map",
+  cost_map_key: "gpt-4o",
+  inherits_from: null,
+  base_model: "gpt-4o",
+  prices: [{ field: "input_cost_per_token", value: 0.0000025, source: "cost_map" }],
+};
+
+const rowFor = (field: string) => screen.getByRole("row", { name: new RegExp(`^${field} `) });
+
+describe("ModelRuntimePricing", () => {
+  it("shows each price with the source that set it", () => {
+    render(<ModelRuntimePricing pricing={deploymentPriced} />);
+    expect(within(rowFor("input_cost_per_token")).getByText("$1000 / 1M tokens")).toBeInTheDocument();
+    expect(within(rowFor("input_cost_per_token")).getByText("litellm_params")).toBeInTheDocument();
+    expect(within(rowFor("output_cost_per_token")).getByText("$2000 / 1M tokens")).toBeInTheDocument();
+    expect(within(rowFor("output_cost_per_token")).getByText("model_info")).toBeInTheDocument();
+    expect(
+      within(rowFor("cache_read_input_token_cost")).getByText("Cost map (openai/gpt-4o-mini)"),
+    ).toBeInTheDocument();
+  });
+
+  it("names the cost map row and base_model that bill a model without its own prices", () => {
+    render(<ModelRuntimePricing pricing={costMapPriced} />);
+    expect(screen.getByText("Billed from the cost map row gpt-4o.")).toBeInTheDocument();
+    expect(screen.getByText("base_model: gpt-4o")).toBeInTheDocument();
+    expect(within(rowFor("input_cost_per_token")).getByText("Cost map (gpt-4o)")).toBeInTheDocument();
+  });
+
+  it("warns that the billing row can change per response when nothing pins it", () => {
+    render(<ModelRuntimePricing pricing={{ ...costMapPriced, base_model: null, request_dependent: true }} />);
+    expect(screen.getByText(/The row can change with the model, region, or service tier/)).toBeInTheDocument();
+  });
+
+  it("says an unpriced model bills at $0", () => {
+    render(
+      <ModelRuntimePricing pricing={{ ...costMapPriced, billed_from: "unpriced", cost_map_key: null, prices: [] }} />,
+    );
+    expect(screen.getByText("Nothing prices this model, so its calls bill at $0.")).toBeInTheDocument();
+  });
+});
+
+describe("formatRuntimePrice", () => {
+  it("shows per-token rates per million without float noise and other prices as stored", () => {
+    expect(formatRuntimePrice({ field: "input_cost_per_token", value: 0.00000015 })).toBe("$0.15 / 1M tokens");
+    expect(formatRuntimePrice({ field: "output_cost_per_second", value: 0.1 })).toBe("$0.1");
+    expect(formatRuntimePrice({ field: "tiered_pricing", value: [{ range: [0, 1] }] })).toBe('[{"range":[0,1]}]');
+  });
+});
+
+describe("runtimePricingSummary", () => {
+  it("leaves out a rate the billing row does not carry", () => {
+    expect(
+      runtimePricingSummary({
+        ...deploymentPriced,
+        prices: [{ field: "input_cost_per_token", value: 0.001, source: "litellm_params" }],
+      }),
+    ).toEqual({ input_cost: "1000", output_cost: null, output_cost_per_second: null });
+  });
+});

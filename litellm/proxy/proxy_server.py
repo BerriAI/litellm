@@ -900,6 +900,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (  # n
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     router as model_management_router,
 )
+from litellm.proxy.management_endpoints.model_runtime_pricing import router as model_runtime_pricing_router
 from litellm.proxy.management_endpoints.organization_endpoints import (
     router as organization_router,
 )
@@ -23262,6 +23263,7 @@ include_router(app, lens_router, RouteCategory.LENS)
 include_router(app, lens_pages_router, RouteCategory.LENS)
 include_router(app, plugin_router, RouteCategory.PUBLIC)
 include_router(app, cost_tracking_settings_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, model_runtime_pricing_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, subscription_accounts_router, RouteCategory.MANAGEMENT)
 include_router(app, prompt_caching_requests_router, RouteCategory.MANAGEMENT)
 include_router(app, router_settings_router, RouteCategory.MANAGEMENT)
