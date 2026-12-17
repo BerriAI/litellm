@@ -1794,6 +1794,7 @@ def update_db_model(
                 incoming_model_info,
                 (
                     *cost_map_entries,
+                    _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
                     *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
                     _requested_model_entry(updated_patch.litellm_params),
                 ),

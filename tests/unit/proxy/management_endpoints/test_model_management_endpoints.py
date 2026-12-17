@@ -5095,6 +5095,29 @@ class TestModelInfoServerDerivedPricingFilter:
         assert "input_cost_per_token" not in json.loads(result["litellm_params"])
         assert "input_cost_per_token" not in json.loads(result["model_info"])
 
+    def test_patch_does_not_store_the_stored_base_models_cost_map_price(self):
+        import litellm
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        shown: Final = litellm.get_model_info("openai/gpt-5.6")["input_cost_per_token"]
+        db_model = Deployment(
+            model_name="my-deployment",
+            litellm_params=LiteLLM_Params(model="azure/my-deployment"),
+            model_info=ModelInfo(id="dep-echo-price-base", base_model="openai/gpt-5.6"),
+        )
+
+        def patched(price: float) -> dict[str, object]:
+            result = update_db_model(
+                db_model=db_model,
+                updated_patch=updateDeployment(
+                    model_info=ModelInfo.model_validate({"id": "dep-echo-price-base", "input_cost_per_token": price})
+                ),
+            )
+            return json.loads(result["litellm_params"])
+
+        assert "input_cost_per_token" not in patched(shown)
+        assert patched(shown * 3)["input_cost_per_token"] == shown * 3
+
     def test_patch_does_not_store_a_cost_map_price_sent_without_the_response_markers(self):
         import litellm
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
