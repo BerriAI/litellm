@@ -2556,10 +2556,10 @@ def _open_responses_stream(
     return wrapper
 
 
-def _is_error_event_a_fallback_can_answer(
+def _is_failure_only_a_fallback_can_answer(
     attempt: StreamAttempt, error: Exception, source_iterator: BaseResponsesAPIStreamingIterator
 ) -> bool:
-    return error is source_iterator.error_event_failure and attempt.can_fall_back()
+    return error is source_iterator.fallback_only_failure and attempt.can_fall_back()
 
 
 def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it ports
@@ -2644,7 +2644,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             if (
                 output_started
                 or response_id_exposed
-                or not _is_error_event_a_fallback_can_answer(attempt, stream_error, source_iterator)
+                or not _is_failure_only_a_fallback_can_answer(attempt, stream_error, source_iterator)
             ):
                 for held_event in held:
                     yield held_event

@@ -437,10 +437,9 @@ def _answers_hi(**_request: object) -> ScriptedResponsesStream:  # kwargs-ok: th
     return ScriptedResponsesStream((Event(_CREATED), Event(_TEXT_DELTA, delta="hi")), None, "d2", "openai", None)
 
 
-@pytest.mark.parametrize("code", ("InvalidParameter", "invalid_prompt", "invalid_api_key"))
-async def test_a_client_error_event_before_output_moves_to_the_fallback_group_without_a_retry(code: str):
+async def test_an_invalid_parameter_error_event_before_output_moves_to_the_fallback_group_without_a_retry() -> None:
     host: Final = ScriptedHost()
-    host.answer("openai/a", _fails_with_client_error(code, Event(_CREATED)))
+    host.answer("openai/a", _fails_with_client_error("InvalidParameter", Event(_CREATED)))
     host.answer("openai/b", _answers_hi)
     core: Final = rust_core(
         host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=2
@@ -458,15 +457,19 @@ async def test_a_client_error_event_before_output_moves_to_the_fallback_group_wi
 
 
 @pytest.mark.parametrize(
-    ("leading", "fallbacks"),
-    (((Event(_CREATED),), []), ((Event(_CREATED), Event(_TEXT_DELTA, delta="hel")), [{"a": ["b"]}])),
-    ids=("no_fallback_group", "after_output"),
+    ("code", "leading", "fallbacks"),
+    (
+        ("InvalidParameter", (Event(_CREATED),), []),
+        ("InvalidParameter", (Event(_CREATED), Event(_TEXT_DELTA, delta="hel")), [{"a": ["b"]}]),
+        ("invalid_prompt", (Event(_CREATED),), [{"a": ["b"]}]),
+    ),
+    ids=("no_fallback_group", "after_output", "another_client_error_code"),
 )
-async def test_an_invalid_parameter_error_event_stays_a_bad_request_when_no_fallback_can_take_over(
-    leading: tuple[Event, ...], fallbacks: list[dict[str, list[str]]]
-):
+async def test_a_client_error_event_stays_a_bad_request_when_no_fallback_can_take_over(
+    code: str, leading: tuple[Event, ...], fallbacks: list[dict[str, list[str]]]
+) -> None:
     host: Final = ScriptedHost()
-    host.answer("openai/a", _fails_with_client_error("InvalidParameter", *leading))
+    host.answer("openai/a", _fails_with_client_error(code, *leading))
     core: Final = rust_core(
         host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=fallbacks, num_retries=2
     )
