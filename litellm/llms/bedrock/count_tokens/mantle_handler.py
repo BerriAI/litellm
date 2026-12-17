@@ -46,11 +46,24 @@ def _count_request_problem(error: ValidationError) -> str:
     return f"{'.'.join(map(str, first['loc']))}: {first['msg']}"
 
 
+def _capped_seconds(seconds: float | None) -> float:
+    if seconds is None:
+        return MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS
+    return min(seconds, MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS)
+
+
 def _count_timeout(litellm_params: Mapping[str, object]) -> float | httpx.Timeout:
+    if not is_bedrock_mantle_deployment(litellm_params):
+        return MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS
     configured: Final = deployment_timeout(litellm_params)
-    if isinstance(configured, float):
-        return min(configured, MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS)
-    return configured or MANTLE_COUNT_TOKENS_MAX_TIMEOUT_SECONDS
+    if isinstance(configured, httpx.Timeout):
+        return httpx.Timeout(
+            connect=_capped_seconds(configured.connect),
+            read=_capped_seconds(configured.read),
+            write=_capped_seconds(configured.write),
+            pool=_capped_seconds(configured.pool),
+        )
+    return _capped_seconds(configured)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +164,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 *context_management_betas(request.get("context_management")),
                 *AnthropicModelInfo().thinking_betas(request_data.get("thinking")),
             )
+            project_id: Final = optional_str(litellm_params.get("aws_bedrock_project_id"))
             verbose_logger.debug("Making bedrock-mantle count_tokens request to: %s", endpoint_url)
             signed_headers: dict[str, object]  # mutable-ok: the callee's own dict
             signed_headers, signed_body = await run_aws_signing(
@@ -160,6 +174,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                     "Content-Type": "application/json",
                     "anthropic-version": MANTLE_ANTHROPIC_VERSION,
                     **({"anthropic-beta": ",".join(betas)} if betas else {}),
+                    **({"anthropic-workspace-id": project_id} if project_id else {}),
                 },
                 optional_params=signing_params,
                 request_data=body,

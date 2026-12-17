@@ -313,21 +313,82 @@ async def test_bedrock_deployments_mantle_count_keeps_the_public_host_and_its_si
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
+@pytest.mark.parametrize(
+    ("project_params", "expected_workspace"),
+    [({"aws_bedrock_project_id": "proj_abc123def456"}, "proj_abc123def456"), ({}, None)],
+    ids=["project-set", "no-project"],
+)
+async def test_a_bedrock_mantle_count_runs_in_the_workspace_its_inference_uses(
+    project_params: dict[str, str], expected_workspace: str | None
+) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={
+            **_DEPLOYMENT_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            **project_params,
+        },
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().headers.get("anthropic-workspace-id") == expected_workspace
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_ambient_mantle_settings")
 @pytest.mark.parametrize(
     ("timeout_params", "expected_read_timeout"),
-    [({}, 30.0), ({"timeout": 20}, 20.0), ({"timeout": 6000}, 30.0)],
-    ids=["no-deployment-timeout", "shorter-deployment-timeout", "proxy-default-timeout"],
+    [
+        ({}, 30.0),
+        ({"timeout": 20}, 20.0),
+        ({"timeout": 6000}, 30.0),
+        ({"timeout": httpx.Timeout(None, connect=5.0)}, 30.0),
+        ({"timeout": httpx.Timeout(6000.0, connect=5.0)}, 30.0),
+        ({"timeout": httpx.Timeout(10.0, connect=5.0)}, 10.0),
+    ],
+    ids=[
+        "no-deployment-timeout",
+        "shorter-deployment-timeout",
+        "proxy-default-timeout",
+        "structured-timeout-without-read-limit",
+        "structured-timeout-with-long-read",
+        "structured-timeout-with-short-read",
+    ],
 )
-async def test_a_mantle_count_waits_the_deployment_timeout_up_to_30_seconds(
+async def test_a_bedrock_mantle_count_waits_the_deployment_timeout_up_to_30_seconds(
     timeout_params: dict[str, object], expected_read_timeout: float
 ) -> None:
     mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
 
     await BedrockMantleCountTokensHandler().handle_count_tokens_request(
         request_data=dict(REQUEST),
-        litellm_params={**LITELLM_PARAMS, **timeout_params},
-        resolved_model="anthropic.claude-opus-4-8",
+        litellm_params={**LITELLM_PARAMS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", **timeout_params},
+        resolved_model="anthropic.claude-opus-5-5",
         client=_client(mantle),
     )
 
     assert mantle.only_request().extensions["timeout"]["read"] == expected_read_timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_model",
+    ["bedrock/mantle/anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5"],
+    ids=["bedrock-mantle-route", "bedrock-runtime-claude"],
+)
+async def test_a_bedrock_deployments_mantle_count_waits_30_seconds_whatever_its_timeout(deployment_model: str) -> None:
+    mantle: Final = _MantleEndpoint(200, {"input_tokens": 27})
+
+    await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+        request_data=dict(REQUEST),
+        litellm_params={**LITELLM_PARAMS, "model": deployment_model, "timeout": 5},
+        resolved_model="anthropic.claude-opus-5-5",
+        client=_client(mantle),
+    )
+
+    assert mantle.only_request().extensions["timeout"]["read"] == 30.0
