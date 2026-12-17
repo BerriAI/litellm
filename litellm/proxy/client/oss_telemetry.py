@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
 
-DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://events.litellm.ai/v1/events"
+DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://telemetry.litellm.ai/v1/events"
 CLI_TELEMETRY_TIMEOUT_SECONDS: Final = 1.5
 
 _TRUTHY: Final = frozenset({"1", "true", "yes", "on"})

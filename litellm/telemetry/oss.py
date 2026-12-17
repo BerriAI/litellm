@@ -21,7 +21,7 @@ from litellm.telemetry.oss_schema import (
     validate_oss_event,
 )
 
-DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://events.litellm.ai/v1/events"
+DEFAULT_OSS_TELEMETRY_ENDPOINT: Final = "https://telemetry.litellm.ai/v1/events"
 DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS: Final = 86_400.0
 OSS_TELEMETRY_DOCS_URL: Final = "https://docs.litellm.ai/docs/proxy/telemetry"
 
