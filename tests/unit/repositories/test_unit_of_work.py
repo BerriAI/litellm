@@ -286,21 +286,13 @@ async def test_membership_total_spend_repair_is_queued_on_the_cascade_batch_ahea
 
     async with budget_cascade_unit_of_work(lambda: batch) as uow:
         uow.team_memberships.queue_total_spend_repair(["budget-1", "budget-2"])
-        uow.team_memberships.queue_period_start(
-            where={"budget_id": "budget-1", "spend": {"lte": 0}}, period_start=closed_at
-        )
         uow.team_memberships.queue_spend_zero(where={"budget_id": "budget-1"}, period_start=closed_at)
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
-    repair, period_start, reset = batch.calls
+    repair, reset = batch.calls
     assert repair[0] == "execute_raw"
     assert repair[2] == {"args": (["budget-1", "budget-2"],)}
-    assert period_start == (
-        "litellm_teammembership.update_many",
-        {"budget_id": "budget-1", "spend": {"lte": 0}},
-        {"budget_period_start": closed_at},
-    )
     assert reset == (
         "litellm_teammembership.update_many",
         {"budget_id": "budget-1"},

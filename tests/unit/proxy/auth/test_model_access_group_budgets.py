@@ -471,7 +471,7 @@ async def test_request_that_matched_no_group_touches_neither_database_nor_counte
 @pytest.mark.asyncio
 async def test_budget_check_reads_the_counter_key_the_reset_job_clears(rust_auth_stores: RustAuthStores):
     """Reads and resets must agree, or a rollover clears a counter nobody reads."""
-    reset_job_key = _model_access_group_counter_key(SimpleNamespace(access_group_name="tier-a"))
+    reset_job_key = _model_access_group_counter_key("tier-a")
 
     assert await _enforce(rust_auth_stores, ("tier-a",), _budget_row("tier-a", max_budget=10.0)) == [reset_job_key]
 

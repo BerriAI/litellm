@@ -6,7 +6,7 @@ import uuid
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
@@ -22,12 +22,20 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
 from litellm.proxy import proxy_server
-from litellm.proxy._types import SpendLogsMetadataFields
+from litellm.proxy._types import SpendLogsMetadataFields, UserAPIKeyAuth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.spend_counters.types import (
+    key_counter,
+    model_access_group_counter,
+    org_counter,
+    project_counter,
+    tag_counter,
+    team_member_counter,
+)
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository, DeliveryProjection
@@ -2318,6 +2326,86 @@ async def test_customer_budget_reset_reloads_the_cached_organization_alias_spend
         assert tuple(scope.spend for scope in after.scopes) == (0.0,)
     finally:
         await client.db.disconnect()
+
+
+_COUNTERS_HELD_AT_A_RESET: Final = {
+    "LiteLLM_VerificationToken": key_counter(_PARITY_KEY),
+    "LiteLLM_TeamMembership": team_member_counter("user", "team"),
+    "LiteLLM_OrganizationTable": org_counter("org"),
+    "LiteLLM_TagTable": tag_counter("tag"),
+    "LiteLLM_ProjectTable": project_counter("project"),
+    "LiteLLM_ModelAccessGroupBudgetTable": model_access_group_counter("group"),
+}
+
+
+async def _admission(check: Awaitable[None]) -> str:
+    try:
+        await check
+    except litellm.BudgetExceededError:
+        return "refused"
+    return "admitted"
+
+
+async def _org_and_tag_admissions(client: PrismaClient) -> dict[str, str]:
+    from litellm.proxy.auth.auth_checks import organization_max_budget_check, tag_max_budget_check_for_tags
+
+    token: Final = UserAPIKeyAuth(token=_PARITY_KEY, org_id="org")
+    return {
+        "org": await _admission(
+            organization_max_budget_check(
+                token, None, client, proxy_server.user_api_key_cache, proxy_server.proxy_logging_obj
+            )
+        ),
+        "tag": await _admission(
+            tag_max_budget_check_for_tags(
+                ("tag",), client, proxy_server.user_api_key_cache, proxy_server.proxy_logging_obj, token
+            )
+        ),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_reset_admits_a_row_with_no_spend_against_its_new_period_not_the_charge_its_counter_still_held(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A charge served before the reset but not delivered yet sits in the row's spend counter while the row's spend
+    is still 0. The reset starts the row's new period whether or not it had spend to zero, so it drops the counter
+    too, else admission counts the closed period's charge against the new one."""
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+
+    monkeypatch.setenv("DATABASE_URL", parity_database)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET max_budget=1, budget_duration='1d', budget_reset_at=%s",
+            (datetime.now(timezone.utc) - timedelta(hours=2),),
+        )
+        for table in _COUNTERS_HELD_AT_A_RESET:
+            connection.execute(sql.SQL("UPDATE {} SET budget_id='budget'").format(sql.Identifier(table)))
+    client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    counters: Final = tuple(_COUNTERS_HELD_AT_A_RESET.values())
+    await client.db.connect()
+    database: Final = await Database.open(
+        client, parity_database, None, writer_connections=2, reader_connections=0
+    )
+    try:
+        for counter in counters:
+            await proxy_server.spend_counter_store.set(counter, 1.5)
+        assert await _org_and_tag_admissions(client) == {"org": "refused", "tag": "refused"}
+
+        await ResetBudgetJob(
+            proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
+        ).reset_budget_for_litellm_budget_table()
+
+        assert await _org_and_tag_admissions(client) == {"org": "admitted", "tag": "admitted"}
+        assert {
+            table: await proxy_server.get_current_spend(counter_key=counter, fallback_spend=0.0, max_budget=1.0)
+            for table, counter in _COUNTERS_HELD_AT_A_RESET.items()
+        } == dict.fromkeys(_COUNTERS_HELD_AT_A_RESET, 0.0)
+    finally:
+        await proxy_server.spend_counter_store.delete(counters)
+        await database.aclose()
 
 
 class _HeldTable:
