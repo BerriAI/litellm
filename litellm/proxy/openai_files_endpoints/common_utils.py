@@ -1002,8 +1002,12 @@ def _accessible_provider_credentials(
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
 ) -> Mapping[str, object] | None:
+    import litellm
     from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
+    from litellm.proxy.auth.auth_checks import (
+        is_model_allowed_by_pattern,
+        model_matches_any_wildcard_pattern_in_list,
+    )
     from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models
 
     team_id: Final = user_api_key_dict.team_id
@@ -1031,8 +1035,9 @@ def _accessible_provider_credentials(
         )
     )
 
+    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
     granted_models: Final = get_complete_model_list(
-        key_models=list(_key_model_allowlist(llm_router, user_api_key_dict)),
+        key_models=key_allowlist,
         team_models=effective_team_models,
         proxy_model_list=proxy_model_list,
         user_model=None,
@@ -1051,10 +1056,28 @@ def _accessible_provider_credentials(
             is_model_allowed_by_pattern(model=model_name, allowed_model_pattern=granted) for granted in granted_models
         )
     )
+    key_wildcards: Final = tuple(model for model in key_allowlist if "*" in model)
+    team_wildcards: Final = tuple(model for model in effective_team_models if "*" in model)
+    provider_candidates: Final = (
+        itertools.chain.from_iterable(
+            (provider_model,) if "/" in provider_model else (provider_model, f"{custom_llm_provider}/{provider_model}")
+            for provider_model in sorted(litellm.models_by_provider.get(custom_llm_provider, ()))
+        )
+        if key_wildcards and team_wildcards
+        else ()
+    )
+    shared_wildcard_models: Final = (
+        candidate
+        for candidate in provider_candidates
+        if model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=key_wildcards)
+        and model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcards)
+    )
     return next(
         (
             credentials
-            for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
+            for model_id in dict.fromkeys(
+                itertools.chain(granted_models, deployments_granted_by_wildcard, shared_wildcard_models)
+            )
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
         ),
         None,

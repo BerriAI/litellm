@@ -285,10 +285,12 @@ def get_team_models(
 
 
 def _resolve_router_alias(model: str, llm_router: Router | None) -> str:
-    if llm_router is None or "*" in model:
+    if "*" in model:
         return model
-    resolved: Final = llm_router.registry().resolve(model)
-    return resolved or model
+    resolved: Final = llm_router.registry().resolve(model) if llm_router is not None else None
+    if resolved and resolved != model:
+        return resolved
+    return litellm.model_alias_map.get(model) or model
 
 
 def _expand_wildcard_models(
@@ -386,27 +388,35 @@ def _intersect_key_and_team_models(
     team_public_names: Final = tuple(
         internal_to_public[model] for model in effective_team_models if model in internal_to_public
     )
-    team_alias_names: Final = (
-        tuple(alias for alias, target in team_model_aliases.items() if isinstance(target, str))
+    str_team_aliases: Final = (
+        {alias: target for alias, target in team_model_aliases.items() if isinstance(target, str)}
         if team_model_aliases
-        else ()
+        else None
     )
+    team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
     team_model_set: Final = frozenset(
         (*effective_team_models, *expanded_team_models, *team_public_names, *team_alias_names)
     )
 
+    def _owning_team_names(model: str) -> tuple[str, ...]:
+        if llm_router is None or team_id is None or not model.startswith(f"model_name_{team_id}_"):
+            return ()
+        deployment: Final = llm_router.registry().deployments(model, source="first_in_group")
+        if deployment is None or deployment.model_info.team_id != team_id:
+            return ()
+        public_name: Final = deployment.model_info.team_public_model_name
+        legacy_aliases: Final = tuple(alias for alias, target in (str_team_aliases or {}).items() if target == model)
+        return (*((public_name,) if public_name else ()), *legacy_aliases)
+
     def _allowed_by_team(model: str) -> bool:
         resolved: Final = _resolve_router_alias(model, llm_router)
-        if model in team_model_set or resolved in team_model_set:
+        owning_names: Final = _owning_team_names(model)
+        candidates: Final = tuple(dict.fromkeys((model, resolved, *owning_names)))
+        if any(candidate in team_model_set for candidate in candidates):
             return True
-        return bool(team_wildcard_patterns) and (
-            model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_wildcard_patterns)
-            or (
-                resolved != model
-                and model_matches_any_wildcard_pattern_in_list(
-                    model=resolved, allowed_model_list=team_wildcard_patterns
-                )
-            )
+        return bool(team_wildcard_patterns) and any(
+            model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcard_patterns)
+            for candidate in candidates
         )
 
     keep_wildcards: Final = bool(return_wildcard_routes)

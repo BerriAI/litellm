@@ -3527,6 +3527,84 @@ def test_accessible_provider_credentials_keeps_overlapping_wildcards_without_exp
     narrow_creds: Final = _accessible_provider_credentials(narrow_router, narrow_auth, "openai")
     assert narrow_creds is not None and narrow_creds.get("api_base") == "https://account-b.example.com"
 
+    regex_dot_auth: Final = UserAPIKeyAuth(models=["openai/gpt-4.*"], team_models=["*/gpt-4o*"], team_id="team-1")
+    regex_dot_creds: Final = _accessible_provider_credentials(narrow_router, regex_dot_auth, "openai")
+    assert regex_dot_creds is not None and regex_dot_creds.get("api_base") == "https://account-b.example.com"
+
+    wildcard_only_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://wildcard-only.example.com",
+                },
+            }
+        ]
+    )
+    wildcard_only_creds: Final = _accessible_provider_credentials(wildcard_only_router, regex_dot_auth, "openai")
+    assert wildcard_only_creds is not None and wildcard_only_creds.get("api_base") == "https://wildcard-only.example.com"
+
+
+def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_name() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_abc"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "team-chat"},
+            }
+        ]
+    )
+
+    owner_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["team-chat"],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert owner_result == [internal_name]
+
+    other_team_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["team-chat"],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-2",
+        expand_wildcard_routes=False,
+    )
+    assert other_team_result == []
+
+
+def test_get_complete_model_list_keeps_global_model_alias_granted_by_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"friendly": "gpt-4.1"})
+
+    result: Final = get_complete_model_list(
+        key_models=["friendly"],
+        team_models=["gpt-4.1"],
+        proxy_model_list=["gpt-4.1"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        expand_wildcard_routes=False,
+    )
+    assert result == ["friendly"]
+
 
 def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_model_cost_map: None) -> None:
     decision_models: Final = {
