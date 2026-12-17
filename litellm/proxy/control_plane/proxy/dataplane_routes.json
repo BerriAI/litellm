@@ -254,6 +254,7 @@
 {"path": "/eu.assemblyai/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/eu_jev/v1/systemone", "methods": ["POST"], "category": "inference"},
 {"path": "/extraction", "methods": ["POST"], "category": "inference"},
+{"path": "/factory/ticket", "methods": ["GET"], "category": "management"},
 {"path": "/fal_ai/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/fallback", "methods": ["POST"], "category": "management"},
 {"path": "/fallback/login", "methods": ["GET"], "category": "auth"},

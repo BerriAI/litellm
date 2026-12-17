@@ -27,6 +27,7 @@ const CHAT = "chat";
 const CHAT_PAGE = "conversations";
 const MOYAI = "moyai";
 const LENS = "lens";
+const FACTORY = "factory";
 
 function isWorkspaceRoute(pathname: string, workspace: string): boolean {
   return routeSegmentForPathname(pathname) === workspace;
@@ -40,6 +41,7 @@ function routeWorkspaceLabel(pathname: string): string | undefined {
   if (isChatWorkspace(pathname)) return i18n.t("shell.viewSwitcher.chat");
   if (isWorkspaceRoute(pathname, MOYAI)) return productNames.moyai;
   if (isWorkspaceRoute(pathname, LENS)) return productNames.lens;
+  if (isWorkspaceRoute(pathname, FACTORY)) return productNames.factory;
   return undefined;
 }
 
@@ -48,6 +50,33 @@ interface ViewSwitcherItem {
   label: React.ReactNode;
   disabled?: boolean;
   onClick?: () => void;
+}
+
+function factoryItems(
+  uiSettings: ReturnType<typeof useUISettings>["data"],
+  active: boolean,
+  onClick: () => void,
+): ViewSwitcherItem[] {
+  if (!uiSettings?.values?.enable_factory_ui) return [];
+  return [
+    {
+      key: FACTORY,
+      label: (
+        <div className="flex w-full items-center justify-between gap-6 py-0.5">
+          <span className="flex flex-col">
+            <span className="font-medium">
+              {productNames.factory} <BetaBadge />
+            </span>{" "}
+            <span className="text-xs leading-snug text-muted-foreground">
+              {i18n.t("shell.viewSwitcher.factoryDescription")}
+            </span>
+          </span>
+          {active && <Check className="size-4 text-info" />}
+        </div>
+      ),
+      onClick,
+    },
+  ];
 }
 
 interface ViewSwitcherProps {
@@ -124,8 +153,10 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const isChatRoute = isChatWorkspace(normalizedPathname);
   const isMoyaiRoute = isWorkspaceRoute(normalizedPathname, MOYAI);
   const isLensRoute = isWorkspaceRoute(normalizedPathname, LENS);
+  const isFactoryRoute = isWorkspaceRoute(normalizedPathname, FACTORY);
   const isStandaloneRoute = isChatRoute || isMoyaiRoute;
-  const isGatewayModeActive = !isStandaloneRoute && !isLensRoute;
+  const isSideWorkspace = [LENS, FACTORY].includes(routeSegmentForPathname(normalizedPathname));
+  const isGatewayModeActive = !isStandaloneRoute && !isSideWorkspace;
 
   const gatewayLabel = term(t("shell.viewSwitcher.aiGateway"));
   const activeLabel =
@@ -152,7 +183,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       window.location.assign(uiHref(""));
       return;
     }
-    if (isLensRoute) router.push(uiHref(""));
+    if (isSideWorkspace) router.push(uiHref(""));
   };
 
   const openLens = () => {
@@ -162,6 +193,15 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       return;
     }
     router.push(uiHref(LENS));
+  };
+
+  const openFactory = () => {
+    if (!BUILT_IN_MODES.has(mode)) setMode(GATEWAY);
+    if (isStandaloneRoute) {
+      window.location.assign(uiHref(FACTORY));
+      return;
+    }
+    router.push(uiHref(FACTORY));
   };
 
   const chatItem: ViewSwitcherItem = {
@@ -227,6 +267,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       ),
       onClick: openLens,
     },
+    ...factoryItems(uiSettings, isFactoryRoute, openFactory),
   ];
 
   return (

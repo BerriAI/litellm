@@ -783,6 +783,7 @@ from litellm.proxy.discovery_endpoints import (
     agent_skills_discovery_router,
     ui_discovery_endpoints_router,
 )
+from litellm.proxy.factory_endpoints import router as factory_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
@@ -23282,6 +23283,7 @@ include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, factory_router, RouteCategory.MANAGEMENT)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, wrapped_endpoints_router, RouteCategory.MANAGEMENT)
