@@ -725,6 +725,10 @@ def _selected_deployments_or_400(
     return tuple(deployment for deployment in deployments if deployment.model_name in selected_model_names)
 
 
+def _model_names_of(deployments: Sequence[_DeploymentRow]) -> tuple[str, ...]:
+    return tuple(sorted(frozenset(deployment.model_name for deployment in deployments)))
+
+
 async def _find_deployment_or_400(model_id: str, prisma_client: PrismaClient) -> object:
     deployment: Final = await _model_table(prisma_client).find_unique(where={"model_id": model_id})
     if deployment is None:
@@ -925,6 +929,13 @@ async def create_model_group(
                 prisma_client=prisma_client,
             )
         models_updated: Final = len(updated_pairs)
+        applied_model_names: Final = (
+            list(
+                _model_names_of(await _model_table(prisma_client).find_many(where={"model_id": {"in": data.model_ids}}))
+            )
+            if data.model_ids
+            else data.model_names
+        )
 
         live_before_reload: Final = live_model_ids_snapshot()
 
@@ -943,7 +954,7 @@ async def create_model_group(
 
         return NewModelGroupResponse(
             access_group=data.access_group,
-            model_names=data.model_names,
+            model_names=applied_model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
@@ -1171,7 +1182,7 @@ async def update_access_group(
 
         return NewModelGroupResponse(
             access_group=access_group,
-            model_names=data.model_names,
+            model_names=list(_model_names_of(selected_deployments)) if has_model_ids else data.model_names,
             model_ids=data.model_ids,
             models_updated=models_updated,
         )
