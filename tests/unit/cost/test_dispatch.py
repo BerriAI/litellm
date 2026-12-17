@@ -9,7 +9,7 @@ import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Literal, cast
+from typing import Final, Literal, NoReturn, cast
 
 import httpx
 import pytest
@@ -7726,7 +7726,7 @@ def test_bare_oauth_provider_model_is_priced_without_starting_its_device_login(
 
     logins_started: Final[list[str]] = []
 
-    def _start_login(self, *args, **kwargs):
+    def _start_login(self: object, *args: object, **kwargs: object) -> NoReturn:
         logins_started.append(provider)
         raise RuntimeError("the OAuth device login must not start for a cost lookup")
 

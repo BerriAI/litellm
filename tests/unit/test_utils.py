@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Final, SupportsIndex, cast
+from typing import Final, NoReturn, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -8141,8 +8141,8 @@ def _refuse_oauth_device_login(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     logins_started: Final[list[str]] = []
 
-    def _login(provider: str):
-        def _start(self, *args, **kwargs):
+    def _login(provider: str) -> Callable[..., NoReturn]:
+        def _start(self: object, *args: object, **kwargs: object) -> NoReturn:
             logins_started.append(provider)
             raise RuntimeError("the OAuth device login must not start for a metadata lookup")
 
