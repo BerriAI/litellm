@@ -2113,6 +2113,93 @@ def test_model_group_info_describes_the_deployments_a_shared_name_routes_the_tea
     )
 
 
+@pytest.fixture
+def byok_team_listing(monkeypatch, mock_prisma):
+    from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
+    from litellm.proxy.agent_endpoints import model_list_helpers
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "proxy-model", "litellm_params": {"model": "openai/gpt-4.1-mini"}},
+            {
+                "model_name": _BYOK_INTERNAL_NAME,
+                "litellm_params": {"model": "anthropic/claude-haiku-4-5"},
+                "model_info": {
+                    "team_id": _BYOK_TEAM_ID,
+                    "team_public_model_name": _BYOK_PUBLIC_NAME,
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["low", "high", "max"],
+                },
+            },
+        ]
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.team(_BYOK_TEAM_ID),
+        value=LiteLLM_TeamTableCachedObj(
+            team_id=_BYOK_TEAM_ID,
+            models=[_BYOK_PUBLIC_NAME],
+            members_with_roles=[Member(user_id="member", role="user")],
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+
+    async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
+        return model_groups
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(
+        model_list_helpers, "append_agents_to_model_group", AsyncMock(side_effect=append_agents_to_model_group)
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "user_id", "params", "expected"),
+    [
+        ("internal_user", "member", {"team_id": _BYOK_TEAM_ID}, {_BYOK_PUBLIC_NAME: ["low", "high", "max"]}),
+        ("proxy_admin", "admin", {"team_id": _BYOK_TEAM_ID}, {_BYOK_PUBLIC_NAME: ["low", "high", "max"]}),
+        ("internal_user", "member", {}, {"proxy-model": []}),
+        ("proxy_admin", "admin", {}, {"proxy-model": []}),
+        ("internal_user", "member", {"team_id": ""}, {"proxy-model": []}),
+        ("proxy_admin", "admin", {"team_id": ""}, {"proxy-model": []}),
+    ],
+    ids=[
+        "member-scoped-to-team",
+        "admin-scoped-to-team",
+        "member-unscoped",
+        "admin-unscoped",
+        "member-empty-team-id",
+        "admin-empty-team-id",
+    ],
+)
+def test_model_group_info_scoped_to_a_team_lists_what_that_team_can_call(
+    client, auth_as, byok_team_listing, role: str, user_id: str, params: dict[str, str], expected: dict
+):
+    """An Auto Router for a team picks its tier models from this listing, so with `team_id` it must list the
+    team's own models under the names the team calls them, with their capabilities, and drop proxy models
+    the team cannot call, while the listing without `team_id` stays what the caller's own key sees."""
+    with auth_as(role, user_id=user_id):
+        response: Final = client.get("/model_group/info", params=params)
+
+    assert response.status_code == 200, response.text
+    assert {group["model_group"]: group["supported_reasoning_efforts"] for group in response.json()["data"]} == expected
+
+
+def test_model_group_info_scoped_to_a_team_refuses_a_caller_outside_that_team(client, auth_as, byok_team_listing):
+    with auth_as("internal_user", user_id="outsider"):
+        response: Final = client.get("/model_group/info", params={"team_id": _BYOK_TEAM_ID})
+
+    assert response.status_code == 403, response.text
+    assert _BYOK_PUBLIC_NAME not in response.text
+
+
 # ---------------------------------------------------------------------------
 # GET /v2/model/info?exclude_auto_routers
 # ---------------------------------------------------------------------------

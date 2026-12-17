@@ -145,6 +145,25 @@ async def test_claude_count_request_rejects_a_malformed_tool_flag_without_drop_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_input", "param"),
+    [
+        pytest.param([_QUESTION, {"content": "And in LA?"}], "input[1].role", id="list"),
+        pytest.param({"content": "Weather in SF?"}, "input.role", id="single_message"),
+    ],
+)
+async def test_claude_count_request_rejects_a_message_without_a_role_like_inference(
+    request_input: JsonValue, param: str
+) -> None:
+    refused: Final = await _claude_count(
+        {"input": request_input}, DropPolicy(drop_params=False, additional_drop_params=frozenset())
+    )
+
+    assert isinstance(refused, ChatCountBridgeError)
+    assert refused.param == param
+
+
+@pytest.mark.asyncio
 async def test_claude_count_request_leaves_a_non_string_role_for_the_count_endpoint_to_judge() -> None:
     counted: Final = await _claude_count(
         {

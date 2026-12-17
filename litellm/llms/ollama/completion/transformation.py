@@ -11,7 +11,9 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -45,7 +47,7 @@ from litellm.types.utils import (
     generate_id,
 )
 
-from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think
+from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -222,6 +224,7 @@ class OllamaConfig(BaseConfig):
             "temperature",
             "seed",
             "frequency_penalty",
+            "presence_penalty",
             "stop",
             "response_format",
             "max_completion_tokens",
@@ -249,8 +252,8 @@ class OllamaConfig(BaseConfig):
                 optional_params["seed"] = value
             elif param == "top_p":
                 optional_params["top_p"] = value
-            elif param == "frequency_penalty":
-                optional_params["frequency_penalty"] = value
+            elif param in {"frequency_penalty", "presence_penalty"}:
+                optional_params[param] = value
             elif param == "stop":
                 optional_params["stop"] = value
             elif param == "reasoning_effort" and value is not None:
@@ -386,6 +389,7 @@ class OllamaConfig(BaseConfig):
             model_response.choices[0].message.reasoning_content = reasoning_content
         model_response.created = int(time.time())
         model_response.model = "ollama/" + model
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama/")
         _prompt: Final = request_data.get("prompt", "")
         tokenizer: Final = encoding if encoding is not None else litellm.encoding
         prompt_tokens: Final = response_json.get(
@@ -434,6 +438,7 @@ class OllamaConfig(BaseConfig):
         litellm_params: dict,
         headers: Mapping[str, object],
     ) -> dict:
+        reject_input_audio("ollama", messages, litellm_params)
         custom_prompt_dict: Final = litellm_params.get("custom_prompt_dict") or litellm.custom_prompt_dict
 
         text_completion_request: Final = litellm_params.get("text_completion")

@@ -9,7 +9,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -789,6 +789,7 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
         response.hidden_params = {
             "additional_headers": additional_headers,
             **_extract_fireworks_hidden_params(completion_fields),
+            **({LITELLM_MODEL_PREFIX_HIDDEN_PARAM: "fireworks_ai/"} if response.model is not None else {}),
         }
 
         return response

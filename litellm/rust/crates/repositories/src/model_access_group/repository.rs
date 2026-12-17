@@ -4,6 +4,7 @@ use litellm_db::Call;
 use litellm_python_compat::{json, truthy::truthy};
 
 use super::queries::{self, ModelAccessGroupBudgetRow};
+use crate::database::DefaultSchema;
 use crate::{Database, RawJson, Side};
 
 const GROUP_NAMES: Call = Call {
@@ -29,6 +30,7 @@ pub struct ModelAccessGroupBudget {
     pub access_group_name: String,
     pub spend: f64,
     pub max_budget: Option<f64>,
+    pub soft_budget: Option<f64>,
     /// The group's budget row sets concurrent budget windows, which only customer hierarchies support.
     pub has_budget_windows: bool,
 }
@@ -39,17 +41,19 @@ impl ModelAccessGroupRepository {
     }
 
     /// Up to `limit` names of groups that have a budget row.
-    pub async fn names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
+    pub async fn find_names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
-            .run(GROUP_NAMES, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::model_access_group_names(session.executor(), limit).await
+            .run(GROUP_NAMES, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::model_access_group_names(db, limit).await
+                    })
             })
             .await
     }
 
     /// The budgets of whichever of `names` have a budget row.
-    pub async fn budgets(
+    pub async fn find_budgets(
         &self,
         names: &[String],
     ) -> Result<Vec<ModelAccessGroupBudget>, litellm_db::Error> {
@@ -58,9 +62,11 @@ impl ModelAccessGroupRepository {
         }
         let rows = self
             .database
-            .run(GROUP_BUDGETS, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::find_model_access_group_budgets(session.executor(), names).await
+            .run(GROUP_BUDGETS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_model_access_group_budgets(db, names).await
+                    })
             })
             .await?;
         Ok(rows.into_iter().map(ModelAccessGroupBudget::from).collect())
@@ -74,6 +80,7 @@ impl From<ModelAccessGroupBudgetRow> for ModelAccessGroupBudget {
             access_group_name: row.access_group_name,
             spend: row.spend,
             max_budget: row.max_budget,
+            soft_budget: row.soft_budget,
             has_budget_windows: has_budget_row
                 && row.budget_limits.as_ref().is_some_and(sets_windows),
         }

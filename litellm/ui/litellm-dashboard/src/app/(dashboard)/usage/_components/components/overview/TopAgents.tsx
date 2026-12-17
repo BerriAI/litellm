@@ -177,9 +177,9 @@ export default function TopAgents({
   totalTokens: number;
   onOpenAgent?: (agent: AgentRow) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [metric, setMetric] = useState<UsageMetric>("tokens");
-  const allAgents = useMemo(() => topAgents(rows ?? []), [rows]);
+  const allAgents = useMemo(() => topAgents(rows ?? [], metric), [rows, metric]);
   const agents = useMemo(
     () =>
       [
@@ -188,14 +188,18 @@ export default function TopAgents({
       ].slice(0, ROWS),
     [allAgents],
   );
-  const series = useMemo(() => seriesBy(agentDailyData(daily), "models", metric, CHART_SERIES), [daily, metric]);
+  const otherLabel = t("usage.overview.otherSeries");
+  const series = useMemo(
+    () => seriesBy(agentDailyData(daily), "models", metric, { top: CHART_SERIES, otherLabel, language: i18n.language }),
+    [daily, metric, otherLabel, i18n.language],
+  );
   const totalsByDay = useMemo(() => bucketTotals(series), [series]);
   const colorOf = (label: string) => {
     const index = series.labels.indexOf(label);
     return index === -1 ? undefined : series.colors[index];
   };
 
-  const totalShare = agents.reduce((sum, agent) => sum + agent.tokens, 0);
+  const totalShare = agents.reduce((sum, agent) => sum + agent[metric], 0);
   const attributedTokens = allAgents.reduce((sum, agent) => sum + agent.tokens, 0);
   const coverage = totalTokens > 0 ? Math.min(attributedTokens / totalTokens, 1) : 1;
   const subtitle =
@@ -242,7 +246,7 @@ export default function TopAgents({
                   key={agent.id}
                   agent={agent}
                   rank={columnIndex * half + index + 1}
-                  share={totalShare > 0 ? (agent.tokens / totalShare) * 100 : 0}
+                  share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
                   color={colorOf(agent.label)}
                   onOpen={onOpenAgent}
                 />

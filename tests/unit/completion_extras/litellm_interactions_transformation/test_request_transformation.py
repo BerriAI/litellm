@@ -182,9 +182,9 @@ def test_structured_output_pydantic_model_and_thinking_config() -> None:
 @pytest.mark.parametrize(
     ("model", "expected_level"),
     (
-        ("gemini/gemini-2.5-pro", "low"),
+        ("gemini/gemini-9-unlisted-pro", "low"),
         ("gemini-3.1-pro-preview", "low"),
-        ("gemini-2.5-flash", "low"),
+        ("gemini-2-unlisted-flash", "low"),
         ("gemini-3-flash-preview", "minimal"),
     ),
 )
@@ -208,7 +208,7 @@ def test_disabled_thinking_defaults_to_low_for_unknown_or_non_gemini3_flash_mode
 @pytest.mark.parametrize(
     ("model", "litellm_params", "expected_level"),
     (
-        ("gemini-2.5-pro", {}, "low"),
+        ("gemini-9-unlisted-pro", {}, "low"),
         ("gemini-3.1-pro-preview", {}, "low"),
         (
             "gemini/gemini-3.1-pro-preview",

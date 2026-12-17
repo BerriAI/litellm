@@ -28,6 +28,8 @@ _T = TypeVar("_T")
 is_internal_call: Final[ContextVar[bool]] = ContextVar("is_internal_call", default=False)
 internal_parent_request_id: Final[ContextVar[str | None]] = ContextVar("internal_parent_request_id", default=None)
 
+inside_retrying_call: Final[ContextVar[bool]] = ContextVar("inside_retrying_call", default=False)
+
 # One request prices its totals, its per-token-type lines and the rates it reports on
 # separate code paths. Each reads the clock for off-peak pricing, so without a pinned
 # moment they can land on either side of a window boundary and disagree with each other.
@@ -39,9 +41,33 @@ _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", de
 
 _mirrored_call: Final[ContextVar[bool]] = ContextVar("mirrored_call", default=False)
 
+_unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
+_nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
+
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
+
+
+@contextmanager
+def retrying_call(*, retries_itself: bool) -> Generator[None]:
+    """Marks the calls made inside a call that retries itself, so they leave the global retry setting to it."""
+    token: Final = inside_retrying_call.set(retries_itself or inside_retrying_call.get())
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
+
+
+@contextmanager
+def applying_global_retries() -> Generator[None]:
+    """Marks calls the enclosing call leaves the global retry setting to, since it does not retry them itself."""
+    token: Final = inside_retrying_call.set(False)
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
 
 
 @contextmanager
@@ -150,6 +176,20 @@ def in_mirrored_call() -> bool:
 
 
 @contextmanager
+def unsent_transform() -> Generator[None]:
+    """A request transform whose messages are never sent, so a drop it makes in them is not reported."""
+    token: Final = _unsent_transform.set(True)
+    try:
+        yield
+    finally:
+        _restore(_unsent_transform, token)
+
+
+def in_unsent_transform() -> bool:
+    return _unsent_transform.get()
+
+
+@contextmanager
 def resent_on(rejection: Callable[[Exception], bool]) -> Generator[None]:
     """An attempt its caller sends again when it fails with ``rejection``. That failure is not the request's
     outcome, so it is neither logged as the request's failure nor retried, and its budget reservation and rate-limit
@@ -167,6 +207,19 @@ def is_resent_failure(error: Exception) -> bool:
     return rejection is not None and rejection(error)
 
 
+@contextmanager
+def nested_tool_call_failure() -> Generator[None]:
+    token: Final = _nested_tool_call_failure.set(True)
+    try:
+        yield
+    finally:
+        _restore(_nested_tool_call_failure, token)
+
+
+def reporting_nested_tool_call_failure() -> bool:
+    return _nested_tool_call_failure.get()
+
+
 def set_request_parent_otel_span(span: Span) -> None:
     """Anchor the proxy request's OTEL span for datastore service spans that no call site passes a parent to.
     Never reset: it dies with the request task and rides the tasks it spawns, like ``request.state``."""
@@ -175,6 +228,15 @@ def set_request_parent_otel_span(span: Span) -> None:
 
 def current_request_parent_otel_span() -> Span | None:
     return _request_parent_otel_span.get()
+
+
+@contextmanager
+def without_request_parent_otel_span() -> Generator[None]:
+    token: Final = _request_parent_otel_span.set(None)
+    try:
+        yield
+    finally:
+        _restore(_request_parent_otel_span, token)
 
 
 @contextmanager

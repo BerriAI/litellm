@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{Inserted, JwtKeyMappingRepository, NewKeyMapping};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The JWT key mapping repository.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustJwtKeyMappingRepository(Arc<JwtKeyMappingRepository>);
 #[pymethods]
 impl RustJwtKeyMappingRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(JwtKeyMappingRepository::new(
             database.repository_database()?,
         ))))
@@ -32,7 +32,7 @@ impl RustJwtKeyMappingRepository {
             py,
             crate::db::for_caller(py, async move {
                 repository
-                    .mapped_token(&jwt_claim_name, &jwt_claim_value, jwt_issuer.as_deref())
+                    .find_mapped_token(&jwt_claim_name, &jwt_claim_value, jwt_issuer.as_deref())
                     .await
                     .map_err(map_error)
             })?,
@@ -49,7 +49,10 @@ impl RustJwtKeyMappingRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let claims = repository.mapped_claims(&tokens).await.map_err(map_error)?;
+                let claims = repository
+                    .find_mapped_claims(&tokens)
+                    .await
+                    .map_err(map_error)?;
                 Ok(claims
                     .into_iter()
                     .map(|claim| {

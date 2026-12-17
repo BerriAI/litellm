@@ -10,7 +10,7 @@ from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
+from litellm.cost.shared.usage import (
     InteractionsUsageObjectTransformation,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import encode_tool_call_id_with_signature

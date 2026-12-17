@@ -8,7 +8,7 @@ from typing_extensions import (
     TypedDict,
 )
 
-from .openai import ChatCompletionUsageBlock
+from .openai import ChatCompletionUsageBlock, ImageURLObject
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -38,7 +38,12 @@ class DatabricksReasoningContent(TypedDict, total=False):
     citations: list[dict[str, object]] | None
 
 
-AllDatabricksContentListValues = DatabricksTextContent | DatabricksReasoningContent
+class DatabricksImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[ImageURLObject]
+
+
+AllDatabricksContentListValues = DatabricksTextContent | DatabricksReasoningContent | DatabricksImageContent
 
 AllDatabricksContentValues = str | list[AllDatabricksContentListValues]
 

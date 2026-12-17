@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import React, { useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Copy, Info } from "lucide-react";
+import { Copy, ImagePlus, Info, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
@@ -8,11 +8,17 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import GuardrailTestResults from "./GuardrailTestResults";
+import {
+  GUARDRAIL_TEST_IMAGE_ACCEPT,
+  MAX_GUARDRAIL_TEST_IMAGE_MB,
+  guardrailTestImageProblem,
+} from "./guardrailTestImage";
+import { convertImageToBase64 } from "@/app/(dashboard)/playground/components/chat_ui/ChatImageUtils";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface GuardrailTestPanelProps {
   guardrailNames: string[];
-  onSubmit: (text: string, metadata?: Record<string, unknown> | null) => void;
+  onSubmit: (text: string, metadata?: Record<string, unknown> | null, image?: string | null) => void;
   isLoading: boolean;
   results: Array<{ guardrailName: string; response_text: string; latency: number }> | null;
   errors: Array<{ guardrailName: string; error: Error; latency: number }> | null;
@@ -31,6 +37,11 @@ export function GuardrailTestPanel({
   const [inputText, setInputText] = useState("");
   const [metadataText, setMetadataText] = useState("");
   const [metadataError, setMetadataError] = useState<string | null>(null);
+  const [image, setImage] = useState<{ name: string; dataUri: string } | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [isReadingImage, setIsReadingImage] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const imageInputId = useId();
 
   const parseMetadata = (raw: string): { metadata: Record<string, unknown> | null; error: string | null } => {
     if (!raw.trim()) {
@@ -47,8 +58,41 @@ export function GuardrailTestPanel({
     }
   };
 
+  const handleImageChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    setImage(null);
+    setImageError(null);
+    const problem = guardrailTestImageProblem(file);
+    if (problem) {
+      setImageError(
+        problem === "tooLarge"
+          ? t("guardrails.testPanel.errors.imageTooLarge", { maxMb: MAX_GUARDRAIL_TEST_IMAGE_MB })
+          : t("guardrails.testPanel.errors.imageUnsupportedType"),
+      );
+      return;
+    }
+    setIsReadingImage(true);
+    try {
+      setImage({ name: file.name, dataUri: await convertImageToBase64(file) });
+    } catch {
+      setImageError(t("guardrails.testPanel.errors.imageUnreadable"));
+    } finally {
+      setIsReadingImage(false);
+    }
+  };
+
+  const hasText = inputText.trim() !== "";
+  const hasInput = hasText || image !== null;
+
   const handleSubmit = () => {
-    if (!inputText.trim()) {
+    if (isReadingImage) {
+      return;
+    }
+    if (!hasInput) {
       toast.fromError(t("guardrails.testPanel.toast.emptyText"));
       return;
     }
@@ -61,7 +105,7 @@ export function GuardrailTestPanel({
     }
     setMetadataError(null);
 
-    onSubmit(inputText, metadata);
+    onSubmit(hasText ? inputText : "", metadata, image?.dataUri ?? null);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -186,6 +230,66 @@ export function GuardrailTestPanel({
 
           <div>
             <div className="mb-2 flex items-center gap-2">
+              <label htmlFor={imageInputId} className="text-sm font-medium">
+                {t("guardrails.testPanel.imageLabel")}
+              </label>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span className="cursor-help text-muted-foreground">
+                      <Info className="size-3.5" />
+                    </span>
+                  }
+                />
+                <TooltipContent>
+                  {t("guardrails.testPanel.imageTooltip", { maxMb: MAX_GUARDRAIL_TEST_IMAGE_MB })}
+                </TooltipContent>
+              </Tooltip>
+            </div>
+            <input
+              id={imageInputId}
+              ref={imageInputRef}
+              type="file"
+              accept={GUARDRAIL_TEST_IMAGE_ACCEPT}
+              className="sr-only"
+              tabIndex={-1}
+              disabled={isReadingImage}
+              onChange={handleImageChange}
+            />
+            {image ? (
+              <div className="flex items-center gap-3 rounded-md border border-border p-2">
+                <img src={image.dataUri} alt={image.name} className="size-16 rounded-sm object-cover" />
+                <span className="min-w-0 flex-1 truncate font-mono text-sm">{image.name}</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setImage(null);
+                    setImageError(null);
+                  }}
+                >
+                  <X />
+                  {t("guardrails.testPanel.removeImage")}
+                </Button>
+              </div>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => imageInputRef.current?.click()}
+                disabled={isReadingImage}
+              >
+                <ImagePlus />
+                {t("guardrails.testPanel.attachImage")}
+              </Button>
+            )}
+            {imageError && <span className="mt-1 block text-xs text-destructive">{imageError}</span>}
+          </div>
+
+          <div>
+            <div className="mb-2 flex items-center gap-2">
               <label className="text-sm font-medium">{t("guardrails.testPanel.metadataLabel")}</label>
               <Tooltip>
                 <TooltipTrigger
@@ -217,7 +321,7 @@ export function GuardrailTestPanel({
           <div className="pt-2">
             <Button
               onClick={handleSubmit}
-              disabled={!inputText.trim() || isLoading}
+              disabled={!hasInput || isReadingImage || isLoading}
               aria-busy={isLoading}
               className="w-full"
             >

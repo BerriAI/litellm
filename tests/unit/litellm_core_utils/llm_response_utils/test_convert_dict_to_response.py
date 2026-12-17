@@ -42,6 +42,44 @@ def test_image_response_null_cached_tokens_match_absent(cached_fields: dict[str,
     assert response.data[0].b64_json == "AA=="
 
 
+@pytest.mark.parametrize(
+    ("details", "expected_image_tokens", "expected_text_tokens"),
+    [
+        ({}, 0, 0),
+        ({"image_tokens": None, "text_tokens": None}, 0, 0),
+        ({"text_tokens": 168}, 0, 168),
+        ({"image_tokens": 50, "text_tokens": None}, 50, 0),
+    ],
+)
+@pytest.mark.parametrize("build", ["construct", "convert", "convert_into_existing_response"])
+def test_image_response_accepts_empty_or_partial_input_tokens_details(
+    details: dict[str, int | None],
+    expected_image_tokens: int,
+    expected_text_tokens: int,
+    build: str,
+) -> None:
+    payload: Final = {
+        "created": 1700000000,
+        "data": [{"url": "https://example.com/image.png"}],
+        "usage": {"input_tokens": 168, "output_tokens": 439, "total_tokens": 607, "input_tokens_details": details},
+    }
+    response: Final = (
+        ImageResponse(**payload)
+        if build == "construct"
+        else convert_to_model_response_object(
+            response_object=payload,
+            model_response_object=ImageResponse() if build == "convert_into_existing_response" else None,
+            response_type="image_generation",
+        )
+    )
+    assert isinstance(response, ImageResponse)
+    assert response.data[0].url == "https://example.com/image.png"
+    assert response.usage is not None
+    assert response.usage.input_tokens == 168
+    assert response.usage.input_tokens_details.image_tokens == expected_image_tokens
+    assert response.usage.input_tokens_details.text_tokens == expected_text_tokens
+
+
 def test_reused_ollama_ids_have_distinct_response_and_spend_ids() -> None:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -3484,3 +3522,51 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 
     assert message.annotations == [_URL_CITATION]
     assert "annotations" not in (message.provider_specific_fields or {})
+
+
+@pytest.mark.parametrize(
+    ("tool_calls", "expected"),
+    (
+        ([ChatCompletionMessageToolCall(function=Function(name="json_tool_call", arguments="{}"))], True),
+        ([ChatCompletionMessageToolCall(function=Function(name="other", arguments="{}"))], False),
+        ([{"function": {"name": "json_tool_call", "arguments": "{}"}}], True),
+        ([{"id": "x"}], False),
+    ),
+)
+def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
+    assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+_ZERO_USAGE: Final = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+@pytest.mark.parametrize(
+    ("usage_fields", "expected_usage_missing"),
+    [
+        pytest.param({}, True, id="usage omitted"),
+        pytest.param({"usage": None}, True, id="usage null"),
+        pytest.param({"usage": _ZERO_USAGE}, None, id="usage reported as zero"),
+        pytest.param({"usage": {**_ZERO_USAGE, "prompt_tokens": 3, "total_tokens": 3}}, None, id="usage reported"),
+    ],
+)
+def test_completion_response_without_provider_usage_is_marked_usage_missing(
+    usage_fields: dict[str, object], expected_usage_missing: bool | None
+) -> None:
+    model_response: Final = ModelResponse()
+    setattr(model_response, "usage", Usage())
+
+    result: Final = convert_to_model_response_object(
+        response_object={
+            "id": "chatcmpl-usage-check",
+            "object": "chat.completion",
+            "created": 1784657740,
+            "model": "mistral-small-latest",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi."}}],
+            **usage_fields,
+        },
+        model_response_object=model_response,
+        response_type="completion",
+    )
+
+    assert isinstance(result, ModelResponse)
+    assert result.hidden_params.get("usage_missing") is expected_usage_missing

@@ -29,7 +29,11 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
     VertexGeminiConfig,
 )
-from litellm.responses.bridge_check import interactions_safety_settings, requested_safety_settings
+from litellm.responses.bridge_check import (
+    carries_a_media_slice,
+    interactions_safety_settings,
+    requested_safety_settings,
+)
 
 MediaFetcher: TypeAlias = Callable[[str, str | None], tuple[str, str]]
 JsonMapping: TypeAlias = Mapping[str, JsonValue]
@@ -1122,6 +1126,15 @@ def transform_chat_to_interactions_request(
         drop_params=drop_params,
         custom_llm_provider=custom_llm_provider,
     )
+
+    if carries_a_media_slice(normalized_messages):
+        _reject_or_drop(
+            model,
+            "Reading part of a file ('video_metadata', 'audio_metadata', 'document_metadata', 'spreadsheet_metadata') "
+            "is not supported by the Gemini Interactions API.",
+            drop_params,
+            custom_llm_provider=custom_llm_provider,
+        )
 
     fetcher: Final = media_fetcher or _default_media_fetcher
     message_list: Final = normalized_messages if isinstance(normalized_messages, list) else []
