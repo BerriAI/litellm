@@ -173,6 +173,12 @@ fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) 
                         Value::Str(scrub_raw_model_from_error_text(content, &spellings)),
                     )
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    crate::privacy::map_nested_error_strings(value, &[], &|content| {
+                        scrub_raw_model_from_error_text(content, &spellings)
+                    }),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),

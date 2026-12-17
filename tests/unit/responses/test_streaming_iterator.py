@@ -2839,7 +2839,7 @@ def test_content_part_done_event_supports_refusal_and_reasoning_text():
         item_id="msg_1",
         output_index=0,
         content_index=1,
-        part_payload={"type": "reasoning_text", "reasoning": "because"},
+        part_payload={"type": "reasoning_text", "text": "because"},
     )
     unsupported_event = streaming_module._build_content_part_done_event(
         item_id="msg_1",
@@ -2851,7 +2851,7 @@ def test_content_part_done_event_supports_refusal_and_reasoning_text():
     assert refusal_event.part.type == "refusal"
     assert refusal_event.part.refusal == "no"
     assert reasoning_event.part.type == "reasoning_text"
-    assert reasoning_event.part.reasoning == "because"
+    assert reasoning_event.part.text == "because"
     assert unsupported_event is None
 
 

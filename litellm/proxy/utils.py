@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
@@ -1546,7 +1547,11 @@ def _current_failure_usage_to_lift(
     if not provider_billed:
         return estimated_usage, 0.0
     return estimated_usage, _estimated_input_cost(
-        model_call_details, estimated_usage.prompt_tokens, deployment_id=deployment_id, base_model=base_model
+        model_call_details,
+        estimated_usage.prompt_tokens,
+        deployment_id=deployment_id,
+        base_model=base_model,
+        response_headers=model_call_details.get("response_headers"),
     )
 
 
@@ -1863,10 +1868,13 @@ def _estimated_input_cost(
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
+    response_headers: object = None,
 ) -> float:
     """A rerank model the provider prices per query bills the one query sent, the way the success path
     bills one search unit per query; every other estimate is priced per token, at the routed deployment's
     model or, when the cost map cannot price that, at the logged model."""
+    if _failed_attempt_is_covered_by_ptu(deployment_id, response_headers):
+        return 0.0
     priced_base_model: Final = base_model_for_pricing(base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
     query_rate: Final = (
@@ -1881,6 +1889,21 @@ def _estimated_input_cost(
         for details in (pricing_details, model_call_details)
     )
     return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _failed_attempt_is_covered_by_ptu(deployment_id: str | None, response_headers: object) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    if deployment is None:
+        return False
+    return is_covered_by_ptu(
+        _as_str_mapping(deployment.get("model_info")),
+        response_headers if isinstance(response_headers, Mapping) else None,
+        None,
+    )
 
 
 def _routed_deployment_pricing_details(
@@ -12005,7 +12028,12 @@ async def _agent_access_group_visible_models(
 ) -> frozenset[str] | None:
     """Models an agent key may still list once its attached access groups cap it, ``None`` when
     nothing caps it, so ``/v1/models`` never advertises a model the same key would be denied on."""
-    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models, run_model_listing
+    from litellm.proxy.auth.model_checks import (
+        get_complete_model_list,
+        get_team_models,
+        run_model_listing,
+        team_visible_model_access_groups,
+    )
 
     if not user_api_key_dict.agent_id:
         return None
@@ -12016,7 +12044,7 @@ async def _agent_access_group_visible_models(
         return ceiling.models
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
-    model_access_groups: Final = registry.access_groups()
+    model_access_groups: Final = team_visible_model_access_groups(llm_router, team_id)
     granted: Final = get_team_models(
         team_models=sorted(ceiling.models),
         proxy_model_list=proxy_model_list,
@@ -12087,7 +12115,10 @@ async def get_available_models_for_user(
         get_key_models,
         get_team_models,
         run_model_listing,
+        team_visible_model_access_groups,
     )
+
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
 
     # Get proxy model list and access groups
     if llm_router is None:
@@ -12095,7 +12126,7 @@ async def get_available_models_for_user(
         model_access_groups = {}
     else:
         proxy_model_list = llm_router.registry().names()
-        model_access_groups = llm_router.registry().access_groups()
+        model_access_groups = team_visible_model_access_groups(llm_router, effective_team_id)
 
     requested_team_object: Final = (
         await _get_validated_team_object(
@@ -12129,8 +12160,6 @@ async def get_available_models_for_user(
         include_model_access_groups=include_model_access_groups,
     )
 
-    effective_team_id: Final = team_id or user_api_key_dict.team_id
-
     access_group_models: Final = (
         await _get_access_group_models(
             user_api_key_dict=user_api_key_dict,
@@ -12149,19 +12178,36 @@ async def get_available_models_for_user(
         else _AccessGroupModels()
     )
 
+    key_access_group_models: Final = get_team_models(
+        team_models=[
+            model
+            for model in access_group_models.key
+            if user_api_key_dict.team_id is not None or model != SpecialModelNames.all_team_models.value
+        ],
+        proxy_model_list=proxy_model_list,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+    )
+    team_access_group_models: Final = get_team_models(
+        team_models=list(access_group_models.team),
+        proxy_model_list=proxy_model_list,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+    )
+
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
     key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
-            *access_group_models.key,
-            *(access_group_models.team if key_model_check_skipped else ()),
+            *key_access_group_models,
+            *(team_access_group_models if key_model_check_skipped else ()),
         )
         if key_models
         else key_models
     )
     granted_team_models: Final = (
-        (*team_models, *access_group_models.team, *access_group_models.key) if team_models else team_models
+        (*team_models, *team_access_group_models, *key_access_group_models) if team_models else team_models
     )
 
     # Get complete model list
