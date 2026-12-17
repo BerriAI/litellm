@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.models.plugin_upload import PluginSnapshot
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
+from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.management.teams.authz import is_team_admin, is_team_member
 
 if TYPE_CHECKING:
@@ -297,6 +299,7 @@ class SkillScopeManager:
         )
         return new_id
 
+    @with_service_target(AUTH_OBJECTS_TARGET)
     async def _invalidate_cache(self, cache: _AsyncDeleteCache | None, entity_key: str, perm_id: str) -> None:
         if cache is None:
             return

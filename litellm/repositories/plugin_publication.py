@@ -182,7 +182,6 @@ async def publish_plugin(
             **data,
             "name": publication.name,
             "created_by": publication.created_by,
-            "enabled": True if resolved_enabled is None else resolved_enabled,
         }
         created: Final = await tx.litellm_claudecodeplugintable.create(data=dict(create_data))
         if publication.content is not None:
