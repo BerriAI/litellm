@@ -45,6 +45,7 @@ locals {
     "/v1/rerank*", "/v2/rerank*", "/rerank*",
     "/v1/ocr*", "/ocr*",
     "/v1/rag/*", "/rag/*",
+    "/v1/3d/*",
     "/v1/video/*", "/v1/videos/*", "/video/*", "/videos/*",
     "/v1/search*", "/search*",
     "/v1/containers/*", "/containers/*",
