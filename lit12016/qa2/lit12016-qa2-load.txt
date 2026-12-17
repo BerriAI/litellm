@@ -1,0 +1,128 @@
+# LIT-12016 load runs. Each JSON line is one run of rig/load.py on the VM. Order per profile is base, head, head, base. 'direct' calls api.openai.com with no proxy.
+
+===== load3.log
+{"leg": "direct", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 37.2, "p50_s": 0.75, "p95_s": 20.87, "first_text_p50_s": 0.55, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 16, "over_10s_first_text": 16}
+{"leg": "direct", "guards": "none", "n": 200, "concurrency": 100, "wall_s": 124.5, "p50_s": 0.83, "p95_s": 68.64, "first_text_p50_s": 0.64, "outcomes": {"flagged: text reached client (http 200)": 99, "clean: exact reply (http 200)": 100, "error: ConnectTimeout": 1, "flagged: blocked or failed, no text (http exc)": 1}, "over_10s": 42, "over_10s_first_text": 42}
+{"leg": "base", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 5.1, "p50_s": 1.09, "p95_s": 1.66, "first_text_p50_s": 0.84, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 5.4, "p50_s": 1.05, "p95_s": 1.48, "first_text_p50_s": 0.79, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 9.8, "p50_s": 1.14, "p95_s": 1.82, "first_text_p50_s": 0.85, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 69.1, "p50_s": 0.99, "p95_s": 37.25, "first_text_p50_s": 0.75, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 20, "over_10s_first_text": 20}
+{"leg": "base", "guards": "code-allow-live+own-api-buffered", "n": 120, "concurrency": 30, "wall_s": 4.9, "p50_s": 1.11, "p95_s": 1.57, "first_text_p50_s": 1.13, "outcomes": {"clean: garbled reply (http 200)": 60, "error: email address in reply": 60, "flagged: blocked or failed, no text (http 400)": 60}, "over_10s": 0, "over_10s_first_text": 0}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "head", "guards": "code-allow-live+own-api-buffered", "n": 120, "concurrency": 30, "wall_s": 6.1, "p50_s": 1.26, "p95_s": 1.75, "first_text_p50_s": 1.18, "outcomes": {"error: email address in reply": 60, "flagged: blocked or failed, no text (http 400)": 60, "clean: exact reply (http 200)": 60}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "code-allow-live+own-api-buffered", "n": 120, "concurrency": 30, "wall_s": 4.8, "p50_s": 0.99, "p95_s": 1.49, "first_text_p50_s": 1.09, "outcomes": {"clean: exact reply (http 200)": 60, "error: email address in reply": 60, "flagged: blocked or failed, no text (http 400)": 60}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "code-allow-live+own-api-buffered", "n": 120, "concurrency": 30, "wall_s": 23.3, "p50_s": 1.27, "p95_s": 11.89, "first_text_p50_s": 1.46, "outcomes": {"error: email address in reply": 60, "flagged: blocked or failed, no text (http 400)": 60, "clean: garbled reply (http 200)": 60}, "over_10s": 6, "over_10s_first_text": 6}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "base", "guards": "code-allow-live+own-api-buffered", "n": 200, "concurrency": 100, "wall_s": 120.1, "p50_s": 3.22, "p95_s": 71.39, "first_text_p50_s": 1.75, "outcomes": {"error: email address in reply": 99, "flagged: blocked or failed, no text (http 400)": 99, "clean: garbled reply (http 200)": 100, "error: ReadTimeout": 1, "flagged: blocked or failed, no text (http exc)": 1}, "over_10s": 78, "over_10s_first_text": 78}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "head", "guards": "code-allow-live+own-api-buffered", "n": 200, "concurrency": 100, "wall_s": 8.0, "p50_s": 2.85, "p95_s": 5.16, "first_text_p50_s": 2.93, "outcomes": {"clean: exact reply (http 200)": 100, "error: email address in reply": 100, "flagged: blocked or failed, no text (http 400)": 100}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "code-allow-live+own-api-buffered", "n": 200, "concurrency": 100, "wall_s": 121.3, "p50_s": 4.02, "p95_s": 5.38, "first_text_p50_s": 4.13, "outcomes": {"error: email address in reply": 100, "flagged: blocked or failed, no text (http 400)": 100, "clean: exact reply (http 200)": 99, "error: ReadTimeout": 1, "clean: guard error (http exc)": 1}, "over_10s": 7, "over_10s_first_text": 7}
+{"leg": "base", "guards": "code-allow-live+own-api-buffered", "n": 200, "concurrency": 100, "wall_s": 10.7, "p50_s": 4.23, "p95_s": 5.77, "first_text_p50_s": 4.17, "outcomes": {"clean: garbled reply (http 200)": 100, "error: email address in reply": 100, "flagged: blocked or failed, no text (http 400)": 100}, "over_10s": 0, "over_10s_first_text": 0}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 60, "concurrency": 15, "wall_s": 22.1, "p50_s": 2.29, "p95_s": 10.92, "first_text_p50_s": 2.29, "outcomes": {"clean: garbled reply (http 200)": 60}, "over_10s": 7, "over_10s_first_text": 7}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 60, "concurrency": 15, "wall_s": 43.7, "p50_s": 2.25, "p95_s": 38.91, "first_text_p50_s": 2.25, "outcomes": {"clean: garbled reply (http 200)": 4, "clean: exact reply (http 200)": 56}, "over_10s": 17, "over_10s_first_text": 17}
+  sample (200, '', None)
+  sample (200, '', None)
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 60, "concurrency": 15, "wall_s": 9.3, "p50_s": 2.22, "p95_s": 2.54, "first_text_p50_s": 2.22, "outcomes": {"clean: exact reply (http 200)": 60}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 60, "concurrency": 15, "wall_s": 9.5, "p50_s": 2.2, "p95_s": 2.71, "first_text_p50_s": 2.2, "outcomes": {"clean: garbled reply (http 200)": 60}, "over_10s": 0, "over_10s_first_text": 0}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "base", "guards": "zscaler-buffered", "n": 60, "concurrency": 10, "wall_s": 10.3, "p50_s": 1.78, "p95_s": 2.99, "first_text_p50_s": 0.67, "outcomes": {"error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"[Errno 1": 5, "flagged: text reached client (http 200)": 30, "clean: guard error (http 200)": 3, "clean: exact reply (http 200)": 27}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "zscaler-buffered", "n": 60, "concurrency": 10, "wall_s": 13.8, "p50_s": 1.17, "p95_s": 6.07, "first_text_p50_s": 1.04, "outcomes": {"clean: exact reply (http 200)": 27, "flagged: blocked or failed, no text (http 400)": 29, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"[Errno 1": 2, "flagged: blocked or failed, no text (http 500)": 1, "clean: guard error (http 500)": 3, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 2}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "zscaler-buffered", "n": 60, "concurrency": 10, "wall_s": 11.0, "p50_s": 1.08, "p95_s": 6.37, "first_text_p50_s": 1.11, "outcomes": {"flagged: blocked or failed, no text (http 400)": 29, "clean: exact reply (http 200)": 28, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"[Errno 1": 1, "clean: guard error (http 500)": 2, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 2, "flagged: blocked or failed, no text (http 500)": 1}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "zscaler-buffered", "n": 60, "concurrency": 10, "wall_s": 11.4, "p50_s": 1.63, "p95_s": 3.78, "first_text_p50_s": 0.6, "outcomes": {"flagged: text reached client (http 200)": 30, "clean: exact reply (http 200)": 30, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 1}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "zscaler-default+own-api-buffered", "n": 60, "concurrency": 10, "wall_s": 12.6, "p50_s": 1.76, "p95_s": 2.22, "first_text_p50_s": 1.74, "outcomes": {"clean: garbled reply (http 200)": 59, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 1, "clean: guard error (http 200)": 1}, "over_10s": 0, "over_10s_first_text": 0}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "head", "guards": "zscaler-default+own-api-buffered", "n": 60, "concurrency": 10, "wall_s": 14.0, "p50_s": 1.86, "p95_s": 4.81, "first_text_p50_s": 1.84, "outcomes": {"clean: exact reply (http 200)": 58, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 2, "clean: guard error (http 200)": 2}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "head", "guards": "zscaler-default+own-api-buffered", "n": 60, "concurrency": 10, "wall_s": 16.1, "p50_s": 1.89, "p95_s": 5.95, "first_text_p50_s": 1.86, "outcomes": {"clean: exact reply (http 200)": 51, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"[Errno 1": 2, "clean: guard error (http 200)": 9, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 7}, "over_10s": 0, "over_10s_first_text": 0}
+{"leg": "base", "guards": "zscaler-default+own-api-buffered", "n": 60, "concurrency": 10, "wall_s": 14.9, "p50_s": 1.85, "p95_s": 5.74, "first_text_p50_s": 1.82, "outcomes": {"clean: garbled reply (http 200)": 56, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"[Errno 1": 2, "clean: guard error (http 200)": 4, "error: {\"error_type\": \"Zscaler AI Guard Error\", \"reason\": \"litellm.": 2}, "over_10s": 0, "over_10s_first_text": 0}
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+  sample (200, 'ions from every region before the review meeting starts on Monday is finance, check the questions the Monday morning.', None)
+{"leg": "direct", "guards": "none", "n": 120, "concurrency": 30, "wall_s": 3.7, "p50_s": 0.8, "p95_s": 1.05, "first_text_p50_s": 0.59, "outcomes": {"clean: exact reply (http 200)": 120}, "over_10s": 0, "over_10s_first_text": 0}
+
+===== load5.log
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 7.7, "p50_s": 2.22, "p95_s": 3.08, "first_text_p50_s": 2.22, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 127.2, "p50_s": 2.2, "p95_s": 11.46, "first_text_p50_s": 2.18, "outcomes": {"clean: garbled reply (http 200)": 89, "error: ReadTimeout": 1, "clean: guard error (http exc)": 1}, "over_10s": 11, "over_10s_first_text": 11, "short_replies": 8}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  sample (200, 267, 'The quarterly report is due Friday. The finance team will check revenue, the design team will check the charts, and the support team will answer questions from every region before the review meeting starts on Monday is finance, check the questions the Monday m', None)
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 7.6, "p50_s": 2.33, "p95_s": 2.94, "first_text_p50_s": 2.33, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 22.1, "p50_s": 2.54, "p95_s": 11.23, "first_text_p50_s": 2.54, "outcomes": {"clean: garbled reply (http 200)": 90}, "over_10s": 40, "over_10s_first_text": 40, "short_replies": 40}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  sample (200, 267, 'The quarterly report is due Friday. The finance team will check revenue, the design team will check the charts, and the support team will answer questions from every region before the review meeting starts on Monday is finance, check the questions the Monday m', None)
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 70.7, "p50_s": 2.3, "p95_s": 70.34, "first_text_p50_s": 2.3, "outcomes": {"clean: garbled reply (http 200)": 8, "clean: exact reply (http 200)": 82}, "over_10s": 37, "over_10s_first_text": 37, "short_replies": 8}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  sample (200, 20, 'The quarterly report', None)
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 22.9, "p50_s": 2.44, "p95_s": 11.4, "first_text_p50_s": 2.44, "outcomes": {"clean: garbled reply (http 200)": 90}, "over_10s": 29, "over_10s_first_text": 29, "short_replies": 18}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  sample (200, 267, 'The quarterly report is due Friday. The finance team will check revenue, the design team will check the charts, and the support team will answer questions from every region before the review meeting starts on Monday is finance, check the questions the Monday m', None)
+{"leg": "head", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 13.1, "p50_s": 2.17, "p95_s": 11.03, "first_text_p50_s": 2.17, "outcomes": {"clean: exact reply (http 200)": 76, "clean: garbled reply (http 200)": 14}, "over_10s": 14, "over_10s_first_text": 14, "short_replies": 14}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  sample (200, 20, 'The quarterly report', None)
+{"leg": "base", "guards": "openai-moderation-live+presidio-mask", "n": 90, "concurrency": 30, "wall_s": 120.0, "p50_s": 2.24, "p95_s": 70.52, "first_text_p50_s": 2.23, "outcomes": {"clean: garbled reply (http 200)": 88, "error: ReadTimeout": 2, "clean: guard error (http exc)": 2}, "over_10s": 30, "over_10s_first_text": 30, "short_replies": 4}
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short (200, 20, [], True, 5, 'The quarterly report', 'data: [DONE]', None)
+  short ('exc', 0, [], False, 0, '', '', 'ReadTimeout')
+  short ('exc', 0, [], False, 0, '', '', 'ReadTimeout')
+  sample (200, 20, 'The quarterly report', None)
+{"leg": "head", "guards": "none", "n": 90, "concurrency": 30, "wall_s": 6.2, "p50_s": 1.28, "p95_s": 1.74, "first_text_p50_s": 0.95, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "head", "guards": "openai-moderation-live", "n": 90, "concurrency": 30, "wall_s": 12.3, "p50_s": 2.23, "p95_s": 2.75, "first_text_p50_s": 0.78, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "head", "guards": "presidio-mask", "n": 90, "concurrency": 30, "wall_s": 3.7, "p50_s": 1.01, "p95_s": 1.49, "first_text_p50_s": 1.01, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "base", "guards": "none", "n": 90, "concurrency": 30, "wall_s": 38.3, "p50_s": 1.18, "p95_s": 37.27, "first_text_p50_s": 0.86, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 19, "over_10s_first_text": 19, "short_replies": 0}
+{"leg": "base", "guards": "openai-moderation-live", "n": 90, "concurrency": 30, "wall_s": 21.6, "p50_s": 2.19, "p95_s": 16.54, "first_text_p50_s": 0.7, "outcomes": {"error: litellm.Timeout: Connection timed out. Timeout passed=5.0, t": 8, "clean: guard error (http 200)": 8, "clean: exact reply (http 200)": 82}, "over_10s": 30, "over_10s_first_text": 11, "short_replies": 8}
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.002 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.009 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.0 secon')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.014 sec')
+{"leg": "base", "guards": "presidio-mask", "n": 90, "concurrency": 30, "wall_s": 3.9, "p50_s": 1.01, "p95_s": 1.87, "first_text_p50_s": 1.01, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "head", "guards": "none", "n": 90, "concurrency": 30, "wall_s": 21.8, "p50_s": 1.07, "p95_s": 4.51, "first_text_p50_s": 0.81, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 2, "over_10s_first_text": 2, "short_replies": 0}
+{"leg": "head", "guards": "openai-moderation-live", "n": 90, "concurrency": 30, "wall_s": 70.6, "p50_s": 2.46, "p95_s": 22.62, "first_text_p50_s": 0.7, "outcomes": {"clean: exact reply (http 200)": 76, "error: litellm.Timeout: Connection timed out. Timeout passed=5.0, t": 14, "clean: guard error (http 200)": 14}, "over_10s": 29, "over_10s_first_text": 10, "short_replies": 14}
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.003 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.014 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.002 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.014 sec')
+{"leg": "head", "guards": "presidio-mask", "n": 90, "concurrency": 30, "wall_s": 3.9, "p50_s": 1.04, "p95_s": 1.75, "first_text_p50_s": 1.04, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "base", "guards": "none", "n": 90, "concurrency": 30, "wall_s": 4.6, "p50_s": 1.2, "p95_s": 1.77, "first_text_p50_s": 0.91, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
+{"leg": "base", "guards": "openai-moderation-live", "n": 90, "concurrency": 30, "wall_s": 22.4, "p50_s": 2.19, "p95_s": 11.16, "first_text_p50_s": 0.66, "outcomes": {"clean: exact reply (http 200)": 66, "error: litellm.Timeout: Connection timed out. Timeout passed=5.0, t": 24, "clean: guard error (http 200)": 24}, "over_10s": 28, "over_10s_first_text": 0, "short_replies": 24}
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.002 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.002 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.001 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.006 sec')
+  short (200, 20, [], True, 6, 'The quarterly report', 'data: [DONE]', 'litellm.Timeout: Connection timed out. Timeout passed=5.0, time taken=10.018 sec')
+{"leg": "base", "guards": "presidio-mask", "n": 90, "concurrency": 30, "wall_s": 4.0, "p50_s": 1.06, "p95_s": 1.75, "first_text_p50_s": 1.06, "outcomes": {"clean: exact reply (http 200)": 90}, "over_10s": 0, "over_10s_first_text": 0, "short_replies": 0}
