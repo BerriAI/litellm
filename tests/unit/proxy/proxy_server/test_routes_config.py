@@ -81,6 +81,37 @@ def test_config_update_happy_admin(client, auth_as, mock_prisma, monkeypatch):
     assert normalize(response.json()) == {"message": "Config updated successfully"}
 
 
+def test_editing_slack_keeps_hidden_and_untouched_destinations_from_storage(client, auth_as, mock_prisma, monkeypatch):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    saved = {
+        "agent_change_proposed": "os.environ/REVIEW_URL",
+        "agent_change_decided": ["https://example.invalid/one", "https://example.invalid/two"],
+        "budget_alerts": "os.environ/BUDGET_URL",
+    }
+    table.find_first.return_value = MagicMock(
+        param_value={"alerting": ["email"], "alert_to_webhook_url": saved, "alert_types": ["agent_change_proposed"]}
+    )
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "proxy_config", MagicMock(add_deployment=AsyncMock()))
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/update",
+            params={"alert_route_scope": ["budget_alerts", "llm_exceptions"]},
+            json={
+                "general_settings": {"alert_to_webhook_url": {"llm_exceptions": ""}, "alert_types": ["budget_alerts"]}
+            },
+        )
+    assert response.status_code == 200
+    assert json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"]) == {
+        "alerting": ["email", "slack"],
+        "alert_to_webhook_url": {**saved, "llm_exceptions": ""},
+        "alert_types": ["agent_change_proposed", "budget_alerts"],
+    }
+
+
 def test_config_update_persists_optional_pre_call_checks(client, auth_as, mock_prisma, monkeypatch):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles

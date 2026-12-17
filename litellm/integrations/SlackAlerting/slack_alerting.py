@@ -61,6 +61,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
@@ -81,6 +82,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -216,6 +218,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -1307,11 +1310,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 
@@ -1334,7 +1335,7 @@ Model Info:
         if response.status_code == 200:
             return True
         else:
-            print("Error sending webhook alert. Error=", response.text)  # noqa: T201
+            verbose_proxy_logger.warning("Webhook alert failed with HTTP %s", response.status_code)
 
         return False
 
@@ -1746,12 +1747,19 @@ Model Info:
             if _digest_webhook is None:
                 raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
 
-            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
+            change: Final = alert_type in (AlertType.agent_change_proposed, AlertType.agent_change_decided)
+            digest_key: Final = (
+                f"{alert_type_name_str}:{message}"
+                if change
+                else f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
+            )
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:
                     self.digest_buckets[digest_key]["count"] += 1
                     self.digest_buckets[digest_key]["last_time"] = now
+                elif change and len(self.digest_buckets) >= ChangeAlerts.CAPACITY:
+                    verbose_proxy_logger.warning("Dropping agent change alert: digest queue full")
                 else:
                     self.digest_buckets[digest_key] = DigestEntry(
                         alert_type=alert_type_name_str,

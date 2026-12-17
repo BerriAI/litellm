@@ -1180,7 +1180,7 @@ from litellm.secret_managers.main import (
     secret_manager_would_be_consulted,
     str_to_bool,
 )
-from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingArgs
+from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES, AlertType, SlackAlertingArgs
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.llms.anthropic import (
     AnthropicMessagesRequest,
@@ -21103,6 +21103,26 @@ async def invitation_delete(
 
 
 #### CONFIG MANAGEMENT ####
+def _scoped_alert_update(
+    existing: Mapping[str, JsonValue], incoming: Mapping[str, JsonValue], scope: Sequence[AlertType]
+) -> Mapping[str, JsonValue]:
+    active: Final = incoming.get("alert_types")
+    routes: Final = incoming.get("alert_to_webhook_url")
+    previous: Final = existing.get("alert_types", [kind.value for kind in DEFAULT_ALERT_TYPES])
+    saved: Final = existing.get("alert_to_webhook_url")
+    if not isinstance(active, list) or not isinstance(routes, dict):
+        raise HTTPException(status_code=400, detail="Provide both alert types and webhook routes.")
+    if any(key not in scope for key in (*active, *routes)):
+        raise HTTPException(status_code=400, detail="Unknown alert in the selected scope.")
+    if not isinstance(previous, list) or (saved is not None and not isinstance(saved, dict)):
+        raise HTTPException(status_code=400, detail="Reload alert settings before saving.")
+    return {
+        **incoming,
+        "alert_types": [*(key for key in previous if key not in scope), *active],
+        "alert_to_webhook_url": {**(saved or {}), **routes},
+    }
+
+
 @router.post(
     "/config/update",
     openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
@@ -21114,6 +21134,7 @@ async def update_config(
     config_info: ConfigYAML,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    alert_route_scope: Annotated[tuple[AlertType, ...] | None, fastapi.Query()] = None,
 ):
     """
     For Admin UI - allows admin to update config via UI.
@@ -21227,7 +21248,14 @@ async def update_config(
         if config_info.general_settings is not None:
             existing = await _read_section("general_settings")
             before_general_settings: Final = copy.deepcopy(existing)
-            for k, v in requested_general_settings.items():
+            changes: Final = (
+                _scoped_alert_update(
+                    _CONFIG_SECTION_VALUES.validate_python(existing), requested_general_settings, alert_route_scope
+                )
+                if alert_route_scope is not None
+                else requested_general_settings
+            )
+            for k, v in changes.items():
                 if k == "alert_to_webhook_url":
                     if "alerting" not in existing:
                         existing["alerting"] = ["slack"]
@@ -22384,16 +22412,27 @@ def _hidden_runtime_callback_names(configured_callback_names: frozenset[str]) ->
     )
 
 
+class _CallbackConfig(TypedDict):
+    status: ReadOnly[str]
+    callbacks: ReadOnly[Sequence[Mapping[str, object]]]
+    alerts: ReadOnly[Sequence[Mapping[str, object]]]
+    active_alerting_destinations: ReadOnly[tuple[object, ...]]
+    enable_change_requests: NotRequired[ReadOnly[bool]]
+    router_settings: ReadOnly[Mapping[str, object]]
+    available_callbacks: ReadOnly[AllCallbacks]
+
+
 @router.get(
     "/get/config/callbacks",
     openapi_extra=route_category(RouteCategory.MANAGEMENT),
+    response_model=None,
     tags=["config.yaml"],
     include_in_schema=False,
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_config(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> _CallbackConfig:
     """
     For Admin UI - allows admin to view config via UI
     # return the callbacks and the env variables for the callback
@@ -22405,7 +22444,9 @@ async def get_config(
 
         config_data: Final = await proxy_config.get_config()
         _litellm_settings: Final = config_data.get("litellm_settings", {})
-        _general_settings: Final = config_data.get("general_settings", {})
+        _general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(
+            _GENERAL_SETTINGS_VIEW.validate_python(config_data).get("general_settings") or {}
+        )
         environment_variables: Final = config_data.get("environment_variables", {})
 
         is_full_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
@@ -22490,18 +22531,24 @@ async def get_config(
         _data_to_return = _apply_callback_role_gate(_data_to_return, is_full_admin)
 
         # Check if slack alerting is on
-        _alerting: Final = _general_settings.get("alerting", [])
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+        _alerting: Final = tuple(iter_items(_general_settings.get("alerting") or ()))
         alerting_data: Final = []
-        if "slack" in _alerting:
+        if "slack" in _alerting or "alert_to_webhook_url" in _general_settings or "alert_types" in _general_settings:
             _slack_values, _ = resolve_fields(
                 SLACK_DESCRIPTORS, environment_variables, os.environ, empty_db_is_set=True
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.alert_types
-            _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
+            _alerting_types: Final = _general_settings.get(
+                "alert_types", proxy_logging_obj.slack_alerting_instance.alert_types
+            )
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
-                proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
+                _general_settings.get(
+                    "alert_to_webhook_url", proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url
+                ),
+                is_full_admin,
             )
             alerting_data.append(
                 {
@@ -22538,11 +22585,11 @@ async def get_config(
         else:
             _router_settings = llm_router.settings().as_dict()
 
-        return {
+        response: Final[_CallbackConfig] = {
             "status": "success",
             "callbacks": _data_to_return,
             "alerts": alerting_data,
-            "active_alerting_destinations": tuple(_alerting),
+            "active_alerting_destinations": _alerting,
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
         }
@@ -22551,6 +22598,7 @@ async def get_config(
         if isinstance(e, ProxyException):
             raise
         raise proxy_exception_for(e, default_status_code=status.HTTP_500_INTERNAL_SERVER_ERROR) from e
+    return {**response, "enable_change_requests": True} if change_requests_enabled() else response
 
 
 @router.get(
