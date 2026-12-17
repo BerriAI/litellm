@@ -8,6 +8,7 @@ The handler processes the output transcribed text (input is audio, so no text to
 import asyncio
 import re
 import string
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
@@ -34,6 +35,7 @@ _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _LINE_SEPARATOR: Final = "\n"
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
 _SENTENCE_ENDS: Final = ".,;:!?"
+_WORD_END_MARKS: Final = _SENTENCE_ENDS + "…。、，．！？；："
 _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
@@ -392,10 +394,14 @@ def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
     return tuple((token.strip(string.punctuation) or token).casefold() for token in tokens)
 
 
+def _is_punctuation(character: str) -> bool:
+    return unicodedata.category(character)[0] in "PS"
+
+
 def _punctuation_around(token: str) -> tuple[str, str]:
-    start: Final = len(token) - len(token.lstrip(string.punctuation))
-    end: Final = start + len(token.strip(string.punctuation))
-    return token[:start], token[end:]
+    lead: Final = "".join(takewhile(_is_punctuation, token))
+    trail: Final = "".join(takewhile(_is_punctuation, reversed(token[len(lead) :])))[::-1]
+    return lead, trail
 
 
 def _changed(original: str, change: str) -> bool:
@@ -1048,7 +1054,7 @@ def _tidied(original: str, text: str, punctuated: bool) -> str:
     collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
     spaced: Final = collapsed if _SPACE_BY_UNSPACED.search(original) else _SPACE_BY_UNSPACED.sub("", collapsed)
     trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
-    if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS:
+    if punctuated or original.rstrip()[-1] in _WORD_END_MARKS:
         return trimmed
     return trimmed.rstrip(_SENTENCE_ENDS) or trimmed
 

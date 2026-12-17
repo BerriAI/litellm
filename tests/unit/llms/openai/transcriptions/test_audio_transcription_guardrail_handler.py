@@ -2289,6 +2289,48 @@ class TestPIIMaskingScenario:
                 "…",
                 ["it", "is", "well", "known", "ok"],
             ),
+            (
+                "it is well-known... ok",
+                ("it", "is", "well", "known...", "ok"),
+                "...",
+                "…",
+                ["it", "is", "well", "known…", "ok"],
+            ),
+            (
+                "it is well-known… ok",
+                ("it", "is", "well", "known…", "ok"),
+                "…",
+                "...",
+                ["it", "is", "well", "known...", "ok"],
+            ),
+            (
+                "say 'non-stop' now",
+                ("say", "'non", "stop'", "now"),
+                "'",
+                "’",
+                ["say", "’non", "stop’", "now"],
+            ),
+            (
+                "say ’non-stop’ now",
+                ("say", "’non", "stop’", "now"),
+                "’",
+                "'",
+                ["say", "'non", "stop'", "now"],
+            ),
+            (
+                "call (non-commercial) now",
+                ("call", "(non", "commercial)", "now"),
+                "(non-commercial)",
+                "（non-commercial）",
+                ["call", "（non", "commercial）", "now"],
+            ),
+            (
+                "text 你好-世界。 ok",
+                ("text", "你好", "世界。", "ok"),
+                "。",
+                ".",
+                ["text", "你好", "世界.", "ok"],
+            ),
         ],
     )
     async def test_a_punctuation_change_on_a_word_spoken_in_parts_keeps_every_part(
@@ -2315,6 +2357,43 @@ class TestPIIMaskingScenario:
 
         assert result.text == text.replace(old, new)
         assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    async def test_a_full_stop_on_the_last_unpunctuated_word_keeps_the_guardrail_comma_off_other_words(self):
+        class FirstTextOnlyMaskAndComma(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [inputs["texts"][0].replace(";", ",").replace("王明", "[PERSON]")]}
+
+        spoken: Final = ("你好", "我", "叫", "王明", "我的", "密", "码", "是", "12", "3", "谢谢。")
+        response: Final = TranscriptionResponse(
+            text="你好;我叫王明;我的密码是123;谢谢。",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyMaskAndComma(guardrail_name="first_text_mask_and_comma")
+        )
+
+        assert result.text == "你好,我叫[PERSON],我的密码是123,谢谢。"
+        assert [word["word"] for word in result.words] == [
+            "你好",
+            "我",
+            "叫",
+            "[PERSON]",
+            "我的",
+            "密",
+            "码",
+            "是",
+            "12",
+            "3",
+            "谢谢。",
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
