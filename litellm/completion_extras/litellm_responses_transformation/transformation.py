@@ -748,6 +748,15 @@ def _completed_commentary_annotations(chunk: _StreamEvent) -> tuple[Mapping[str,
     return output_commentary_annotations(as_object_list(response.get("output")) or ())
 
 
+def _stream_content_index(chunk: _StreamEvent) -> int:
+    content_index: Final = chunk.get("content_index")
+    return content_index if isinstance(content_index, int) and not isinstance(content_index, bool) else 0
+
+
+_CONTENT_PART_TEXT_EVENTS: Final = (
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value,
+    ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value,
+)
 _TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
@@ -859,7 +868,7 @@ def _reasoning_done_stream_chunk(
     )
 
 
-def _shift_annotation(annotation: ChatCompletionAnnotation, offset: int) -> ChatCompletionAnnotation:
+def _shift_annotation(annotation: Mapping[str, object], offset: int) -> ChatCompletionAnnotation:
     shifted: Final = {
         key: value + offset if key in ("start_index", "end_index") and isinstance(value, int) else value
         for key, value in annotation.items()
@@ -2657,11 +2666,15 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._commentary_texts: tuple[tuple[int | None, io.StringIO], ...] = ()
+        self._note_part_starts: Mapping[tuple[int, int], int] = MappingProxyType({})
+        self._note_citations: tuple[tuple[int, ChatCompletionAnnotation], ...] = ()
         self._released_note_count: int = 0
         self._notes_released_as_commentary: bool = False
         self._notes_released_as_content: bool = False
         self._answer_streamed: bool = False
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._streamed_content_length: int = 0
+        self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
         self._stream_end: Exception | None = None
 
     def __next__(self) -> Union["GenericStreamingChunk", "ModelResponseStream"]:
@@ -2728,6 +2741,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item_phase: Phase | None = None,
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
+        annotation_offset: int = 0,
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2740,6 +2754,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             structured_output: Only the first answer item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
+            annotation_offset: Length of the content streamed before the annotated content part
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -2936,6 +2951,22 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 ],
                 provider_specific_fields={PHASE_FIELD: item_phase} if item_phase is not None else None,
             )
+        elif event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value:
+            annotation: Final = require_attributes(stream_event, _StreamEvent, "get").get("annotation")
+            citation: Final = _STREAM_ITEM.validate_python(annotation) if isinstance(annotation, dict) else None
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(
+                            annotations=[_shift_annotation(citation, annotation_offset)]
+                            if citation is not None and citation.get("type") == "url_citation"
+                            else None
+                        ),
+                        finish_reason=None,
+                    )
+                ]
+            )
         elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
             return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
         elif event_type == "response.reasoning_summary_text.delta":
@@ -3053,7 +3084,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         commentary_delta: Final = self._buffer_commentary(event)
         translated: Final = (
             self._empty_content_chunk()
-            if commentary_delta or self._is_text_delta_after_structured_answer(event)
+            if commentary_delta or self._is_message_content_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
@@ -3066,6 +3097,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item_phase=self._item_phase(event),
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
+                annotation_offset=self._content_part_offset(event),
             )
         )
         if translated.choices[0].delta.content:
@@ -3077,7 +3109,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
-        return self._with_served_service_tier(self._with_stream_scoped_id(self._release_commentary(event, translated)))
+        released: Final = self._release_commentary(event, translated)
+        self._streamed_content_length += sum(len(choice.delta.content or "") for choice in released.choices)
+        return self._with_served_service_tier(self._with_stream_scoped_id(released))
 
     def _buffer_commentary(self, chunk: _StreamEvent) -> bool:
         event: Final = _responses_event_type(chunk)
@@ -3085,15 +3119,29 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         item: Final = as_str_mapping(chunk.get("item"))
         if event == "response.output_item.added" and item and item.get("phase") == "commentary":
             self._commentary_texts = (*self._commentary_texts, (index, io.StringIO()))
-        if event != "response.output_text.delta":
+        if event not in _CONTENT_PART_TEXT_EVENTS:
             return False
+        position: Final = next(
+            (
+                position
+                for position, (note_index, _) in reversed(tuple(enumerate(self._commentary_texts)))
+                if note_index == index
+            ),
+            None,
+        )
+        if position is None:
+            return False
+        note: Final = self._commentary_texts[position][1]
+        part: Final = (position, _stream_content_index(chunk))
+        if part not in self._note_part_starts:
+            self._note_part_starts = MappingProxyType({**self._note_part_starts, part: len(note.getvalue())})
         text: Final = chunk.get("delta")
-        if not isinstance(text, str):
-            return False
-        note: Final = next((buffer for position, buffer in reversed(self._commentary_texts) if position == index), None)
-        if note is None:
-            return False
-        note.write(text)
+        annotation: Final = chunk.get("annotation")
+        if isinstance(text, str):
+            note.write(text)
+        elif isinstance(annotation, dict) and annotation.get("type") == "url_citation":
+            citation: Final = _shift_annotation(_STREAM_ITEM.validate_python(annotation), self._note_part_starts[part])
+            self._note_citations = (*self._note_citations, (position, citation))
         return True
 
     def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
@@ -3111,18 +3159,37 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         texts: Final = (note.getvalue() for _, note in self._commentary_texts[self._released_note_count :])
         return "\n\n".join(text for text in texts if text)
 
+    def _held_note_starts(self) -> Mapping[int, int]:
+        held: Final = tuple(
+            (position, len(note.getvalue()))
+            for position, (_, note) in enumerate(self._commentary_texts)
+            if position >= self._released_note_count and note.getvalue()
+        )
+        starts: Final = accumulate((length + 2 for _, length in held), initial=0)
+        return dict(zip((position for position, _ in held), starts))
+
     def _with_held_notes(
         self, translated: "ModelResponseStream", terminal_event: _StreamEvent | None
     ) -> "ModelResponseStream":
         choice: Final = translated.choices[0]
         terminal: Final = terminal_event is not None
         text: Final = self._held_notes()
+        note_starts: Final = self._held_note_starts()
         self._released_note_count = len(self._commentary_texts)
         notes_in_content: Final = self._notes_released_as_content
         if text and not self._answer_streamed:
             self._notes_released_as_content = True
+            content_start: Final = self._streamed_content_length + (2 if notes_in_content else 0)
+            citations: Final = [
+                _shift_annotation(citation, content_start + note_starts[position])
+                for position, citation in self._note_citations
+                if position in note_starts
+            ]
             content_delta: Final = choice.delta.model_copy(
-                update={"content": ("\n\n" if notes_in_content else "") + text}
+                update={
+                    "content": ("\n\n" if notes_in_content else "") + text,
+                    **({"annotations": citations} if citations else {}),
+                }
             )
             return translated.model_copy(
                 update={
@@ -3166,15 +3233,27 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             return event
         return {**fields, "response": {**response, "usage": filled}}
 
-    def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
+    def _is_message_content_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first answer item is the whole document, so
-        text from any later message item is dropped, matching the non-stream fold."""
+        text and annotations from any later message item are dropped, matching the non-stream fold."""
         return (
             self._structured_output
             and self._first_message_item_done
             and _responses_event_type(chunk)
-            in (ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value, ResponsesAPIStreamEvents.REFUSAL_DELTA.value)
+            in (ResponsesAPIStreamEvents.REFUSAL_DELTA.value, *_CONTENT_PART_TEXT_EVENTS)
         )
+
+    def _content_part_offset(self, chunk: _StreamEvent) -> int:
+        """Annotation indices count from the start of their own content part, while the stream
+        joins every part into one content string, as the non-stream fold does."""
+        if _responses_event_type(chunk) not in _CONTENT_PART_TEXT_EVENTS:
+            return 0
+        part: Final = (_stream_output_index(chunk) or 0, _stream_content_index(chunk))
+        if part not in self._content_part_offsets:
+            self._content_part_offsets = MappingProxyType(
+                {**self._content_part_offsets, part: self._streamed_content_length}
+            )
+        return self._content_part_offsets[part]
 
     @staticmethod
     def _empty_content_chunk() -> "ModelResponseStream":
