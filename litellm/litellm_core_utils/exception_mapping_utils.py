@@ -34,7 +34,13 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
-from litellm.litellm_core_utils.error_wording import mentions_context_window_exceeded, mentions_rate_limit
+from litellm.litellm_core_utils.error_wording import (
+    mentions_context_window_exceeded,
+    mentions_invalid_api_key,
+    mentions_overloaded,
+    mentions_rate_limit,
+    mentions_timeout,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
@@ -806,14 +812,14 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
-    elif "overloaded_error" in error_str or "Overloaded" in error_str:
+    elif mentions_overloaded(error_str):
         raise InternalServerError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
             provider_status_code=_anthropic_overload_status(original_exception),
         )
-    if "Invalid API Key" in error_str:
+    if mentions_invalid_api_key(error_str):
         raise AuthenticationError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -3006,11 +3012,7 @@ def exception_type(
             echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
 
             if not echoes_the_request and (
-                isinstance(original_exception, httpx.TimeoutException)
-                or "Request Timeout Error" in error_str
-                or "Request timed out" in error_str
-                or "Timed out generating response" in error_str
-                or "The read operation timed out" in error_str
+                isinstance(original_exception, httpx.TimeoutException) or mentions_timeout(error_str)
             ):
                 exception_mapping_worked = True
 

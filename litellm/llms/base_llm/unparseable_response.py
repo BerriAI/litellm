@@ -9,10 +9,23 @@ import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from pydantic_core import InitErrorDetails
 
-from litellm.litellm_core_utils.error_wording import mentions_context_window_exceeded, mentions_rate_limit
+from litellm.litellm_core_utils.error_wording import (
+    mentions_context_window_exceeded,
+    mentions_invalid_api_key,
+    mentions_overloaded,
+    mentions_rate_limit,
+    mentions_timeout,
+)
 
 _FIELD_NAME: Final = re.compile(r"[A-Za-z_][\w\-\[\],]{0,63}")
 _MAX_LISTED_PROBLEMS: Final = 5
+_TEXT_PAGE_NOTES: Final = (
+    (mentions_rate_limit, "; the reply text reads as a rate limit"),
+    (mentions_context_window_exceeded, "; the reply text says the input is longer than the model's context length"),
+    (mentions_timeout, "; the reply text says Request timed out"),
+    (mentions_overloaded, "; the reply text says the provider is Overloaded"),
+    (mentions_invalid_api_key, "; the reply text says Invalid API Key"),
+)
 
 
 class UnparseableReplyError(ValueError):
@@ -118,14 +131,7 @@ def reply_wording_note(reply: object) -> str:
         return f"; the reply holds the provider's error {json.dumps(error, ensure_ascii=False)}"
     if not isinstance(reply, str) or reply.lstrip().startswith(("{", "[")):
         return ""
-    return "".join(
-        (
-            "; the reply text reads as a rate limit" if mentions_rate_limit(reply) else "",
-            "; the reply text says the input is longer than the model's context length"
-            if mentions_context_window_exceeded(reply)
-            else "",
-        )
-    )
+    return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(reply))
 
 
 def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:

@@ -5,7 +5,9 @@ import httpx
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
+import litellm
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers, exception_type
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.unparseable_response import (
     UnparseableReplyError,
     parse_failure_reason,
@@ -157,6 +159,43 @@ def test_a_2xx_text_page_reporting_a_context_window_overflow_is_still_classified
     assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
     assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is False
     assert content.decode().strip() not in message
+
+
+def _mapped_parse_failure(content: bytes) -> Exception:
+    message: Final = unparseable_response_message(_reply(200, content), _json_decode_error(content))
+    try:
+        exception_type(
+            model="claude-haiku-5-5",
+            original_exception=AnthropicError(status_code=200, message=message),
+            custom_llm_provider="anthropic",
+        )
+    except Exception as mapped:
+        return mapped
+    raise AssertionError("expected exception_type to raise")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(f"Request timed out. {_REPLY_TEXT}".encode(), litellm.Timeout, id="timeout-page"),
+        pytest.param(f"Overloaded {_REPLY_TEXT}".encode(), litellm.InternalServerError, id="overloaded-page"),
+        pytest.param(f"Invalid API Key {_REPLY_TEXT}".encode(), litellm.AuthenticationError, id="invalid-key-page"),
+    ],
+)
+def test_a_2xx_text_page_keeps_the_error_class_its_wording_implies(content: bytes, expected: type[Exception]) -> None:
+    mapped: Final = _mapped_parse_failure(content)
+
+    assert isinstance(mapped, expected)
+    assert _REPLY_TEXT not in str(mapped)
+
+
+def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class() -> None:
+    content: Final = b'{"choices":[{"message":{"content":"Request timed out. Overloaded. Invalid API Key'
+
+    mapped: Final = _mapped_parse_failure(content)
+
+    assert isinstance(mapped, litellm.APIConnectionError)
+    assert not isinstance(mapped, litellm.Timeout)
 
 
 @pytest.mark.parametrize(

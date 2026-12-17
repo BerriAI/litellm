@@ -18,6 +18,15 @@ _CONTEXT_WINDOW_WORDING: Final = (
     "prompt is too long",
 )
 
+_TIMEOUT_WORDING: Final = (
+    "Request Timeout Error",
+    "Request timed out",
+    "Timed out generating response",
+    "The read operation timed out",
+)
+
+_OVERLOADED_WORDING: Final = ("overloaded_error", "Overloaded")
+
 
 def mentions_rate_limit(text: str) -> bool:
     return _RATE_LIMIT_WORDING.search(text) is not None
@@ -34,3 +43,15 @@ def mentions_context_window_exceeded(text: str) -> bool:
         or ("maximum input length is" in lowered and "tokens" in lowered)
         or ("input too long:" in lowered and "input tokens, limit is" in lowered)
     )
+
+
+def mentions_timeout(text: str) -> bool:
+    return any(phrase in text for phrase in _TIMEOUT_WORDING)
+
+
+def mentions_overloaded(text: str) -> bool:
+    return any(phrase in text for phrase in _OVERLOADED_WORDING)
+
+
+def mentions_invalid_api_key(text: str) -> bool:
+    return "Invalid API Key" in text
