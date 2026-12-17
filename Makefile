@@ -4,8 +4,8 @@
 .PHONY: help test test-unit test-unit-llms test-unit-proxy-guardrails test-unit-proxy-core test-unit-proxy-misc test-unit-proxy-root \
 	test-unit-integrations test-unit-core-utils test-unit-other test-unit-root \
 	test-proxy-unit-a test-proxy-unit-b test-integration test-unit-helm \
-	test-rust-extension rust-sqlx-prepare \
-	info lint lint-inner lint-dev lint-checks format \
+	test-rust-extension rust-sqlx-prepare lint-rust-clippy \
+	info lint lint-inner lint-dev lint-checks check-light format \
 	lint-basedpyright lint-e2e-basedpyright lint-type-discipline \
 	lint-ruff-strict lint-gate lint-test-quality lint-openapi-docs \
 	install-dev install-proxy-dev install-test-deps install-hooks \
@@ -25,6 +25,7 @@ help:
 	@echo "  make install-hooks      - Install git hooks (Conventional Commits)"
 	@echo "  make check              - Run CI-equivalent lint on staged files, or on the diff vs the base branch when nothing is staged"
 	@echo "  make pre-commit         - Legacy alias for make check"
+	@echo "  make check-light        - Seconds-long pre-push lint over only the changed Python files (CI still runs the whole-tree gates)"
 	@echo "  make format             - Apply ruff format code formatting"
 	@echo "  make format-check       - Check ruff format code formatting (matches CI)"
 	@echo "  make lint               - Run all linting (Ruff, basedpyright, format check, circular imports, import safety)"
@@ -54,7 +55,8 @@ help:
 	@echo "  make test-integration   - Run integration tests"
 	@echo "  make test-unit-helm     - Run helm unit tests"
 	@echo "  make test-rust-extension - Build the Rust extension and run its public Python tests"
-	@echo "  make rust-sqlx-prepare  - Refresh litellm/rust/crates/db/.sqlx against a migrated Postgres container"
+	@echo "  make rust-sqlx-prepare  - Refresh litellm/rust/crates/repositories/.sqlx against a migrated Postgres container"
+	@echo "  make lint-rust-clippy   - Run clippy on the Rust workspace the way CI does (tests may spawn bare tasks)"
 	@echo ""
 	@echo "Heavy targets (check, lint) queue for LITELLM_GATE_SLOTS machine-wide"
 	@echo "slots (default 2; 0 disables) so parallel sessions don't thrash one machine."
@@ -278,9 +280,20 @@ check:
 check-inner: bootstrap
 	./litellm/scripts/pre_commit_lint.sh
 
+# The gates' "no rule may grow" comparison narrowed to the changed Python files, so it
+# takes seconds instead of minutes. It cannot see an error the change causes in a file
+# it didn't touch, so make check and CI stay the final word.
+check-light: install-dev
+	@$(UV_RUN) python litellm/scripts/light_check.py --base "$(BASE_REF)"
+
 pre-commit:
 	@echo "make pre-commit is a legacy alias; use make check" >&2
 	@$(MAKE) check
+
+# Mirrors the rust-lint job in .github/workflows/test-rust.yml
+lint-rust-clippy:
+	cd litellm/rust && cargo clippy --workspace --lib --bins --examples --locked -- -D warnings
+	cd litellm/rust && cargo clippy --workspace --tests --benches --locked -- -D warnings -A clippy::disallowed_methods
 
 # Testing targets
 test-rust-extension:
@@ -293,7 +306,7 @@ test-rust-extension:
 	$(UV) pip install --python "$$temporary/venv/bin/python" --no-deps "$$1" && \
 	"$$temporary/venv/bin/python" -I -m mypy.stubtest \
 		--mypy-config-file tests/unit/rust_bridge/stubtest.ini \
-		litellm.rust_bridge._native && \
+		litellm.rust_bridge._rust && \
 	LITELLM_LOCAL_MODEL_COST_MAP=True \
 	"$$temporary/venv/bin/python" -I -m pytest --import-mode=importlib -m requires_rust_extension tests/test_litellm_rust
 

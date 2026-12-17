@@ -14,7 +14,13 @@ from litellm_proxy_extras.request_log_indexes import ensure_request_log_indexes
 from psycopg import sql
 
 from litellm.models.alert import AlertDetection, DeprecationEvidence, PromptCacheEvidence
-from litellm.models.performance_alert import FREE_ALERT_LIMIT, SweepOwnershipLostError, SweepState
+from litellm.models.performance_alert import (
+    DEFAULT_THRESHOLDS,
+    FREE_ALERT_LIMIT,
+    PerformanceAlertThresholds,
+    SweepOwnershipLostError,
+    SweepState,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.performance_alerts import run_performance_alerts
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -97,6 +103,7 @@ class Fixture:
 
     async def sweep(self) -> None:
         for _ in range(20):
+            write_rows('UPDATE "LiteLLM_PerformanceAlertState" SET next_run_at = now()', ())
             await run_performance_alerts(self.repository, interval=timedelta(0), now=lambda: NOW)
             state = read_rows(
                 'SELECT completed_at IS NOT NULL AS completed FROM "LiteLLM_PerformanceAlertState" WHERE id = 1', ()
@@ -143,6 +150,38 @@ async def fixture() -> AsyncIterator[Fixture]:
             write_rows('DELETE FROM "LiteLLM_PerformanceAlertState"', ())
         finally:
             await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_thresholds_persist_and_change_detection_but_free_uses_defaults(fixture: Fixture) -> None:
+    from litellm.repositories.config_repository import ConfigRepository
+
+    config: Final = ConfigRepository(fixture.client, use_writer=True)
+    previous: Final = await config.get_param("performance_alert_thresholds")
+    custom: Final = PerformanceAlertThresholds.model_validate({"spend": {"multiplier": 2, "minimum_increase": 20}})
+    enterprise: Final = PerformanceAlertRepository(fixture.client, enterprise=True)
+    free: Final = PerformanceAlertRepository(fixture.client, enterprise=False)
+    resource: Final = f"{fixture.prefix}-custom-threshold"
+    _seed("team", resource, Day(spend=10), Day(spend=40))
+    try:
+        assert (await enterprise.set_thresholds(custom)).thresholds == custom
+        restarted: Final = PerformanceAlertRepository(fixture.client, enterprise=True)
+        assert (await restarted.monitoring()).thresholds == custom
+        assert (await free.monitoring()).thresholds == DEFAULT_THRESHOLDS
+        with pytest.raises(PermissionError, match="Enterprise"):
+            await free.set_thresholds(custom)
+        claim: Final = await free.claim(timedelta(0))
+        assert claim is not None
+        state: Final = SweepState(day=DAY, scope="team", cursor=fixture.prefix)
+        await free.evaluate_page(claim.owner, state, 25)
+        assert fixture.saved() == {}
+        await restarted.evaluate_page(claim.owner, state, 25)
+        assert fixture.saved() == {(resource, "spend"): ("team", "open")}
+    finally:
+        await config.set_param(
+            "performance_alert_thresholds",
+            previous.param_value if previous else DEFAULT_THRESHOLDS.model_dump(mode="json"),
+        )
 
 
 @pytest.mark.asyncio
@@ -208,6 +247,17 @@ async def test_a_resource_that_cannot_be_read_is_skipped_without_blocking_the_re
 async def test_only_one_of_many_concurrent_workers_gets_each_run(fixture: Fixture) -> None:
     claims: Final = await asyncio.gather(*(fixture.repository.claim(timedelta(minutes=5)) for _ in range(8)))
     assert sum(claim is not None for claim in claims) == 1
+
+
+@pytest.mark.asyncio
+async def test_claim_yields_when_another_worker_holds_the_state_row_lock(fixture: Fixture) -> None:
+    await fixture.repository.monitoring()
+    interval: Final = timedelta(minutes=5)
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as connection:
+        await connection.execute('SELECT id FROM "LiteLLM_PerformanceAlertState" WHERE id = 1 FOR UPDATE')
+        assert await fixture.repository.claim(interval) is None
+
+    assert await fixture.repository.claim(interval) is not None
 
 
 @pytest.mark.parametrize(("seconds_until_due", "claimed"), ((20, True), (60, False)))
@@ -283,6 +333,7 @@ async def test_opt_out_is_shared_and_config_false_cannot_be_overridden(fixture: 
         "alerts_used": 0,
         "alert_limit": None if os.environ.get("LITELLM_LICENSE") else FREE_ALERT_LIMIT,
         "disabled_by_config": False,
+        "thresholds": DEFAULT_THRESHOLDS.model_dump(mode="json"),
     }
     claim: Final = await fixture.repository.claim(timedelta(0))
     assert claim is not None

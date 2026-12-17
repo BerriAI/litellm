@@ -1,18 +1,20 @@
 "use client";
 
-import { ArrowRight, Plus, Rocket, Sparkles } from "lucide-react";
+import { ArrowRight, House, Plus, Rocket, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Page } from "@/components/shared/Page";
 import { PageHeader, PageHeaderControls, PageHeaderTitle } from "@/components/shared/PageHeader";
+import { WrappedHomeCard } from "@/components/Wrapped/Wrapped";
+import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
 import { Leaderboard, useBreakdown } from "@/app/(dashboard)/usage/_components/components/overview/BreakdownChart";
 import { Panel } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
 import UsageStatStrip from "@/app/(dashboard)/usage/_components/components/overview/UsageStatStrip";
 import { useBlogPosts } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { cardProvider, cardSummary, cardTitle, formatPublishedOn, latestLaunches } from "./homeContent";
 import { Logo } from "@/components/molecules/logo/Logo";
 import UpdatesFeed from "./UpdatesFeed";
@@ -21,17 +23,22 @@ import { HOME_USAGE_DAYS, useHomeUsage } from "./useHomeUsage";
 const LEADERBOARD = { metric: "tokens", dimension: "model_groups" } as const;
 
 export default function HomePage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { isViewOnly } = useAuthorized();
   const usage = useHomeUsage();
+  const blogHidden = useBlogPostsHidden();
   const blog = useBlogPosts();
   const launches = latestLaunches(blog.data?.posts ?? []);
+  const showWhatsNew = !blogHidden && (blog.isLoading || launches.length > 0);
   const { series, ranking } = useBreakdown(usage.results, LEADERBOARD, 8);
 
   return (
-    <Page>
+    <>
       <PageHeader>
-        <PageHeaderTitle>{t("home.page.title")}</PageHeaderTitle>
+        <PageHeaderTitle>
+          <House />
+          {t("home.page.title")}
+        </PageHeaderTitle>
         {!isViewOnly && (
           <PageHeaderControls>
             <Button render={<a href={uiHref("api-keys?create=true")} />}>
@@ -41,6 +48,8 @@ export default function HomePage() {
           </PageHeaderControls>
         )}
       </PageHeader>
+
+      <WrappedHomeCard />
 
       <section aria-label={t("home.page.usageAria", { days: HOME_USAGE_DAYS })}>
         {usage.failed ? (
@@ -61,9 +70,9 @@ export default function HomePage() {
         )}
       </section>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]">
+      <div className={cn("grid gap-6", !blogHidden && "xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]")}>
         <div className="flex min-w-0 flex-col gap-6">
-          {(blog.isLoading || launches.length > 0) && (
+          {showWhatsNew && (
             <section aria-labelledby="home-whats-new" data-testid="home-whats-new" className="flex flex-col gap-3">
               <div>
                 <h2 id="home-whats-new" className="flex items-center gap-2 text-lg font-semibold">
@@ -87,7 +96,7 @@ export default function HomePage() {
                         <div className="line-clamp-2 text-base font-semibold leading-tight">{cardTitle(post)}</div>
                         <p className="m-0 line-clamp-3 text-sm text-muted-foreground">{cardSummary(post)}</p>
                         <div className="mt-auto flex items-center justify-between pt-1 text-xs text-muted-foreground">
-                          <span>{formatPublishedOn(post.date)}</span>
+                          <span>{formatPublishedOn(post.date, i18n.language)}</span>
                           <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
                         </div>
                       </Card>
@@ -116,6 +125,6 @@ export default function HomePage() {
 
         <UpdatesFeed className="self-start" />
       </div>
-    </Page>
+    </>
   );
 }

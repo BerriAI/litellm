@@ -6,15 +6,82 @@ Wipes all .db files and admitted-series files on startup so workers start with a
 
 from __future__ import annotations
 
+import atexit
 import glob
 import os
 import re
+import shutil
+import tempfile
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import print_startup_message, verbose_proxy_logger
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
 
 _LIVE_GAUGE_PID: Final = re.compile(r"gauge_live[a-z]*_(\d+)\.db$")
+
+
+def prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml's ``litellm_settings`` names prometheus in any of its callback lists."""
+    if litellm_settings is None:
+        return False
+    configured: Final = tuple(
+        litellm_settings.get(key) for key in ("callbacks", "success_callback", "failure_callback")
+    )
+    return any(
+        setting == "prometheus"
+        if isinstance(setting, str)
+        else isinstance(setting, Sequence) and "prometheus" in setting
+        for setting in configured
+    )
+
+
+def configured_directory(environ: Mapping[str, str]) -> str | None:
+    """The multiprocess directory the operator set, under either spelling ``prometheus_client`` honors."""
+    return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
+
+
+_created_directories: Final[dict[str, int]] = {}  # mutable-ok: filled once at boot, read again at shutdown
+
+
+def remove_created_directories() -> None:
+    """Remove the directories this process auto-created. A forked worker inherits the record but not the
+    ownership, so only the process that created a directory removes it."""
+    for directory, creator_pid in tuple(_created_directories.items()):
+        if os.getpid() == creator_pid:
+            shutil.rmtree(directory, ignore_errors=True)
+            del _created_directories[directory]
+
+
+def _create_directory() -> str | None:
+    """A new directory only this boot uses, removed when the process that created it shuts down. A name shared
+    by every boot would let a second proxy on the host wipe the files a running one is still writing."""
+    try:
+        directory: Final = tempfile.mkdtemp(prefix="litellm_prometheus_multiproc_")
+    except FileNotFoundError:
+        return None
+    if not _created_directories:
+        atexit.register(remove_created_directories)
+    _created_directories[directory] = os.getpid()
+    return directory
+
+
+def prepare_shared_directory(
+    environ: MutableMapping[str, str],  # mutable-ok: the directory is exported to every process started after this
+) -> str | None:
+    """Export the operator's multiprocess directory, or the auto-created one, as ``PROMETHEUS_MULTIPROC_DIR``,
+    create it and wipe it, so every process started after this writes its samples there from a clean slate.
+    Returns ``None`` and exports nothing when the operator set none and the host has no usable temp directory."""
+    configured: Final = configured_directory(environ)
+    directory: Final = configured or _create_directory()
+    if directory is None:
+        return None
+    environ["PROMETHEUS_MULTIPROC_DIR"] = directory  # rebind-ok: exported to every process started after this
+    os.makedirs(directory, exist_ok=True)
+    wipe_directory(directory)
+    action: Final = "Using existing" if configured else "Auto-created"
+    print_startup_message(f"LiteLLM: {action} PROMETHEUS_MULTIPROC_DIR={directory}")
+    return directory
 
 
 def wipe_directory(directory: str) -> None:

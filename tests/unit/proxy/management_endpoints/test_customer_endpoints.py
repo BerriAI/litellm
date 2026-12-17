@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from typing import Final
@@ -13,6 +14,7 @@ from pydantic import BaseModel
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import (
+    BlockUsers,
     BudgetWriteRequest,
     LiteLLM_BudgetTable,
     LiteLLM_EndUserTable,
@@ -21,7 +23,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import check_end_user_budget
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
-from litellm.proxy.management_endpoints.customer_endpoints import _should_update_field, router
+from litellm.proxy.management_endpoints.customer_endpoints import _should_update_field, router, unblock_user
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -115,11 +117,16 @@ def mock_user_api_key_auth():
 
 @pytest.mark.parametrize("path", ("/customer/new", "/customer/update"))
 def test_customer_rejects_an_attached_budget_with_windows(
-    mock_prisma_client: MagicMock, mock_user_api_key_auth: object, path: str,
+    mock_prisma_client: MagicMock,
+    mock_user_api_key_auth: object,
+    path: str,
 ) -> None:
-    mock_prisma_client.db.litellm_budgettable.find_unique.return_value = BudgetWriteRequest.model_validate({
-        "budget_id": "combined", "budget_limits": [{"budget_duration": "1mo", "max_budget": 0}],
-    })
+    mock_prisma_client.db.litellm_budgettable.find_unique.return_value = BudgetWriteRequest.model_validate(
+        {
+            "budget_id": "combined",
+            "budget_limits": [{"budget_duration": "1mo", "max_budget": 0}],
+        }
+    )
     response: Final = client.post(path, json={"user_id": "customer", "budget_id": "combined"})
     assert response.status_code == 400, response.text
 
@@ -239,6 +246,28 @@ def test_info_customer_not_found(mock_prisma_client, mock_user_api_key_auth):
     assert response_json["error"]["type"] == "not_found"
     assert response_json["error"]["param"] == "end_user_id"
     assert response_json["error"]["code"] == "404"
+
+
+@pytest.mark.parametrize("path", ["/customer/info", "/end_user/info"])
+@pytest.mark.parametrize(
+    "user_role",
+    [LitellmUserRoles.ORG_ADMIN, LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY],
+)
+def test_info_customer_refuses_a_caller_who_is_not_a_proxy_admin(
+    mock_prisma_client: MagicMock, path: str, user_role: LitellmUserRoles
+) -> None:
+    mock_prisma_client.db.litellm_endusertable.find_first = AsyncMock(
+        return_value=LiteLLM_EndUserTable(user_id="another-customer", alias="private alias", blocked=False)
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="caller", user_role=user_role)
+    try:
+        response: Final = client.get(path, params={"end_user_id": "another-customer"})
+    finally:
+        app.dependency_overrides = original_overrides
+
+    assert response.status_code == 401, response.text
+    assert "private alias" not in response.text, response.text
 
 
 def test_delete_customer_not_found(mock_prisma_client, mock_user_api_key_auth):
@@ -712,6 +741,26 @@ def test_block_customer_success_serializes_through_response_model(mock_prisma_cl
     assert body["blocked_users"][0]["blocked"] is True
 
 
+@pytest.mark.asyncio
+async def test_concurrent_unblocks_each_remove_their_own_listed_id(
+    mock_prisma_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def update_many(**_: object) -> int:
+        await asyncio.sleep(0)
+        return 0
+
+    mock_prisma_client.db.litellm_endusertable.update_many = update_many
+    monkeypatch.setattr(litellm, "blocked_user_list", ["first", "second", "third"])
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+
+    _ = await asyncio.gather(
+        unblock_user(BlockUsers(user_ids=["first"])),
+        unblock_user(BlockUsers(user_ids=["second"])),
+    )
+
+    assert litellm.blocked_user_list == ["third"]
+
+
 def test_delete_customer_success_serializes_through_response_model(mock_prisma_client, mock_user_api_key_auth):
     """
     /customer/delete returns {"deleted_customers": <int>, "message": <str>}.
@@ -1018,7 +1067,10 @@ _EXPECTED_CUSTOMER = {
         "blocked_tools": [],
         "search_tools": [],
         "mcp_tool_search_enabled": None,
+        "mcp_tool_search_ranking": None,
+        "mcp_tool_search_embedding_model": None,
         "skills": None,
+        "apps": None,
     },
 }
 
@@ -1217,6 +1269,42 @@ def test_customer_new_forwards_models_to_db(mock_prisma_client, mock_user_api_ke
     assert mock_prisma_client.db.litellm_endusertable.create.call_args.kwargs["data"]["models"] == ["allowed-model"]
 
 
+def test_customer_new_without_a_license_refuses_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "enterprise license" in response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_not_awaited()
+    mock_prisma_client.db.litellm_endusertable.create.assert_not_awaited()
+
+
+def test_customer_new_with_a_license_accepts_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 200, response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_awaited_once()
+
+
 @pytest.mark.parametrize("bad_duration", ["0s", "-5m"])
 def test_customer_new_rejects_a_duration_that_never_advances(mock_prisma_client, mock_user_api_key_auth, bad_duration):
     """A zero-length window resets to "now", leaving the customer's budget row
@@ -1345,7 +1433,7 @@ def _end_user_cache_doubles():
     with (
         patch("litellm.proxy.proxy_server.user_api_key_cache", recording_cache),
         patch(
-            "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.publish_auth_cache_invalidation",
+            "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
             mock_publish,
         ),
     ):

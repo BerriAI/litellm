@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +83,7 @@ def _tpm_media_leaf(value: object) -> _TPMMediaProjection:
         image: Final = as_str_mapping(part.get("image_url"))
         source: Final = as_str_mapping(part.get("source"))
         canonical: Final = _tpm_image_part(
-            _image_part_url({**part, "type": "input_image"} if kind == "computer_screenshot" else part) or "",
+            image_part_url({**part, "type": "input_image"} if kind == "computer_screenshot" else part) or "",
             (image or part).get("detail", part.get("detail", "auto")),
         )
         projected: Final = (
@@ -198,10 +198,38 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
     return _TPMMediaProjection({**part, "file": _tpm_blank_fields(fields, ("file_data",))} if media else part, media)
 
 
+_CONTENT_MEDIA_TYPES: Final = frozenset(("image_url", "image_base64", "video_base64"))
+
+
+def _is_content_input(value: object) -> bool:
+    part: Final = as_str_mapping(value)
+    return part is not None and "type" not in part and _is_json_array(part.get("content"))
+
+
+def _tpm_embedding_content_part(value: object) -> _TPMMediaProjection:
+    part: Final = as_str_mapping(value)
+    kind: Final = part.get("type") if part is not None else None
+    if part is None or not isinstance(kind, str) or kind not in _CONTENT_MEDIA_TYPES:
+        return _TPMMediaProjection(value)
+    fields: Final = as_str_mapping(part.get(kind))
+    raw_source: Final = fields.get("url") if fields is not None else part.get(kind)
+    source: Final = raw_source if isinstance(raw_source, str) else ""
+    media: Final = (
+        _tpm_embedding_leaf(source).media
+        if source.startswith("data:")
+        else (_tpm_image_part(source),)
+        if kind == "image_url" and source
+        else ()
+    )
+    return _TPMMediaProjection({**part, kind: ""} if media else part, media)
+
+
 def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     if part is not None and part.get("type") == "file":
         return _tpm_embedding_file_block(part)
+    if part is not None and _is_content_input(part):
+        return _tpm_replace_field(part, "content", _tpm_media_list(part.get("content"), _tpm_embedding_content_part))
     if not isinstance(value, str) or is_plain_embedding_text(value):
         return _tpm_media_leaf(value)
     if not _is_base64_data_uri(value):
@@ -214,8 +242,26 @@ def is_plain_embedding_text(value: object) -> bool:
     return isinstance(value, str) and not value.startswith("data:")
 
 
+_EMBEDDING_MEDIA_KINDS: Final = frozenset(("image", "video", "audio"))
+
+
+def _is_media_instance(value: object) -> bool:
+    part: Final = as_str_mapping(value)
+    return part is not None and "type" not in part and not _EMBEDDING_MEDIA_KINDS.isdisjoint(part)
+
+
+def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
+    items: Final = _embedding_items(value)
+    reads_strings_as_media: Final = input_type in _EMBEDDING_MEDIA_KINDS
+    return any(_is_media_instance(item) or (reads_strings_as_media and is_plain_embedding_text(item)) for item in items)
+
+
 def _is_json_array(value: object) -> bool:
     return isinstance(value, (list, tuple))
+
+
+def _embedding_items(value: object) -> Sequence[object]:
+    return cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON input array
 
 
 def _tpm_embedding_item(value: object) -> _TPMMediaProjection:
@@ -229,9 +275,52 @@ def split_embedding_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[
     return projection.content, projection.media
 
 
+def _tpm_embedding_content_input(value: object) -> _TPMMediaProjection:
+    return _tpm_embedding_leaf(value) if _is_content_input(value) else _TPMMediaProjection(value)
+
+
+def split_embedding_content_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+    projection: Final = (
+        _tpm_media_list(value, _tpm_embedding_content_input)
+        if _is_json_array(value)
+        else _tpm_embedding_content_input(value)
+    )
+    return projection.content, projection.media
+
+
+def embedding_item_count(value: object) -> int:
+    return len(_embedding_items(value))
+
+
 def embedding_input_is_all_media(value: object) -> bool:
-    items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON input array
-    return all(_tpm_embedding_leaf(item).media for item in items)
+    return all(_tpm_embedding_leaf(item).media for item in _embedding_items(value))
+
+
+def embedding_media_only_in_content(value: object) -> bool:
+    return all(is_plain_embedding_text(item) or _is_content_input(item) for item in _embedding_items(value))
+
+
+def embedding_strings_as_images(value: object) -> tuple[object, tuple[Mapping[str, object], ...]] | None:
+    items: Final = _embedding_items(value)
+    strings: Final = tuple(item for item in items if isinstance(item, str) and item)
+    if len(strings) != len(items):
+        return None
+    blanked: Final = "" if isinstance(value, str) else ["" for _ in strings]
+    return blanked, tuple(map(_tpm_image_part, strings))
+
+
+def embedding_media_source_images(
+    request: Mapping[str, object], input_type: str | None
+) -> tuple[Mapping[str, object], ...]:
+    named: Final = as_str_mapping(request.get("media_sources"))
+    sources: Final = (
+        (request.get("media_source"),)
+        if input_type == "text_image"
+        else tuple(named.values())
+        if input_type == "multi_input" and named is not None
+        else ()
+    )
+    return tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
 
 
 def anthropic_image_source_to_openai_url(image_source: Mapping[str, object]) -> str | None:
@@ -247,7 +336,7 @@ def anthropic_image_source_to_openai_url(image_source: Mapping[str, object]) -> 
     return None
 
 
-def _image_part_url(part: Mapping[str, object]) -> str | None:
+def image_part_url(part: Mapping[str, object]) -> str | None:
     """The image URL carried by one content part, whichever of the three dialects wrote it."""
     part_type: Final = part.get("type")
     if part_type in ("image_url", "input_image"):
@@ -258,6 +347,13 @@ def _image_part_url(part: Mapping[str, object]) -> str | None:
         url: Final = image_fields.get("url") if image_fields is not None else None
         return url if isinstance(url, str) else None
     if part_type == "image":
-        source: Final = part.get("source")
-        return anthropic_image_source_to_openai_url(source) if isinstance(source, Mapping) else None
+        source: Final = as_str_mapping(part.get("source"))
+        return anthropic_image_source_to_openai_url(source) if source is not None else None
     return None
+
+
+def instruction_text(instructions: object) -> str:
+    if isinstance(instructions, str):
+        return instructions
+    texts: Final = (as_str_mapping(block) for block in as_object_list(instructions) or ())
+    return "".join(text for block in texts if block is not None and isinstance(text := block.get("text"), str))
