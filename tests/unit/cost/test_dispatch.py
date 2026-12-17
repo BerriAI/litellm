@@ -2450,7 +2450,20 @@ def test_gpt_image_cost_applies_the_regional_uplift_of_the_data_residency(
     assert cost == pytest.approx(list_cost * uplift)
 
 
-def test_gpt_image_deployment_prices_are_billed_without_the_regional_uplift(_local_model_cost_map: None) -> None:
+@pytest.mark.parametrize(
+    "deployment_prices",
+    [
+        {"input_cost_per_token": 6e-06, "output_cost_per_image_token": 4e-05},
+        {"input_cost_per_token": 6e-06},
+        {"output_cost_per_image_token": 4e-05},
+        {"output_cost_per_image": 0.5},
+    ],
+)
+def test_gpt_image_regional_uplift_applies_only_to_rates_the_deployment_leaves_published(
+    _local_model_cost_map: None, deployment_prices: ModelInfo
+) -> None:
+    row: Final = litellm.model_cost["gpt-image-2.5-flare"]
+    uplift: Final = row["regional_processing_uplift_multiplier_eu"]
     usage: Final = ImageUsage(
         input_tokens=100,
         input_tokens_details=ImageUsageInputTokensDetails(text_tokens=100, image_tokens=0),
@@ -2462,11 +2475,15 @@ def test_gpt_image_deployment_prices_are_billed_without_the_regional_uplift(_loc
         model="gpt-image-2.5-flare",
         completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
         custom_llm_provider="openai",
-        model_info={"input_cost_per_token": 6e-06, "output_cost_per_image_token": 4e-05},
+        model_info=deployment_prices,
         data_residency="eu",
     )
 
-    assert cost == pytest.approx(100 * 6e-06 + 200 * 4e-05)
+    assert uplift > 1.0
+    assert cost == pytest.approx(
+        100 * deployment_prices.get("input_cost_per_token", row["input_cost_per_token"] * uplift)
+        + 200 * deployment_prices.get("output_cost_per_image_token", row["output_cost_per_image_token"] * uplift)
+    )
 
 
 @pytest.mark.parametrize("provider", ["openai", "azure"])

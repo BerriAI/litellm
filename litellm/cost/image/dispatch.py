@@ -305,7 +305,7 @@ class CostCalculatorUtils:
                 custom_llm_provider,
                 pricing,
                 report_token_cost,
-                data_residency if pricing is None else None,
+                data_residency,
             )
             if usage_cost is not None:
                 return usage_cost
