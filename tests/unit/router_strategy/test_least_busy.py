@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router_strategy.least_busy import (
+    IN_FLIGHT_BUCKET_SECONDS,
     IN_FLIGHT_COUNT_TTL_SECONDS,
     SELECTION_RESERVATION_TTL_SECONDS,
     LeastBusyLoggingHandler,
@@ -50,29 +51,48 @@ def _call_kwargs(deployment_id: str, call_id: str = "call-1") -> dict[str, objec
 
 class SharedRedisCounters:
     """Mirrors what Redis gives the handler: increments clamped at zero, a TTL set once when
-    the key is created, and ordered reads that raise rather than invent a value."""
+    the key is created and enforced against ``clock``, and ordered reads that raise rather than
+    invent a value."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = lambda: 0.0) -> None:
         self.counts: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
+        self._clock = clock
+        self._expires_at: dict[str, float] = {}
 
-    def count(self, key: str) -> int | None:
-        return self.counts.get(key)
+    def in_flight(self, deployment_id: str) -> int:
+        self._drop_expired()
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
+        return sum(count for key, count in self.counts.items() if key.startswith(prefix))
 
-    def expire(self, key: str) -> None:
+    def expire(self, deployment_id: str) -> None:
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
+        for key in tuple(key for key in self.counts if key.startswith(prefix)):
+            self._drop(key)
+
+    def _drop(self, key: str) -> None:
         self.counts.pop(key, None)
         self.ttls.pop(key, None)
+        self._expires_at.pop(key, None)
+
+    def _drop_expired(self) -> None:
+        now: Final = self._clock()
+        for key in tuple(key for key, expires_at in self._expires_at.items() if expires_at <= now):
+            self._drop(key)
 
     def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        self._drop_expired()
         incremented: Final = max(0, self.counts.get(key, 0) + value)
         self.counts[key] = incremented
         self.ttls.setdefault(key, ttl)
+        self._expires_at.setdefault(key, self._clock() + ttl)
         return incremented
 
     async def async_increment_with_floor(self, key: str, value: int, ttl: int) -> int:
         return self.increment_with_floor(key, value, ttl)
 
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        self._drop_expired()
         return tuple(self.counts.get(key) for key in key_list)
 
     async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
@@ -223,17 +243,17 @@ def test_the_handler_never_pushes_a_counters_ttl_forward() -> None:
     the group takes traffic, and the deployment would read busier than it is forever."""
     shared: Final = SharedRedisCounters()
     worker: Final = _worker(shared)
-    key: Final = f"{GROUP}_request_count:dep-a"
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
+    (key,) = shared.ttls
     assert shared.ttls == {key: IN_FLIGHT_COUNT_TTL_SECONDS}
 
     shared.ttls[key] = 5
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
     worker.log_success_event(_call_kwargs("dep-a"), None, None, None)
 
-    assert shared.count(key) == 1
+    assert shared.in_flight("dep-a") == 1
     assert shared.ttls == {key: 5}
 
 
@@ -274,19 +294,88 @@ async def test_a_redis_outage_falls_back_to_this_workers_own_counts() -> None:
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
 
 
+def test_requests_that_outlive_their_counter_do_not_hide_the_ones_started_since() -> None:
+    """Redis expires a counter a fixed time after it was created, however many requests are still
+    in flight on it. When the requests that started before the expiry finished, their decrements
+    landed on the counter the newer requests had recreated and erased them, so the deployment read
+    idle while it was the busiest one and least-busy kept sending it traffic."""
+    wall: Final = _ManualClock()
+    shared: Final = SharedRedisCounters(clock=wall)
+
+    def worker() -> LeastBusyLoggingHandler:
+        cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        return LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+
+    old_worker, new_worker, reader = worker(), worker(), worker()
+    first: Final = _call_kwargs("dep-a", "first")
+    old_worker.log_pre_api_call(model="m", messages=[], kwargs=first)
+    old_worker.log_success_event(first, None, None, None)
+
+    wall.now = IN_FLIGHT_COUNT_TTL_SECONDS - 60
+    old: Final = tuple(_call_kwargs("dep-a", f"old-{index}") for index in range(3))
+    for call in old:
+        old_worker.log_pre_api_call(model="m", messages=[], kwargs=call)
+
+    wall.now = IN_FLIGHT_COUNT_TTL_SECONDS + 60
+    for index in range(3):
+        new_worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", f"new-{index}"))
+    for index in range(2):
+        new_worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-b", f"b-{index}"))
+    for call in old:
+        old_worker.log_success_event(call, None, None, None)
+
+    assert shared.in_flight("dep-a") == 3
+    assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_request_started_by_a_worker_whose_clock_runs_ahead_still_counts() -> None:
+    ahead: Final = _ManualClock()
+    ahead.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    shared: Final = SharedRedisCounters()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker_ahead: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=ahead)
+    reader: Final = LeastBusyLoggingHandler(
+        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        wall_clock=lambda: IN_FLIGHT_BUCKET_SECONDS - 1,
+    )
+
+    worker_ahead.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
+
+    assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_call_without_an_id_that_runs_into_the_next_half_hour_settles_what_it_counted() -> None:
+    wall: Final = _ManualClock()
+    shared: Final = SharedRedisCounters(clock=wall)
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+    unidentified: Final = {"litellm_params": {"metadata": {"model_group": GROUP}, "model_info": {"id": "dep-a"}}}
+
+    worker.log_pre_api_call(model="m", messages=[], kwargs=unidentified)
+    wall.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", "newer"))
+    worker.log_success_event(unidentified, None, None, None)
+
+    assert shared.in_flight("dep-a") == 1
+
+    worker.log_success_event(_call_kwargs("dep-a", "newer"), None, None, None)
+
+    assert shared.in_flight("dep-a") == 0
+
+
 def test_a_shared_counter_that_expired_mid_request_cannot_go_negative() -> None:
     shared: Final = SharedRedisCounters()
     worker: Final = _worker(shared)
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
-    shared.expire(f"{GROUP}_request_count:dep-a")
+    shared.expire("dep-a")
     worker.log_success_event(_call_kwargs("dep-a"), None, None, None)
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 0
+    assert shared.in_flight("dep-a") == 0
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 1
+    assert shared.in_flight("dep-a") == 1
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
 
 
@@ -1291,7 +1380,7 @@ async def test_a_failure_callback_cancelled_mid_decrement_still_frees_the_shared
     shared.release.set()
     await asyncio.sleep(0)
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 0
+    assert shared.in_flight("dep-a") == 0
 
 
 _CHAT_REPLY: Final = {
@@ -1383,7 +1472,7 @@ async def test_an_attempt_that_retried_inside_itself_frees_every_start_once_what
 
     await retried_then_cancelled()
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 0
+    assert shared.in_flight("dep-a") == 0
     assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_A
 
 

@@ -1175,7 +1175,6 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "decisions",
                     "image_edit",
                     "embedding",
-                    "evaluation",
                     "extraction",
                     "guardrail",
                     "image_generation",
@@ -11918,7 +11917,7 @@ def test_models_by_provider():
             continue
         elif v["litellm_provider"] == "sagemaker" or v["litellm_provider"] == "bedrock_converse":
             continue
-        elif v.get("mode") in ("search", "decisions", "evaluation", "extraction"):
+        elif v.get("mode") in ("search", "decisions", "extraction"):
             continue
         else:
             providers.add(v["litellm_provider"])
