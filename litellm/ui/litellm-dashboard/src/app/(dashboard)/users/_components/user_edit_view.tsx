@@ -283,8 +283,13 @@ export function UserEditView({
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
     const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
+    const storedUserAlias = userData.user_info?.user_alias ?? "";
     const normalizedUserAlias =
-      typeof formValues.user_alias === "string" ? formValues.user_alias.trim() || null : formValues.user_alias;
+      typeof formValues.user_alias === "string"
+        ? formValues.user_alias === storedUserAlias
+          ? storedUserAlias || null
+          : formValues.user_alias.trim() || null
+        : formValues.user_alias;
     const payload = {
       ...formValues,
       ...(!isBulkEdit && "user_alias" in values ? { user_alias: normalizedUserAlias } : {}),

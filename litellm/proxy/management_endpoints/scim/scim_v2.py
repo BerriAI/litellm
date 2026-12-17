@@ -1930,11 +1930,10 @@ async def create_user(
         admin_group: Final = await _get_scim_admin_group()
         resolved_role: Final = _resolve_scim_user_role(user.groups or [], admin_group, default_role)
 
-        allocated_alias: Final = await allocate_unique_user_alias(user_data["user_alias"], prisma_client)
         new_user_request: Final = SCIMNewUserRequest(
             user_id=user_id,
             user_email=user_data["user_email"],
-            user_alias=allocated_alias,
+            user_alias=user_data["user_alias"],
             teams=user_data["teams"] or None,
             metadata=metadata,
             auto_create_key=False,
@@ -1951,8 +1950,10 @@ async def create_user(
         if existing_user_scim:
             return existing_user_scim
 
+        allocated_alias: Final = await allocate_unique_user_alias(user_data["user_alias"], prisma_client)
+        create_user_request: Final = new_user_request.model_copy(update={"user_alias": allocated_alias})
         created_user: Final = await new_user(
-            data=new_user_request,
+            data=create_user_request,
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 

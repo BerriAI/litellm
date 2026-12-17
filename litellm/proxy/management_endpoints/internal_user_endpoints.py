@@ -713,6 +713,7 @@ async def new_user(
 
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
+        data_json["user_alias"] = normalized_alias
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
         allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
         effective_allowed_ips: Final = (

@@ -334,7 +334,9 @@ async def _existing_user_conflicts(
     table: Final = _user_table(prisma_client)
     id_filter: Final = {"user_id": {"in": user_ids}}
     email_filter: Final = {"user_email": {"in": emails, "mode": "insensitive"}}
-    alias_filter: Final = {"user_alias": {"in": aliases, "mode": "insensitive"}}
+    alias_filter: Final = {
+        "user_alias": {"in": aliases, "mode": "insensitive"}
+    }  # bounded-ok: bulk user creation batches are bounded by MAX_BULK_USERS
     id_rows: Final = await table.find_many(where=id_filter)
     email_rows: Final = await table.find_many(where=email_filter) if emails else ()
     alias_rows: Final = await table.find_many(where=alias_filter) if aliases else ()
