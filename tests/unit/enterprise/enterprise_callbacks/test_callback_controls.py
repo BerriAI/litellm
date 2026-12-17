@@ -104,6 +104,24 @@ class TestEnterpriseCallbackControls:
             )
             assert result is True
 
+    @pytest.mark.parametrize(
+        ("callback", "disabled", "expected"),
+        [
+            pytest.param(S3Logger.__new__(S3Logger), ["s3"], True, id="ui-s3-stops-the-s3_v2-logger"),
+            pytest.param("s3_v2", ["s3"], True, id="ui-s3-stops-s3_v2-by-name"),
+            pytest.param(DataDogLogger.__new__(DataDogLogger), ["s3"], False, id="ui-s3-leaves-other-loggers"),
+            pytest.param("s3", ["s3_v2"], False, id="s3_v2-leaves-the-legacy-s3-logger"),
+        ],
+    )
+    def test_s3_in_disabled_callbacks_matches_only_the_s3_v2_logger(
+        self, mock_premium_user: None, callback: object, disabled: list[str], expected: bool
+    ) -> None:
+        result: Final = EnterpriseCallbackControls.is_callback_disabled_dynamically(
+            callback, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=disabled)
+        )
+
+        assert result is expected
+
     def test_callback_disabled_datadog_string(
         self, mock_premium_user, mock_request_headers
     ):

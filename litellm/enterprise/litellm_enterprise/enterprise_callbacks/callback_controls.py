@@ -11,7 +11,7 @@ from litellm.litellm_core_utils.llm_request_utils import (
 )
 from litellm.types.utils import StandardCallbackDynamicParams
 
-_DISABLE_ALIASES: Final = MappingProxyType({"aws_sqs": frozenset({"sqs"})})
+_DISABLE_ALIASES: Final = MappingProxyType({"s3_v2": frozenset({"s3"}), "aws_sqs": frozenset({"sqs"})})
 
 
 def _is_listed(callback_name: str, disabled_callbacks: List[str]) -> bool:
