@@ -142,10 +142,21 @@ def _deployment(name: str, api_base: str, deadline: Mapping[str, float]) -> Mapp
     }
 
 
+async def _warm_up_messages() -> None:
+    with recording_service() as server:
+        server.enqueue(ResponseSpec(body=None, events=_messages_answer("warm", 1), chunked=True))
+        router: Final = Router(model_list=[_deployment("warm", server.base_url, {})])
+        stream: Final = await router.aanthropic_messages(
+            model="warm", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+        )
+        _ = [frame async for frame in stream]
+
+
 @pytest.mark.asyncio
 async def test_a_messages_stream_cut_at_its_first_output_deadline_after_message_start_logs_only_the_fallback_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _warm_up_messages()
     await GLOBAL_LOGGING_WORKER.flush()
     attempt_log: Final = _AttemptLog()
     monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
