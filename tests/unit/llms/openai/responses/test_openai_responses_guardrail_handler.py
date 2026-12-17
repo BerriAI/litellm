@@ -4147,9 +4147,8 @@ class TestStructuredMessagesWriteBack:
         await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
         (inputs,) = guardrail.seen_inputs
-        row_call_ids: Final = [
-            tool_call["id"] for row in inputs["structured_messages"] for tool_call in row.get("tool_calls") or []
-        ]
+        row_tool_calls: Final = [row.get("tool_calls") or [] for row in inputs["structured_messages"]]
+        row_call_ids: Final = [tool_call["id"] for tool_call in chain.from_iterable(row_tool_calls)]
         assert [tool_call["id"] for tool_call in inputs["tool_calls"]] == row_call_ids
         assert len(set(row_call_ids)) == 2
 
