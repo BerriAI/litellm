@@ -102,6 +102,9 @@ def test_canonical_sanitizers_bucket_unknown_names_to_custom() -> None:
     assert canonical_guardrail_type("Presidio") == "presidio"
     assert canonical_guardrail_type("internal-corp-guardrail") == "custom"
     assert canonical_callback_type("otel_v2") == "otel_v2"
+    assert canonical_callback_type("OpenTelemetry") == "otel"
+    assert canonical_callback_type("PrometheusLogger") == "prometheus"
+    assert canonical_callback_type("LangfuseLogger") == "langfuse"
     assert canonical_callback_type("private_webhook_logger") == "custom"
     known = {"gpt-4o": {}, "anthropic/claude-3-5-sonnet": {}}
     assert canonical_model_name("gpt-4o", known) == "gpt-4o"
@@ -194,16 +197,16 @@ def test_build_cli_event_includes_only_coarse_command_metadata(tmp_path: Path) -
     assert props["is_ci"] is True
 
 
-def test_build_cli_event_falls_back_to_ephemeral_when_home_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_cli_event_falls_back_to_ephemeral_when_home_unresolvable() -> None:
     def _raise_home() -> Path:
         raise RuntimeError("Could not determine home directory.")
 
-    monkeypatch.setattr(Path, "home", _raise_home)
     event = build_cli_event(
         command="lite",
         subcommand="models",
         litellm_version="1.115.0",
         env={},
+        home_dir=_raise_home,
     )
     props = event["properties"]
     assert isinstance(props, dict)

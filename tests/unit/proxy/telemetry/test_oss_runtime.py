@@ -1,5 +1,6 @@
 import asyncio
 import json
+from typing import Final
 
 import httpx
 import pytest
@@ -28,24 +29,33 @@ def test_collect_gateway_feature_snapshot_sanitizes_custom_models_and_guardrails
         router_settings={"routing_strategy": "latency-based-routing", "redis_host": "localhost"},
         litellm_settings={"cache_params": {"type": "redis"}},
         model_list=[
+            {"litellm_params": {"model": "gpt-4o"}},
             {"litellm_params": {"model": "openai/gpt-4o"}},
             {"litellm_params": {"model": "openai/my-private-ft-model"}},
             {"litellm_params": {"model": "acme-internal/gpt-4o"}},
         ],
         known_models={"gpt-4o": {}},
-        callbacks=["otel_v2", "my_custom_callback"],
+        callbacks=[
+            "otel_v2",
+            "my_custom_callback",
+            OssUsageCallback(on_model_usage=lambda _p, _m: None, on_cache_hit=lambda: None),
+        ],
         guardrail_names=["presidio", "my_secret_guardrail"],
         mcp_transports=["http", "sse"],
         has_a2a_agents=True,
-        env={},
+        env={"LITELLM_RUST_FIRST": "true"},
     )
-    props = snapshot.to_properties()
+    props: Final = snapshot.to_properties()
     assert props["has_db"] is True
     assert props["has_redis"] is True
+    assert props["rust_router_enabled"] is True
+    assert props["has_virtual_keys"] is True
+    assert props["has_teams"] is False
+    assert props["has_budgets"] is False
     assert props["routing_strategy"] == "latency-based-routing"
     assert props["cache_backend"] == "redis"
     assert props["configured_providers"] == ["custom", "openai"]
-    assert props["configured_models"] == ["custom", "openai/gpt-4o"]
+    assert props["configured_models"] == ["custom", "gpt-4o", "openai/gpt-4o"]
     assert props["guardrail_types"] == ["custom", "presidio"]
     assert props["callback_types"] == ["custom", "otel_v2"]
     assert props["mcp_server_count"] == 2
@@ -117,23 +127,23 @@ async def test_oss_runtime_sends_heartbeat_and_first_request_milestone_once() ->
 
 @pytest.mark.asyncio
 async def test_oss_runtime_usage_callback_records_provider_model_and_cache() -> None:
-    captured: list[dict[str, object]] = []
-    registered: list[CustomLogger] = []
-    client = _capturing_client(captured)
-    runtime = OssTelemetryRuntime()
+    captured: Final[list[dict[str, object]]] = []
+    registered: Final[list[CustomLogger]] = []
+    client: Final = _capturing_client(captured)
+    runtime: Final = OssTelemetryRuntime()
     try:
         await runtime.start(
             litellm_version="1.115.0",
             is_enterprise=lambda: False,
             db=lambda: None,
-            snapshot_provider=GatewayFeatureSnapshot,
+            snapshot_provider=lambda: GatewayFeatureSnapshot(callback_types=("otel_v2",)),
             http_client=lambda: client,
             env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
             interval_seconds=3600.0,
             register_callback=registered.append,
         )
         assert len(registered) == 1
-        callback = registered[0]
+        callback: Final = registered[0]
         assert isinstance(callback, OssUsageCallback)
         await callback.async_log_success_event(
             {
@@ -141,6 +151,7 @@ async def test_oss_runtime_usage_callback_records_provider_model_and_cache() -> 
                     "custom_llm_provider": "openai",
                     "model": "gpt-4o",
                     "cache_hit": True,
+                    "guardrail_information": {"guardrail_name": "presidio"},
                 }
             },
             None,
@@ -163,10 +174,44 @@ async def test_oss_runtime_usage_callback_records_provider_model_and_cache() -> 
     finally:
         await client.aclose()
 
-    heartbeat = captured[-1]["properties"]
+    heartbeat: Final = captured[-1]["properties"]
     assert isinstance(heartbeat, dict)
-    used = heartbeat["used_in_last_24h"]
+    used: Final = heartbeat["used_in_last_24h"]
     assert isinstance(used, dict)
     assert used["cache"] is True
     assert used["providers"] == ["custom", "openai"]
     assert used["models"] == ["custom", "openai/gpt-4o"]
+    assert used["guardrails"] == ["presidio"]
+    assert used["callbacks"] == ["otel_v2"]
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_heartbeat_failure_does_not_abort_start_or_loop() -> None:
+    captured: Final[list[dict[str, object]]] = []
+    client: Final = _capturing_client(captured)
+    runtime: Final = OssTelemetryRuntime()
+    attempts: Final[list[int]] = []
+
+    def _flaky_snapshot() -> GatewayFeatureSnapshot:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient snapshot error")
+        return GatewayFeatureSnapshot(has_db=True)
+
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=_flaky_snapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+        )
+        await runtime.send_heartbeat()
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    assert len(captured) == 1
+    assert captured[0]["event"] == "deployment_heartbeat"

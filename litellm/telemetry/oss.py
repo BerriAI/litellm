@@ -96,33 +96,58 @@ def oss_heartbeat_interval_seconds(env: Mapping[str, str] | None = None) -> floa
     return parsed if parsed > 0 else DEFAULT_OSS_HEARTBEAT_INTERVAL_SECONDS
 
 
-def default_config_dir(env: Mapping[str, str] | None = None) -> Path | None:
+def default_config_dir(
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: Callable[[], Path] | None = None,
+) -> Path | None:
     environ: Final = os.environ if env is None else env
     xdg: Final = (environ.get("XDG_CONFIG_HOME") or "").strip()
     if xdg:
         return Path(xdg) / "litellm"
+    resolve_home: Final = Path.home if home_dir is None else home_dir
     try:
-        return Path.home() / ".config" / "litellm"
+        return resolve_home() / ".config" / "litellm"
     except (OSError, RuntimeError):
         return None
 
 
-def load_or_create_machine_id(config_dir: Path | None = None) -> tuple[str, bool]:
-    directory: Final = default_config_dir() if config_dir is None else config_dir
+def _read_valid_machine_id(id_file: Path) -> str | None:
+    try:
+        existing: Final = id_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if existing and len(existing) <= 64 and existing.replace("-", "").replace("_", "").isalnum():
+        return existing
+    return None
+
+
+def load_or_create_machine_id(
+    config_dir: Path | None = None,
+    *,
+    home_dir: Callable[[], Path] | None = None,
+) -> tuple[str, bool]:
+    directory: Final = default_config_dir(home_dir=home_dir) if config_dir is None else config_dir
     candidate: Final = uuid.uuid4().hex
     if directory is None:
         return candidate, True
     id_file: Final = directory / "telemetry_id"
-    try:
-        existing: Final = id_file.read_text(encoding="utf-8").strip()
-        if existing and len(existing) <= 64 and existing.replace("-", "").replace("_", "").isalnum():
-            return existing, False
-    except (OSError, UnicodeDecodeError):
-        pass
+    existing: Final = _read_valid_machine_id(id_file)
+    if existing is not None:
+        return existing, False
 
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        id_file.write_text(candidate, encoding="utf-8")
+        try:
+            with id_file.open("x", encoding="utf-8") as handle:
+                handle.write(candidate)
+        except FileExistsError:
+            winner: Final = _read_valid_machine_id(id_file)
+            if winner is not None:
+                return winner, False
+            tmp_file: Final = directory / f".telemetry_id.{uuid.uuid4().hex}.tmp"
+            tmp_file.write_text(candidate, encoding="utf-8")
+            tmp_file.replace(id_file)
     except OSError:
         return candidate, True
     else:
@@ -166,6 +191,63 @@ def volume_bucket(request_count: int) -> VolumeBucket:
     return "1M+"
 
 
+_INTERNAL_CALLBACK_NAMES: Final = frozenset(
+    {
+        "ossusagecallback",
+        "telemetryattemptlogger",
+    }
+)
+
+_CALLBACK_CLASS_ALIASES: Final[Mapping[str, str]] = {
+    "opentelemetry": "otel",
+    "opentelemetryv2": "otel_v2",
+    "prometheuslogger": "prometheus",
+    "langfuselogger": "langfuse",
+    "langfusepromptmanagement": "langfuse",
+    "langfuse_otel": "langfuse_otel",
+    "langsmithlogger": "langsmith",
+    "datadoglogger": "datadog",
+    "datadogllmobslogger": "datadog_llm_observability",
+    "s3logger": "s3",
+    "s3v2logger": "s3_v2",
+    "gcsbucketlogger": "gcs_bucket",
+    "arizelogger": "arize",
+    "arizephoenixlogger": "arize_phoenix",
+    "braintrustlogger": "braintrust",
+    "heliconelogger": "helicone",
+    "posthoglogger": "posthog",
+    "sentrylogger": "sentry",
+    "slackalerting": "slack",
+    "webhooklogger": "webhook",
+    "logfirelogger": "logfire",
+    "mlflowlogger": "mlflow",
+    "opiklogger": "opik",
+    "weavelogger": "weave",
+    "galileologger": "galileo",
+    "lunarylogger": "lunary",
+    "weightsandbiaseslogger": "wandb",
+    "tracelooplogger": "traceloop",
+    "laminarlogger": "laminar",
+    "argillalogger": "argilla",
+    "deepevallogger": "deepeval",
+    "promptlayerlogger": "promptlayer",
+    "athinalogger": "athina",
+    "patronuslogger": "patronus",
+    "greenshootlogger": "greenshoot",
+    "dynatracelogger": "dynatrace",
+    "newreliclogger": "new_relic",
+    "splunklogger": "splunk",
+    "elasticlogger": "elasticsearch",
+    "clickhouselogger": "clickhouse",
+    "bigquerylogger": "bigquery",
+    "snowflakelogger": "snowflake",
+}
+
+
+def is_internal_callback_name(name: str) -> bool:
+    return name.strip().lower().replace("_", "").replace("-", "") in _INTERNAL_CALLBACK_NAMES
+
+
 def canonical_guardrail_type(name: str) -> str:
     normalized: Final = name.strip().lower().replace("-", "_")
     return normalized if normalized in KNOWN_GUARDRAIL_TYPES else "custom"
@@ -173,7 +255,13 @@ def canonical_guardrail_type(name: str) -> str:
 
 def canonical_callback_type(name: str) -> str:
     normalized: Final = name.strip().lower().replace("-", "_")
-    return normalized if normalized in KNOWN_CALLBACK_TYPES else "custom"
+    if normalized in KNOWN_CALLBACK_TYPES:
+        return normalized
+    compact: Final = normalized.replace("_", "")
+    aliased: Final = _CALLBACK_CLASS_ALIASES.get(compact)
+    if aliased is not None and aliased in KNOWN_CALLBACK_TYPES:
+        return aliased
+    return "custom"
 
 
 _KNOWN_MODELS_ADAPTER: Final = TypeAdapter(dict[str, dict[str, object]])
@@ -216,6 +304,20 @@ def canonical_provider_name(provider: str, known_providers: frozenset[str] | Non
         return "custom"
     allowed: Final = builtin_known_providers() if known_providers is None else known_providers
     return cleaned if cleaned in allowed else "custom"
+
+
+def canonical_provider_for_model(model: str, known_providers: frozenset[str] | None = None) -> str:
+    cleaned: Final = model.strip()
+    if not cleaned:
+        return "custom"
+    if "/" in cleaned:
+        return canonical_provider_name(cleaned.split("/", 1)[0], known_providers)
+    entry: Final = _load_builtin_catalog().get(cleaned)
+    if entry is not None:
+        raw_provider: Final = entry.get("litellm_provider")
+        if isinstance(raw_provider, str) and raw_provider.strip():
+            return canonical_provider_name(raw_provider, known_providers)
+    return "custom"
 
 
 def canonical_model_name(

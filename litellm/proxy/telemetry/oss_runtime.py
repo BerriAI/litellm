@@ -22,8 +22,9 @@ from litellm.telemetry.oss import (
     canonical_callback_type,
     canonical_guardrail_type,
     canonical_model_name,
-    canonical_provider_name,
+    canonical_provider_for_model,
     detect_runtime_environment,
+    is_internal_callback_name,
     load_or_create_machine_id,
     maybe_emit_first_run_notice,
     oss_heartbeat_interval_seconds,
@@ -84,6 +85,7 @@ class GatewayFeatureSnapshot:
 
 
 _STR_MAPPING_ADAPTER: Final = TypeAdapter(dict[str, object])
+_STR_MAPPING_LIST_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _as_str_mapping(value: object) -> Mapping[str, object]:
@@ -124,6 +126,22 @@ def _shared_http_client() -> httpx.AsyncClient:
     ).client
 
 
+_TRUTHY_ENV: Final = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_truthy_env(value: str | None) -> bool:
+    return value is not None and value.strip().lower() in _TRUTHY_ENV
+
+
+def _callback_name(cb: object) -> str | None:
+    if isinstance(cb, str):
+        return None if is_internal_callback_name(cb) else cb
+    cls_name: Final = type(cb).__name__
+    if is_internal_callback_name(cls_name):
+        return None
+    return cls_name
+
+
 def collect_gateway_feature_snapshot(
     *,
     has_db: bool,
@@ -140,10 +158,10 @@ def collect_gateway_feature_snapshot(
 ) -> GatewayFeatureSnapshot:
     environ: Final = os.environ if env is None else env
     model_strings: Final = _extract_model_strings(model_list)
-    providers: Final = frozenset(canonical_provider_name(m.split("/", 1)[0]) for m in model_strings if "/" in m)
+    providers: Final = frozenset(canonical_provider_for_model(m) for m in model_strings)
     models: Final = frozenset(canonical_model_name(m, known_models) for m in model_strings)
     cb_types: Final = frozenset(
-        canonical_callback_type(cb if isinstance(cb, str) else type(cb).__name__) for cb in callbacks
+        canonical_callback_type(name) for cb in callbacks if (name := _callback_name(cb)) is not None
     )
     guardrails: Final = frozenset(canonical_guardrail_type(g) for g in guardrail_names if g)
     transports: Final[tuple[str, ...]] = tuple(sorted({t.strip().lower() for t in mcp_transports if t.strip()}))
@@ -161,8 +179,9 @@ def collect_gateway_feature_snapshot(
     )
     rust_router_enabled: Final = bool(
         general_settings.get("use_rust_router")
-        or environ.get("LITELLM_USE_RUST_ROUTER")
-        or environ.get("LITELLM_RUST_FORWARD")
+        or _is_truthy_env(environ.get("LITELLM_RUST_FIRST"))
+        or _is_truthy_env(environ.get("LITELLM_USE_RUST_ROUTER"))
+        or _is_truthy_env(environ.get("LITELLM_RUST_FORWARD"))
     )
     has_sso: Final = bool(
         environ.get("GENERIC_CLIENT_ID")
@@ -172,6 +191,17 @@ def collect_gateway_feature_snapshot(
     )
     has_jwt_auth: Final = bool(general_settings.get("enable_jwt_auth"))
     has_master_key: Final = bool(general_settings.get("master_key") or environ.get("LITELLM_MASTER_KEY"))
+    has_teams: Final = bool(
+        general_settings.get("enable_team_auth")
+        or general_settings.get("default_team_settings")
+        or general_settings.get("team_budget_duration")
+    )
+    has_budgets: Final = bool(
+        general_settings.get("max_budget")
+        or litellm_settings.get("max_budget")
+        or general_settings.get("budget_duration")
+        or general_settings.get("max_parallel_requests")
+    )
 
     return GatewayFeatureSnapshot(
         has_db=has_db,
@@ -188,25 +218,29 @@ def collect_gateway_feature_snapshot(
         mcp_transports=transports,
         has_a2a_agents=has_a2a_agents,
         has_virtual_keys=has_db and has_master_key,
-        has_teams=has_db and has_master_key,
-        has_budgets=has_db and has_master_key,
+        has_teams=has_teams,
+        has_budgets=has_budgets,
         has_jwt_auth=has_jwt_auth,
         has_sso=has_sso,
     )
 
 
 class OssUsageCallback(CustomLogger):
-    """In-memory callback that records coarse (provider, model) and cache activity for OSS telemetry."""
+    """In-memory callback that records coarse (provider, model), guardrail, callback, and cache activity."""
 
     def __init__(
         self,
         *,
         on_model_usage: Callable[[str | None, str | None], None],
         on_cache_hit: Callable[[], None],
+        on_guardrail: Callable[[str], None] | None = None,
+        on_active_callbacks: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]  # base callback constructor accepts untyped kwargs
         self._on_model_usage: Final = on_model_usage
         self._on_cache_hit: Final = on_cache_hit
+        self._on_guardrail: Final = on_guardrail
+        self._on_active_callbacks: Final = on_active_callbacks
 
     def _record_from_kwargs(self, kwargs: Mapping[str, object]) -> None:
         slo: Final = _as_str_mapping(kwargs.get("standard_logging_object"))
@@ -218,6 +252,31 @@ class OssUsageCallback(CustomLogger):
             self._on_model_usage(provider, model)
         if slo.get("cache_hit") is True:
             self._on_cache_hit()
+        if self._on_guardrail is not None:
+            self._record_guardrails(slo)
+        if self._on_active_callbacks is not None:
+            self._on_active_callbacks()
+
+    def _record_guardrails(self, slo: Mapping[str, object]) -> None:
+        if self._on_guardrail is None:
+            return
+        guardrail_info: Final = slo.get("guardrail_information")
+        if guardrail_info is None:
+            return
+        single: Final = _as_str_mapping(guardrail_info)
+        if single:
+            name: Final = single.get("guardrail_name")
+            if isinstance(name, str) and name.strip():
+                self._on_guardrail(name)
+            return
+        try:
+            entries: Final = _STR_MAPPING_LIST_ADAPTER.validate_python(guardrail_info)
+        except ValidationError:
+            return
+        for entry in entries:
+            name_item = entry.get("guardrail_name")
+            if isinstance(name_item, str) and name_item.strip():
+                self._on_guardrail(name_item)
 
     async def async_log_success_event(
         self,
@@ -292,6 +351,8 @@ class OssTelemetryRuntime:
                 OssUsageCallback(
                     on_model_usage=self.record_model_usage,
                     on_cache_hit=self.record_cache_hit,
+                    on_guardrail=self.record_guardrail,
+                    on_active_callbacks=self.record_active_callbacks,
                 )
             )
             self._callback_registered = True
@@ -328,6 +389,18 @@ class OssTelemetryRuntime:
             return
         self.activity.record_cache_hit()
 
+    def record_guardrail(self, guardrail_type: str) -> None:
+        if not self.active:
+            return
+        self.activity.record_guardrail(guardrail_type)
+
+    def record_active_callbacks(self) -> None:
+        if not self.active:
+            return
+        with contextlib.suppress(Exception):
+            for cb_type in self._snapshot_provider().callback_types:
+                self.activity.record_callback(cb_type)
+
     def emit_milestone(self, milestone: str) -> None:
         if not self.active:
             return
@@ -344,28 +417,31 @@ class OssTelemetryRuntime:
     async def send_heartbeat(self) -> None:
         if not self.active:
             return
-        bucket, activity = self.activity.snapshot_and_reset()
-        runtime_props: Final = detect_runtime_environment(self._litellm_version).to_properties()
-        feature_props: Final = self._snapshot_provider().to_properties()
-        properties: Final[Mapping[str, JsonValue]] = {
-            **runtime_props,
-            **feature_props,
-            "ephemeral": self._ephemeral,
-            "volume_bucket": bucket,
-            "used_in_last_24h": activity,
-        }
-        await self._send_event("deployment_heartbeat", properties)
+        try:
+            runtime_props: Final = detect_runtime_environment(self._litellm_version).to_properties()
+            feature_props: Final = self._snapshot_provider().to_properties()
+            bucket, activity = self.activity.snapshot_and_reset()
+            properties: Final[Mapping[str, JsonValue]] = {
+                **runtime_props,
+                **feature_props,
+                "ephemeral": self._ephemeral,
+                "volume_bucket": bucket,
+                "used_in_last_24h": activity,
+            }
+            await self._send_event("deployment_heartbeat", properties)
+        except Exception:  # noqa: BLE001 -- OSS telemetry must always fail silently
+            verbose_proxy_logger.debug("oss_telemetry: failed to build/send heartbeat", exc_info=True)
 
     async def _send_event(self, event: OssEventName, properties: Mapping[str, JsonValue]) -> None:
         if not self.active:
             return
-        payload: Final = build_event_payload(
-            event=event,
-            surface="gateway",
-            distinct_id=self._distinct_id,
-            properties=properties,
-        )
         try:
+            payload: Final = build_event_payload(
+                event=event,
+                surface="gateway",
+                distinct_id=self._distinct_id,
+                properties=properties,
+            )
             await self._http_client().post(
                 self._endpoint,
                 content=serialize_event_payload(payload),

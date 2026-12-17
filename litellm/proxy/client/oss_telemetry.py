@@ -7,11 +7,10 @@ import contextlib
 import json
 import os
 import platform
+import subprocess
 import sys
-import threading
-import urllib.request
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -67,31 +66,56 @@ def _endpoint(env: Mapping[str, str]) -> str:
     return DEFAULT_OSS_TELEMETRY_ENDPOINT
 
 
-def _config_dir(env: Mapping[str, str]) -> Path | None:
+def _config_dir(
+    env: Mapping[str, str],
+    *,
+    home_dir: Callable[[], Path] | None = None,
+) -> Path | None:
     xdg: Final = (env.get("XDG_CONFIG_HOME") or "").strip()
     if xdg:
         return Path(xdg) / "litellm"
+    resolve_home: Final = Path.home if home_dir is None else home_dir
     try:
-        return Path.home() / ".config" / "litellm"
+        return resolve_home() / ".config" / "litellm"
     except (OSError, RuntimeError):
         return None
 
 
-def _machine_id(env: Mapping[str, str]) -> tuple[str, bool]:
-    directory: Final = _config_dir(env)
+def _read_valid_machine_id(id_file: Path) -> str | None:
+    try:
+        existing: Final = id_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if existing and len(existing) <= 64 and existing.replace("-", "").replace("_", "").isalnum():
+        return existing
+    return None
+
+
+def _machine_id(
+    env: Mapping[str, str],
+    *,
+    home_dir: Callable[[], Path] | None = None,
+) -> tuple[str, bool]:
+    directory: Final = _config_dir(env, home_dir=home_dir)
     candidate: Final = uuid.uuid4().hex
     if directory is None:
         return candidate, True
     id_file: Final = directory / "telemetry_id"
-    try:
-        existing: Final = id_file.read_text(encoding="utf-8").strip()
-        if existing and len(existing) <= 64 and existing.replace("-", "").replace("_", "").isalnum():
-            return existing, False
-    except (OSError, UnicodeDecodeError):
-        pass
+    existing: Final = _read_valid_machine_id(id_file)
+    if existing is not None:
+        return existing, False
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        id_file.write_text(candidate, encoding="utf-8")
+        try:
+            with id_file.open("x", encoding="utf-8") as handle:
+                handle.write(candidate)
+        except FileExistsError:
+            winner: Final = _read_valid_machine_id(id_file)
+            if winner is not None:
+                return winner, False
+            tmp_file: Final = directory / f".telemetry_id.{uuid.uuid4().hex}.tmp"
+            tmp_file.write_text(candidate, encoding="utf-8")
+            tmp_file.replace(id_file)
     except OSError:
         return candidate, True
     else:
@@ -104,9 +128,10 @@ def build_cli_event(
     subcommand: str,
     litellm_version: str,
     env: Mapping[str, str] | None = None,
+    home_dir: Callable[[], Path] | None = None,
 ) -> Mapping[str, object]:
     environ: Final = os.environ if env is None else env
-    distinct_id, ephemeral = _machine_id(environ)
+    distinct_id, ephemeral = _machine_id(environ, home_dir=home_dir)
     return {
         "schema_version": 1,
         "event": "cli_command",
@@ -125,15 +150,32 @@ def build_cli_event(
     }
 
 
-def _post_json(url: str, body: bytes) -> None:
-    request: Final = urllib.request.Request(
-        url,
-        data=body,
-        headers={"content-type": "application/json"},
-        method="POST",
-    )
-    with contextlib.suppress(Exception), urllib.request.urlopen(request, timeout=CLI_TELEMETRY_TIMEOUT_SECONDS):
-        pass
+_DETACHED_SENDER_CODE: Final = (
+    "import sys, urllib.request\n"
+    "url = sys.argv[1]\n"
+    "timeout = float(sys.argv[2])\n"
+    "body = sys.stdin.buffer.read()\n"
+    "req = urllib.request.Request(url, data=body, headers={'content-type': 'application/json'}, method='POST')\n"
+    "try:\n"
+    "    with urllib.request.urlopen(req, timeout=timeout):\n"
+    "        pass\n"
+    "except Exception:\n"
+    "    pass\n"
+)
+
+
+def _spawn_detached_post(url: str, body: bytes) -> None:
+    with contextlib.suppress(Exception):
+        proc: Final = subprocess.Popen(
+            [sys.executable, "-c", _DETACHED_SENDER_CODE, url, str(CLI_TELEMETRY_TIMEOUT_SECONDS)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if proc.stdin is not None:
+            proc.stdin.write(body)
+            proc.stdin.close()
 
 
 def record_cli_command(
@@ -154,5 +196,4 @@ def record_cli_command(
         env=environ,
     )
     body: Final = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    thread: Final = threading.Thread(target=_post_json, args=(url, body), daemon=True)
-    thread.start()
+    _spawn_detached_post(url, body)
