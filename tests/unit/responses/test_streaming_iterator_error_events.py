@@ -549,10 +549,10 @@ def test_response_failed_numeric_code_maps_to_its_http_status(code: int | str):
 
 
 def test_response_failed_invalid_parameter_raises_bad_request_without_mid_stream_fallback():
-    iterator = _make_iterator()
-    mock_response_obj = Mock()
+    iterator: Final = _make_iterator()
+    mock_response_obj: Final = Mock()
     mock_response_obj.error = {"code": "InvalidParameter", "message": "This text.format type is unavailable now"}
-    chunk = Mock()
+    chunk: Final = Mock()
     chunk.type = "response.failed"
     chunk.response = mock_response_obj
     with pytest.raises(litellm.BadRequestError) as exc_info:
