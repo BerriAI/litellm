@@ -11804,6 +11804,17 @@ class TestTransformRequestBannedParams:
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
 
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
+
 
 class TestTransformRequestOffEventLoop:
     @pytest.fixture

@@ -706,6 +706,7 @@ class _ShutdownRow(BaseModel):
 
     deprecation_date: str | None = None
     successor_model: str | None = None
+    litellm_provider: str | None = None
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -717,6 +718,18 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
         for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
     assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_abliteration_large_retires_into_a_live_abliteration_successor(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices["abliteration/abliterated-model-large"])
+    # Abliteration's 2026-12-10 deprecation email, and https://docs.abliteration.ai/models marks it Deprecated
+    assert retired.deprecation_date == "2026-12-24"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "abliteration"
+    assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
 
 
 @pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))

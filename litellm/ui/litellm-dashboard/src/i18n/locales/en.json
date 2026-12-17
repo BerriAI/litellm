@@ -3656,6 +3656,10 @@
       "createUser": "Create User",
       "searchHelp": "Search by email or user ID to find users"
     },
+    "sendInviteEmail": {
+      "label": "Email the key to its owner",
+      "tooltip": "Sends the new key to the owner's email address. Requires email notifications to be set up on the proxy and an email on the user"
+    },
     "agent": {
       "label": "Select Agent",
       "placeholder": "Select an agent",

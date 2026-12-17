@@ -275,12 +275,33 @@ def error_status_code(exc: object, default: int) -> int:
 
 
 def http_error_status(value: object) -> int | None:
+    return _status_within(value, _HTTP_ERROR_STATUSES)
+
+
+def http_response_status(value: object) -> int | None:
+    parsed: Final = _parsed_int(value) if isinstance(value, str) else value
+    status: Final = _status_within(parsed, _HTTP_RESPONSE_STATUSES)
+    return None if status in _BODILESS_STATUSES else status
+
+
+def _parsed_int(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+_HTTP_RESPONSE_STATUSES: Final = range(HTTPStatus.OK, 600)
+_BODILESS_STATUSES: Final = frozenset((HTTPStatus.NO_CONTENT, HTTPStatus.RESET_CONTENT, HTTPStatus.NOT_MODIFIED))
+
+
+def _status_within(value: object, statuses: range) -> int | None:
     match value:
         case bool():
             return None
-        case int() if value in _HTTP_ERROR_STATUSES:
+        case int() if value in statuses:
             return value
-        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in _HTTP_ERROR_STATUSES:
+        case str() if len(value) == 3 and value.isascii() and value.isdigit() and int(value) in statuses:
             return int(value)
         case _:
             return None

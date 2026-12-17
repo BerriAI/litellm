@@ -201,12 +201,6 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         model_name: Final = model.split("/")[-1]
         return model_name.startswith("gpt-5.2") or model_name.startswith("gpt-5.4")
 
-    @classmethod
-    def is_model_gpt_5_4_model(cls, model: str) -> bool:
-        """Check if the model is a gpt-5.4 variant (including pro)."""
-        model_name: Final = model.split("/")[-1]
-        return model_name.startswith("gpt-5.4")
-
     @staticmethod
     def _gpt_series_version(model: str) -> tuple[int, int] | None:
         match: Final = _GPT_SERIES_VERSION.match(model.split("/")[-1])

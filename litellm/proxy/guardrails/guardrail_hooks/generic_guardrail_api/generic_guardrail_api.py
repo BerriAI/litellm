@@ -5,6 +5,7 @@
 # +-------------------------------------------------------------+
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
+import asyncio
 import fnmatch
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -14,6 +15,7 @@ import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
@@ -22,6 +24,13 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.url_utils import (
+    BlockedAddressError,
+    SSRFError,
+    hop_headers_for_request,
+    sni_hop_options,
+    validate_url,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -492,6 +501,40 @@ class GenericGuardrailAPI(CustomGuardrail):
         """Build HTTP headers for the guardrail API request."""
         return {"Content-Type": "application/json", **self.headers}
 
+    async def _post_to_callback(
+        self, handler: AsyncHTTPHandler, *, json: Mapping[str, object], headers: Mapping[str, str]
+    ) -> httpx.Response:
+        body: Final = dict(json)
+        if not (self.team_submitted and litellm.user_url_validation):
+            return await handler.post(url=self.api_base, json=body, headers=dict(headers), timeout=self.timeout)
+        configured_timeout: Final = self.timeout if self.timeout is not None else handler.timeout
+        # The address check resolves the name, so it runs inside the connect timeout as the transport's own lookup did
+        lookup_deadline: Final = (
+            configured_timeout.connect if isinstance(configured_timeout, httpx.Timeout) else configured_timeout
+        )
+        try:
+            url, host_header = await asyncio.wait_for(
+                asyncio.to_thread(validate_url, self.api_base), timeout=lookup_deadline
+            )
+        except BlockedAddressError:
+            raise
+        except asyncio.TimeoutError as e:  # wait_for raises this, not TimeoutError, on Python 3.10
+            raise httpx.ConnectTimeout(f"Callback address lookup timed out after {lookup_deadline}s") from e
+        except SSRFError as e:
+            # A name that does not resolve is an unreachable callback, as it was before the check
+            raise httpx.ConnectError(str(e)) from e
+        client: Final = handler.client
+        extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
+        pinned_headers: Final = hop_headers_for_request(headers, host_header, close_connection=sni_rewritten)
+        return await client.post(
+            url,
+            json=body,
+            headers=pinned_headers,
+            timeout=configured_timeout,
+            follow_redirects=False,
+            extensions=extensions,
+        )
+
     def _request_body(
         self,
         guardrail_request: GenericGuardrailAPIRequest,
@@ -577,9 +620,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     ) -> httpx.Response:
         handler: Final = self.fresh_handler_factory() if fresh else self.async_handler
         try:
-            return await handler.post(
-                url=self.api_base, json=dict(payload), headers=dict(headers), timeout=self.timeout
-            )
+            return await self._post_to_callback(handler, json=payload, headers=headers)
         except (Timeout, httpx.TransportError) as error:
             failure: Final = _after_connect_failure(error)
             if retries_left < 1 or failure is None:

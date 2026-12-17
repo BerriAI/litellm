@@ -363,6 +363,34 @@ async def test_openai_exception_handler_keeps_the_status_of_a_budget_failure_on_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, 100, 102, 204, 205, 304, 600, "²"])
+async def test_openai_exception_handler_answers_an_anthropic_500_for_a_code_no_error_response_can_carry(
+    code: int | str,
+) -> None:
+    exc: Final = ProxyException(message="custom auth rejected", type="auth_error", param=None, code=code)
+
+    response: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body) == {
+        "type": "error",
+        "error": {"type": "api_error", "message": "custom auth rejected", "litellm_error_type": "auth_error"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [302, 418, " 429", "+429", "429\n"])
+async def test_openai_exception_handler_answers_messages_with_the_status_other_routes_answer(code: int | str) -> None:
+    exc: Final = ProxyException(message="rejected", type="auth_error", param=None, code=code)
+
+    messages: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+    chat: Final = await openai_exception_handler(request=_make_request(path="/v1/chat/completions"), exc=exc)
+
+    assert messages.status_code == chat.status_code
+    assert json.loads(messages.body)["type"] == "error"
+
+
+@pytest.mark.asyncio
 async def test_openai_exception_handler_keeps_the_openai_envelope_off_the_messages_routes() -> None:
     response: Final = await openai_exception_handler(
         request=_make_request(path="/v1/chat/completions"), exc=_model_access_denied_exception()

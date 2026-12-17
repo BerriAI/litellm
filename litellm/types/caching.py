@@ -157,6 +157,7 @@ class HealthCheckCacheParams(LiteLLMBaseModel):
 EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
 
 CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
+CACHE_KEY_ENDPOINT_KWARG: Final = "litellm_cache_key_endpoint"
 
 
 class CachedEmbedding(TypedDict):

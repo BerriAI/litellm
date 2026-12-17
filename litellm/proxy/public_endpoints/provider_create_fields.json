@@ -4742,7 +4742,7 @@
         "key": "api_key",
         "label": "Zoom AI Services API Key",
         "placeholder": null,
-        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions and the Zoom Voice Agent on /v1/realtime.",
         "required": true,
         "field_type": "password",
         "options": null,

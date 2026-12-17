@@ -1460,7 +1460,7 @@ def test_get_cache_key():
         )
         cache_key_str = (
             "model: gpt-3.5-turbomessages: [{'role': 'user', 'content': 'write a one sentence poem about: 7510'}]"
-            "max_tokens: 40temperature: 0.2stream: True"
+            "max_tokens: 40stream: Truetemperature: 0.2"
         )
         hash_object = hashlib.sha256(cache_key_str.encode())
         # Hexadecimal representation of the hash
@@ -1570,6 +1570,133 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     assert cache.get_cache(**{**request, field: [reordered, second]}) == response
     assert cache.get_cache(**{**request, field: [second, first]}) is None
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
+
+
+def test_response_cache_reuses_reordered_legacy_function_call_in_message_history() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    question: Final = {"role": "user", "content": "weather?"}
+    call: Final = {"name": "lookup", "arguments": '{"city": "Paris"}'}
+    request: Final = {"model": "model", "messages": [question, {"role": "assistant", "function_call": call}]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    reordered: Final = {"function_call": dict(reversed(call.items())), "role": "assistant"}
+    other_call: Final = {"role": "assistant", "function_call": {**call, "name": "search"}}
+    assert cache.get_cache(**{**request, "messages": [question, reordered]}) == response
+    assert cache.get_cache(**{**request, "messages": [question, other_call]}) is None
+
+
+def test_response_cache_reuses_requests_across_top_level_parameter_order() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    messages: Final = [{"role": "user", "content": "hello"}]
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, model="model", messages=messages, temperature=0, max_tokens=40, stream=True)
+
+    assert cache.get_cache(stream=True, max_tokens=40, temperature=0, messages=messages, model="model") == response
+    assert cache.get_cache(stream=True, max_tokens=41, temperature=0, messages=messages, model="model") is None
+
+
+_SCHEMA_PROPERTIES: Final = MappingProxyType({"first_name": {"type": "string"}, "last_name": {"type": "string"}})
+_REORDERED_SCHEMA_PROPERTIES: Final = MappingProxyType(dict(reversed(_SCHEMA_PROPERTIES.items())))
+
+
+def _request_with_gemini_response_schema(properties: dict[str, object]) -> dict[str, object]:
+    return {"response_format": {"type": "json_object", "response_schema": {"type": "object", "properties": properties}}}
+
+
+def _request_with_raw_schema_response_format(properties: dict[str, object]) -> dict[str, object]:
+    return {"response_format": {"type": "object", "properties": properties}}
+
+
+def _request_with_gemini_native_tool(properties: dict[str, object]) -> dict[str, object]:
+    schema: Final = {"type": "object", "properties": properties}
+    return {"tools": [{"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": schema}]}]}
+
+
+def _request_with_bedrock_native_tool(properties: dict[str, object]) -> dict[str, object]:
+    schema: Final = {"type": "object", "properties": properties}
+    return {"tools": [{"toolSpec": {"name": "lookup", "inputSchema": {"json": schema}}}]}
+
+
+def _request_with_tool_response_schema(properties: dict[str, object]) -> dict[str, object]:
+    function: Final = {"name": "lookup", "response": {"type": "object", "properties": properties}}
+    return {"tools": [{"type": "function", "function": function}]}
+
+
+def _request_with_mcp_tool_headers(headers: dict[str, object]) -> dict[str, object]:
+    return {"tools": [{"type": "mcp", "server_label": "server", "headers": headers}]}
+
+
+def _request_with_json_content_part(payload: dict[str, object]) -> dict[str, object]:
+    return {"messages": [{"role": "user", "content": [{"type": "json", "json": payload}]}]}
+
+
+def _request_with_gemini_function_response(payload: dict[str, object]) -> dict[str, object]:
+    part: Final = {"type": "function_response", "functionResponse": {"name": "lookup", "response": payload}}
+    return {"messages": [{"role": "user", "content": [part]}]}
+
+
+def _request_with_anthropic_tool_result(payload: dict[str, object]) -> dict[str, object]:
+    block: Final = {"type": "tool_result", "tool_use_id": "call_1", "content": [payload]}
+    return {"messages": [{"role": "user", "content": [block]}]}
+
+
+@pytest.mark.parametrize(
+    "request_with",
+    (
+        _request_with_gemini_response_schema,
+        _request_with_raw_schema_response_format,
+        _request_with_gemini_native_tool,
+        _request_with_bedrock_native_tool,
+        _request_with_tool_response_schema,
+        _request_with_mcp_tool_headers,
+        _request_with_json_content_part,
+        _request_with_gemini_function_response,
+        _request_with_anthropic_tool_result,
+    ),
+)
+def test_response_cache_keeps_requests_with_reordered_nested_payloads_apart(
+    request_with: Callable[[dict[str, object]], dict[str, object]],
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    base: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}]}
+    request: Final = {**base, **request_with(dict(_SCHEMA_PROPERTIES))}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert cache.get_cache(**{**base, **request_with(dict(_REORDERED_SCHEMA_PROPERTIES))}) is None
+
+
+@pytest.mark.parametrize("role", ["tool", "function"])
+def test_response_cache_keeps_tool_result_block_field_order(role: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    blocks: Final = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    reordered_blocks: Final = [{"text": "first", "type": "text"}, {"type": "text", "text": "second"}]
+    result: Final = {"role": role, "tool_call_id": "call_1", "content": blocks}
+    request: Final = {"model": "model", "messages": [result], "temperature": 0}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    reordered_message: Final = {"content": blocks, "tool_call_id": "call_1", "role": role}
+    assert cache.get_cache(**{**request, "messages": [reordered_message]}) == response
+    assert cache.get_cache(**{**request, "messages": [{**result, "content": reordered_blocks}]}) is None
+
+
+def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    properties: Final = {"role": {"type": "string", "description": "r" * (128 * 1024)}}
+    tool: Final = {"type": "function", "function": {"name": "assign", "parameters": {"properties": properties}}}
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}], "tools": [tool]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
 
 
 @pytest.mark.parametrize(

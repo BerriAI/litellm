@@ -93,8 +93,10 @@ from litellm.proxy.common_request_processing import (
     include_guardrail_response_requested,
     is_azure_model_router_request,
     open_sse_before_first_byte,
+    proxy_exception_from_http_exception,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
+    serialize_http_exception_detail,
     should_return_raw_model_name,
     sse_error_payload,
     ttft_keepalive_interval,
@@ -109,6 +111,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     model_budget_spend_cache_key,
     team_member_budget_entity_id,
 )
+from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.router import Router
@@ -3418,6 +3421,58 @@ class TestCommonRequestProcessingHelpers:
         assert plain.message == "slow down"
         assert plain.code == "429"
         assert plain.provider_specific_fields is None
+
+    async def test_url_valued_model_rejection_answers_its_readable_message_and_param(self) -> None:
+        with pytest.raises(HTTPException) as rejected:
+            reject_url_valued_destination("model", "https://internal.example/v1")
+
+        answered: Final = proxy_exception_from_http_exception(rejected.value, {})
+        assert answered.message.startswith("URL-valued 'model' is not allowed")
+        assert (answered.type, answered.param, answered.code) == ("invalid_request_error", "model", "400")
+        assert answered.provider_specific_fields == rejected.value.detail
+
+        streamed_status, streamed = sse_error_payload(rejected.value)
+        assert (streamed_status, streamed["message"], streamed["param"]) == (400, answered.message, "model")
+
+    @pytest.mark.parametrize(
+        ("detail", "message"),
+        [
+            ({"error": "invalid_request", "message": "Use api_base instead"}, "Use api_base instead"),
+            ({"error": "Violated tool policy", "message": "Tool(s) x are blocked by policy."}, "Violated tool policy"),
+            ({"error": "invalid_request"}, "invalid_request"),
+            ({"error": "invalid_request", "message": " "}, "invalid_request"),
+        ],
+    )
+    async def test_serialize_http_exception_detail_answers_message_only_beside_an_error_kind(
+        self, detail: dict[str, str], message: str
+    ) -> None:
+        assert serialize_http_exception_detail(detail) == (message, detail)
+
+    @pytest.mark.parametrize(("param", "answered_param"), [(" model ", "model"), ("None", None), ("", None)])
+    async def test_http_exception_detail_param_answers_trimmed_or_null(
+        self, param: str, answered_param: str | None
+    ) -> None:
+        rejected: Final = HTTPException(
+            status_code=400, detail={"error": "invalid_request", "message": "Bad field", "param": param}
+        )
+
+        assert proxy_exception_from_http_exception(rejected, {}).param == answered_param
+        assert sse_error_payload(rejected)[1]["param"] == answered_param
+
+    @pytest.mark.parametrize(
+        ("detail", "raised_status", "answered_status"),
+        [
+            ({"error": "capacity_exhausted", "message": "No deployments available for your team"}, 503, "503"),
+            ({"error": "tag_blocked", "message": "Not allowed to access model due to tags configuration"}, 403, "403"),
+            ({"error": "No deployments available for selected model"}, 503, "429"),
+        ],
+    )
+    async def test_http_exception_keeps_its_status_when_a_kind_carries_the_message(
+        self, detail: dict[str, str], raised_status: int, answered_status: str
+    ) -> None:
+        rejected: Final = HTTPException(status_code=raised_status, detail=detail)
+
+        assert proxy_exception_from_http_exception(rejected, {}).code == answered_status
 
     async def test_proxy_exception_from_route_error_helper(self) -> None:
         """The shared route error -> ProxyException conversion keeps the status an exception
@@ -7734,6 +7789,16 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             _UPSTREAM_SERVED_MODEL,
             False,
             id="anthropic-messages-without-router",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"messages": [{"role": "user", "content": "Say OK again."}], "max_tokens": 8},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            False,
+            id="anthropic-messages-with-messages-before-max-tokens",
         ),
         pytest.param(
             "aembedding",
@@ -14028,6 +14093,54 @@ class TestStreamingClientDisconnectBilling:
 
         assert stream.built_while_loop_served is True
         assert billed is False
+
+    @pytest.mark.asyncio
+    async def test_a_cut_stream_behind_the_messages_cache_writer_bills_the_inner_streams_partial_response(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.caching.caching_handler import LLMCachingHandler
+        from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
+        from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+
+        partial: Final = ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_cached_bridge",
+                "object": "response",
+                "created_at": 1,
+                "status": "incomplete",
+                "model": "gpt-4o-mini",
+                "output": [],
+                "usage": {"input_tokens": 29, "output_tokens": 2, "total_tokens": 31},
+            }
+        )
+
+        class _BridgedResponsesStream:
+            def __aiter__(self) -> "_BridgedResponsesStream":
+                return self
+
+            async def __anext__(self) -> bytes:
+                raise StopAsyncIteration
+
+            def partial_response_on_disconnect(self) -> ResponseIncompleteEvent:
+                return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        logging_obj: Final = (await self._start_partial_stream()).logging_obj
+        cached_stream: Final = AnthropicMessagesStreamCacheWriter(
+            stream=_BridgedResponsesStream(),
+            caching_handler=LLMCachingHandler(
+                original_function=litellm.anthropic_messages, request_kwargs={}, start_time=datetime.datetime.now()
+            ),
+        )
+
+        billed: Final = await _bill_partial_streamed_spend_on_disconnect(
+            {"litellm_logging_obj": logging_obj}, cached_stream
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        assert billed is True
+        assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"] == 29
 
 
 class _ProviderWithLateUsage(litellm.CustomLLM):

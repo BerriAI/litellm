@@ -3,18 +3,22 @@ import concurrent.futures
 import contextlib
 import gc
 import json
+import logging
 import os
 import sys
 import threading
 import time
 import unittest
 import weakref
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 # Adds the grandparent directory to sys.path to allow importing project modules
@@ -23,9 +27,14 @@ from opentelemetry._logs import LogRecord
 from opentelemetry._logs.severity import SeverityNumber
 from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.sdk._logs import LoggerProvider as OTLoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, LogRecordExportResult, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogExporter,
+    InMemoryLogRecordExporter,
+    LogRecordExportResult,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
+from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
@@ -37,6 +46,7 @@ import requests
 
 from tests.unit.integrations.conftest import TlsSink, write_self_signed_cert
 import litellm
+from litellm._logging import verbose_logger
 from litellm.integrations import opentelemetry as otel_module
 from litellm.integrations.arize.arize_phoenix import ArizePhoenixLogger
 from litellm.integrations.opentelemetry import (
@@ -54,7 +64,6 @@ from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, G
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
-from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -72,10 +81,17 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
+from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.decisions import OpenAIChoiceAnswer, OpenAIDecisionResponse, OpenAIDecisionUsage
+from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
+    Choices,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     Message,
     StreamingChoices,
@@ -7557,6 +7573,56 @@ class TestOpenTelemetryNonInferenceUsage(unittest.TestCase):
         )
 
 
+def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[HistogramDataPoint, ...]:
+    data: Final = reader.get_metrics_data()
+    assert data is not None
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in data.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    points: Final = chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name)
+    return tuple(point for point in points if isinstance(point, HistogramDataPoint))
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
+    span_exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(
+        tracer_provider=tracer_provider, meter_provider=MeterProvider(metric_readers=[metric_reader])
+    )
+    start: Final = datetime.now(timezone.utc)
+
+    otel._handle_success(
+        {
+            "model": "decision-model",
+            "call_type": "adecisions",
+            "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+            "standard_logging_object": {"id": "decision-call", "call_type": "adecisions", "metadata": {}},
+        },
+        OpenAIDecisionResponse(
+            model="decision-model",
+            answers=(OpenAIChoiceAnswer(name="intent", choice="refund", probabilities=()),),
+            usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        ),
+        start,
+        start + timedelta(seconds=1),
+    )
+
+    span_attributes: Final = chain.from_iterable(
+        (span.attributes or {}).items() for span in span_exporter.get_finished_spans()
+    )
+    span_usage: Final = {key: value for key, value in span_attributes if key.startswith("gen_ai.usage.")}
+    assert span_usage == {
+        "gen_ai.usage.input_tokens": 11,
+        "gen_ai.usage.output_tokens": 2,
+        "gen_ai.usage.total_tokens": 13,
+    }
+    token_points: Final = _histogram_points(metric_reader, "gen_ai.client.token.usage")
+    assert {point.attributes["gen_ai.token.type"]: point.sum for point in token_points} == {"input": 11, "output": 2}
+    assert len(_histogram_points(metric_reader, "gen_ai.server.time_per_output_token")) == 1
+
+
 def _raw_response_span_attributes(original_response: str) -> dict[str, object]:
     span_exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider()
@@ -8565,3 +8631,300 @@ def test_successful_span_reports_provider_usage_without_failure_usage_flags(
     assert response_obj["usage"]["prompt_tokens"] in input_tokens
     assert not any(USAGE_PROVIDER_STATUS_ATTRIBUTE in attrs for attrs in span_attributes)
     assert not any(ESTIMATED_INPUT_TOKENS_ATTRIBUTE in attrs for attrs in span_attributes)
+
+
+class _ErrorLogRecorder(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: tuple[str, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages = (*self.messages, record.getMessage())
+
+
+def _speech_result() -> HttpxBinaryResponseContent[httpx.Response]:
+    return HttpxBinaryResponseContent(
+        httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"audio"),
+        usage=Usage(prompt_tokens=12, completion_tokens=0, total_tokens=12),
+    )
+
+
+def _ocr_result() -> OCRResponse:
+    return OCRResponse(
+        pages=[OCRPage(index=0, markdown="page", dimensions=OCRPageDimensions(dpi=72, height=10, width=10))],
+        model="mistral-ocr-latest",
+        usage_info=OCRUsageInfo(pages_processed=1, doc_size_bytes=10),
+    )
+
+
+def _search_result() -> SearchResponse:
+    return SearchResponse(results=[SearchResult(title="title", url="https://search.example/a", snippet="snippet")])
+
+
+def _agent_message_result() -> LiteLLMSendMessageResponse:
+    return LiteLLMSendMessageResponse(
+        id="agent-message", result={"parts": [{"kind": "text", "text": "hello"}]}, usage={"total_tokens": 7}
+    )
+
+
+_RESULTS_WITHOUT_DICT_ACCESS: Final = (
+    pytest.param("speech", _speech_result, "speech", id="speech"),
+    pytest.param("ocr", _ocr_result, "ocr", id="ocr"),
+    pytest.param("search", _search_result, "search", id="search"),
+    pytest.param("send_message", _agent_message_result, "agent-message", id="agent_message"),
+)
+
+_BUILDERS_WITHOUT_DICT_ACCESS: Final = tuple(
+    pytest.param(*result.values[:2], id=result.id) for result in _RESULTS_WITHOUT_DICT_ACCESS
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedSignals:
+    spans: tuple[ReadableSpan, ...]
+    metrics: InMemoryMetricReader
+    events: tuple[Mapping[str, object], ...]
+    event_bodies: tuple[object, ...]
+    errors: tuple[str, ...]
+
+
+async def _otel_signals_for(
+    call_type: str,
+    served: object,
+    *,
+    sync: bool,
+    semconv: frozenset[OTELSemconvCategory] = frozenset(),
+    capture_message_content: str | None = None,
+    duration: timedelta = timedelta(),
+    first_token_after: timedelta | None = None,
+) -> _LoggedSignals:
+    span_exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader: Final = InMemoryMetricReader()
+    log_exporter: Final = InMemoryLogRecordExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    with patch.dict(os.environ, {"OTEL_SEMCONV_STABILITY_OPT_IN": ""}):
+        otel: Final = OpenTelemetry(
+            config=OpenTelemetryConfig(
+                exporter="console",
+                enable_metrics=True,
+                enable_events=True,
+                semconv_stability_opt_in=set(semconv),
+                capture_message_content=capture_message_content,
+            ),
+            tracer_provider=tracer_provider,
+            meter_provider=MeterProvider(metric_readers=[metric_reader]),
+            logger_provider=logger_provider,
+        )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type=call_type,
+        start_time=_FIXED_START,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=[otel] if sync else None,
+        dynamic_async_success_callbacks=None if sync else [otel],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if first_token_after is not None:
+        logging_obj.update_completion_start_time(_FIXED_START + first_token_after)
+    errors: Final = _ErrorLogRecorder()
+    verbose_logger.addHandler(errors)
+    try:
+        if sync:
+            logging_obj.success_handler(result=served, start_time=_FIXED_START, end_time=_FIXED_START + duration)
+        else:
+            await logging_obj.async_success_handler(
+                result=served, start_time=_FIXED_START, end_time=_FIXED_START + duration
+            )
+    finally:
+        verbose_logger.removeHandler(errors)
+    return _LoggedSignals(
+        spans=tuple(span_exporter.get_finished_spans()),
+        metrics=metric_reader,
+        events=tuple(dict(record.log_record.attributes or {}) for record in log_exporter.get_finished_logs()),
+        event_bodies=tuple(record.log_record.body for record in log_exporter.get_finished_logs()),
+        errors=errors.messages,
+    )
+
+
+def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[object, ...]:
+    data: Final = reader.get_metrics_data()
+    assert data is not None
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in data.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    return tuple(chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name))
+
+
+def _token_usage_by_type(reader: InMemoryMetricReader) -> Mapping[object, object]:
+    return {
+        getattr(point, "attributes", {}).get("gen_ai.token.type"): getattr(point, "sum", None)
+        for point in _histogram_points(reader, "gen_ai.client.token.usage")
+    }
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served", "response_id"), _RESULTS_WITHOUT_DICT_ACCESS)
+async def test_otel_records_the_call_id_response_id_and_operation_of_a_result_without_dict_access(
+    call_type: str, build_served: Callable[[], object], response_id: str, sync: bool
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=sync)
+
+    (request_span,) = (span for span in logged.spans if span.name == LITELLM_REQUEST_SPAN_NAME)
+    attributes: Final = request_span.attributes or {}
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id") == response_id
+    assert attributes.get("gen_ai.operation.name") == call_type
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_otel_records_the_model_an_ocr_result_names() -> None:
+    served: Final = _ocr_result()
+
+    logged: Final = await _otel_signals_for("ocr", served, sync=False)
+
+    (request_span,) = (span for span in logged.spans if span.name == LITELLM_REQUEST_SPAN_NAME)
+    assert (request_span.attributes or {}).get("gen_ai.response.model") == served.model
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "build_served", "token_counts"),
+    [
+        pytest.param("speech", _speech_result, {"input": 12, "output": 0}, id="speech"),
+        pytest.param("send_message", _agent_message_result, {"input": 0, "output": 0}, id="agent_message"),
+    ],
+)
+async def test_otel_token_usage_metric_reads_the_usage_of_a_result_without_dict_access(
+    call_type: str, build_served: Callable[[], object], token_counts: Mapping[str, int]
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=False)
+
+    assert _token_usage_by_type(logged.metrics) == token_counts
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("semconv", "event_names"),
+    [
+        pytest.param(frozenset(), ("gen_ai.content.prompt",), id="legacy"),
+        pytest.param(
+            frozenset({OTELSemconvCategory.GEN_AI_LATEST_EXPERIMENTAL}),
+            ("gen_ai.client.inference.operation.details",),
+            id="latest_semconv",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("call_type", "build_served"), _BUILDERS_WITHOUT_DICT_ACCESS)
+async def test_otel_events_for_a_result_without_dict_access_log_the_request_without_an_error(
+    call_type: str,
+    build_served: Callable[[], object],
+    semconv: frozenset[OTELSemconvCategory],
+    event_names: tuple[str, ...],
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=False, semconv=semconv)
+
+    assert tuple(event.get("event_name") for event in logged.events) == event_names
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_otel_records_no_time_per_output_token_for_a_speech_result_without_output_tokens() -> None:
+    logged: Final = await _otel_signals_for(
+        "speech",
+        _speech_result(),
+        sync=False,
+        duration=timedelta(seconds=1),
+        first_token_after=timedelta(milliseconds=500),
+    )
+
+    assert _histogram_points(logged.metrics, "gen_ai.server.time_per_output_token") == ()
+    assert logged.errors == ()
+
+
+def _chat_result() -> ModelResponse:
+    return ModelResponse(
+        id="chatcmpl-events",
+        model="gpt-5.6",
+        choices=[
+            Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="hello")),
+            Choices(index=1, finish_reason="length", message=Message(role="assistant", content=None)),
+        ],
+        usage=Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+
+
+def _chat_result_dict_without_roles() -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-events",
+        "model": "gpt-5.6",
+        "choices": [
+            {"index": 0, "finish_reason": "stop", "message": {"content": "hello"}},
+            {"index": 1, "finish_reason": "length", "message": {}},
+        ],
+    }
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_served",
+    [pytest.param(_chat_result, id="model_response"), pytest.param(_chat_result_dict_without_roles, id="dict")],
+)
+@pytest.mark.parametrize(
+    ("capture", "attribute_content", "body_content"),
+    [
+        pytest.param("SPAN_AND_EVENT", {"message.content": "hello"}, {"content": "hello"}, id="content_captured"),
+        pytest.param("NO_CONTENT", {}, {}, id="content_left_out"),
+    ],
+)
+async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_result(
+    build_served: Callable[[], object],
+    capture: str,
+    attribute_content: Mapping[str, str],
+    body_content: Mapping[str, str],
+) -> None:
+    logged: Final = await _otel_signals_for(
+        "acompletion", build_served(), sync=False, capture_message_content=capture
+    )
+
+    completions: Final = tuple(
+        (attributes, body)
+        for attributes, body in zip(logged.events, logged.event_bodies, strict=True)
+        if attributes.get("event_name") == "gen_ai.content.completion"
+    )
+    assert completions == (
+        (
+            {
+                "event_name": "gen_ai.content.completion",
+                "gen_ai.system": "openai",
+                "index": 0,
+                "finish_reason": "stop",
+                **attribute_content,
+            },
+            {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", **body_content}},
+        ),
+        (
+            {"event_name": "gen_ai.content.completion", "gen_ai.system": "openai", "index": 1, "finish_reason": "length"},
+            {"index": 1, "finish_reason": "length", "message": {"role": "assistant"}},
+        ),
+    )
+    assert logged.errors == ()
