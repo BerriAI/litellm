@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -2868,17 +2869,25 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
-def _anthropic_messages_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
-    if not isinstance(response, dict) or logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
-        return {}
-    recorded: Final = logging_obj.model_call_details.get("response_headers")
-    if not isinstance(recorded, Mapping):
-        return {}
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
     return {
         name: sendable
-        for name, value in process_response_headers(_RESPONSE_HEADERS.validate_python(recorded)).items()
+        for name, value in provider_headers.items()
         if (sendable := _sendable_header_value(str(value))) is not None
     }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    recorded: Final = logging_obj.model_call_details.get("response_headers")
+    return _sendable_provider_headers(
+        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
+        if isinstance(recorded, Mapping)
+        else fireworks_provider_headers(logging_obj.bridged_model_response)
+    )
 
 
 def _get_cost_breakdown_from_logging_obj(
@@ -4725,11 +4734,11 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat or image stream's first chunk before create_response watches
-                        # for a disconnect (#51393).
-                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
-                            "cancel_on_disconnect", False
-                        ):
+                        # The router reads a chat, image, or generateContent stream's first chunk before
+                        # create_response watches for a disconnect (#51393).
+                        if (
+                            streams and route_type in ("acompletion", "aimage_edit", "agenerate_content_stream")
+                        ) or general_settings.get("cancel_on_disconnect", False):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -5097,7 +5106,7 @@ class ProxyBaseLLMRequestProcessing:
                 ),
             )
 
-        fastapi_response.headers.update(_anthropic_messages_provider_headers(response, logging_obj))
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,
