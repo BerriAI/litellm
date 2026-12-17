@@ -269,6 +269,7 @@ class UserProvisionerHelpers:
                 "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
+            clear_when_empty=True,
         )
         updated_user: Final = updated_user_obj
 
@@ -2063,6 +2064,7 @@ async def update_user(
             user_data["user_alias"],
             user_id=user_id,
             update_data=update_data,
+            clear_when_empty=True,
         )
         updated_user: Final = updated_user_obj
         from litellm.proxy.proxy_server import user_api_key_cache
@@ -2907,11 +2909,8 @@ async def patch_user(
                 _default_scim_user_role(),
             )
 
-        raw_patch_alias_val: Final[object] = (
-            update_data.pop("user_alias")
-            if "user_alias" in update_data and isinstance(update_data["user_alias"], str)
-            else None
-        )
+        patch_updates_alias: Final = "user_alias" in update_data
+        raw_patch_alias_val: Final[object] = update_data.pop("user_alias") if patch_updates_alias else None
         raw_patch_alias: Final = raw_patch_alias_val if isinstance(raw_patch_alias_val, str) else None
 
         # Serialize metadata to JSON string for Prisma to avoid GraphQL parsing issues
@@ -2927,9 +2926,10 @@ async def patch_user(
                     raw_patch_alias,
                     user_id=user_id,
                     update_data=update_data,
+                    clear_when_empty=True,
                 )
             )[1]
-            if raw_patch_alias is not None
+            if patch_updates_alias
             else await _table(UserRepository(prisma_client)).update(
                 where={"user_id": user_id},
                 data=update_data,

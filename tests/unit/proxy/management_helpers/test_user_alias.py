@@ -242,49 +242,89 @@ def test_sso_generic_alias_attribute_and_fallback(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-async def test_indexed_raw_sql_queries_use_lower_user_alias() -> None:
+async def test_alias_lookup_batch_allocation_and_clear_behavior() -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _write_user_update
     from litellm.proxy.management_helpers.user_alias import (
+        allocate_and_update_user_alias,
         find_existing_aliases_in_batch,
         find_user_ids_by_alias,
         lock_user_aliases_in_tx,
         user_alias_lock_key,
     )
 
+    stored_rows: list[dict[str, str | None]] = [
+        {"user_id": "u-1", "user_alias": "Mubashir.Osmani"},
+        {"user_id": "u-2", "user_alias": "legacy.dup"},
+        {"user_id": "u-3", "user_alias": "legacy.dup"},
+    ]
+
+    async def _fake_query_raw(sql: str, *args: object) -> list[dict[str, object]]:
+        if "pg_advisory_xact_lock" in sql:
+            return [{"locked": 1}]
+        if "= LOWER($1)" in sql:
+            target = str(args[0]).casefold()
+            limit = int(args[1]) if len(args) > 1 and isinstance(args[1], int) else len(stored_rows)
+            return [r for r in stored_rows if r["user_alias"] and r["user_alias"].casefold() == target][:limit]
+        if "= ANY($1::text[])" in sql:
+            targets = {str(v).casefold() for v in args[0]} if isinstance(args[0], list) else set()
+            return [r for r in stored_rows if r["user_alias"] and r["user_alias"].casefold() in targets]
+        if "LIKE $1" in sql:
+            prefix = str(args[0]).rstrip("%").casefold()
+            return [r for r in stored_rows if r["user_alias"] and r["user_alias"].casefold().startswith(prefix)]
+        return []
+
     prisma = MagicMock()
     prisma.db = MagicMock()
-    prisma.db.query_raw = AsyncMock(return_value=[{"user_id": "u-1", "user_alias": "mubashir.osmani"}])
+    prisma.db.query_raw = AsyncMock(side_effect=_fake_query_raw)
+    prisma.db.litellm_usertable = MagicMock()
+    captured_updates: list[dict[str, object]] = []
 
-    ids = await find_user_ids_by_alias(prisma, "MUBASHIR.OSMANI", limit=2)
-    assert ids == ("u-1",)
-    sql, arg_alias, arg_limit = prisma.db.query_raw.await_args.args
-    assert 'LOWER("user_alias") = LOWER($1)' in sql
-    assert arg_alias == "MUBASHIR.OSMANI"
-    assert arg_limit == 2
+    async def _fake_update(*, where: dict[str, object], data: dict[str, object]) -> dict[str, object]:
+        captured_updates.append({"where": where, "data": dict(data)})
+        return {"user_id": where["user_id"], **data}
 
-    prisma.db.query_raw.reset_mock()
-    prisma.db.query_raw.return_value = [{"user_alias": "Mubashir.Osmani"}]
-    existing = await find_existing_aliases_in_batch(prisma, ["mubashir.osmani", "alice"])
-    assert existing == frozenset({"mubashir.osmani"})
-    batch_sql, batch_arg = prisma.db.query_raw.await_args.args
-    assert 'LOWER("user_alias") = ANY($1::text[])' in batch_sql
-    assert batch_arg == ["mubashir.osmani", "alice"]
+    prisma.db.litellm_usertable.update = AsyncMock(side_effect=_fake_update)
+    prisma.jsonify_object = lambda obj: dict(obj)
+    prisma.update_data = AsyncMock(return_value={"user_id": "u-2", "data": {"max_budget": 10.0}})
 
-    prisma.db.query_raw.reset_mock()
-    prisma.db.query_raw.return_value = [{"user_id": "u-1", "user_alias": "mubashir.osmani"}]
-    allocated = await allocate_unique_user_alias("Mubashir Osmani", prisma)
-    assert allocated == "mubashir.osmani1"
-    prefix_sql, prefix_arg = prisma.db.query_raw.await_args.args
-    assert 'LOWER("user_alias") LIKE $1' in prefix_sql
-    assert prefix_arg == "mubashir.osmani%"
+    assert await find_user_ids_by_alias(prisma, "mubashir.osmani", limit=2) == ("u-1",)
+    assert await find_existing_aliases_in_batch(prisma, ["mubashir.osmani", "alice"]) == frozenset({"mubashir.osmani"})
+    assert await allocate_unique_user_alias("Mubashir Osmani", prisma) == "mubashir.osmani1"
 
     assert user_alias_lock_key("mubashir.osmani") == "mubashir.osmani"
     assert user_alias_lock_key("Mubashir.Osmani12") == "mubashir.osmani"
 
+    lock_keys: list[str] = []
     tx = MagicMock()
-    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
+
+    async def _record_lock(_sql: str, key: str) -> list[dict[str, int]]:
+        lock_keys.append(key)
+        return [{"locked": 1}]
+
+    tx.query_raw = AsyncMock(side_effect=_record_lock)
     await lock_user_aliases_in_tx(tx, ["zoe2", "alice1", "alice"])
-    lock_calls = [call.args for call in tx.query_raw.await_args_list]
-    assert [args[1] for args in lock_calls] == ["alice", "zoe"]
+    assert lock_keys == ["alice", "zoe"]
+
+    # Explicit clear (e.g. SCIM PUT/PATCH clearing givenName) persists user_alias=None
+    cleared_alias, _ = await allocate_and_update_user_alias(
+        prisma,
+        None,
+        user_id="u-1",
+        update_data={"user_email": "mubashir@example.com"},
+        clear_when_empty=True,
+    )
+    assert cleared_alias is None
+    assert captured_updates[-1]["data"] == {"user_email": "mubashir@example.com", "user_alias": None}
+
+    # Unrelated edit on a user with a legacy duplicate alias succeeds when user_alias is unchanged
+    original_legacy = SimpleNamespace(user_id="u-2", user_alias="legacy.dup", budget_limits=None)
+    result = await _write_user_update(
+        prisma,
+        user_id="u-2",
+        data={"user_alias": "legacy.dup", "max_budget": 10.0},
+        original=original_legacy,  # type: ignore[arg-type]
+    )
+    assert result == {"user_id": "u-2", "data": {"user_id": "u-2", "user_alias": "legacy.dup", "max_budget": 10.0}}
 
 
 def test_bulk_partition_rows_validates_default_internal_user_params_alias(

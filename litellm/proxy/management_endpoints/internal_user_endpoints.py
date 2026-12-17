@@ -1778,11 +1778,18 @@ async def _write_user_update(
     original: LiteLLM_UserTable | None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
-    alias_to_lock: Final = (
+    incoming_alias: Final = (
         data["user_alias"]
         if "user_alias" in data and isinstance(data["user_alias"], str) and data["user_alias"].strip()
         else None
     )
+    original_alias: Final = original.user_alias if original is not None else None
+    alias_unchanged: Final = (
+        incoming_alias is not None
+        and original_alias is not None
+        and incoming_alias.strip().casefold() == original_alias.strip().casefold()
+    )
+    alias_to_lock: Final = None if alias_unchanged else incoming_alias
     if "budget_limits" not in data and not changes_rollover:
         if alias_to_lock is not None and supports_prisma_tx(prisma_client):
             async with prisma_client.tx() as transaction:

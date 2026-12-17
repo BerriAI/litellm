@@ -300,6 +300,7 @@ async def allocate_and_update_user_alias(
     update_data: Mapping[str, object],
     use_update_many: Literal[False] = False,
     update_many_where: Mapping[str, object] | None = None,
+    clear_when_empty: bool = False,
 ) -> "tuple[str | None, LiteLLM_UserTable]": ...
 
 
@@ -312,6 +313,7 @@ async def allocate_and_update_user_alias(
     update_data: Mapping[str, object],
     use_update_many: Literal[True],
     update_many_where: Mapping[str, object] | None = None,
+    clear_when_empty: bool = False,
 ) -> tuple[str | None, int]: ...
 
 
@@ -323,6 +325,7 @@ async def allocate_and_update_user_alias(
     update_data: Mapping[str, object],
     use_update_many: bool = False,
     update_many_where: Mapping[str, object] | None = None,
+    clear_when_empty: bool = False,
 ) -> "tuple[str | None, LiteLLM_UserTable | int]":
     """Allocate a unique alias and persist the user update atomically under an advisory lock when tx() is available."""
     base: Final = sanitize_idp_user_alias(raw_alias)
@@ -334,7 +337,7 @@ async def allocate_and_update_user_alias(
             )
             payload: Final[Mapping[str, object]] = {
                 **update_data,
-                **({"user_alias": allocated} if allocated is not None else {}),
+                **({"user_alias": allocated} if (allocated is not None or clear_when_empty) else {}),
             }
             tx_table: Final = require_attributes(
                 tx.litellm_usertable, _UserAliasTxTable, "update_many" if use_update_many else "update"
@@ -347,7 +350,7 @@ async def allocate_and_update_user_alias(
     allocated_fallback: Final = await allocate_unique_user_alias(raw_alias, prisma_client, exclude_user_id=user_id)
     payload_fallback: Final[Mapping[str, object]] = {
         **update_data,
-        **({"user_alias": allocated_fallback} if allocated_fallback is not None else {}),
+        **({"user_alias": allocated_fallback} if (allocated_fallback is not None or clear_when_empty) else {}),
     }
     table: Final = require_attributes(
         UserRepository(prisma_client).table, _UserAliasTxTable, "update_many" if use_update_many else "update"
