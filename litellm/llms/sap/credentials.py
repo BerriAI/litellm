@@ -511,7 +511,7 @@ def get_token_creator(
     expiry_buffer_minutes: int = 60,
     clock: Callable[[], datetime] = _utc_now,
     **overrides: object,
-) -> tuple[OAuthTokenCache, str, str]:
+) -> tuple[OAuthTokenCache, str, str, str]:
     """
     Creates a callable that fetches and caches an OAuth2 bearer token
     using credentials from `fetch_credentials()`.
@@ -567,7 +567,7 @@ def get_token_creator(
         expiry_buffer_minutes,
         clock,
     )
-    return token_getter, credentials["base_url"], credentials["resource_group"]
+    return token_getter, credentials["auth_url"], credentials["base_url"], credentials["resource_group"]
 
 
 @lru_cache(maxsize=64)

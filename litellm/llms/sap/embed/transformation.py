@@ -85,7 +85,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     def __init__(self):
         super().__init__()
         self._access_token_data = {}
-        self.token_creator, self.base_url, self.resource_group = get_token_creator()
+        self.token_creator, self.auth_url, self.base_url, self.resource_group = get_token_creator()
         self._request_authorization: str | None = None
 
     @property
@@ -102,7 +102,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     @property
     def deployment_url(self) -> str:
         return resolve_deployment_url(
-            self.base_url,
+            self.auth_url,
             self.resource_group,
             self._fetch_deployment_url,
         )

@@ -11,6 +11,7 @@ def _make_config():
 
     config = GenAIHubOrchestrationConfig()
     config.token_creator = lambda: "Bearer TEST_TOKEN"
+    config._auth_url = "https://auth.test-sap.com"
     config._base_url = "https://api.test-sap.com"
     config._resource_group = "test-group"
     return config

@@ -89,11 +89,11 @@ def _is_expired(cached_at: float, now: float) -> bool:
 
 
 def resolve_deployment_url(
-    base_url: str,
+    auth_url: str,
     resource_group: str,
     fetcher: Callable[[], str],
 ) -> str:
-    cache_key: Final[tuple[str, str]] = (base_url, resource_group)
+    cache_key: Final[tuple[str, str]] = (auth_url, resource_group)
     now: Final[float] = time.monotonic()
 
     cached_entry = _deployment_url_cache.get(cache_key)  # rebind-ok: cache lookup before potential fetch

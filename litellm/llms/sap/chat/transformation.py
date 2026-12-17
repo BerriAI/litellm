@@ -152,13 +152,14 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             if key != "self" and value is not None:
                 setattr(self.__class__, key, value)
         self.token_creator = None
+        self._auth_url = None
         self._base_url = None
         self._resource_group = None
         self._request_authorization: str | None = None
 
     def run_env_setup(self, service_key: str | None = None) -> None:
         try:
-            self.token_creator, self._base_url, self._resource_group = get_token_creator(service_key)
+            self.token_creator, self._auth_url, self._base_url, self._resource_group = get_token_creator(service_key)
         except ValueError as err:
             raise GenAIHubOrchestrationError(status_code=400, message=err.args[0])
 
@@ -175,6 +176,12 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         }
 
     @property
+    def auth_url(self) -> str:
+        if self._auth_url is None:
+            self.run_env_setup()
+        return self._auth_url
+
+    @property
     def base_url(self) -> str:
         if self._base_url is None:
             self.run_env_setup()
@@ -189,7 +196,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     @property
     def deployment_url(self) -> str:
         return resolve_deployment_url(
-            self.base_url,
+            self.auth_url,
             self.resource_group,
             self._fetch_deployment_url,
         )
