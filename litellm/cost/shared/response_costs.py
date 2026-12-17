@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.shared.constants import IMAGE_CALL_TYPES, VIDEO_CALL_TYPES
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
@@ -13,6 +14,37 @@ from litellm.utils import CostPerToken
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
+
+
+def provider_stated_cost_is_overridden(
+    *,
+    custom_pricing: bool | None,
+    custom_cost_per_token: CostPerToken | None,
+    custom_cost_per_second: float | None,
+    requested_model_info_override: ModelInfo | None,
+    router_model_id: str | None,
+    call_type: str | None,
+) -> bool:
+    """A price passed for this one request always beats the total the provider stated. A deployment's custom price
+    beats it only with ``litellm.custom_pricing_overrides_provider_cost`` on. A custom price on a call no Router
+    deployment served was passed for that request, and an image or video call keeps its deployment's price."""
+    # Read on every call: the proxy sets it on the package after this module is imported.
+    from litellm import custom_pricing_overrides_provider_cost
+
+    return (
+        custom_cost_per_token is not None
+        or custom_cost_per_second is not None
+        or requested_model_info_override is not None
+        or (
+            bool(custom_pricing)
+            and (
+                router_model_id is None
+                or custom_pricing_overrides_provider_cost is True
+                or call_type in IMAGE_CALL_TYPES
+                or call_type in VIDEO_CALL_TYPES
+            )
+        )
+    )
 
 
 def without_provider_stated_cost(usage: Usage | None) -> Usage | None:
