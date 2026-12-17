@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast, overload
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
@@ -337,7 +337,9 @@ class _StreamedToolCall(BaseModel):
 class _GeneratedImageURL(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    url: str
+    # Databricks sends generated images inline. A remote URL is not a generated image, and passing one on
+    # would have clients load it and Gemini history conversion fetch it server-side.
+    url: Annotated[str, StringConstraints(pattern=r"^data:image/[A-Za-z0-9.+-]+;base64,")]
 
 
 class _ImageURLBlock(BaseModel):

@@ -3718,11 +3718,15 @@ _GENERATED_IMAGE_URLS: Final = ("data:image/png;base64,iVBORw0KGgo=", "data:imag
 _GENERATED_IMAGE_BLOCKS: Final = tuple({"type": "image_url", "image_url": {"url": url}} for url in _GENERATED_IMAGE_URLS)
 _MALFORMED_IMAGE_BLOCK: Final = {"type": "image_url", "image_url": {}}
 _NON_IMAGE_BLOCK: Final = {"type": "file", "image_url": {"url": "data:application/pdf;base64,JVBERi0="}}
+_REMOTE_IMAGE_BLOCK: Final = {"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest/meta-data"}}
+_NON_IMAGE_DATA_URL_BLOCK: Final = {"type": "image_url", "image_url": {"url": "data:text/html;base64,PHNjcmlwdD4="}}
 _GENERATED_IMAGE_CONTENT: Final = (
     {"type": "text", "text": "Here is your apple."},
     _GENERATED_IMAGE_BLOCKS[0],
     _MALFORMED_IMAGE_BLOCK,
     _NON_IMAGE_BLOCK,
+    _REMOTE_IMAGE_BLOCK,
+    _NON_IMAGE_DATA_URL_BLOCK,
     _GENERATED_IMAGE_BLOCKS[1],
 )
 _GENERATED_IMAGES: Final = [
@@ -3781,7 +3785,15 @@ def test_streamed_completion_returns_the_images_a_databricks_model_generates(
             content=_sse_stream(
                 (
                     {"role": "assistant", "content": [{"type": "text", "text": "Here is your apple."}]},
-                    {"content": [_GENERATED_IMAGE_BLOCKS[0], _MALFORMED_IMAGE_BLOCK, _NON_IMAGE_BLOCK]},
+                    {
+                        "content": [
+                            _GENERATED_IMAGE_BLOCKS[0],
+                            _MALFORMED_IMAGE_BLOCK,
+                            _NON_IMAGE_BLOCK,
+                            _REMOTE_IMAGE_BLOCK,
+                            _NON_IMAGE_DATA_URL_BLOCK,
+                        ]
+                    },
                     {"content": [_GENERATED_IMAGE_BLOCKS[1]]},
                 ),
                 "stop",
