@@ -99,6 +99,7 @@ class UsedInLast24h(BaseModel):
     mcp: bool = False
     endpoints: tuple[str, ...] = ()
     providers: tuple[str, ...] = ()
+    models: tuple[str, ...] = ()
     guardrails: tuple[GuardrailType, ...] = ()
     callbacks: tuple[CallbackType, ...] = ()
 

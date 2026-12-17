@@ -4,9 +4,11 @@ import json
 import httpx
 import pytest
 
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.telemetry.oss_runtime import (
     GatewayFeatureSnapshot,
     OssTelemetryRuntime,
+    OssUsageCallback,
     collect_gateway_feature_snapshot,
 )
 
@@ -111,3 +113,60 @@ async def test_oss_runtime_sends_heartbeat_and_first_request_milestone_once() ->
     assert used["requests"] is True
     assert used["rust"] is True
     assert used["endpoints"] == ["/chat/completions", "/v1/responses"]
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_usage_callback_records_provider_model_and_cache() -> None:
+    captured: list[dict[str, object]] = []
+    registered: list[CustomLogger] = []
+    client = _capturing_client(captured)
+    runtime = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+            register_callback=registered.append,
+        )
+        assert len(registered) == 1
+        callback = registered[0]
+        assert isinstance(callback, OssUsageCallback)
+        await callback.async_log_success_event(
+            {
+                "standard_logging_object": {
+                    "custom_llm_provider": "openai",
+                    "model": "gpt-4o",
+                    "cache_hit": True,
+                }
+            },
+            None,
+            0.0,
+            0.0,
+        )
+        await callback.async_log_failure_event(
+            {
+                "standard_logging_object": {
+                    "custom_llm_provider": "acme-internal",
+                    "model": "private-model-v1",
+                }
+            },
+            None,
+            0.0,
+            0.0,
+        )
+        await runtime.send_heartbeat()
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    heartbeat = captured[-1]["properties"]
+    assert isinstance(heartbeat, dict)
+    used = heartbeat["used_in_last_24h"]
+    assert isinstance(used, dict)
+    assert used["cache"] is True
+    assert used["providers"] == ["custom", "openai"]
+    assert used["models"] == ["custom", "openai/gpt-4o"]

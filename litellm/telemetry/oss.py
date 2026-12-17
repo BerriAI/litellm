@@ -283,6 +283,7 @@ class OssActivityTracker:
         self._request_count: int = 0
         self._endpoints: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
         self._providers: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
+        self._models: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
         self._guardrails: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
         self._callbacks: set[str] = set()  # mutable-ok: in-memory daily activity set reset on flush
         self._rust_used: bool = False
@@ -304,9 +305,27 @@ class OssActivityTracker:
         return False
 
     def record_provider(self, provider: str) -> None:
-        cleaned: Final = provider.strip().lower()
-        if cleaned:
-            self._providers.add(cleaned[:64])
+        if provider.strip():
+            self._providers.add(canonical_provider_name(provider))
+
+    def record_model_usage(
+        self,
+        *,
+        provider: str | None,
+        model: str | None,
+        known_models: Mapping[str, object] | frozenset[str] | None = None,
+    ) -> None:
+        cleaned_provider: Final = (provider or "").strip().lower()
+        if cleaned_provider:
+            self._providers.add(canonical_provider_name(cleaned_provider))
+        cleaned_model: Final = (model or "").strip()
+        if not cleaned_model:
+            return
+        allowed_models: Final = builtin_known_models() if known_models is None else known_models
+        candidate: Final = (
+            f"{cleaned_provider}/{cleaned_model}" if cleaned_provider and "/" not in cleaned_model else cleaned_model
+        )
+        self._models.add(canonical_model_name(candidate, allowed_models))
 
     def record_guardrail(self, guardrail_type: str) -> None:
         self._guardrails.add(canonical_guardrail_type(guardrail_type))
@@ -326,12 +345,14 @@ class OssActivityTracker:
             "mcp": self._mcp_used,
             "endpoints": sorted(self._endpoints),
             "providers": sorted(self._providers),
+            "models": sorted(self._models),
             "guardrails": sorted(self._guardrails),
             "callbacks": sorted(self._callbacks),
         }
         self._request_count = 0
         self._endpoints.clear()
         self._providers.clear()
+        self._models.clear()
         self._guardrails.clear()
         self._callbacks.clear()
         self._rust_used = False

@@ -154,6 +154,7 @@ def test_activity_tracker_reports_coarse_bucket_and_resets() -> None:
         "mcp": True,
         "endpoints": ["/chat/completions", "/mcp"],
         "providers": ["anthropic"],
+        "models": [],
         "guardrails": ["custom", "presidio"],
         "callbacks": ["otel_v2"],
     }
@@ -287,3 +288,16 @@ def test_cli_event_validates_against_strict_oss_schema(tmp_path: Path) -> None:
     validated = validate_oss_event(event)
     assert validated.event == "cli_command"
     assert validated.surface == "cli"
+
+
+def test_activity_tracker_records_and_sanitizes_provider_model_usage() -> None:
+    tracker = OssActivityTracker()
+    tracker.record_model_usage(provider="openai", model="gpt-4o")
+    tracker.record_model_usage(provider="openai", model="my-private-ft-model")
+    tracker.record_model_usage(provider="acme-internal", model="gpt-4o")
+    _, activity = tracker.snapshot_and_reset()
+    assert activity["providers"] == ["custom", "openai"]
+    assert activity["models"] == ["custom", "openai/gpt-4o"]
+    _, reset_activity = tracker.snapshot_and_reset()
+    assert reset_activity["providers"] == []
+    assert reset_activity["models"] == []

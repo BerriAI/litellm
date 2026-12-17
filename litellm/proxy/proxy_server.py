@@ -2302,6 +2302,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 ),
                 snapshot_provider=_build_oss_feature_snapshot,
                 emit_notice=verbose_proxy_logger.info,
+                register_callback=litellm.logging_callback_manager.add_litellm_callback,
             )
         )
         oss_telemetry_start.add_done_callback(_log_telemetry_start_failure)

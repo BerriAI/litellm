@@ -9,6 +9,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy params: dict signature
 )
@@ -194,6 +195,51 @@ def collect_gateway_feature_snapshot(
     )
 
 
+class OssUsageCallback(CustomLogger):
+    """In-memory callback that records coarse (provider, model) and cache activity for OSS telemetry."""
+
+    def __init__(
+        self,
+        *,
+        on_model_usage: Callable[[str | None, str | None], None],
+        on_cache_hit: Callable[[], None],
+    ) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # base callback constructor accepts untyped kwargs
+        self._on_model_usage: Final = on_model_usage
+        self._on_cache_hit: Final = on_cache_hit
+
+    def _record_from_kwargs(self, kwargs: Mapping[str, object]) -> None:
+        slo: Final = _as_str_mapping(kwargs.get("standard_logging_object"))
+        raw_provider: Final = slo.get("custom_llm_provider")
+        raw_model: Final = slo.get("model") or kwargs.get("model")
+        provider: Final = raw_provider if isinstance(raw_provider, str) else None
+        model: Final = raw_model if isinstance(raw_model, str) else None
+        if provider or model:
+            self._on_model_usage(provider, model)
+        if slo.get("cache_hit") is True:
+            self._on_cache_hit()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        with contextlib.suppress(Exception):
+            self._record_from_kwargs(kwargs)
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        with contextlib.suppress(Exception):
+            self._record_from_kwargs(kwargs)
+
+
 class OssTelemetryRuntime:
     """Manages default-on Option B OSS telemetry for the proxy gateway (hard-disabled for Enterprise)."""
 
@@ -208,6 +254,7 @@ class OssTelemetryRuntime:
         self._snapshot_provider: Callable[[], GatewayFeatureSnapshot] = GatewayFeatureSnapshot
         self._http_client: Callable[[], httpx.AsyncClient] = _shared_http_client
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._callback_registered: bool = False
         self._pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: keeps fire-and-forget tasks alive
 
     @property
@@ -225,6 +272,7 @@ class OssTelemetryRuntime:
         env: Mapping[str, str] | None = None,
         interval_seconds: float | None = None,
         emit_notice: Callable[[str], None] | None = None,
+        register_callback: Callable[[CustomLogger], None] | None = None,
     ) -> None:
         self._is_enterprise = is_enterprise
         self._snapshot_provider = snapshot_provider
@@ -238,6 +286,15 @@ class OssTelemetryRuntime:
         self._endpoint = oss_telemetry_endpoint(env)
         self._distinct_id, self._ephemeral = await self._resolve_distinct_id(db())
         self._enabled = True
+
+        if register_callback is not None and not self._callback_registered:
+            register_callback(
+                OssUsageCallback(
+                    on_model_usage=self.record_model_usage,
+                    on_cache_hit=self.record_cache_hit,
+                )
+            )
+            self._callback_registered = True
 
         if emit_notice is not None:
             maybe_emit_first_run_notice(emit_notice)
@@ -260,6 +317,16 @@ class OssTelemetryRuntime:
         is_first: Final = self.activity.record_request(endpoint=endpoint, handled_by_rust=handled_by_rust)
         if is_first:
             self._spawn(self.send_milestone("first_request_served"))
+
+    def record_model_usage(self, provider: str | None, model: str | None) -> None:
+        if not self.active:
+            return
+        self.activity.record_model_usage(provider=provider, model=model)
+
+    def record_cache_hit(self) -> None:
+        if not self.active:
+            return
+        self.activity.record_cache_hit()
 
     def emit_milestone(self, milestone: str) -> None:
         if not self.active:
