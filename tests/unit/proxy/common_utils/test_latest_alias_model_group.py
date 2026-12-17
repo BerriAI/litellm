@@ -100,6 +100,27 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     assert latest_alias_versioned_models(requested, _router(*entries)) == expected
 
 
+def _aliased_router(alias: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}},
+            {"model_name": "flash-pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+        ],
+        model_group_alias={alias: "ours"},
+    )
+
+
+@pytest.mark.parametrize("alias", [ALIAS, ALIAS.split("/", 1)[1]], ids=["provider name", "bare name"])
+def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(alias: str) -> None:
+    assert latest_alias_versioned_models(alias, _aliased_router(alias)) == ()
+
+
+@pytest.mark.asyncio
+async def test_auth_keeps_a_latest_name_the_model_group_alias_maps(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = await _model_auth_sees(monkeypatch, _aliased_router(ALIAS), ALIAS, UserAPIKeyAuth(token="t"))
+    assert seen == ALIAS
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("allowed", "expected"),
