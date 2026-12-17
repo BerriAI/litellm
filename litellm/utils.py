@@ -4805,6 +4805,16 @@ def lookup_catalog_model_info(model: str, custom_llm_provider: str | None) -> Mo
     )
 
 
+def registered_row_model_info(key: str, custom_llm_provider: str | None) -> ModelInfoBase | ModelInfoLookupMiss:
+    """The ``litellm.model_cost`` row stored under exactly ``key``, even where a lookup of that name under
+    ``custom_llm_provider`` would land on another row, such as ``<custom_llm_provider>/<key>``."""
+    return _lookup_mapped_model_info(
+        lambda: get_model_info_helper(
+            model=key, custom_llm_provider=custom_llm_provider, catalog_only=True, exact_key=True
+        )
+    )
+
+
 def _get_builtin_model_info_for_registration(
     model: str, custom_llm_provider: str | None
 ) -> ModelInfoBase | ModelInfoLookupMiss:
@@ -7987,6 +7997,7 @@ def get_model_info_helper(
     *,
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
+    exact_key: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -7998,6 +8009,7 @@ def get_model_info_helper(
         api_key=api_key,
         catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
+        exact_key=exact_key,
     )
     return looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8011,16 +8023,17 @@ def _look_up_model_info(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
     declared_keys: AbstractSet[str] = frozenset(),
+    exact_key: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
     try:
         azure_llms: Final = {**litellm.azure_llms, **litellm.azure_embedding_models}
-        if model in azure_llms:
+        if model in azure_llms and not exact_key:
             model = azure_llms[model]
         if custom_llm_provider is not None and custom_llm_provider == "vertex_ai_beta":
             custom_llm_provider = "vertex_ai"
-        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
+        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai" and not exact_key:
             if "meta/" + model in litellm.vertex_llama3_models:
                 model = "meta/" + model
             elif (
@@ -8102,8 +8115,12 @@ def _look_up_model_info(
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             """
 
-            lookup: Final = _first_registered_match(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            lookup: Final = (
+                (model, _get_model_info_from_model_cost(key=model))
+                if exact_key
+                else _first_registered_match(
+                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+                )
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
