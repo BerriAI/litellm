@@ -1251,12 +1251,14 @@ async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_
 
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.proxy_server import ProxyStartupEvent, ui_settings_cache
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, get_ui_settings_cached
     from litellm.proxy.utils import ProxyLogging
 
     mock_prisma_client: Final = MagicMock()
     mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
     mock_prisma_client.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    ui_settings_cache.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, {"enable_new_chat_ui": False})
     mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
     mock_proxy_logging.slack_alerting_instance = MagicMock()
     mock_proxy_logging.db_spend_update_writer = MagicMock()
@@ -1269,6 +1271,7 @@ async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_
             patch("litellm.proxy.proxy_server.store_model_in_db", False),
             patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
             patch("litellm.proxy.proxy_server.general_settings", live_general_settings),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
             patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
         ):
             await ProxyStartupEvent.initialize_scheduled_background_jobs(
@@ -1280,15 +1283,18 @@ async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_
                 proxy_logging_obj=mock_proxy_logging,
             )
             mock_prisma_client.db.litellm_uisettings.find_unique.return_value = SimpleNamespace(
-                ui_settings={"disable_model_add_for_internal_users": True}
+                ui_settings={"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
             )
             for job in scheduler.get_jobs():
                 if job.id == "sync_ui_settings_job":
                     await job.func(*job.args, **job.kwargs)
+            cached_ui_settings: Final = await get_ui_settings_cached()
 
         assert live_general_settings.get("disable_model_add_for_internal_users") is True
+        assert cached_ui_settings == {"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
     finally:
         scheduler.shutdown(wait=False)
+        ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
 
 
 @pytest.mark.asyncio

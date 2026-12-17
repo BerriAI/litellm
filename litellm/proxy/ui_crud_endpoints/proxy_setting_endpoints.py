@@ -2087,6 +2087,7 @@ async def sync_ui_settings_to_general_settings(
         if require_fresh:
             raise HTTPException(status_code=503, detail="Unable to verify model creation policy. Please retry.") from e
         return MappingProxyType({})
+    forget_cached_ui_settings()
     return apply_runtime_general_settings_flags(parsed)
 
 
