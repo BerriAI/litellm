@@ -492,14 +492,22 @@ def test_bearer_tokens_open_only_in_the_fips_mode_that_minted_them(
 
 
 def test_session_token_uses_master_key_and_rejects_salt_key_forgeries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
     monkeypatch.setenv("LITELLM_SALT_KEY", "separate-salt-key-for-at-rest-db")
     monkeypatch.setattr(proxy_server, "master_key", "separate-master-key-for-sessions")
 
     minted: Final = encrypt_session_token("admin-session", prefix="litellm_login_")
     salt_forged: Final = encrypt_bearer_token("admin-session", prefix="litellm_login_")
+    raw_master_hash: Final = hashlib.sha256(b"separate-master-key-for-sessions").digest()
+    nonce: Final = os.urandom(12)
+    hash_forged: Final = "litellm_login_" + base64.urlsafe_b64encode(
+        nonce + AESGCM(raw_master_hash).encrypt(nonce, b"admin-session", b"litellm_login_")
+    ).decode("ascii").rstrip("=")
 
     assert decrypt_session_token(minted, prefix="litellm_login_") == "admin-session"
     assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
+    assert decrypt_session_token(hash_forged, prefix="litellm_login_") is None
     assert decrypt_bearer_token(minted, prefix="litellm_login_") is None
 
 
@@ -529,3 +537,13 @@ def test_fips_mode_session_token_uses_master_key_not_salt_key(monkeypatch: pytes
     assert decrypt_session_token(minted, prefix="litellm_login_") == "admin-session"
     assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
     assert decrypt_bearer_token(minted, prefix="litellm_login_") is None
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+def test_fips_mode_short_master_key_names_master_key_in_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", "short")
+
+    with pytest.raises(ValueError, match="master key"):
+        encrypt_session_token("admin-session", prefix="litellm_login_")

@@ -148,16 +148,17 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
 
 _FIPS_AT_REST_KEY_LABEL: Final = b"litellm-at-rest:aes-256-gcm:"
 _FIPS_BEARER_TOKEN_KEY_LABEL: Final = b"litellm-bearer-token:aes-256-gcm:"
+_SESSION_TOKEN_HMAC_DOMAIN: Final = b"litellm-session-token:v1"
 _GCM_NONCE_BYTES: Final = 12
 _GCM_TAG_BYTES: Final = 16
 _AES_256_KEY_BYTES: Final = 32
 
 
-def _fips_key(signing_key: str, label: bytes, context: bytes) -> bytes:
+def _fips_key(signing_key: str, label: bytes, context: bytes, *, key_name: str = "salt key") -> bytes:
     key: Final = key_derivation_key(signing_key)
     if key is None:
         raise ValueError(
-            f"With fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as sk-$(openssl rand -hex 32)"
+            f"With fips_mode on, the {key_name} must be {KEY_DERIVATION_KEY_RULE}, such as sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, label, context)
 
@@ -217,19 +218,23 @@ def _fips_seal_aes_gcm(key: bytes, plaintext: bytes) -> bytes | None:
         cipher_free(cipher)
 
 
-def fips_seal_with_derived_key(signing_key: str, label: bytes, context: bytes, plaintext: bytes) -> bytes | None:
+def fips_seal_with_derived_key(
+    signing_key: str, label: bytes, context: bytes, plaintext: bytes, *, key_name: str = "salt key"
+) -> bytes | None:
     """nonce(12) || ciphertext || tag(16) from the FIPS provider's AES-256-GCM under the key its KBKDF derives from
     signing_key with label and context, or None when the provider cannot encrypt. Raises ValueError when signing_key is
     under 112 bits or the provider cannot run KBKDF."""
-    return _fips_seal_aes_gcm(_fips_key(signing_key, label, context), plaintext)
+    return _fips_seal_aes_gcm(_fips_key(signing_key, label, context, key_name=key_name), plaintext)
 
 
-def fips_open_with_derived_key(signing_key: str, label: bytes, context: bytes, sealed: bytes) -> bytes:
+def fips_open_with_derived_key(
+    signing_key: str, label: bytes, context: bytes, sealed: bytes, *, key_name: str = "salt key"
+) -> bytes:
     """The plaintext :func:`fips_seal_with_derived_key` sealed under the same signing_key, label, and context. Raises
     InvalidTag for anything else."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    key: Final = _fips_key(signing_key, label, context)
+    key: Final = _fips_key(signing_key, label, context, key_name=key_name)
     return AESGCM(key).decrypt(sealed[:_GCM_NONCE_BYTES], sealed[_GCM_NONCE_BYTES:], None)
 
 
@@ -257,7 +262,7 @@ def _get_encryption_algorithm() -> str:
     return _ALGO_XSALSA20
 
 
-def _derive_key(signing_key: str) -> bytes:
+def _derive_key(signing_key: str, *, domain: bytes | None = None) -> bytes:
     """Derive a 32-byte key from the salt/master key (shared by both algorithms).
 
     Known limitation: this is a single-pass, unsalted ``SHA-256`` of the key, not
@@ -269,25 +274,28 @@ def _derive_key(signing_key: str) -> bytes:
     separate, coordinated change (it must re-derive or re-encrypt existing data).
     """
     import hashlib
+    import hmac
 
+    if domain is not None:
+        return hmac.new(signing_key.encode("utf-8"), domain, hashlib.sha256).digest()
     return hashlib.sha256(signing_key.encode()).digest()
 
 
-def _seal_aes_gcm(value: str, signing_key: str, aad: bytes | None) -> bytes:
+def _seal_aes_gcm(value: str, signing_key: str, aad: bytes | None, *, domain: bytes | None = None) -> bytes:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     nonce: Final = os.urandom(12)
     # AESGCM.encrypt returns ciphertext || tag(16); wire format is nonce || that.
-    return nonce + AESGCM(_derive_key(signing_key)).encrypt(nonce, value.encode("utf-8"), aad)
+    return nonce + AESGCM(_derive_key(signing_key, domain=domain)).encrypt(nonce, value.encode("utf-8"), aad)
 
 
-def _open_aes_gcm(sealed: bytes, signing_key: str, aad: bytes | None) -> str:
+def _open_aes_gcm(sealed: bytes, signing_key: str, aad: bytes | None, *, domain: bytes | None = None) -> str:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     # An empty plaintext still serializes to nonce(12) || tag(16) = 28 bytes, so a
     # short/empty buffer here is a corrupt value: let AESGCM.decrypt raise and be
     # swallowed by the caller (returns None/original), same as legacy.
-    return AESGCM(_derive_key(signing_key)).decrypt(sealed[:12], sealed[12:], aad).decode("utf-8")
+    return AESGCM(_derive_key(signing_key, domain=domain)).decrypt(sealed[:12], sealed[12:], aad).decode("utf-8")
 
 
 def _encrypt_aes_gcm(value: str, signing_key: str) -> str | None:
@@ -324,20 +332,28 @@ def _get_session_token_signing_key() -> str | None:
     return None
 
 
-def _seal_bearer_token(value: str, prefix: str, signing_key: str) -> str:
+def _seal_bearer_token(
+    value: str, prefix: str, signing_key: str, *, key_name: str = "salt key", domain: bytes | None = None
+) -> str:
     sealed: Final = (
         fips_seal_with_derived_key(
-            signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
+            signing_key,
+            _FIPS_BEARER_TOKEN_KEY_LABEL,
+            prefix.encode("utf-8"),
+            value.encode("utf-8"),
+            key_name=key_name,
         )
         if fips_mode_active()
-        else _seal_aes_gcm(value=value, signing_key=signing_key, aad=prefix.encode("utf-8"))
+        else _seal_aes_gcm(value=value, signing_key=signing_key, aad=prefix.encode("utf-8"), domain=domain)
     )
     if sealed is None:
         raise ValueError("The FIPS provider could not encrypt the bearer token")
     return prefix + base64.urlsafe_b64encode(sealed).decode("ascii").rstrip("=")
 
 
-def _open_bearer_token(token: str, prefix: str, signing_key: str) -> str | None:
+def _open_bearer_token(
+    token: str, prefix: str, signing_key: str, *, key_name: str = "salt key", domain: bytes | None = None
+) -> str | None:
     if not token.startswith(prefix):
         return None
     encoded: Final = token.removeprefix(prefix)
@@ -345,10 +361,10 @@ def _open_bearer_token(token: str, prefix: str, signing_key: str) -> str | None:
         sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
         if fips_mode_active():
             opened: Final = fips_open_with_derived_key(
-                signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
+                signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed, key_name=key_name
             )
             return opened.decode("utf-8")
-        return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=prefix.encode("utf-8"))
+        return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=prefix.encode("utf-8"), domain=domain)
     except Exception:  # noqa: BLE001  # base64 and AES-GCM each raise their own "not a token" type
         return None
 
@@ -374,14 +390,18 @@ def encrypt_session_token(value: str, prefix: str) -> str:
     signing_key: Final = _get_session_token_signing_key()
     if signing_key is None:
         raise ValueError("Set LITELLM_MASTER_KEY to mint session tokens")
-    return _seal_bearer_token(value=value, prefix=prefix, signing_key=signing_key)
+    return _seal_bearer_token(
+        value=value, prefix=prefix, signing_key=signing_key, key_name="master key", domain=_SESSION_TOKEN_HMAC_DOMAIN
+    )
 
 
 def decrypt_session_token(token: str, prefix: str) -> str | None:
     signing_key: Final = _get_session_token_signing_key()
     if signing_key is None:
         return None
-    return _open_bearer_token(token=token, prefix=prefix, signing_key=signing_key)
+    return _open_bearer_token(
+        token=token, prefix=prefix, signing_key=signing_key, key_name="master key", domain=_SESSION_TOKEN_HMAC_DOMAIN
+    )
 
 
 _Passthrough = TypeVar("_Passthrough")

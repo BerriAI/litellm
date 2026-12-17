@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -39,12 +40,16 @@ def _seal_token_offline(payload: dict[str, object], key: str) -> str:
     return SESSION_TOKEN_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
 
 
-def _open_token_offline(token: str, key: str) -> str | None:
+def _open_token_offline(token: str, key: str, *, domain: bytes | None = None) -> str | None:
     if not token.startswith(SESSION_TOKEN_PREFIX):
         return None
     encoded: Final = token.removeprefix(SESSION_TOKEN_PREFIX)
     sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
-    derived: Final = hashlib.sha256(key.encode("utf-8")).digest()
+    derived: Final = (
+        hmac.new(key.encode("utf-8"), domain, hashlib.sha256).digest()
+        if domain is not None
+        else hashlib.sha256(key.encode("utf-8")).digest()
+    )
     try:
         return AESGCM(derived).decrypt(sealed[:12], sealed[12:], SESSION_TOKEN_PREFIX.encode("utf-8")).decode("utf-8")
     except Exception:
@@ -75,25 +80,26 @@ def test_salt_key_forged_session_token_is_rejected_on_admin_and_llm_routes(
     session_key_proxy: _SessionKeyProxy,
 ) -> None:
     assert session_key_proxy.salt_key != session_key_proxy.master_key
-    forged: Final = _seal_token_offline(
-        {
-            "user_id": "forged-admin-" + uuid.uuid4().hex,
-            "user_role": "proxy_admin",
-            "expires": "2099-01-01T00:00:00.000+00:00",
-        },
-        session_key_proxy.salt_key,
-    )
-    headers: Final = {"Authorization": f"Bearer {forged}"}
+    forged_payload: Final[dict[str, object]] = {
+        "user_id": "forged-admin-" + uuid.uuid4().hex,
+        "user_role": "proxy_admin",
+        "expires": "2099-01-01T00:00:00.000+00:00",
+    }
     client: Final[httpx.Client] = session_key_proxy.owned.gateway.client
+    for forged in (
+        _seal_token_offline(forged_payload, session_key_proxy.salt_key),
+        _seal_token_offline(forged_payload, session_key_proxy.master_key),
+    ):
+        headers = {"Authorization": f"Bearer {forged}"}
 
-    key_gen: Final = client.post("/key/generate", json={"max_budget": 100}, headers=headers)
-    assert key_gen.status_code == 401, key_gen.text
+        key_gen = client.post("/key/generate", json={"max_budget": 100}, headers=headers)
+        assert key_gen.status_code == 401, key_gen.text
 
-    key_info: Final = client.get("/key/info", headers=headers)
-    assert key_info.status_code == 401, key_info.text
+        key_info = client.get("/key/info", headers=headers)
+        assert key_info.status_code == 401, key_info.text
 
-    models: Final = client.get("/v1/models", headers=headers)
-    assert models.status_code == 401, models.text
+        models = client.get("/v1/models", headers=headers)
+        assert models.status_code == 401, models.text
 
 
 def test_experimental_ui_login_mints_master_key_sealed_token_that_authenticates(
@@ -112,7 +118,8 @@ def test_experimental_ui_login_mints_master_key_sealed_token_that_authenticates(
     assert isinstance(token, str) and token.startswith(SESSION_TOKEN_PREFIX), claims
 
     assert _open_token_offline(token, session_key_proxy.salt_key) is None
-    assert _open_token_offline(token, session_key_proxy.master_key) is not None
+    assert _open_token_offline(token, session_key_proxy.master_key) is None
+    assert _open_token_offline(token, session_key_proxy.master_key, domain=b"litellm-session-token:v1") is not None
 
     headers: Final = {"Authorization": f"Bearer {token}"}
     models: Final = client.get("/v1/models", headers=headers)
