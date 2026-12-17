@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from typing import Final
 
 from litellm.llms.base_llm.decisions.message_assets import (
     IMAGE_ASSET_FORMATS,
@@ -28,6 +29,7 @@ class EevoDecisionsConfig(BaseDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        return super().transform_decisions_request(
-            model, with_state_images_as_assets(with_message_images_as_assets(request)), custom_llm_provider
-        )
+        named: Final = with_state_images_as_assets(with_message_images_as_assets(request))
+        if isinstance(named, UnsupportedDecisionsRequest):
+            return named
+        return super().transform_decisions_request(model, named, custom_llm_provider)

@@ -3,10 +3,13 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.eevo.decisions.transformation import EevoDecisionsConfig
 from litellm.types.decisions import DecisionsResponse
 
@@ -250,6 +253,62 @@ async def test_an_image_after_a_repeated_one_keeps_the_name_of_its_position(resp
         "litellm_image_4": {"type": "image", "format": "png", "data_base64": "iVBP"},
     }
     assert body["state"] == "litellm_image_1\n\nlitellm_image_2\n\nlitellm_image_1\n\nlitellm_image_4"
+
+
+class _LoggedInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: tuple[object, ...] = ()
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.inputs = (*self.inputs, kwargs["input"])
+
+
+@pytest.mark.asyncio
+async def test_the_logged_request_names_a_data_url_image_as_eevo_receives_it_beside_a_remote_image(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()))
+    respx_mock.get("https://images.example/parcel.png").respond(
+        content=b"\x89PNG\r\n\x1a\n", headers={"content-type": "image/png"}
+    )
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+    recorder: Final = _LoggedInputs()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=("https://images.example/parcel.png", "data:image/png;base64,iVBO"),
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    logged: Final = json.loads(json.dumps(recorder.inputs[-1]))
+    sent_name: Final = next(name for name, asset in sent["assets"].items() if asset["data_base64"] == "iVBO")
+    assert logged["assets"] == {sent_name: {"type": "image", "format": "png", "data_base64": "iVBO"}}
+    assert logged["state"].endswith(f"\n\n{sent_name}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", ("!!!not+base64!!!", "iVBORw0KGgo=\n"))
+async def test_an_image_with_characters_outside_base64_is_a_bad_request_that_never_reaches_eevo(
+    data: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    with pytest.raises(litellm.BadRequestError, match="base64"):
+        await litellm.asystemone(
+            model="eevo/eevo-1",
+            state=_STATE,
+            questions=_QUESTIONS,
+            images=({"content_type": "image/png", "base64": data},),
+            api_key="caller-key",
+        )
+
+    assert not route.called
 
 
 @pytest.mark.asyncio

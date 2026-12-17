@@ -4,6 +4,8 @@ from itertools import accumulate, chain, count, islice, takewhile
 from types import MappingProxyType
 from typing import Final, Literal
 
+from pydantic import ValidationError
+
 from litellm.llms.base_llm.decisions.transformation import image_media_type
 from litellm.types.decisions import (
     DecisionsAsset,
@@ -17,6 +19,7 @@ from litellm.types.decisions import (
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
+    UnsupportedDecisionsRequest,
 )
 
 IMAGE_ASSET_FORMATS: Final[Mapping[str, Literal["png", "jpg"]]] = MappingProxyType(
@@ -56,9 +59,9 @@ def _position_names(positions: int, taken: Container[str]) -> tuple[str, ...]:
 
 def _named_images(image_urls: Sequence[str], taken: Container[str]) -> tuple[_NamedImage | None, ...]:
     assets: Final = tuple(map(_image_asset, image_urls))
-    convertible: Final = tuple(asset for asset in assets if asset is not None)
-    names: Final = _position_names(len(convertible), taken)
-    first_name_of: Final = MappingProxyType(dict(reversed(tuple(zip(convertible, names)))))
+    names: Final = _position_names(len(assets), taken)
+    named: Final = tuple((asset, name) for asset, name in zip(assets, names) if asset is not None)
+    first_name_of: Final = MappingProxyType(dict(reversed(named)))
     return tuple(None if asset is None else _NamedImage(first_name_of[asset], asset) for asset in assets)
 
 
@@ -125,10 +128,15 @@ def _state_naming(state: DecisionsJSON, references: Sequence[str]) -> DecisionsJ
     return (*state, named)
 
 
-def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
+def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest | UnsupportedDecisionsRequest:
     if not isinstance(request.input, DecisionsIRState):
         return request
-    named_images: Final = _named_images(tuple(map(_image_data_url, request.input.images)), request.assets)
+    try:
+        named_images: Final = _named_images(tuple(map(_image_data_url, request.input.images)), request.assets)
+    except ValidationError:
+        return UnsupportedDecisionsRequest(
+            reason="an image in `images` has characters outside the base64 alphabet, such as a line break"
+        )
     names: Final = tuple(image.name for image in named_images if image is not None)
     if not names:
         return request
