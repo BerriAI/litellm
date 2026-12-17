@@ -52636,7 +52636,7 @@
     "parallel_ai/decision": {
         "input_cost_per_query": 0.001,
         "input_cost_per_token": 0.0,
-        "output_cost_per_token": 0.0,
+        "output_cost_per_token": 4.2e-08,
         "litellm_provider": "parallel_ai",
         "max_input_tokens": 32000,
         "mode": "decisions",
