@@ -9397,6 +9397,14 @@ class ProxyConfig:
         if self._should_load_db_object(object_type="model_cost_map"):
             await self._check_and_reload_model_cost_map(prisma_client=prisma_client)
 
+    async def refresh_cached_skills_when_due(self, prisma_client: PrismaClient) -> None:
+        """Runs on its own job, so a slow Git host cannot hold up the model cost map reload"""
+        from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (  # noqa: PLC0415  # lazy: optional Skills Hub feature
+            run_scheduled_skill_refresh,
+        )
+
+        await run_scheduled_skill_refresh(prisma_client)
+
     async def _check_and_reload_model_cost_map(self, prisma_client: PrismaClient):
         """
         Check if model cost map needs to be reloaded based on database configuration.
@@ -11799,6 +11807,16 @@ class ProxyStartupEvent:
             args=[prisma_client],
             id="periodic_reload_job",
             replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("skill_hub_refresh", proxy_config.refresh_cached_skills_when_due),
+            "interval",
+            seconds=config_reload_interval_seconds,
+            args=[prisma_client],
+            id="skill_hub_refresh_job",
+            replace_existing=True,
+            max_instances=1,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
 

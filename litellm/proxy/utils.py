@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
@@ -1540,7 +1541,11 @@ def _current_failure_usage_to_lift(
     if not provider_billed:
         return estimated_usage, 0.0
     return estimated_usage, _estimated_input_cost(
-        model_call_details, estimated_usage.prompt_tokens, deployment_id=deployment_id, base_model=base_model
+        model_call_details,
+        estimated_usage.prompt_tokens,
+        deployment_id=deployment_id,
+        base_model=base_model,
+        response_headers=model_call_details.get("response_headers"),
     )
 
 
@@ -1857,10 +1862,13 @@ def _estimated_input_cost(
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
+    response_headers: object = None,
 ) -> float:
     """A rerank model the provider prices per query bills the one query sent, the way the success path
     bills one search unit per query; every other estimate is priced per token, at the routed deployment's
     model or, when the cost map cannot price that, at the logged model."""
+    if _failed_attempt_is_covered_by_ptu(deployment_id, response_headers):
+        return 0.0
     priced_base_model: Final = base_model_for_pricing(base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
     query_rate: Final = (
@@ -1875,6 +1883,21 @@ def _estimated_input_cost(
         for details in (pricing_details, model_call_details)
     )
     return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _failed_attempt_is_covered_by_ptu(deployment_id: str | None, response_headers: object) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    if deployment is None:
+        return False
+    return is_covered_by_ptu(
+        _as_str_mapping(deployment.get("model_info")),
+        response_headers if isinstance(response_headers, Mapping) else None,
+        None,
+    )
 
 
 def _routed_deployment_pricing_details(

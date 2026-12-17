@@ -43,12 +43,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
-    CUSTOM_PRICING_FIELDS,
-    PTU_EMPTIED_PRICING_FIELDS,
     PTU_MODEL_INFO_FIELDS,
-    PTU_ZEROED_PRICING_FIELDS,
-    PTU_ZEROED_TABLE_FIELDS,
-    SEARCH_CONTEXT_SIZES,
     parsed_ptu_shares,
     ptu_config_error,
 )
@@ -214,6 +209,7 @@ from litellm.types.router import (
 from litellm.types.utils import (
     COST_MAP_LOOKUP_KEY,
     OIDC_SECRET_REFERENCE_PREFIX,
+    PRICING_OVERRIDES_KEY,
     echoed_cost_map_fields,
     echoed_cost_map_pricing_fields,
     is_server_derived_pricing_key,
@@ -1438,192 +1434,46 @@ async def _raise_if_ptu_share_teams_missing(
     raise HTTPException(status_code=400, detail={"error": f"Team id={', '.join(missing)} does not exist in db"})
 
 
-# The mirrored per-token pricing fields plus the remaining rates the public cost map or a
-# provider default would otherwise supply (the cache back-fills, the Maps grounding rate). An
-# unset field falls back to those sources, so a field left out here is one a PTU deployment
-# still bills.
-# tiered_pricing is the one mirrored field that is a table of ranges, not a rate, so it is stored
-# empty (see _PTU_EMPTIED_PRICING_FIELDS): its tiers outrank the zeros written beside them, so
-# dropping it would leave the cost map's tiers billing the traffic the reserved capacity covers.
-_PTU_ZEROED_PRICING_FIELDS: Final = PTU_ZEROED_PRICING_FIELDS
-_PTU_EMPTIED_PRICING_FIELDS: Final = PTU_EMPTIED_PRICING_FIELDS
-_PTU_ZEROED_PRICING: Final[Mapping[str, float | tuple[()]]] = MappingProxyType(
-    {
-        **dict.fromkeys(_PTU_ZEROED_PRICING_FIELDS, 0.0),
-        **dict.fromkeys(_PTU_EMPTIED_PRICING_FIELDS, ()),
-    }
-)
-_NO_PRICING_OVERRIDE: Final[Mapping[str, float | tuple[()]]] = MappingProxyType({})
-_EMPTY_MODEL_INFO: Final[Mapping[str, object]] = _NO_PRICING_OVERRIDE
-# Rate fields only. CustomPricingLiteLLMParams also carries settings that are not charges
-# (an embedding's output_vector_size, the regional uplift multipliers), and zeroing one of
-# those would destroy the deployment's configuration rather than stop a charge.
-_CUSTOM_PRICING_FIELDS: Final = CUSTOM_PRICING_FIELDS
-# search_context_cost_per_query holds its rates in a table keyed by context size, and an absent
-# table means the provider's own default rate rather than free (litellm/llms/gemini/cost_calculator
-# falls back to $0.035), so it is zeroed in place rather than emptied like tiered_pricing, and
-# written on every PTU deployment rather than only where a table is already stored.
-_PTU_ZEROED_TABLE_FIELDS: Final = PTU_ZEROED_TABLE_FIELDS
-_SEARCH_CONTEXT_SIZES: Final = SEARCH_CONTEXT_SIZES
+_EMPTY_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def _is_nonzero_rate(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0
-
-
-def _is_nonzero_price(value: object) -> bool:
-    if isinstance(value, dict):  # an all-zero table is how a rate is expressed as free
-        return any(_is_nonzero_rate(rate) for rate in value.values())
-    return _is_nonzero_rate(value)
+def _is_zero_rate(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
 
 
 def _is_zero_price(value: object) -> bool:
     if isinstance(value, dict):
-        return bool(value) and not _is_nonzero_price(value)
+        rates: Final[tuple[object, ...]] = tuple(value.values())
+        return bool(rates) and all(_is_zero_rate(rate) for rate in rates)
     if isinstance(value, (list, tuple)):
         return not value
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+    return _is_zero_rate(value)
 
 
-def _raise_if_ptu_deployment_is_priced(*, model_info: Mapping[str, object], supplied: Mapping[str, object]) -> None:
-    """Refuse a rate the caller supplies for a deployment that bills reserved capacity.
-
-    Separate from the zeroing so the team-model path can run it before it touches the team, whose
-    ACL write autocommits: a refusal raised after it would leave the team changed and the
-    deployment row never written.
-    """
-    if not is_ptu_cost_attribution_enabled():
-        return
-    if model_info.get("ptu_count") is None or model_info.get("cost_per_ptu_per_hour") is None:
-        return
-    priced: Final = tuple(
-        sorted(
-            tuple(field for field in _CUSTOM_PRICING_FIELDS if _is_nonzero_price(supplied.get(field)))
-            + tuple(field for field in _PTU_EMPTIED_PRICING_FIELDS if supplied.get(field))
-        )
-    )
-    if not priced:
-        return
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"A PTU deployment bills by reserved capacity, so {', '.join(priced)} cannot be charged on "
-            "top of it. Send 0 or no value, or remove ptu_count and cost_per_ptu_per_hour to bill per token."
-        ),
-    )
+def _is_price_field(field: str) -> bool:
+    return field not in PTU_MODEL_INFO_FIELDS and ("cost" in field or field == "tiered_pricing")
 
 
-def _ptu_zeroed_pricing(
-    *,
-    model_info: Mapping[str, object],
-    litellm_params: Mapping[str, object],
-    supplied: Mapping[str, object],
-) -> Mapping[str, float | tuple[()] | Mapping[str, float]]:
-    """The pricing a PTU deployment must carry, empty unless one is being stored.
-
-    Reserved capacity is already billed by the flat cost the rollup writes, so charging the
-    traffic it serves bills the same tokens twice. Left unset the rate falls back to the public
-    cost map, which makes the double charge the default rather than an opt-in.
-
-    Only a price the caller supplies is refused. A non-zero price already on the row is zeroed
-    instead, so a deployment priced through a path this rule does not cover heals on its next
-    save rather than rejecting every later edit of a field that has nothing to do with pricing.
-
-    ``supplied`` is the caller's litellm_params alone, because that is the blob a price is
-    authored on. model_info's copy is written by the server, both by the mirror in
-    ``Deployment.__init__`` and by the cost-map defaults /model/info fills in, so a client that
-    round-trips a model_info blob sends back prices it never chose.
-    """
-    if not is_ptu_cost_attribution_enabled():
-        return _NO_PRICING_OVERRIDE
-    if model_info.get("ptu_count") is None or model_info.get("cost_per_ptu_per_hour") is None:
-        return _NO_PRICING_OVERRIDE
-    _raise_if_ptu_deployment_is_priced(model_info=model_info, supplied=supplied)
-    stored: Final = frozenset(
-        field
-        for field in _CUSTOM_PRICING_FIELDS
-        if _is_nonzero_price(model_info.get(field)) or _is_nonzero_price(litellm_params.get(field))
-    )
-    return MappingProxyType(
-        {
-            **_PTU_ZEROED_PRICING,
-            **dict.fromkeys(_PTU_ZEROED_TABLE_FIELDS, dict.fromkeys(_SEARCH_CONTEXT_SIZES, 0.0)),
-            **dict.fromkeys(stored - _PTU_ZEROED_TABLE_FIELDS, 0.0),
-        }
-    )
-
-
-def _ptu_pricing_delta(
+def _released_ptu_zeros(
     *,
     stored_model_info: Mapping[str, object],
-    stored_litellm_params: Mapping[str, object],
     model_info: Mapping[str, object],
     litellm_params: Mapping[str, object],
     patch: updateDeployment,
-) -> tuple[Mapping[str, float | tuple[()] | Mapping[str, float]], frozenset[str]]:
-    """The pricing a patch must write into both blobs, and the pricing it must drop from them.
+) -> frozenset[str]:
+    """The zero prices a patch that takes the deployment off PTU must drop from both blobs.
 
-    A patch that takes the deployment off PTU takes the zeroed pricing with it, since the zeros
-    exist only to stop the double charge. Left behind they would serve the deployment for free.
-    Reading the stored row rather than the patch alone keeps that release off a deployment that
-    never carried PTU config, whose zero price is a rate its operator chose. A zero the patch
-    itself carries is released with the rest, because the dashboard echoes the whole stored
-    blob on every save, so a supplied zero cannot be told apart from the one this rule wrote.
-
-    The release spans every field the zeroing could have written, not just the mirrored ones, or
-    a rate zeroed on the way in (per-second, per-character tiers) would bill nothing forever.
+    Releases before PTU became a whole-cost level wrote a zero into every price field of a PTU
+    deployment. Left behind once the reservation is gone, they would serve it for free.
     """
-    supplied: Final = patch.litellm_params.model_dump(exclude_none=True) if patch.litellm_params else _EMPTY_MODEL_INFO
-    zeroed: Final = _ptu_zeroed_pricing(model_info=model_info, litellm_params=litellm_params, supplied=supplied)
-    if zeroed:
-        retains_ptu: Final = all(stored_model_info.get(field) is not None for field in _PTU_PRICED_PAIR)
-        protected_pricing: Final = frozenset(
-            field
-            for field in _CUSTOM_PRICING_FIELDS
-            if retains_ptu
-            and (stored_litellm_params.get(field) is not None or stored_model_info.get(field) is not None)
-        ).union(zeroed)
-        removed_ptu_pricing: Final = tuple(
-            field for field in _param_keys_to_remove(patch) if field in protected_pricing
-        )
-        if removed_ptu_pricing:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"PTU billing requires {', '.join(removed_ptu_pricing)}, so these pricing parameters cannot be removed. "
-                    "Keep them when enabling PTU, or clear ptu_count and cost_per_ptu_per_hour together to disable it."
-                ),
-            )
-        return zeroed, frozenset()
     was_ptu: Final = any(stored_model_info.get(field) is not None for field in _PTU_PRICED_PAIR)
     if not was_ptu or not _explicitly_cleared_ptu_fields(patch.model_info) & _PTU_PRICED_PAIR:
-        return _NO_PRICING_OVERRIDE, frozenset()
-    return _NO_PRICING_OVERRIDE, frozenset(
+        return frozenset()
+    return frozenset(
         field
-        for field in _CUSTOM_PRICING_FIELDS.union(_PTU_ZEROED_PRICING_FIELDS, _PTU_EMPTIED_PRICING_FIELDS)
-        if _is_zero_price(model_info.get(field)) or _is_zero_price(litellm_params.get(field))
-    )
-
-
-def _ptu_priced_deployment(model_params: Deployment) -> Deployment:
-    """``model_params`` with PTU pricing applied, or itself when it configures no PTU."""
-    model_info: Final = model_params.model_info.model_dump(exclude_none=True)
-    litellm_params: Final = model_params.litellm_params.model_dump(exclude_none=True)
-    override: Final = _ptu_zeroed_pricing(model_info=model_info, litellm_params=litellm_params, supplied=litellm_params)
-    if not override:
-        return model_params
-    # model_copy validates nothing, so the emptied tier table has to arrive as the list the field
-    # declares or Pydantic warns on every later dump of it
-    stored: Final = MappingProxyType(
-        {key: [] if isinstance(value, tuple) else value for key, value in override.items()}
-    )
-    return model_params.model_copy(
-        update=MappingProxyType(
-            {
-                "litellm_params": model_params.litellm_params.model_copy(update=stored),
-                "model_info": model_params.model_info.model_copy(update=stored),
-            }
-        )
+        for field in frozenset(model_info).union(litellm_params)
+        if _is_price_field(field)
+        and (_is_zero_price(model_info.get(field)) or _is_zero_price(litellm_params.get(field)))
     )
 
 
@@ -1687,6 +1537,57 @@ def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapp
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
 
 
+def _unlisted_wildcard_entries(
+    db_model: Deployment, listed_row: _ListedRow, loaded_catalog: LoadedCatalog
+) -> tuple[Mapping[str, object], ...]:
+    """Every cost map entry a wildcard deployment can show, for a save that does not say which row it showed."""
+    stored_model: Final = _decrypted_model(db_model.litellm_params.model)
+    if stored_model is None or "*" not in stored_model or listed_row.name is not None:
+        return ()
+    provider, _, pattern = stored_model.partition("/")
+    return tuple(
+        entry
+        for key, entry in loaded_catalog().items()
+        if fnmatchcase(key, stored_model) or (entry.get("litellm_provider") == provider and fnmatchcase(key, pattern))
+    )
+
+
+def _requested_model_entry(litellm_params: BaseModel | None) -> Mapping[str, object]:
+    """The cost map entry of a model the same request moves the deployment to, whose prices a client also shows."""
+    model: Final = getattr(litellm_params, "model", None)
+    return model_info_cost_map_entry(model) if isinstance(model, str) and "*" not in model else MappingProxyType({})
+
+
+def _prices_typed_on_model_info(
+    incoming_model_info: Mapping[str, object],
+    cost_map_entries: Sequence[Mapping[str, object]],
+    sent_litellm_params: Mapping[str, object],
+) -> Mapping[str, int | float]:
+    """Prices a caller set on ``model_info``, to be stored on ``litellm_params`` where a deployment bills from.
+
+    Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
+    sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
+    same display value from a client that dropped the markers. Storing either would freeze the deployment at
+    that day's price. A request that sets any price on ``litellm_params`` is priced from there alone, so
+    its ``model_info`` prices are not mixed in field by field.
+    """
+    if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
+        return MappingProxyType({})
+    if any(is_server_derived_pricing_key(k) and v is not None for k, v in sent_litellm_params.items()):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            k: v
+            for k, v in incoming_model_info.items()
+            if is_server_derived_pricing_key(k)
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and k not in sent_litellm_params
+            and not any(k in entry and entry[k] == v for entry in cost_map_entries)
+        }
+    )
+
+
 def _loaded_catalog_entry(
     incoming_model_info: Mapping[str, object], loaded_catalog: LoadedCatalog
 ) -> Mapping[str, object]:
@@ -1716,6 +1617,42 @@ _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
 )
 
 
+def _requested_legacy_model_info(incoming_model_info: ModelInfo) -> Mapping[str, object]:
+    return _STR_OBJECT_DICT.validate_python(incoming_model_info.model_dump(exclude_unset=True, exclude_none=True))
+
+
+def _legacy_update_cost_map_entries(
+    db_model: Deployment, requested: Mapping[str, object], loaded_catalog: LoadedCatalog, listed_row: _ListedRow
+) -> tuple[Mapping[str, object], ...]:
+    stored: Final = db_model.model_info.model_dump(exclude_none=True)
+    sent: Final = {k: v for k, v in requested.items() if k not in _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS and v != ""}
+    return (
+        _cost_map_entry(db_model, {**stored, **sent}, listed_row),
+        _routed_cost_map_entry(db_model, listed_row),
+        _loaded_catalog_entry(requested, loaded_catalog),
+        *_discovered_limits(db_model, requested, listed_row),
+    )
+
+
+def legacy_update_model_info_prices(
+    db_model: Deployment,
+    incoming_model_info: ModelInfo,
+    sent_litellm_params: BaseModel,
+    loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
+    listed_row: _ListedRow = _NO_LISTED_ROW,
+) -> Mapping[str, int | float]:
+    requested: Final = _requested_legacy_model_info(incoming_model_info)
+    return _prices_typed_on_model_info(
+        requested,
+        (
+            *_legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row),
+            *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+            _requested_model_entry(sent_litellm_params),
+        ),
+        sent_litellm_params.model_dump(exclude_unset=True),
+    )
+
+
 def legacy_update_model_info_changes(
     db_model: Deployment,
     incoming_model_info: ModelInfo,
@@ -1733,17 +1670,11 @@ def legacy_update_model_info_changes(
     value that differs from the stored override resets that override (``None``).
     """
     stored: Final = db_model.model_info.model_dump(exclude_none=True)
-    requested: Final = _STR_OBJECT_DICT.validate_python(
-        incoming_model_info.model_dump(exclude_unset=True, exclude_none=True)
-    )
+    requested: Final = _requested_legacy_model_info(incoming_model_info)
     sent: Final = {k: v for k, v in requested.items() if k not in _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS and v != ""}
     echoed: Final = frozenset(
         echoed_cost_map_fields(
-            requested,
-            _cost_map_entry(db_model, {**stored, **sent}, listed_row),
-            _routed_cost_map_entry(db_model, listed_row),
-            _loaded_catalog_entry(requested, loaded_catalog),
-            *_discovered_limits(db_model, requested, listed_row),
+            requested, *_legacy_update_cost_map_entries(db_model, requested, loaded_catalog, listed_row)
         )
     )
     kept: Final[Mapping[str, object]] = without_server_derived_pricing(sent)
@@ -1844,13 +1775,13 @@ def update_db_model(
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
-        echoed_fields: Final = echoed_cost_map_fields(
-            incoming_model_info,
+        cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *_discovered_limits(db_model, incoming_model_info, listed_row),
         )
+        echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
             MappingProxyType(dict((k, v) for k, v in stored_model_info_fields.items() if k not in echoed_fields))
@@ -1858,6 +1789,18 @@ def update_db_model(
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
                 del merged_model_info[k]
+        merged_litellm_params.update(
+            _prices_typed_on_model_info(
+                incoming_model_info,
+                (
+                    *cost_map_entries,
+                    _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
+                    *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+                    _requested_model_entry(updated_patch.litellm_params),
+                ),
+                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
+            )
+        )
 
     # Honor explicit-null clears LAST, after both merges, so a model_info blob a client
     # passes through cannot silently undo a litellm_params clear via .update().
@@ -1897,18 +1840,14 @@ def update_db_model(
             merged_model_info.pop(field, None)
 
     _validate_ptu_model_info(merged_model_info)
-    ptu_pricing, ptu_released = _ptu_pricing_delta(
+    for field in _released_ptu_zeros(
         stored_model_info=db_model.model_info.model_dump(exclude_none=True)
         if db_model.model_info
         else _EMPTY_MODEL_INFO,
-        stored_litellm_params=stored_litellm_params,
         model_info=merged_model_info,
         litellm_params=merged_litellm_params,
         patch=updated_patch,
-    )
-    merged_model_info.update(ptu_pricing)
-    merged_litellm_params.update(ptu_pricing)
-    for field in ptu_released:
+    ):
         merged_model_info.pop(field, None)
         merged_litellm_params.pop(field, None)
 
@@ -2659,12 +2598,6 @@ async def _update_team_model_in_db(
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(_merged_ptu_model_info(db_model=db_model, patch_data=patch_data))
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
-    _raise_if_ptu_deployment_is_priced(
-        model_info=_merged_ptu_model_info(db_model=db_model, patch_data=patch_data),
-        supplied=(
-            patch_data.litellm_params.model_dump(exclude_none=True) if patch_data.litellm_params else _EMPTY_MODEL_INFO
-        ),
-    )
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -3702,9 +3635,18 @@ async def add_new_model(
             written_params=_written_routing_params(model_params.litellm_params, None),
         )
 
-        clean_model_info: Final = ModelInfo.model_validate(
-            dict(without_server_derived_pricing(model_params.model_info.model_dump(exclude_none=True)))
+        new_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
+        model_params.litellm_params = model_params.litellm_params.model_copy(  # rebind-ok: same object as below
+            update=_prices_typed_on_model_info(
+                new_model_info,
+                (
+                    _cost_map_entry(model_params, new_model_info),
+                    _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
+                ),
+                model_params.litellm_params.model_dump(exclude_none=True),
+            )
         )
+        clean_model_info: Final = ModelInfo.model_validate(dict(without_server_derived_pricing(new_model_info)))
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
             if member_write is not None
@@ -3717,7 +3659,6 @@ async def add_new_model(
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(incoming_model_info)
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
-        priced_model_params: Final = _ptu_priced_deployment(model_params)
 
         if store_model_in_db is True:
             """
@@ -3731,21 +3672,21 @@ async def add_new_model(
                 _original_litellm_model_name: Final = model_params.model_name
                 add_model: Final = add_model_to_db if model_params.model_info.team_id is None else add_team_model_to_db
                 model_response = await add_model(
-                    model_params=priced_model_params,
+                    model_params=model_params,
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=prisma_client,
                     slot=_auto_router_capability_slot(
                         prisma_client,
                         effective_params=_effective_complexity_router_params(
-                            priced_model_params.litellm_params,
+                            model_params.litellm_params,
                             None,
                         ),
-                        model_id=priced_model_params.model_info.id,
+                        model_id=model_params.model_info.id,
                         member_write=member_write,
                         router_identity=(
                             None
-                            if priced_model_params.model_info.team_id is not None
-                            else _deployment_router_identity(priced_model_params)
+                            if model_params.model_info.team_id is not None
+                            else _deployment_router_identity(model_params)
                         ),
                     ),
                 )
@@ -3759,9 +3700,9 @@ async def add_new_model(
                 if "slack" in _alerting:
                     # send notification - new model added
                     await proxy_logging_obj.slack_alerting_instance.model_added_alert(
-                        model_name=priced_model_params.model_name,
+                        model_name=model_params.model_name,
                         litellm_model_name=_original_litellm_model_name,
-                        passed_model_info=priced_model_params.model_info,
+                        passed_model_info=model_params.model_info,
                     )
             except Exception as e:
                 if isinstance(e, HTTPException):
@@ -3939,7 +3880,13 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
+            listed_row: Final = _ListedRow(
+                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
+            )
             _new_litellm_params_dict: Final = {
+                **legacy_update_model_info_prices(
+                    deployment, _model_info, model_params.litellm_params, listed_row=listed_row
+                ),
                 **_defaults_for_declared_nulls(model_params.litellm_params),
                 **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
             }
@@ -3968,9 +3915,6 @@ async def update_model(
             }
             renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
                 {**base_update, "model_name": renamed_to} if renamed_to is not None else base_update
-            )
-            listed_row: Final = _ListedRow(
-                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
             )
             requested_model_info: Final = _legacy_update_model_info_writes(
                 deployment, _model_info, member_marker, listed_row
