@@ -236,6 +236,36 @@ def test_bedrock_embedding_leaves_a_caller_request_metadata_header_alone_when_fo
     assert route.calls.last.request.headers.get_list("x-amzn-bedrock-request-metadata") == ['{"team":"caller"}']
 
 
+def test_bedrock_embedding_sends_proxy_identity_and_spend_logs_metadata_with_bearer_token_auth(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "bedrock_request_metadata_fields",
+        ["user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata"],
+    )
+    route = respx_mock.post(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.titan-embed-text-v2:0/invoke"
+    ).mock(return_value=httpx.Response(200, json=titan_embedding_response))
+
+    litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v2:0",
+        input=[test_input],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+        metadata={
+            "user_api_key_alias": "prod-key",
+            "user_api_key_team_alias": "platform",
+            "spend_logs_metadata": {"project": "alpha"},
+        },
+        extra_headers={"X-Amzn-Bedrock-Request-Metadata": '{"user_api_key_alias":"forged"}'},
+    )
+
+    assert route.calls.last.request.headers.get_list("x-amzn-bedrock-request-metadata") == [
+        '{"user_api_key_alias":"prod-key","user_api_key_team_alias":"platform","project":"alpha"}'
+    ]
+
+
 def test_bedrock_cohere_embedding_returns_the_scripted_vector(respx_mock: respx.MockRouter) -> None:
     route = respx_mock.post(
         "https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-multilingual-v3/invoke"
