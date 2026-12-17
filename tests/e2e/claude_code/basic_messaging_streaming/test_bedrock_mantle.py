@@ -26,7 +26,6 @@ COMPAT_MANTLE_CELLS=1 (see `claude_code._gpt_cells`).
 from __future__ import annotations
 
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
-
 from claude_code._basic_messaging import run_basic_messaging_cell
 from claude_code._gpt_cells import skip_unless_mantle_cells_enabled
 
@@ -34,7 +33,7 @@ BEDROCK_MANTLE_MODELS = [
     "gpt-6-2-sol-bedrock-mantle",
     "gpt-6-1-terra-bedrock-mantle",
     "gpt-6-luna-bedrock-mantle",
-    "gpt-6-3-astra-bedrock-mantle",
+    "gpt-6-2-astra-bedrock-mantle",
 ]
 
 

@@ -207,14 +207,10 @@ model_list:
     litellm_params:
       model: bedrock_mantle/openai.gpt-6-luna
       aws_region_name: us-east-1
+  # Keep Astra 6.2 until stage can test 6.3. Both versions and Luna returned "AccessDenied" for "aws-marketplace:Subscribe" in Buildkite litellm-e2e-pr 3372.
   - model_name: gpt-6-2-astra-bedrock-mantle
     litellm_params:
       model: bedrock_mantle/openai.gpt-6.2-astra
-      aws_region_name: us-east-1
-
-  - model_name: gpt-6-3-astra-bedrock-mantle
-    litellm_params:
-      model: bedrock_mantle/openai.gpt-6.3-astra
       aws_region_name: us-east-1
 
 general_settings:

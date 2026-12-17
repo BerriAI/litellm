@@ -56,7 +56,7 @@ def skip_unless_mantle_cells_enabled() -> None:
     which is the honest state while the AWS account has no Mantle
     access to the GPT-6 models yet.
     """
-    if os.environ.get(MANTLE_CELLS_ENV, "1").strip().lower() in {"1", "true", "yes"}:
+    if os.environ.get(MANTLE_CELLS_ENV, "").strip().lower() in {"1", "true", "yes"}:
         return
     pytest.skip(
         f"Bedrock Mantle GPT-6 cells are opt-in; set {MANTLE_CELLS_ENV}=1 "

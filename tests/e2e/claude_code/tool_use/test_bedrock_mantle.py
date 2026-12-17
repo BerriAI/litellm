@@ -29,12 +29,11 @@ The (feature, provider) for this cell is inferred from the file path by
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import pytest
-from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 
+from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from claude_code._env import require_proxy
 from claude_code._gpt_cells import skip_unless_mantle_cells_enabled
 from claude_code.cli_driver import (
@@ -47,7 +46,7 @@ BEDROCK_MANTLE_MODELS = [
     "gpt-6-2-sol-bedrock-mantle",
     "gpt-6-1-terra-bedrock-mantle",
     "gpt-6-luna-bedrock-mantle",
-    "gpt-6-3-astra-bedrock-mantle",
+    "gpt-6-2-astra-bedrock-mantle",
 ]
 
 TOOL_USE_PROMPT = (
