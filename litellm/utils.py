@@ -4713,11 +4713,13 @@ class _FallbackRegistration:
     matched_builtin: bool
 
 
-def _fallback_registration(key: str, provider: str, value: Mapping[str, object]) -> _FallbackRegistration:
+def _fallback_registration(
+    key: str, provider: str, value: Mapping[str, object], *, key_has_a_row: bool = True
+) -> _FallbackRegistration:
     """The key keeps its own entry, seeded from the capability rules an unregistered lookup resolves it to, with the
     matched built-in entry on top. The matched row's provider stays behind, since the key's own lookup can reject it
     (an ``azure_ai/`` key never resolves to an ``openai`` entry), and the key keeps the provider its caller gave."""
-    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider)
+    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider, key_has_a_row=key_has_a_row)
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
@@ -4726,7 +4728,9 @@ def _fallback_registration(key: str, provider: str, value: Mapping[str, object])
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 
 
-def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMatch | None:
+def _resolve_builtin_model_cost_entry(
+    key: str, provider: str, *, key_has_a_row: bool = True
+) -> _BuiltinCostMatch | None:
     """Best-effort lookup of a built-in ``model_cost`` entry for a custom key
     whose shape ``get_model_info`` cannot resolve (repeated provider prefixes
     like ``bedrock/bedrock/bedrock/us.anthropic.claude-sonnet-4-6`` or region
@@ -4759,7 +4763,8 @@ def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMa
     )
     stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
     row_names: Final = (key, *prefix_stripped, base, stripped)
-    candidates: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    named: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    candidates: Final = named if key_has_a_row else tuple(name for name in named if name != key)
 
     builtin_cost_map: Final = _builtin_cost_map()
     for candidate in candidates:
@@ -4871,6 +4876,16 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
+
+
+def deployment_row_registered_alone(key: str, value: Mapping[str, object]) -> AliasedCostEntry:
+    """The row a ``register_model`` entry writes when no row answers to ``key`` yet. ``registration_base`` starts a
+    key that already has a row of its own from that row."""
+    provider: Final = str(value.get("litellm_provider") or "")
+    if _skips_builtin_registration_lookup(key, provider):
+        return model_cost_registration_write(None, {}, value)
+    base: Final = _fallback_registration(key=key, provider=provider, value=value, key_has_a_row=False).entry
+    return model_cost_registration_write(None, base, value)
 
 
 _CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
