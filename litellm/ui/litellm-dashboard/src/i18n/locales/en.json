@@ -21744,15 +21744,6 @@
       "schedule": "Schedule"
     }
   },
-  "modelEffectivePricing": {
-    "title": "Effective pricing",
-    "description": "Every price the proxy uses to track spend for this model. Custom prices come from Custom pricing in Edit Settings and stay fixed when the cost map is refreshed.",
-    "empty": "No prices are set for this model, so its requests are tracked at $0.",
-    "columns": { "field": "Price field", "price": "Price", "source": "Source" },
-    "perMillionTokens": "${{cost}} / 1M tokens",
-    "perUnit": "${{cost}}",
-    "source": { "custom": "Custom", "costMap": "Cost map" }
-  },
   "modelPricingSummary": {
     "followsCostMap": "Follows the model cost map",
     "customPricing": "Custom pricing",
