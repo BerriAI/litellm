@@ -2480,6 +2480,7 @@ async def test_messages_sends_an_anthropic_clock_tool_as_the_hosted_clock(
         (True, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
         (False, {"reasoning_effort": PERSISTENT_REASONING, "drop_params": True}),
         (False, {"reasoning_effort": PERSISTENT_REASONING, "thinking": {"type": "adaptive"}, "drop_params": True}),
+        (True, {"reasoning_effort": PERSISTENT_REASONING, "extra_body": {"reasoning": None}}),
     ],
 )
 async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(

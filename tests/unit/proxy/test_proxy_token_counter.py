@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.litellm_core_utils.tokenizer import HuggingFace
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
@@ -10474,10 +10475,26 @@ def _sends_clock(body: Mapping[str, object]) -> bool:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "caller_effort", [{}, {"reasoning_effort": None}], ids=("deployment-effort", "explicit-null-effort")
+    ("deployment_params", "caller_effort"),
+    [
+        ({}, {}),
+        ({}, {"reasoning_effort": None}),
+        ({}, {"extra_body": {"reasoning": {"effort": "low"}}}),
+        ({}, {"extra_body": {"reasoning": None}}),
+        ({"extra_body": {"reasoning": None}}, {}),
+    ],
+    ids=(
+        "deployment-effort",
+        "explicit-null-effort",
+        "client-extra-body-reasoning",
+        "client-null-extra-body-reasoning",
+        "deployment-null-extra-body-reasoning",
+    ),
 )
 async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_sends_it(
-    monkeypatch: pytest.MonkeyPatch, caller_effort: Mapping[str, None]
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, Mapping[str, None]],
+    caller_effort: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = Router(
@@ -10488,6 +10505,7 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
                     "model": "openai/gpt-6.3-astra",
                     "api_key": "<API_KEY>",
                     "reasoning_effort": _PERSISTENT_SETTING,
+                    **deployment_params,
                 },
             }
         ]
@@ -10514,6 +10532,7 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
         )
     inference_sent: Final = json.loads((responses if responses.called else chat).calls.last.request.content)
     counted: Final = json.loads(count.calls.last.request.content)
+    sent_reasoning: Final = inference_sent.get("reasoning")
 
-    assert counted.get("reasoning") == inference_sent.get("reasoning")
+    assert counted.get("reasoning") == (sent_reasoning if requests_persistent_reasoning(sent_reasoning) else None)
     assert _sends_clock(counted) is _sends_clock(inference_sent)

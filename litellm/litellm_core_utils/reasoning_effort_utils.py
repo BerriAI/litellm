@@ -161,8 +161,9 @@ def persistent_reasoning_items(items: Iterable[object]) -> tuple[Mapping[str, ob
 
 def _sent_reasoning(request: Mapping[str, object]) -> object:
     extra_body: Final = as_str_mapping(request.get("extra_body")) or {}
+    if "reasoning" in extra_body:
+        return extra_body["reasoning"]
     candidates: Final = (
-        extra_body.get("reasoning"),
         extra_body.get("reasoning_effort"),
         request.get("reasoning"),
         request.get("reasoning_effort"),

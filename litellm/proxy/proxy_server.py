@@ -16074,6 +16074,7 @@ async def token_counter(
                                     ("drop_params", counted_request.drop_params),
                                     ("additional_drop_params", counted_request.additional_drop_params),
                                     ("instructions", counted_request.instructions),
+                                    ("extra_body", counted_request.extra_body),
                                 )
                                 if value is not None
                             },

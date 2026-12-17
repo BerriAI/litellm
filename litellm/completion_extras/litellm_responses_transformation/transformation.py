@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     thinking_blocks_from_reasoning_items,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    requests_persistent_reasoning,
     with_persistent_reasoning_requirements,
     without_persistent_reasoning_items,
 )
@@ -273,6 +274,14 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
         for key, value in extra_body.items()
         if key in _LIFTED_EXTRA_BODY_PARAMS
     }
+
+
+def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
+    return (
+        "reasoning" in optional_params
+        and optional_params["reasoning"] is None
+        and requests_persistent_reasoning(optional_params.get("reasoning_effort"))
+    )
 
 
 def _last_reasoning_param(optional_params: Mapping[str, object]) -> tuple[str, object] | None:
@@ -1598,6 +1607,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     def _responses_reasoning(
         self, optional_params: Mapping[str, object], model: str | None = None, custom_llm_provider: str | None = None
     ) -> Reasoning | None:
+        if _null_reasoning_replaces_persistent_effort(optional_params):
+            return None
         match _last_reasoning_param(optional_params):
             case ("reasoning_effort", reasoning_effort):
                 return self.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)

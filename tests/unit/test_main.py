@@ -3368,6 +3368,36 @@ def test_chat_starts_persistent_reasoning_without_timing_items(
     assert _timing_items(json.loads(responses_route.calls[0].request.content)["input"]) == []
 
 
+@pytest.mark.parametrize(
+    ("extra_body", "persistent"),
+    [({}, True), ({"extra_body": {"reasoning": None}}, False)],
+    ids=["persistent-effort", "null-extra-body-reasoning"],
+)
+def test_chat_lets_a_null_extra_body_reasoning_replace_persistent_reasoning_like_the_responses_api(
+    extra_body: dict[str, dict[str, None]],
+    persistent: bool,
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+        **extra_body,
+    )
+
+    sent: Final = json.loads(responses_route.calls[0].request.content)
+    assert (sent.get("reasoning") == _PERSISTENT_REASONING) is persistent
+    assert ("tools" in sent) is persistent
+    assert bool(_timing_items(sent["input"])) is persistent
+
+
 _OPENAI_DEADLINE: Final = {
     "type": "reasoning_deadline",
     "id": "rd_openai",
