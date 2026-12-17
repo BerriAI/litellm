@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
@@ -7654,6 +7654,72 @@ def test_base_model_prices_deployment_whose_provider_row_has_no_rates(
     assert cost == pytest.approx(1000 * row["input_cost_per_token"] + 100 * row["output_cost_per_token"])
 
 
+def _azure_responses_result(deployment: str, served_model: str) -> ResponsesAPIResponse:
+    response: Final = ResponsesAPIResponse(
+        id="resp-azure",
+        created_at=1700000000,
+        model=deployment,
+        output=[],
+        usage=ResponseAPIUsage(input_tokens=1000, output_tokens=100, total_tokens=1100),
+    )
+    response._hidden_params = {"custom_llm_provider": "azure", "headers": {"X-MS-Served-Model": served_model}}
+    return response
+
+
+def _azure_served_model_rows(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, float]:
+    rates: Final = {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-cost-sol-2026-01-01",
+        {**rates, "litellm_provider": "azure", "mode": "responses"},
+    )
+    return rates
+
+
+@pytest.mark.parametrize(
+    "route", ["", "gpt5_series/", "o_series/", "responses/", "responses/gpt5_series/", "responses/o_series/"]
+)
+def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Azure's Responses API echoes the deployment name as `model`, so a deployment named unlike any cost-map
+    row must bill at the rates of the model Azure reports serving, as the same deployment does on chat"""
+    served_row: Final = _azure_served_model_rows(monkeypatch)
+
+    cost: Final = response_cost_calculator(
+        response_object=_azure_responses_result("team-suffixed-deployment", "served-cost-sol-2026-01-01"),
+        model=f"azure/{route}team-suffixed-deployment",
+        custom_llm_provider="azure",
+        call_type="aresponses",
+        optional_params={},
+    )
+
+    assert cost == pytest.approx(1000 * served_row["input_cost_per_token"] + 100 * served_row["output_cost_per_token"])
+
+
+def test_azure_responses_deployment_named_like_a_priced_row_keeps_that_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment whose own name already resolves to rates keeps billing from that row, whatever model
+    the served-model header names"""
+    _azure_served_model_rows(monkeypatch)
+    named_row: Final = {
+        "input_cost_per_token": 7e-6,
+        "output_cost_per_token": 9e-6,
+        "litellm_provider": "azure",
+        "mode": "responses",
+    }
+    monkeypatch.setitem(litellm.model_cost, "azure/named-cost-sol", named_row)
+
+    cost: Final = response_cost_calculator(
+        response_object=_azure_responses_result("named-cost-sol", "served-cost-sol-2026-01-01"),
+        model="azure/named-cost-sol",
+        custom_llm_provider="azure",
+        call_type="aresponses",
+        optional_params={},
+    )
+
+    assert cost == pytest.approx(1000 * named_row["input_cost_per_token"] + 100 * named_row["output_cost_per_token"])
+
+
 def test_base_model_keeps_deployment_provider_row_that_declares_rates(monkeypatch: pytest.MonkeyPatch) -> None:
     """When the deployment's provider row for the base model declares its own rates, those rates
     still win over the base model's row from another provider"""
@@ -13423,6 +13489,117 @@ def test_xai_realtime_bills_text_messages(_xai_voice_test_model: None) -> None:
     )
 
     assert cost == pytest.approx(30 * 0.0013333333333333333 + 0.004)
+
+
+def test_zoom_ai_voice_agent_bills_session_time_without_its_transcriptions(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent"}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "What is the capital of France?",
+                "usage": {"type": "duration", "seconds": 2.592},
+            },
+            {"type": "response.done", "response": {"usage": {"input_tokens": 49, "output_tokens": 8}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=49, completion_tokens=8, total_tokens=57),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * litellm.model_cost["zoom_ai/voice-agent"]["input_cost_per_second"])
+
+
+def test_zoom_ai_voice_agent_bills_the_tier_the_session_reports(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    byol_rate: Final = litellm.model_cost["zoom_ai/voice-agent-byol"]["input_cost_per_second"]
+    assert byol_rate != litellm.model_cost["zoom_ai/voice-agent"]["input_cost_per_second"]
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results({"type": "session.created", "session": {"model": "voice-agent-byol"}}),
+        combined_usage_object=Usage(),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * byol_rate)
+
+
+def test_zoom_ai_byol_session_also_bills_the_llm_tokens_at_the_byol_model_rates(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert cost == pytest.approx(
+        90 * litellm.model_cost["zoom_ai/voice-agent-byol"]["input_cost_per_second"] + 36 * 1e-06 + 12 * 4e-06
+    )
+
+
+@pytest.mark.parametrize(
+    ("custom_rates", "llm_token_cost"),
+    (
+        ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, 0.0),
+        ({"input_cost_per_token": 2e-06, "output_cost_per_token": 5e-06}, 36 * 2e-06 + 12 * 5e-06),
+        ({}, 36 * 1e-06 + 12 * 4e-06),
+    ),
+)
+def test_zoom_ai_byol_custom_token_rates_win_over_the_byol_model_rates(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_rates: dict[str, float],
+    llm_token_cost: float,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "zoom-byol-deployment",
+        {"litellm_provider": "zoom_ai", "mode": "realtime", "input_cost_per_second": 0.001, **custom_rates},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+        custom_pricing_model="zoom-byol-deployment",
+    )
+
+    assert cost == pytest.approx(90 * 0.001 + llm_token_cost)
 
 
 def test_xai_realtime_missing_rates_bills_nothing(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:

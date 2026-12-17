@@ -210,9 +210,9 @@ describe("fetchDecisionModels", () => {
   it("lists the key's models with decision modes or endpoints from the request proxy, sorted by name", async () => {
     mockFetch.mockResolvedValueOnce(
       modelGroupInfo([
-        { model_group: "pplx-decider", mode: "evaluation" },
+        { model_group: "pplx-decider", mode: "decisions" },
         { model_group: "gpt-5.5", mode: "chat" },
-        { model_group: "jev-latest", mode: "evaluation" },
+        { model_group: "jev-latest", mode: "decisions" },
         { model_group: "unknown-mode", mode: null },
         { model_group: "native-decision", mode: "decisions" },
         {
@@ -250,7 +250,7 @@ describe("fetchDecisionModels", () => {
   });
 
   it("rejects a response that is not a model group list", async () => {
-    mockFetch.mockResolvedValueOnce(modelGroupInfo([{ mode: "evaluation" }]));
+    mockFetch.mockResolvedValueOnce(modelGroupInfo([{ mode: "decisions" }]));
 
     await expect(fetchDecisionModels("virtual-key")).rejects.toThrow();
   });

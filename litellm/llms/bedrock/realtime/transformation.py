@@ -18,6 +18,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, require_get, subscript
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
@@ -133,16 +134,11 @@ def requested_modalities(session_config: Mapping[str, JsonValue]) -> tuple[str, 
     return names if len(names) == len(modalities) else None
 
 
-_OPENAI_VOICES: Final = frozenset(
-    ("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
-)
-
-
 def _unplayable_voice(session_config: Mapping[str, JsonValue]) -> str | None:
     voice: Final = session_config.get("voice")
     if not isinstance(voice, str):
         return None
-    return voice if not voice.strip() or voice.lower() in _OPENAI_VOICES else None
+    return voice if not voice.strip() or voice.lower() in OPENAI_STOCK_REALTIME_VOICES else None
 
 
 def _malformed_settings(session_config: Mapping[str, JsonValue]) -> tuple[tuple[str, str], ...]:

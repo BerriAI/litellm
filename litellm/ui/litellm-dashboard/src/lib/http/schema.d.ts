@@ -6508,6 +6508,7 @@ export interface paths {
         /**
          * Get Ui Settings
          * @description Get UI-specific configuration flags.
+         *     Without a configured database, answers from config.yaml and the defaults.
          */
         get: operations["get_ui_settings_get_ui_settings_get"];
         put?: never;
@@ -15460,6 +15461,7 @@ export interface paths {
          *
          *     Fetches the docs RSS feed with a 1-hour in-process cache.
          *     Falls back to the bundled local backup on any failure.
+         *     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
          */
         get: operations["get_litellm_blog_posts_public_litellm_blog_posts_get"];
         put?: never;
@@ -23164,6 +23166,30 @@ export interface paths {
         get: operations["get_mcp_access_groups_v1_mcp_access_groups_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Hosted Connector Catalog
+         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
+         */
+        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
+        put?: never;
+        /**
+         * Setup Hosted Connector
+         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
+         */
+        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -34521,6 +34547,18 @@ export interface components {
              */
             supported_db_objects?: components["schemas"]["SupportedDBObjectType"][] | null;
             /**
+             * Team Guardrails Apply To All Teams
+             * @description Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.
+             * @default false
+             */
+            team_guardrails_apply_to_all_teams: boolean;
+            /**
+             * Team Guardrails Resolve Os Environ
+             * @description Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.
+             * @default false
+             */
+            team_guardrails_resolve_os_environ: boolean;
+            /**
              * Transcribe Media Buckets
              * @description S3 bucket names that keys other than proxy admins may read media from and write transcripts to through the Amazon Transcribe pass-through. Unset means only proxy admins can start transcription jobs.
              */
@@ -37814,6 +37852,8 @@ export interface components {
             litellm_params: components["schemas"]["LitellmParams"];
             /** Policy Template */
             policy_template?: string | null;
+            /** Team Id */
+            team_id?: unknown;
             /** Updated At */
             updated_at?: string | null;
         };
@@ -38057,6 +38097,97 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
+        };
+        /** HostedConnector */
+        HostedConnector: {
+            /** Description */
+            description: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "connected" | "connect" | "external" | "unavailable";
+            /** Transport */
+            transport: string;
+        };
+        /** HostedConnectorCatalog */
+        HostedConnectorCatalog: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request" | "none";
+            /** Mcps */
+            mcps: components["schemas"]["HostedConnector"][];
+            /** Pending */
+            pending: string[];
+            /** Teams */
+            teams: components["schemas"]["HostedConnectorTeam"][];
+        };
+        /** HostedConnectorReceipt */
+        HostedConnectorReceipt: {
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "created" | "pending" | "sharing_failed";
+        };
+        /** HostedConnectorSetup */
+        HostedConnectorSetup: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request";
+            /**
+             * Audience
+             * @default personal
+             * @enum {string}
+             */
+            audience: "personal" | "teams" | "organization";
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "pylon" | "linear";
+            /**
+             * Read Only
+             * @default true
+             */
+            read_only: boolean;
+            /**
+             * Region
+             * @default us
+             * @enum {string}
+             */
+            region: "us" | "eu";
+            /**
+             * Request Id
+             * @description Use a fresh UUID for each shared account and reuse it for retries.
+             */
+            request_id?: string;
+            /**
+             * Teams
+             * @default []
+             */
+            teams: string[];
+            /** Token */
+            token?: string | null;
+        };
+        /** HostedConnectorTeam */
+        HostedConnectorTeam: {
+            /** Id */
+            id: string;
+            /** In Organization */
+            in_organization: boolean;
+            /** Name */
+            name: string;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -40677,6 +40808,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -58836,6 +58969,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -61302,6 +61437,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path?: never;
@@ -93003,6 +93139,59 @@ export interface operations {
             };
         };
     };
+    hosted_connector_catalog_v1_mcp_connectors_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorCatalog"];
+                };
+            };
+        };
+    };
+    setup_hosted_connector_v1_mcp_connectors_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostedConnectorSetup"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     discover_mcp_servers_v1_mcp_discover_get: {
         parameters: {
             query?: {
@@ -99740,6 +99929,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path: {
