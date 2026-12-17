@@ -1351,6 +1351,7 @@ _EXTRA_SECRET_GENERAL_SETTINGS_FIELDS: Final = frozenset(
         "database_extra_connection_params",
         "pass_through_endpoints",
         "alert_to_webhook_url",
+        "skill_hub_refresh_tokens",
     }
 )
 
@@ -5680,6 +5681,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             REQUIRED_CUSTOMER_HEADERS_SETTING,
             "agentcore_caller_token_runtime_arns",
             CLAUDE_CODE_GATEWAY_SETTING,
+            "skill_hub_refresh_tokens",
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
@@ -5858,6 +5860,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
+        self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
@@ -5920,6 +5923,7 @@ class ProxyConfig:
         self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
             (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
         )
+        self.skill_hub_refresh_tokens = (yaml_settings or {}).get("skill_hub_refresh_tokens")
 
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
