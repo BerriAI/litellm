@@ -82,8 +82,9 @@ def test_a_resumed_run_names_the_conversation_it_continues(tmp_path: Path) -> No
     assert _flag(_Seen.model_validate_json(run.answer).argv, "--conversation") == "c-1"
 
 
-def test_an_added_mcp_server_lands_in_the_config_file_the_cli_reads_from_its_home(tmp_path: Path) -> None:
+def test_every_added_mcp_server_lands_in_the_config_file_the_cli_reads_from_its_home(tmp_path: Path) -> None:
     server: Final = McpServer(command="/opt/py/bin/python", args=("mcp_server.py", "--flag"), env={"SECRET_FILE": "/s"})
+    other: Final = McpServer(command="/opt/py/bin/notes", args=(), env={})
     with antigravity_harness(
         gateway=GATEWAY,
         api_key="unused",
@@ -91,11 +92,15 @@ def test_an_added_mcp_server_lands_in_the_config_file_the_cli_reads_from_its_hom
         limiter=RateLimiter({}, tmp_path, time.monotonic, time.sleep),
     ) as harness:
         harness.add_mcp_server("vault", server)
+        harness.add_mcp_server("notes", other)
         config: Final = _CONFIG.validate_json((harness.home / ".gemini" / "config" / "mcp_config.json").read_text())
         home: Final = harness.home
 
     assert config == {
-        "mcpServers": {"vault": {"command": server.command, "args": list(server.args), "env": dict(server.env)}}
+        "mcpServers": {
+            "vault": {"command": server.command, "args": list(server.args), "env": dict(server.env)},
+            "notes": {"command": other.command, "args": [], "env": {}},
+        }
     }
     assert not home.exists()
 

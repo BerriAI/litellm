@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from pydantic import JsonValue, TypeAdapter
+
 from antigravity.run import AntigravityRun, antigravity_run
 from cli_harness.lockdown import isolated_home, locked_down_env
 from cli_harness.rate_limiter import RateBucket, RateLimiter
@@ -17,6 +19,7 @@ from e2e_metadata import step
 ANTIGRAVITY_CLI: Final = "agy"
 EXEC_TIMEOUT_SECONDS: Final = 600.0
 _MCP_CONFIG: Final = Path(".gemini") / "config" / "mcp_config.json"
+_MCP_SERVERS: Final = TypeAdapter[dict[str, dict[str, JsonValue]]](dict[str, dict[str, JsonValue]])
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,8 +50,9 @@ class AntigravityHarness:
     def add_mcp_server(self, name: str, server: McpServer) -> None:
         config: Final = self.home / _MCP_CONFIG
         config.parent.mkdir(parents=True, exist_ok=True)
+        earlier: Final = _MCP_SERVERS.validate_json(config.read_text())["mcpServers"] if config.exists() else {}
         entry: Final = {"command": server.command, "args": list(server.args), "env": dict(server.env)}
-        _ = config.write_text(json.dumps({"mcpServers": {name: entry}}))
+        _ = config.write_text(json.dumps({"mcpServers": {**earlier, name: entry}}))
 
     @step('Run Antigravity on {model} through the proxy with the prompt "{prompt}"')
     def exec(
