@@ -55,6 +55,7 @@ from ..litellm_core_utils.credential_accessor import CredentialAccessor
 from ..litellm_core_utils.get_litellm_params import get_litellm_params
 from ..litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from ..litellm_core_utils.realtime_errors import realtime_error_event, websocket_close_reason
+from ..litellm_core_utils.realtime_guardrails import warn_of_guardrails_realtime_skips
 from ..litellm_core_utils.realtime_streaming import (
     TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE,
     client_sent_openai_beta_realtime_header,
@@ -1144,6 +1145,7 @@ async def _arealtime(
         )
         return
 
+    warn_of_guardrails_realtime_skips(model, {"litellm_metadata": session_litellm_metadata}, litellm.callbacks)
     deployment_params: Final = _OBJECT_MAPPING.validate_python(kwargs)
     if live_session_start is not None:
         await _alive_session(

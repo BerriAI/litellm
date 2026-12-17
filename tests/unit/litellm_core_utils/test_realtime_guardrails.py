@@ -1,6 +1,7 @@
 import json
+import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import ClassVar, Final, Literal
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
 
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -252,10 +254,21 @@ def _guardrail_service_failure() -> MaskedHTTPStatusError:
     return MaskedHTTPStatusError(failure, message="401 Unauthorized", text="401 Unauthorized")
 
 
+@pytest.fixture
+def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            yield caplog
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guardrail_type", [RaisingGuardrail, RaisingHookGuardrail])
 async def test_a_guardrail_whose_own_service_call_fails_blocks_the_turn_without_repeating_the_http_error(
     guardrail_type: type[RaisingGuardrail] | type[RaisingHookGuardrail],
+    litellm_log: pytest.LogCaptureFixture,
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
         ("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail_type(_guardrail_service_failure()),)
@@ -264,6 +277,8 @@ async def test_a_guardrail_whose_own_service_call_fails_blocks_the_turn_without_
     assert isinstance(verdict, RealtimeGuardrailBlock)
     assert "content-safety.example.test" not in verdict.message
     assert "401" not in verdict.message
+    logged: Final = [record.getMessage() for record in dict.fromkeys(litellm_log.records)]
+    assert any("raising" in message and "401 Unauthorized" in message for message in logged), logged
 
 
 @pytest.mark.asyncio

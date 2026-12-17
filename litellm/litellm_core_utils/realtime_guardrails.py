@@ -248,6 +248,12 @@ async def _guardrail_outcome(
         if not _is_guardrail_block(error):
             verbose_logger.exception("[realtime guardrail] unexpected error in %s: %s", guardrail.guardrail_name, error)
             raise
+        if isinstance(error, httpx.HTTPError):
+            verbose_logger.warning(
+                "[realtime guardrail] %s could not reach its service, so the turn is blocked: %s",
+                guardrail.guardrail_name,
+                error,
+            )
         return _block(guardrail, _violation_text(error))
     return screened
 
@@ -352,6 +358,37 @@ def realtime_runner_guardrail(
         callback.should_run_guardrail(data=check_data, event_type=event_hook) for event_hook in event_hooks
     )
     return callback if runs else None
+
+
+def _during_call_only_guardrail(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    realtime_event_hooks: Final = (
+        GuardrailEventHooks.realtime_input_transcription,
+        GuardrailEventHooks.pre_call,
+        GuardrailEventHooks.post_call,
+    )
+    during_call: Final = realtime_runner_guardrail(callback, check_data, (GuardrailEventHooks.during_call,))
+    if during_call is None or realtime_runner_guardrail(callback, check_data, realtime_event_hooks) is not None:
+        return None
+    return during_call
+
+
+def warn_of_guardrails_realtime_skips(
+    model: str, request_data: Mapping[str, object], callbacks: Iterable[object]
+) -> None:
+    check_data: Final = {**request_data, "stream": True}
+    during_call_only: Final = (_during_call_only_guardrail(callback, check_data) for callback in callbacks)
+    skipped: Final = tuple(
+        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in during_call_only if guardrail is not None
+    )
+    if skipped:
+        verbose_logger.warning(
+            "[realtime guardrail] %s: realtime sessions never run during_call guardrails, "
+            "so %s will not screen this session",
+            model,
+            ", ".join(skipped),
+        )
 
 
 def realtime_screening_guardrails(

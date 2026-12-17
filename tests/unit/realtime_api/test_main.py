@@ -1,11 +1,12 @@
 import asyncio
 import functools
 import json
+import logging
 import os
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -21,6 +22,7 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.constants import REALTIME_SESSION_FAILURE_LOGGED_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -2632,6 +2634,57 @@ async def test_translation_websocket_closes_1008_for_a_guarded_request_before_th
     assert [json.loads(event)["error"]["message"] for event in websocket.sent] == [
         TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
     ]
+
+
+@pytest.fixture
+def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            yield caplog
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "warns"),
+    (
+        pytest.param(GuardrailEventHooks.during_call, True, id="during_call only"),
+        pytest.param(
+            [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call], False, id="pre_call and during_call"
+        ),
+        pytest.param(GuardrailEventHooks.pre_call, False, id="pre_call"),
+        pytest.param(GuardrailEventHooks.post_call, False, id="post_call"),
+    ),
+)
+async def test_a_realtime_session_warns_when_a_default_on_guardrail_runs_only_during_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_log: pytest.LogCaptureFixture,
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
+    warns: bool,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="moderation-during-call", event_hook=event_hook, default_on=True)],
+    )
+
+    with patch("websockets.connect", _ConnectThatStopsAfterCapturingTheUrl()):
+        await realtime_main._arealtime.__wrapped__(
+            model="openai/gpt-realtime",
+            websocket=_ClosableGaClientWebSocket(),
+            api_key="fake-key",
+            litellm_logging_obj=FakeLogging(),
+        )
+
+    warnings: Final = [
+        record.getMessage()
+        for record in dict.fromkeys(litellm_log.records)
+        if "moderation-during-call" in record.getMessage()
+    ]
+    assert bool(warnings) is warns, warnings
+    assert all("during_call" in warning for warning in warnings)
 
 
 @pytest.mark.asyncio
