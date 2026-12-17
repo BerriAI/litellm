@@ -138941,6 +138941,7 @@
             "max"
         ],
         "source": "https://docs.mistral.ai/models/mistral-5-flash",
+        "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -138962,6 +138963,7 @@
             "max"
         ],
         "source": "https://docs.mistral.ai/models/mistral-5-flash",
+        "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -138983,6 +138985,7 @@
             "max"
         ],
         "source": "https://docs.mistral.ai/models/mistral-5-nano",
+        "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -139004,6 +139007,7 @@
             "max"
         ],
         "source": "https://docs.mistral.ai/models/mistral-5-nano",
+        "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
