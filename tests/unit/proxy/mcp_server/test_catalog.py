@@ -221,12 +221,13 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
 
 
 def _fresh_team_and_org_caller_over_servers(
-    monkeypatch: pytest.MonkeyPatch, server_ids: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch, server_ids: tuple[str, ...], *, paginated: bool = False
 ) -> tuple[RustAuthStores, UserAPIKeyAuth]:
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    grants: Final = {"mcp_servers": list(server_ids), "mcp_tool_permissions": {s: ["read"] for s in server_ids}}
+    allowed: Final = ["read", "read-next"] if paginated else ["read"]
+    grants: Final = {"mcp_servers": list(server_ids), "mcp_tool_permissions": {s: allowed for s in server_ids}}
     stores: Final = install_rust_auth_stores(monkeypatch)
     stores.key.rows["list-key"] = {"token": "list-key", "team_id": "listing-team", "org_id": "listing-org"}
     stores.team.rows["listing-team"] = LiteLLM_TeamTable(team_id="listing-team", object_permission_id="team-policy")
@@ -265,12 +266,19 @@ def _fresh_team_and_org_caller_over_servers(
                 },
             )
         assert message["method"] == "tools/list"
+        second: Final = message.get("params", {}).get("cursor") == "second"
         return httpx2.Response(
             200,
             json={
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")]},
+                "result": {
+                    "tools": [
+                        {"name": name, "inputSchema": {"type": "object"}, "_meta": {"ui": {"resourceUri": "ui://app"}}}
+                        for name in ("read-next" if second else "read", "write")
+                    ],
+                    **({"nextCursor": "second"} if paginated and not second else {}),
+                },
             },
         )
 
@@ -289,6 +297,94 @@ def _fresh_team_and_org_caller_over_servers(
 
 def _policy_row_reads(stores: RustAuthStores) -> tuple[int, Mapping[str, int]]:
     return len(stores.team.lookups), Counter(permission_id for permission_id, _ in stores.object_permission.lookups)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "scope", "expected"),
+    [
+        (False, ("docs",), "docs-read"),
+        (True, None, "docs-read"),
+        (True, ("docs", "missing"), "docs-read"),
+        (True, ("docs",), "read"),
+    ],
+)
+async def test_only_explicit_single_server_listings_drop_the_prefix_after_policy_filtering(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, scope: tuple[str, ...] | None, expected: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    _, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, ("docs",))
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_unprefixed_single_server_tools", enabled)
+    context: Final = prepare_context(
+        user_api_key_auth=caller, mcp_servers=scope, single_server_endpoint=scope == ("docs",)
+    )
+    result: Final = await catalog.list_gateway_tools(
+        context, PaginatedRequestParams(), log_list_tools_to_spendlogs=False
+    )
+    assert [tool.name for tool in result.tools] == [expected]
+    assert result.tools[0].meta == {"ui": {"resourceUri": "ui://app"}}
+
+
+@pytest.mark.asyncio
+async def test_shared_server_identifier_keeps_prefix_even_when_only_one_server_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    _, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, ("docs",))
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_unprefixed_single_server_tools", True)
+    catalog.global_manager().registry["other"] = MCPServer(
+        server_id="other", name="other", alias="DOCS", url="https://other.test/mcp", transport=MCPTransport.http
+    )
+    context: Final = prepare_context(user_api_key_auth=caller, mcp_servers=["docs"], single_server_endpoint=True)
+    result: Final = await catalog.list_gateway_tools(
+        context, PaginatedRequestParams(), log_list_tools_to_spendlogs=False
+    )
+    assert [tool.name for tool in result.tools] == ["docs-read"]
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_listing_does_not_rename_tools_for_internal_callers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    _, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, ("docs",))
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_unprefixed_single_server_tools", True)
+    context: Final = prepare_context(user_api_key_auth=caller, mcp_servers=["docs"], single_server_endpoint=True)
+    external: Final = await catalog.list_gateway_tools(
+        context, PaginatedRequestParams(), log_list_tools_to_spendlogs=False
+    )
+    internal: Final = await mcp_operations._list_mcp_tools(
+        user_api_key_auth=caller, mcp_servers=["docs"], params=PaginatedRequestParams()
+    )
+    assert [tool.name for tool in external.tools] == ["read"]
+    assert [tool.name for tool in internal.tools] == ["docs-read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_scoped_tool_cursor_is_bound_to_the_naming_mode(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-catalog-key")
+    _, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, ("docs",), paginated=True)
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_unprefixed_single_server_tools", enabled)
+    context: Final = prepare_context(user_api_key_auth=caller, mcp_servers=["docs"], single_server_endpoint=True)
+
+    async def fetch(cursor: str | None) -> ListToolsResult:
+        return await catalog.list_gateway_tools(
+            context, PaginatedRequestParams(cursor=cursor), log_list_tools_to_spendlogs=False
+        )
+
+    first: Final = await fetch(None)
+    assert first.next_cursor
+    assert [tool.name for tool in first.tools] == ["read" if enabled else "docs-read"]
+    second: Final = await fetch(first.next_cursor)
+    assert [tool.name for tool in second.tools] == ["read-next" if enabled else "docs-read-next"]
+    assert second.next_cursor is None
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_unprefixed_single_server_tools", not enabled)
+    with pytest.raises(MCPError, match="start a fresh listing"):
+        await fetch(first.next_cursor)
 
 
 @pytest.mark.asyncio

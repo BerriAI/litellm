@@ -1432,6 +1432,7 @@ async def _get_tools_from_mcp_servers(
     request_trace_id: str | None = None,
     enforce_rate_limits: bool = True,
     use_tool_list_cache: bool = True,
+    single_server_endpoint: bool = False,
 ) -> AggregateToolListing:
     """
     Helper method to fetch tools from MCP servers based on server filtering criteria.
@@ -1559,6 +1560,7 @@ async def _get_tools_from_mcp_servers(
             client_ip=client_ip,
             mcp_proxy_mode=mcp_proxy_mode,
             protocol_version=protocol_version,
+            single_server_endpoint=single_server_endpoint,
         )
 
         async def _fetch_and_filter_server_tools(server: MCPServer) -> tuple[Sequence[MCPTool], ServerOutcome]:
@@ -1904,6 +1906,7 @@ async def _list_mcp_tools(
     *,
     record_listing: bool = False,
     use_tool_list_cache: bool = True,
+    single_server_endpoint: bool = False,
 ) -> AggregateToolListing:
     """
     List all available MCP tools.
@@ -1940,6 +1943,7 @@ async def _list_mcp_tools(
             params=params,
             protocol_version=protocol_version,
             use_tool_list_cache=use_tool_list_cache,
+            single_server_endpoint=single_server_endpoint,
         )
         verbose_logger.debug("Successfully fetched %s tools from managed MCP servers", len(listing.tools))
         return listing
@@ -4390,6 +4394,8 @@ def prepare_context(
     wire_compat: WireCompat = WireCompat.LEGACY,
     protocol_version: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    *,
+    single_server_endpoint: bool = False,
 ) -> OperationContext:
     return OperationContext(
         _caller=user_api_key_auth,
@@ -4403,6 +4409,7 @@ def prepare_context(
         wire_compat=wire_compat,
         protocol_version=protocol_version,
         incoming_bearer_token=incoming_bearer_token,
+        single_server_endpoint=single_server_endpoint,
     )
 
 
