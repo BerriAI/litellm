@@ -2113,6 +2113,49 @@ def test_every_bedrock_converse_openai_gpt_row_floors_max_tokens_except_gpt_oss(
 
 
 @pytest.mark.parametrize(
+    ("model", "row", "expected_max_tokens"),
+    [
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16}, 16),
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 8}, 8),
+        ("us.openai.gpt-example-v1", {}, 1),
+    ],
+)
+def test_max_tokens_floor_follows_the_cost_map_row_over_the_model_name(
+    model: str, row: dict[str, int], expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    litellm.register_model({model: {"litellm_provider": "bedrock_converse", "mode": "chat", **row}})
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("apac.openai.gpt-6-luna", 16),
+        ("eu.openai.gpt-9-unlisted", 16),
+        ("eu.xai.grok-9-unlisted", 16),
+        ("eu.openai.gpt-oss-999b", 1),
+        ("eu.example.unlisted-v1", 1),
+    ],
+)
+def test_max_tokens_floor_for_a_model_without_its_own_cost_map_row(model: str, expected_max_tokens: int) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
     "model",
     [
         "us.openai.gpt-5.6-sol",

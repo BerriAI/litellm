@@ -103,6 +103,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_opts_into_native_structured_output,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
+    bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
@@ -1134,8 +1135,12 @@ class AmazonConverseConfig(BaseConfig):
         )
 
     @staticmethod
-    def _requires_min_max_tokens(model: str) -> bool:
-        return re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model) is not None
+    def _min_max_tokens(model: str) -> int | None:
+        floor: Final = bedrock_converse_min_max_tokens(model)
+        if floor is not None or bedrock_model_is_in_catalog(model):
+            return floor
+        uncatalogued_floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
+        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if uncatalogued_floor_family is not None else None
 
     def _is_nova_2_model(self, model: str) -> bool:
         """
@@ -1892,8 +1897,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["maxTokens"] = (
-                    max(value, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
-                    if isinstance(value, int) and self._requires_min_max_tokens(model)
+                    max(value, floor)
+                    if isinstance(value, int) and (floor := self._min_max_tokens(model)) is not None
                     else value
                 )
             if param == "stream":

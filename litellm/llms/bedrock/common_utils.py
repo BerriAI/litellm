@@ -2264,13 +2264,21 @@ def _bedrock_model_id_without_region(model: str) -> str:
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
-def bedrock_model_is_in_catalog(model: str) -> bool:
+def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
     model_id: Final = _bedrock_model_id_without_region(model)
     base: Final = get_bedrock_base_model(model_id)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
-    return any(
-        _cost_map_row_names_a_provider(key) for key in (*_bedrock_model_info_candidates(model_id), *regional_ids)
-    )
+    return (*_bedrock_model_info_candidates(model_id), *regional_ids)
+
+
+def bedrock_model_is_in_catalog(model: str) -> bool:
+    return any(_cost_map_row_names_a_provider(key) for key in _bedrock_catalog_keys(model))
+
+
+def bedrock_converse_min_max_tokens(model: str) -> int | None:
+    entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
+    floors: Final = (entry.get("bedrock_converse_min_max_tokens") for entry in entries if entry is not None)
+    return next((floor for floor in floors if isinstance(floor, int)), None)
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
