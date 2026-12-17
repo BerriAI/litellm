@@ -24,6 +24,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import ChargeOnceJob, charged_3d_generation_id, job_to_charge_once
 from litellm.llms import get_guardrail_translation_mapping
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.volcengine import generation_3d
 from litellm.proxy import generation_3d_endpoints, proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
@@ -604,6 +605,25 @@ async def test_create_guardrail_scans_and_can_rewrite_provider_option_text() -> 
         "prompt": "a [redacted] prompt",
         "extra_body": {"material": "[redacted] metal", "addons": ["plain", "[redacted] pack"], "hd_texture": True},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [[], ["a prompt"]], ids=["every text is removed", "the option text is removed"])
+async def test_create_is_rejected_when_a_guardrail_removes_text_instead_of_rewriting_it(kept: list[str]) -> None:
+    class Remove(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            return {**inputs, "texts": kept}
+
+    handler: Final = get_guardrail_translation_mapping(CallTypes.acreate_3d_generation)()
+    data: Final[dict[str, object]] = {"model": _MODEL, "prompt": "a prompt", "extra_body": {"material": "metal"}}
+    with pytest.raises(UnappliableRequestRewrite):
+        await handler.process_input_messages(data, Remove())
 
 
 def _deployment_router(**model_info: object) -> Router:

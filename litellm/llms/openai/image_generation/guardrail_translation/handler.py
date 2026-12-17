@@ -5,15 +5,16 @@ This module provides guardrail translation support for OpenAI's image generation
 The handler processes the 'prompt' parameter for guardrails.
 """
 
-from collections.abc import Iterator, Mapping
-from itertools import chain
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
+from litellm.proxy.mcp_server.utils import json_string_leaves, with_json_string_leaves
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 _PROMPT_MESSAGES: Final = TypeAdapter(list[AllMessageValues] | None)
-_OPTIONS: Final = TypeAdapter(dict[str, JsonValue])
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -124,37 +124,6 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         return response
 
 
-def _provider_options(value: object) -> dict[str, JsonValue] | None:  # mutable-ok: JsonValue objects are dicts
-    try:
-        return _OPTIONS.validate_python(value)
-    except ValidationError:
-        return None
-
-
-def _option_texts(value: JsonValue) -> tuple[str, ...]:
-    match value:
-        case str():
-            return (value,)
-        case dict():
-            return tuple(chain.from_iterable(map(_option_texts, value.values())))
-        case list():
-            return tuple(chain.from_iterable(map(_option_texts, value)))
-        case _:
-            return ()
-
-
-def _with_option_texts(value: JsonValue, texts: Iterator[str]) -> JsonValue:
-    match value:
-        case str():
-            return next(texts, value)
-        case dict():
-            return {key: _with_option_texts(item, texts) for key, item in value.items()}
-        case list():
-            return [_with_option_texts(item, texts) for item in value]
-        case _:
-            return value
-
-
 class ImageTo3DGuardrailHandler(BaseTranslation):
     """Provider options reach the upstream command text, so their strings are scanned and rewritten like the prompt."""
 
@@ -167,11 +136,14 @@ class ImageTo3DGuardrailHandler(BaseTranslation):
         prompt: Final = data.get("prompt")
         image: Final = data.get("image")
         model: Final = data.get("model")
-        options: Final = _provider_options(data.get("extra_body"))
+        options: Final = data.get("extra_body")
+        leaves: Final = json_string_leaves(options)
+        if leaves is None:
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
         prompts: Final = (prompt,) if isinstance(prompt, str) else ()
         guarded: Final = await guardrail_to_apply.apply_guardrail(
             inputs=GenericGuardrailAPIInputs(
-                texts=[*prompts, *(_option_texts(options) if options is not None else ())],
+                texts=[*prompts, *(text for _, text in leaves)],
                 images=[image] if isinstance(image, str) else [],
                 model=model if isinstance(model, str) else None,
             ),
@@ -181,14 +153,17 @@ class ImageTo3DGuardrailHandler(BaseTranslation):
         )
         texts: Final = guarded.get("texts")
         images: Final = guarded.get("images")
+        if texts is not None and len(texts) != len(prompts) + len(leaves):
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+        rewritten: Final = (
+            {path: text for (path, _), text in zip(leaves, texts[len(prompts) :], strict=True)}
+            if texts is not None
+            else {}
+        )
         return {
             **data,
             **({"prompt": texts[0]} if texts and prompts else {}),
-            **(
-                {"extra_body": _with_option_texts(options, iter(texts[len(prompts) :]))}
-                if texts and options is not None
-                else {}
-            ),
+            **({"extra_body": with_json_string_leaves(options, rewritten)} if rewritten else {}),
             **({"image": images[0]} if images and isinstance(image, str) else {}),
         }
 
