@@ -1046,6 +1046,12 @@ def test_get_tags_from_request_body_with_metadata_tags():
     assert result == ["tag1", "tag2", "tag3"]
 
 
+def test_get_tags_from_request_body_reads_no_tags_from_a_metadata_string_nested_too_deep():
+    deep_metadata = '{"tags":["litellm:probe","ok"],"a":' + '{"a":' * 1099 + "1" + "}" * 1099 + "}"
+
+    assert get_tags_from_request_body(request_body={"model": "gpt-4", "metadata": deep_metadata}) == []
+
+
 def test_get_tags_from_request_body_with_litellm_metadata_tags():
     """
     Test that tags are correctly extracted from request body when using litellm_metadata.

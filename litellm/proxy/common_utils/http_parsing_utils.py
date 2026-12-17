@@ -1136,10 +1136,8 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
     # metadata can arrive as a JSON string from multipart/form-data or extra_body;
     # coerce defensively so .get() below never raises AttributeError.
     if isinstance(metadata, str):
-        from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-
-        parsed: Final[object] = _DECODED_JSON.validate_python(safe_json_loads(metadata))
-        metadata = parsed if isinstance(parsed, dict) else {}
+        decoded: Final = decode_json_within_nesting_limit(metadata)
+        metadata = (as_str_mapping(decoded.value) if isinstance(decoded, DecodedJson) else None) or {}
     elif not isinstance(metadata, dict):
         metadata = {}
     tags_in_metadata: Final[object] = metadata.get("tags", [])
