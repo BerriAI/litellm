@@ -922,3 +922,101 @@ def test_get_available_models_for_user_fetches_a_live_catalog_without_holding_th
 
     assert catalog_route.calls.last.response.status_code == 200
     assert models == ["openrouter/openai/gpt-5.4-mini"]
+
+
+def _team_tagged_deployment(team_id: str, public_name: str) -> dict[str, object]:
+    return {
+        "model_name": f"model_name_{team_id}_{public_name}",
+        "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+        "model_info": {"access_groups": ["my-tag"], "team_id": team_id, "team_public_model_name": public_name},
+    }
+
+
+async def _models_listed_for_a_team_key_granted_my_tag(
+    router: Router, user_api_key_dict: UserAPIKeyAuth, resolve_agent_ceiling=None
+) -> list[str]:
+    from litellm.proxy.utils import ProxyLogging, UserApiKeyCache
+
+    user_api_key_cache: Final = UserApiKeyCache()
+    return await get_available_models_for_user(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=user_api_key_cache),
+        user_api_key_cache=user_api_key_cache,
+        **({} if resolve_agent_ceiling is None else {"resolve_agent_ceiling": resolve_agent_ceiling}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        pytest.param([], ["my-tag"], id="tag_on_team"),
+        pytest.param(["my-tag"], [], id="tag_on_key"),
+    ],
+)
+async def test_get_available_models_for_user_lists_nothing_for_a_tag_that_only_another_team_serves(
+    key_models: list[str], team_models: list[str]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "untagged-model", "litellm_params": {"model": "openai/untagged", "mock_response": "pong"}},
+            _team_tagged_deployment("team-2", "other-team-model"),
+        ]
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"),
+            user_id="user-1",
+            team_id="team-1",
+            models=key_models,
+            team_models=team_models,
+        ),
+    )
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_get_available_models_for_user_lists_a_tagged_team_model_named_like_an_untagged_shared_model() -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "same-name", "litellm_params": {"model": "openai/shared", "mock_response": "pong"}},
+            {"model_name": "untagged-model", "litellm_params": {"model": "openai/untagged", "mock_response": "pong"}},
+            _team_tagged_deployment("team-1", "same-name"),
+        ]
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"), user_id="user-1", team_id="team-1", models=[], team_models=["my-tag"]
+        ),
+    )
+
+    assert result == ["same-name"]
+
+
+@pytest.mark.asyncio
+async def test_agent_ceiling_on_a_tag_keeps_the_model_the_team_of_the_key_serves_under_it() -> None:
+    router: Final = Router(model_list=[_team_tagged_deployment("team-1", "own-team-model")])
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"),
+            user_id="user-1",
+            agent_id="agent-1",
+            team_id="team-1",
+            models=[],
+            team_models=["my-tag"],
+        ),
+        resolve_agent_ceiling=_agent_ceiling(frozenset({"my-tag"})),
+    )
+
+    assert result == ["own-team-model"]

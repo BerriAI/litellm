@@ -11863,7 +11863,12 @@ async def _agent_access_group_visible_models(
 ) -> frozenset[str] | None:
     """Models an agent key may still list once its attached access groups cap it, ``None`` when
     nothing caps it, so ``/v1/models`` never advertises a model the same key would be denied on."""
-    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models, run_model_listing
+    from litellm.proxy.auth.model_checks import (
+        get_complete_model_list,
+        get_team_models,
+        run_model_listing,
+        team_visible_model_access_groups,
+    )
 
     if not user_api_key_dict.agent_id:
         return None
@@ -11874,7 +11879,7 @@ async def _agent_access_group_visible_models(
         return ceiling.models
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
-    model_access_groups: Final = registry.access_groups()
+    model_access_groups: Final = team_visible_model_access_groups(llm_router, team_id)
     granted: Final = get_team_models(
         team_models=sorted(ceiling.models),
         proxy_model_list=proxy_model_list,

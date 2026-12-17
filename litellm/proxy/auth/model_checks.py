@@ -172,7 +172,9 @@ def _get_models_from_access_groups(
     member_models: Final = [
         member for model in all_models if model in model_access_groups for member in model_access_groups[model]
     ]
-    return kept_models + member_models
+    # a grant whose access groups have no visible member stays a restriction: an empty list would
+    # read as no restriction in get_complete_model_list
+    return kept_models + member_models or ([SpecialModelNames.no_default_models.value] if all_models else [])
 
 
 async def get_mcp_server_ids(
@@ -254,15 +256,17 @@ def team_visible_model_access_groups(
     """
     registry: Final = llm_router.registry()
     shared_names: Final = frozenset(registry.names())
-    own_team_names: Final = (
-        [name for name in registry.names(team_id=team_id) if name not in shared_names] if team_id is not None else []
-    )
+    own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
     return {
-        group: [
-            *(member for member in members if member in shared_names),
-            *(name for name in own_team_names if group in own_team_groups[name]),
-        ]
+        group: list(
+            dict.fromkeys(
+                (
+                    *(member for member in members if member in shared_names),
+                    *(name for name in own_team_names if group in own_team_groups[name]),
+                )
+            )
+        )
         for group, members in registry.access_groups().items()
     }
 
