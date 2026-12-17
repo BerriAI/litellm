@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import threading
 import uuid
@@ -21,13 +22,13 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from integration._support.ports import allocate_port
 from pydantic import JsonValue, TypeAdapter
 
+pytestmark: Final = pytest.mark.shares_worker_state
+
 _API_KEY: Final = "synthetic-decisions-key"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _BOX: Final[dict[str, JsonValue]] = {"top": 0.1, "bottom": 0.4, "left": 0.2, "right": 0.6}
 _BOX_QUESTION: Final[dict[str, JsonValue]] = {"type": "box", "name": "crack", "instructions": "Where is the crack?"}
 _SYSTEM_ONE_BOX_QUESTION: Final[dict[str, JsonValue]] = {"type": "box", "instructions": "Where is the crack?"}
-_SYSTEM_ONE_BOX_ANSWER: Final[dict[str, JsonValue]] = {"type": "box", "box": _BOX, "confidence": 0.7}
-_BOX_ANSWER: Final[dict[str, JsonValue]] = {"type": "box", "name": "crack", "box": _BOX, "confidence": 0.7}
 _REFUSED_BOX: Final = "does not support parameters: ['box questions']"
 _OPENAI_FORMAT_ROUTES: Final = ("/v1/decisions", "/decisions")
 _ROUTES: Final = (*_OPENAI_FORMAT_ROUTES, "/v1/systemone", "/systemone")
@@ -56,11 +57,19 @@ def _marker_of(request: Request) -> str:
     return state
 
 
+def _confidence_of(marker: str) -> float:
+    return int.from_bytes(hashlib.sha256(marker.encode()).digest()[:4]) / 0xFFFFFFFF
+
+
+def _system_one_box_answer(marker: str) -> dict[str, JsonValue]:
+    return {"type": "box", "box": _BOX, "confidence": _confidence_of(marker)}
+
+
 def _reply(request: Request) -> Reply:
     marker: Final = _marker_of(request)
     answer: Final = {
         "model": f"model-{marker}",
-        "answers": {"crack": _SYSTEM_ONE_BOX_ANSWER},
+        "answers": {"crack": _system_one_box_answer(marker)},
         "usage": {"input_tokens": 12, "output_tokens": 1},
     }
     return Reply(body=json.dumps(answer).encode())
@@ -100,9 +109,10 @@ def _assert_served_its_own(served: _Served) -> None:
         return
     assert served.status == 200, (served.status, served.text)
     body: Final = _JSON_OBJECT.validate_json(served.text)
-    assert body["model"] == f"model-{served.call.marker}", served.text
+    assert body["model"] == served.call.model, served.text
+    own_answer: Final = _system_one_box_answer(served.call.marker)
     expected: Final[JsonValue] = (
-        [_BOX_ANSWER] if served.call.route in _OPENAI_FORMAT_ROUTES else {"crack": _SYSTEM_ONE_BOX_ANSWER}
+        [{**own_answer, "name": "crack"}] if served.call.route in _OPENAI_FORMAT_ROUTES else {"crack": own_answer}
     )
     assert body["answers"] == expected, served.text
 

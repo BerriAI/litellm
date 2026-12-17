@@ -18,7 +18,14 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
-from litellm.integrations.otel.model.metadata import RequestIdentity, allowlisted_metadata
+from pydantic import TypeAdapter
+
+from litellm._logging import verbose_logger
+from litellm.integrations.otel.model.metadata import (
+    REQUESTER_METADATA_PATH,
+    RequestIdentity,
+    allowlisted_metadata,
+)
 from litellm.integrations.otel.model.semconv import GenAI, LiteLLM
 
 # Attribute key -> value extractor over (identity, request_model,
@@ -64,6 +71,114 @@ DEFAULT_BAGGAGE_METADATA_KEYS: Final[tuple[str, ...]] = (
 # arbitrary operator data, so none of it is promoted until each key is
 # explicitly allowlisted via ``config.baggage_team_metadata_keys``.
 DEFAULT_BAGGAGE_TEAM_METADATA_KEYS: Final[tuple[str, ...]] = ()
+
+# A team or key OTel v2 destination can add caller metadata keys on top of the
+# global ``baggage_metadata_keys``, for its own destination only. Each key names
+# a ``requester_metadata.<key>`` path, so only what the caller sent can be read,
+# and a key whose exported name is a proxy-owned identity field is refused. The
+# proxy copies the request headers into ``requester_metadata.headers``, credentials
+# masked but anything a gateway in front of it added left as sent, so exporting a
+# header stays an operator decision made in the global list.
+MAX_DESTINATION_METADATA_KEYS: Final = 20
+MAX_METRIC_METADATA_KEYS: Final = 20
+_RESERVED_METADATA_PREFIX: Final = "user_api_key_"
+_REQUEST_HEADERS_KEY: Final = "headers"
+_METRIC_METADATA_ENTRIES: Final = TypeAdapter(list[object])
+
+
+def destination_metadata_keys_error(value: str) -> str | None:
+    """Why ``value`` is not a usable destination ``baggage_metadata_keys`` list, or ``None``."""
+    keys: Final = _listed_keys(value)
+    named: Final = tuple((key, key.removeprefix(REQUESTER_METADATA_PATH)) for key in keys)
+    if any(name == key or not name for key, name in named):
+        return f"Invalid baggage_metadata_keys {value!r}: use a comma-separated list of {REQUESTER_METADATA_PATH}<key> entries"
+    reserved: Final = tuple(key for key, name in named if _is_reserved_metadata_name(name))
+    if reserved:
+        return (
+            f"Invalid baggage_metadata_keys {value!r}: {', '.join(reserved)} would overwrite a proxy identity attribute"
+        )
+    headers: Final = tuple(key for key, name in named if _is_request_header(name))
+    if headers:
+        return (
+            f"Invalid baggage_metadata_keys {value!r}: {', '.join(headers)} would export request headers, "
+            "which only the proxy-wide LITELLM_OTEL_BAGGAGE_METADATA_KEYS can do"
+        )
+    if len(frozenset(keys)) > MAX_DESTINATION_METADATA_KEYS:
+        return f"Invalid baggage_metadata_keys {value!r}: at most {MAX_DESTINATION_METADATA_KEYS} keys"
+    return None
+
+
+def parse_destination_metadata_keys(value: object) -> tuple[str, ...] | None:
+    """A destination's ``baggage_metadata_keys`` as a key tuple, ``None`` when unset or invalid."""
+    if not isinstance(value, str) or destination_metadata_keys_error(value) is not None:
+        return None
+    return tuple(dict.fromkeys(_listed_keys(value)))
+
+
+def usable_metric_metadata_keys(value: object) -> tuple[str, ...]:
+    """The ``metric_metadata_keys`` entries a metric may carry, in order and without repeats.
+
+    ``value`` is the setting as configured: a comma-separated string (the env var), a list
+    (config.yaml), or unset. Each entry names a key of the caller's request metadata
+    (``requester_metadata.<key>``), is not named like a proxy identity attribute or a request
+    header, and is among the first ``MAX_METRIC_METADATA_KEYS``. Every other entry, and a value
+    of any other shape, is logged and dropped.
+    """
+    usable: Final = tuple(
+        key for key in dict.fromkeys(_metric_metadata_entries(value)) if _is_usable_metric_metadata_key(key)
+    )
+    if len(usable) > MAX_METRIC_METADATA_KEYS:
+        verbose_logger.error(
+            "metric_metadata_keys takes at most %d keys; %s ignored",
+            MAX_METRIC_METADATA_KEYS,
+            ", ".join(usable[MAX_METRIC_METADATA_KEYS:]),
+        )
+    return usable[:MAX_METRIC_METADATA_KEYS]
+
+
+def _metric_metadata_entries(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(entry.strip() for entry in value.split(",") if entry.strip())
+    if not isinstance(value, (list, tuple)):
+        verbose_logger.error(
+            "metric_metadata_keys %r ignored: use a list of %s<key> entries", value, REQUESTER_METADATA_PATH
+        )
+        return ()
+    entries: Final = _METRIC_METADATA_ENTRIES.validate_python(value)
+    ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
+    if ignored:
+        verbose_logger.error("metric_metadata_keys entries %r ignored: each entry must be a string", ignored)
+    return tuple(entry.strip() for entry in entries if isinstance(entry, str))
+
+
+def _is_usable_metric_metadata_key(key: str) -> bool:
+    name: Final = key.removeprefix(REQUESTER_METADATA_PATH)
+    if name == key or not name:
+        verbose_logger.error("metric_metadata_keys entry %r ignored: use %s<key>", key, REQUESTER_METADATA_PATH)
+        return False
+    if _is_reserved_metadata_name(name):
+        verbose_logger.error(
+            "metric_metadata_keys entry %r ignored: it would look like a proxy identity attribute", key
+        )
+        return False
+    if _is_request_header(name):
+        verbose_logger.error("metric_metadata_keys entry %r ignored: it would put request headers on metrics", key)
+        return False
+    return True
+
+
+def _listed_keys(value: str) -> tuple[str, ...]:
+    return tuple(key.strip() for key in value.split(","))
+
+
+def _is_reserved_metadata_name(name: str) -> bool:
+    return name in DEFAULT_BAGGAGE_METADATA_KEYS or name.startswith(_RESERVED_METADATA_PREFIX)
+
+
+def _is_request_header(name: str) -> bool:
+    return name.partition(".")[0].strip().lower() == _REQUEST_HEADERS_KEY
 
 
 def promoted_baggage(

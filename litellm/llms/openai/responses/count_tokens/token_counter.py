@@ -2,27 +2,41 @@
 OpenAI Token Counter implementation using the Responses API /input_tokens endpoint.
 """
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Final
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final
 
+import httpx
 import openai
 from pydantic import JsonValue
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.llms.anthropic.pass_through.convertible_blocks import unconvertible_blocks_error
-from litellm.llms.anthropic.pass_through.responses_adapters.transformation import (
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.tool_fields import DropPolicy
+from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
+from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
+from litellm.llms.anthropic.messages.responses_adapters.handler import (
+    count_messages_as_sent,
+    instructions_survive_drop,
+    joined_instructions,
+    preserves_system_instructions,
+    sent_system,
+)
+from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
 )
-from litellm.llms.base_llm.base_utils import BaseTokenCounter
-from litellm.llms.openai.common_utils import OpenAIError, get_openai_credentials
+from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_timeout
+from litellm.llms.openai.common_utils import OpenAIError, decoded_json_object, get_openai_credentials
 from litellm.llms.openai.responses.count_tokens.handler import (
     OpenAICountTokensHandler,
 )
 from litellm.llms.openai.responses.count_tokens.transformation import (
     OpenAICountTokensConfig,
     ResponsesCountRequestParts,
+    native_count_request,
 )
 from litellm.llms.openai.workload_identity import (
     OpenAIWorkloadIdentityConfig,
@@ -30,6 +44,8 @@ from litellm.llms.openai.workload_identity import (
     openai_static_api_key,
     resolve_openai_workload_identity_config,
 )
+from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.rust_bridge.catalog import Target
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 # Global handler instance - reuse across all token counting requests
@@ -50,6 +66,132 @@ def _workload_identity_config(
         return e
 
 
+@dataclass(frozen=True, slots=True)
+class _CountCredential:
+    api_base: str | None
+    credential: str | OpenAIWorkloadIdentityConfig
+    timeout: float | httpx.Timeout | None
+
+
+def _count_credential(deployment: Mapping[str, object] | None, model_label: str) -> _CountCredential | OpenAIError:
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    api_base: Final = litellm_params.get("api_base")
+    api_key: Final = litellm_params.get("api_key")
+    credentials: Final = get_openai_credentials(
+        api_base=api_base if isinstance(api_base, str) else None,
+        api_key=api_key if isinstance(api_key, str) else None,
+    )
+    credential: Final = openai_static_api_key(credentials.api_key) or _workload_identity_config(litellm_params)
+    if isinstance(credential, OpenAIError):
+        return credential
+    if credential is None:
+        return OpenAIError(
+            status_code=401,
+            message=(
+                f"No OpenAI API key is set for model {model_label}, so tokens can't be counted. Set api_key or "
+                "workload identity on the deployment, or OPENAI_API_KEY in the proxy environment."
+            ),
+        )
+    return _CountCredential(
+        api_base=credentials.api_base, credential=credential, timeout=deployment_timeout(litellm_params)
+    )
+
+
+def _generation_kwargs(deployment: Mapping[str, object] | None) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    return {
+        **litellm_params,
+        "custom_llm_provider": LlmProviders.OPENAI.value,
+        "model_info": None if deployment is None else deployment.get("model_info"),
+    }
+
+
+def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
+    input_items, instructions, tools, text = parts
+    sent: Final = with_long_instructions_in_input({"input": list(input_items), "instructions": instructions})
+    return OpenAICountTokensConfig.count_request_parts(
+        sent.get("input"), sent.get("instructions") if keeps_instructions else None, tools, text
+    )
+
+
+def chat_ends_in_responses(
+    messages_format: TokenCountMessagesFormat,
+    request_params: Mapping[str, object],
+    tools: Sequence[Mapping[str, object]] | None,
+    chat_params: Mapping[str, JsonValue],
+    count_options: Mapping[str, JsonValue],
+    output_format: JsonValue,
+) -> bool:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.responses.bridge_check import chat_request_ends_in_responses_api
+
+    chat_kwargs: Final = (
+        LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
+            request_params, tools, count_options, output_format
+        )
+        if messages_format == "anthropic"
+        else {**request_params, **chat_params, "tools": list(tools or ())}
+    )
+    try:
+        return chat_kwargs is not None and chat_request_ends_in_responses_api(chat_kwargs)
+    except ValueError:
+        return False
+
+
+def _messages_route(request_params: Mapping[str, object]) -> Target:
+    from litellm.messages.dispatch import messages_target
+
+    model: Final = request_params.get("model")
+    api_base: Final = request_params.get("api_base")
+    return messages_target(
+        model if isinstance(model, str) else "",
+        LlmProviders.OPENAI.value,
+        request_params.get("model_info"),
+        api_base if isinstance(api_base, str) else None,
+        stop_sequences=tuple(map(str, as_object_list(request_params.get("stop_sequences")) or ())),
+    )
+
+
+def _chat_bridge_keeps_system_in_instructions(request_params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    return "auto" in (request_params.get("truncation"), extra_body.get("truncation"))
+
+
+def _chat_bridge_request_parts(
+    parts: ResponsesCountRequestParts, request_params: Mapping[str, object], ends_in_responses: bool
+) -> ResponsesCountRequestParts:
+    from litellm.responses.bridge_check import chat_bridge_instructions
+
+    input_items, system_instructions, tools, text = parts
+    if not ends_in_responses:
+        return parts
+    caller: Final = chat_bridge_instructions(request_params)
+    if not system_instructions:
+        return OpenAICountTokensConfig.count_request_parts(input_items, caller, tools, text)
+    if _chat_bridge_keeps_system_in_instructions(request_params):
+        return OpenAICountTokensConfig.count_request_parts(
+            input_items, f"{system_instructions}\n{caller}" if caller else system_instructions, tools, text
+        )
+    system_item: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": system_instructions}],
+    }
+    return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
+
+
+def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
+    return TokenCountResponse(
+        total_tokens=0,
+        request_model=request_model,
+        model_used=model_to_use,
+        tokenizer_type="openai_api",
+        error=True,
+        error_message=message,
+        status_code=status_code,
+    )
+
+
 class OpenAITokenCounter(BaseTokenCounter):
     """Token counter implementation for OpenAI provider using the Responses API."""
 
@@ -60,12 +202,6 @@ class OpenAITokenCounter(BaseTokenCounter):
         return custom_llm_provider == LlmProviders.OPENAI.value
 
     @staticmethod
-    def _system_instructions(system: object) -> str | None:
-        if system is None or isinstance(system, str):
-            return system
-        return LiteLLMAnthropicToResponsesAPIAdapter.system_blocks_to_instructions(system) or None
-
-    @staticmethod
     def _responses_request_parts(
         model_to_use: str,
         messages: Sequence[Mapping[str, object]],
@@ -73,19 +209,62 @@ class OpenAITokenCounter(BaseTokenCounter):
         system: object,
         messages_format: TokenCountMessagesFormat,
         output_format: JsonValue,
+        request_params: Mapping[str, object] = MappingProxyType({}),
+        chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+        count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> ResponsesCountRequestParts:
+        chat_request_params: Final = {**request_params, "model": request_params.get("model") or model_to_use}
         match messages_format:
+            case "anthropic" if _messages_route(chat_request_params) is Target.CHAT_COMPLETIONS:
+                ends_in_responses: Final = chat_ends_in_responses(
+                    "anthropic", chat_request_params, tools, chat_params, count_options, output_format
+                )
+                return _sent_request_parts(
+                    _chat_bridge_request_parts(
+                        OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+                            model=model_to_use,
+                            messages=messages,
+                            system=system,
+                            tools=tools,
+                            output_format=output_format,
+                            preserve_system_instructions=ends_in_responses,
+                        ),
+                        request_params,
+                        ends_in_responses,
+                    ),
+                    keeps_instructions=True,
+                )
             case "anthropic":
-                return OpenAICountTokensConfig.anthropic_messages_to_responses_input(
-                    model=model_to_use, messages=messages, system=system, tools=tools, output_format=output_format
+                sent_input, system_instructions, sent_tools, text = (
+                    OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+                        model=model_to_use,
+                        messages=messages,
+                        system=sent_system(system, model_to_use, request_params),
+                        tools=tools,
+                        output_format=output_format,
+                        preserve_system_instructions=preserves_system_instructions(request_params),
+                    )
+                )
+                return _sent_request_parts(
+                    (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
+                    keeps_instructions=instructions_survive_drop(request_params),
                 )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
                 )
-                fallback_instructions: Final = OpenAITokenCounter._system_instructions(system)
-                return OpenAICountTokensConfig.count_request_parts(
-                    input_items, instructions if instructions is not None else fallback_instructions, tools
+                fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
+                return _sent_request_parts(
+                    _chat_bridge_request_parts(
+                        OpenAICountTokensConfig.count_request_parts(
+                            input_items, instructions if instructions is not None else fallback_instructions, tools
+                        ),
+                        request_params,
+                        chat_ends_in_responses(
+                            "openai", chat_request_params, tools, chat_params, count_options, output_format
+                        ),
+                    ),
+                    keeps_instructions=True,
                 )
             case _:
                 assert_never(messages_format)
@@ -95,13 +274,15 @@ class OpenAITokenCounter(BaseTokenCounter):
         model_to_use: str,
         messages: list[dict[str, object]] | None,
         contents: list[dict[str, object]] | None,
-        deployment: dict[str, Any] | None = None,
+        deployment: Mapping[str, object] | None = None,
         request_model: str = "",
         tools: list[dict[str, object]] | None = None,
         system: object = None,
         messages_format: TokenCountMessagesFormat = "openai",
         output_format: JsonValue = None,
         context_management: CountContextManagement | None = None,
+        chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+        count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
         """
         Count tokens using OpenAI's Responses API /input_tokens endpoint.
@@ -110,7 +291,9 @@ class OpenAITokenCounter(BaseTokenCounter):
             return None
 
         malformed_error: Final = (
-            OpenAICountTokensConfig.malformed_anthropic_messages_error(messages)
+            OpenAICountTokensConfig.malformed_anthropic_messages_error(
+                messages, drop_params=deployment_drops_params(deployment)
+            )
             if messages_format == "anthropic"
             else None
         )
@@ -127,62 +310,49 @@ class OpenAITokenCounter(BaseTokenCounter):
                 rejected_before_provider_call=True,
             )
 
-        deployment = deployment or {}
-        litellm_params: Final = deployment.get("litellm_params", {})
-
-        credentials: Final = get_openai_credentials(
-            api_base=litellm_params.get("api_base"), api_key=litellm_params.get("api_key")
-        )
-        credential: Final = openai_static_api_key(credentials.api_key) or _workload_identity_config(litellm_params)
-
-        if isinstance(credential, OpenAIError):
-            return TokenCountResponse(
-                total_tokens=0,
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type="openai_api",
-                error=True,
-                error_message=credential.message,
-                status_code=credential.status_code,
-            )
-
-        if credential is None:
-            return TokenCountResponse(
-                total_tokens=0,
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type="openai_api",
-                error=True,
-                error_message=(
-                    f"No OpenAI API key is set for model {request_model or model_to_use}, so tokens can't be "
-                    "counted. Set api_key or workload identity on the deployment, or OPENAI_API_KEY in the proxy "
-                    "environment."
-                ),
-                status_code=401,
-            )
-
-        api_base: Final = credentials.api_base
-
-        input_items, instructions, counted_tools, text = self._responses_request_parts(
-            model_to_use=model_to_use,
+        sent_messages: Final = await count_messages_as_sent(
+            model=model_to_use,
             messages=messages,
             tools=tools,
             system=system,
             messages_format=messages_format,
+            context_management=context_management,
+        )
+        if isinstance(sent_messages, AnthropicContextManagementError):
+            return TokenCountResponse(
+                total_tokens=0,
+                request_model=request_model,
+                model_used=model_to_use,
+                tokenizer_type="openai_api",
+                error=True,
+                error_message=sent_messages.message,
+                status_code=sent_messages.status_code,
+                rejected_before_provider_call=True,
+            )
+
+        resolved: Final = _count_credential(deployment, request_model or model_to_use)
+        if isinstance(resolved, OpenAIError):
+            return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
+
+        input_items, instructions, counted_tools, text = self._responses_request_parts(
+            model_to_use=model_to_use,
+            messages=sent_messages,
+            tools=tools,
+            system=system,
+            messages_format=messages_format,
             output_format=output_format,
+            request_params=_generation_kwargs(deployment),
+            chat_params=chat_params,
+            count_options=count_options,
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting
         if not input_items:
             return None
 
-        try:
-            api_key: Final = (
-                credential
-                if isinstance(credential, str)
-                else await asyncify(get_workload_identity_bearer_token)(credential)
-            )
-            result: Final = await openai_count_tokens_handler.handle_count_tokens_request(
+        return await self._counted(
+            resolved,
+            lambda api_key, api_base: openai_count_tokens_handler.handle_count_tokens_request(
                 model=model_to_use,
                 input=input_items,
                 api_key=api_key,
@@ -190,12 +360,52 @@ class OpenAITokenCounter(BaseTokenCounter):
                 tools=counted_tools,
                 instructions=instructions,
                 text=text,
+                timeout=resolved.timeout,
+            ),
+            model_to_use,
+            request_model,
+        )
+
+    async def count_responses_request(
+        self,
+        model_to_use: str,
+        request: Mapping[str, object],
+        policy: DropPolicy,
+        deployment: Mapping[str, object] | None,
+        request_model: str,
+    ) -> TokenCountResponse | None:
+        resolved: Final = _count_credential(deployment, request_model or model_to_use)
+        if isinstance(resolved, OpenAIError):
+            return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
+        body: Final = native_count_request(request, model_to_use, policy)
+        return await self._counted(
+            resolved,
+            lambda api_key, api_base: openai_count_tokens_handler.post_count_request(
+                body, api_key, api_base, resolved.timeout
+            ),
+            model_to_use,
+            request_model,
+        )
+
+    @staticmethod
+    async def _counted(
+        resolved: _CountCredential,
+        send: Callable[[str, str | None], Awaitable[object]],
+        model_to_use: str,
+        request_model: str,
+    ) -> TokenCountResponse | None:
+        try:
+            api_key: Final = (
+                resolved.credential
+                if isinstance(resolved.credential, str)
+                else await asyncify(get_workload_identity_bearer_token)(resolved.credential)
             )
+            result: Final = await send(api_key, resolved.api_base)
 
             if result is not None:
                 return TokenCountResponse.model_validate(
                     {
-                        "total_tokens": result.get("input_tokens", 0),
+                        "total_tokens": decoded_json_object(result).get("input_tokens", 0),
                         "request_model": request_model,
                         "model_used": model_to_use,
                         "tokenizer_type": "openai_api",
@@ -204,36 +414,12 @@ class OpenAITokenCounter(BaseTokenCounter):
                 )
         except OpenAIError as e:
             verbose_logger.warning("OpenAI CountTokens API error: status=%s, message=%s", e.status_code, e.message)
-            return TokenCountResponse(
-                total_tokens=0,
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type="openai_api",
-                error=True,
-                error_message=e.message,
-                status_code=e.status_code,
-            )
+            return _count_error(model_to_use, request_model, e.message, e.status_code)
         except openai.AuthenticationError as e:
             verbose_logger.warning("OpenAI workload identity token exchange failed: %s", e.message)
-            return TokenCountResponse(
-                total_tokens=0,
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type="openai_api",
-                error=True,
-                error_message=e.message,
-                status_code=401,
-            )
+            return _count_error(model_to_use, request_model, e.message, 401)
         except Exception as e:
             verbose_logger.warning("Error calling OpenAI CountTokens API: %s", e)
-            return TokenCountResponse(
-                total_tokens=0,
-                request_model=request_model,
-                model_used=model_to_use,
-                tokenizer_type="openai_api",
-                error=True,
-                error_message=str(e),
-                status_code=500,
-            )
+            return _count_error(model_to_use, request_model, str(e), 500)
 
         return None

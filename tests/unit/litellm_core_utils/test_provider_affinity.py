@@ -1,12 +1,16 @@
+from collections.abc import Callable
+
 import pytest
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
+    get_caller_session_id,
     get_stable_session_id,
 )
 
 
+@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
 @pytest.mark.parametrize(
     ("litellm_params", "expected"),
     [
@@ -16,18 +20,25 @@ from litellm.litellm_core_utils.provider_affinity import (
         ({"litellm_metadata": {"session_id": "litellm-metadata-session"}}, "litellm-metadata-session"),
     ],
 )
-def test_get_stable_session_id_uses_explicit_session_sources(litellm_params: dict, expected: str):
-    assert get_stable_session_id(litellm_params) == expected
+def test_session_ids(litellm_params: dict[str, object], expected: str, resolve: Callable[[object], str | None]) -> None:
+    assert resolve(litellm_params) == expected
 
 
 def test_get_stable_session_id_does_not_use_trace_id():
     assert get_stable_session_id({"litellm_trace_id": "per-request-trace"}) is None
-
-
-@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
-def test_get_stable_session_id_ignores_proxy_generated_session(metadata_key: str):
     assert (
-        get_stable_session_id(
+        get_caller_session_id(
+            {"litellm_session_id": "trace", "proxy_server_request": {"headers": {"x-litellm-trace-id": "trace"}}}
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+def test_generated_sessions_are_ignored(metadata_key: str, resolve: Callable[[object], str | None]) -> None:
+    assert (
+        resolve(
             {
                 "litellm_session_id": "generated-session",
                 metadata_key: {
@@ -83,9 +94,30 @@ def test_add_provider_affinity_header_preserves_explicit_header_case_insensitive
     assert headers == {"x-conversation-id": "explicit-session"}
 
 
-@pytest.mark.parametrize("session_id", ["session\r", "session\n", "session\0"])
+@pytest.mark.parametrize(
+    "session_id", ["session\r", "session\n", "session\0", "session\x01", "session\x1f", "session\x7f"]
+)
 def test_add_provider_affinity_header_rejects_control_characters(session_id: str):
     with pytest.raises(ValueError, match="session_id cannot contain HTTP header control characters"):
+        add_provider_affinity_header(
+            headers={},
+            litellm_params={
+                "litellm_session_id": session_id,
+                "provider_affinity_header": "X-Conversation-Id",
+            },
+        )
+
+
+def test_add_provider_affinity_header_sends_a_session_id_with_a_tab():
+    assert add_provider_affinity_header(
+        headers={},
+        litellm_params={"litellm_session_id": "left\tright", "provider_affinity_header": "X-Conversation-Id"},
+    ) == {"X-Conversation-Id": "left\tright"}
+
+
+@pytest.mark.parametrize("session_id", ["sess-\u00e9", "sess-\u4e2d"])
+def test_add_provider_affinity_header_rejects_a_session_id_an_http_header_cannot_carry(session_id: str):
+    with pytest.raises(ValueError, match="session_id must be ASCII to be sent as a provider affinity header"):
         add_provider_affinity_header(
             headers={},
             litellm_params={
@@ -105,3 +137,13 @@ def test_add_provider_affinity_header_does_nothing_without_config_or_session():
         == {}
     )
 
+
+def test_add_provider_affinity_header_leaves_a_provider_owned_header_to_the_provider():
+    assert (
+        add_provider_affinity_header(
+            headers={"x-trace": "t-1"},
+            litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
+            provider_owned_headers=frozenset({"anthropic-version"}),
+        )
+        == {"x-trace": "t-1"}
+    )

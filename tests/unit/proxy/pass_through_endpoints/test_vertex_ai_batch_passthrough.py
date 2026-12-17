@@ -14,6 +14,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrou
 )
 from litellm.types.utils import SpecialEnums
 from litellm.types.llms.openai import BatchJobStatus
+from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
 class TestVertexAIBatchPassthroughHandler:
@@ -144,7 +145,9 @@ class TestVertexAIBatchPassthroughHandler:
 
     def test_get_actual_model_id_from_router_with_router(self):
         """Test getting model ID when router is available"""
-        with patch("litellm.proxy.proxy_server.llm_router") as mock_router:
+        with patch(
+            "litellm.proxy.proxy_server.llm_router", new=route_entry_points_to_stubs(MagicMock())
+        ) as mock_router:
             with patch(
                 "litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler.VertexPassthroughLoggingHandler.extract_model_name_from_vertex_path"
             ) as mock_extract:
@@ -184,7 +187,9 @@ class TestVertexAIBatchPassthroughHandler:
 
     def test_get_actual_model_id_from_router_model_not_found(self):
         """Test getting model ID when model is not found in router"""
-        with patch("litellm.proxy.proxy_server.llm_router") as mock_router:
+        with patch(
+            "litellm.proxy.proxy_server.llm_router", new=route_entry_points_to_stubs(MagicMock())
+        ) as mock_router:
             with patch(
                 "litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler.VertexPassthroughLoggingHandler.extract_model_name_from_vertex_path"
             ) as mock_extract:
@@ -264,7 +269,7 @@ class TestVertexAIBatchPassthroughHandler:
                 mock_managed_files_hook.store_unified_object_id.assert_called_once()
 
     @pytest.mark.parametrize(
-        "kwargs,expected_user_id,expected_team_id",
+        "kwargs,expected_user_id,expected_team_id,expected_end_user_id",
         [
             (
                 {
@@ -272,13 +277,15 @@ class TestVertexAIBatchPassthroughHandler:
                         "metadata": {
                             "user_api_key_user_id": "real-user-123",
                             "user_api_key_team_id": "team-456",
+                            "user_api_key_end_user_id": "customer-789",
                         }
                     }
                 },
                 "real-user-123",
                 "team-456",
+                "customer-789",
             ),
-            ({}, "default-user", None),
+            ({}, "default-user", None, None),
         ],
     )
     def test_store_batch_managed_object_propagates_user_identity_from_metadata(
@@ -288,6 +295,7 @@ class TestVertexAIBatchPassthroughHandler:
         kwargs,
         expected_user_id,
         expected_team_id,
+        expected_end_user_id,
     ):
         """The fabricated UserAPIKeyAuth must inherit user_id/team_id from the
         request's litellm_params.metadata, not the (always-empty) top-level
@@ -314,6 +322,7 @@ class TestVertexAIBatchPassthroughHandler:
             call_kwargs = mock_managed_files_hook.store_unified_object_id.call_args[1]
             assert call_kwargs["user_api_key_dict"].user_id == expected_user_id
             assert call_kwargs["user_api_key_dict"].team_id == expected_team_id
+            assert call_kwargs["user_api_key_dict"].end_user_id == expected_end_user_id
 
     def _store_with_metadata(self, mock_logging_obj, mock_managed_files_hook, metadata):
         with (

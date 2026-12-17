@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,8 +35,11 @@ from integration._support.upstream import (
 )
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from websockets.asyncio.server import ServerConnection, serve
+from websockets.client import ClientProtocol
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.frames import Close
 from websockets.typing import Subprotocol
+from websockets.uri import parse_uri
 
 OWNED_PROXY_CELL_SECONDS: Final = 2 * graceful_stop_seconds() + 180
 pytestmark: Final = pytest.mark.timeout(max(360.0, OWNED_PROXY_CELL_SECONDS))
@@ -53,7 +57,7 @@ JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 SESSION_LIMIT_FIELD: Final = "responses_websocket_session_limit_seconds"
 LIMIT_CLOSE_REASON: Final = "Session duration limit reached"
 RELOAD_INTERVAL_SECONDS: Final = 3
-WORKER_SYNC_SECONDS: Final = RELOAD_INTERVAL_SECONDS + 7
+WORKER_SYNC_DEADLINE_SECONDS: Final = 60
 CAP_SECONDS: Final = 60
 CAP_CLOSE_SLACK_SECONDS: Final = 15
 DEAF_CLOSE_SLACK_SECONDS: Final = 3
@@ -839,11 +843,28 @@ def _holding_worker(workers: frozenset[int], client_port: int) -> int | None:
     return next((pid for pid in sorted(workers) if holds(pid)), None)
 
 
-def _settled_on_every_worker(written_at: float) -> None:
+def _session_limit_on_a_worker(candidate: Gateway) -> tuple[int, JsonValue]:
+    response: Final = candidate.request(
+        "GET",
+        "/health/integration-general-setting",
+        params={"name": SESSION_LIMIT_FIELD},
+        headers={"connection": "close"},
+    )
+    assert response.status_code == 200, f"Session limit on a worker: {response.status_code} {response.text}"
+    return int(response.headers["x-integration-worker-pid"]), JSON_OBJECT.validate_json(response.content)["value"]
+
+
+def _session_limits_by_worker(candidate: Gateway) -> tuple[tuple[int, JsonValue], ...]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        probes: Final = tuple(pool.submit(_session_limit_on_a_worker, candidate) for _ in range(16))
+        return tuple(probe.result() for probe in probes)
+
+
+def _settled_on_every_worker(candidate: Gateway, workers: frozenset[int], limit: JsonValue) -> None:
     eventually(
-        lambda: time.monotonic() - written_at,
-        lambda elapsed: elapsed >= WORKER_SYNC_SECONDS,
-        seconds=WORKER_SYNC_SECONDS + 5,
+        lambda: _session_limits_by_worker(candidate),
+        lambda answers: frozenset(pid for pid, _ in answers) >= workers and all(value == limit for _, value in answers),
+        seconds=WORKER_SYNC_DEADLINE_SECONDS,
     )
 
 
@@ -939,16 +960,14 @@ async def _override_workload(owned: OwnedProxy, key: str, model: str, database_u
     ) as earlier:
         accepted_at: Final = time.monotonic()
         updates: Final = await _update_sequence(candidate, (7200, CAP_SECONDS, CAP_SECONDS))
-        written_at: Final = time.monotonic()
         stored_after_updates: Final = await asyncio.to_thread(_stored_limit, database_url)
-        await asyncio.to_thread(_settled_on_every_worker, written_at)
+        await asyncio.to_thread(_settled_on_every_worker, candidate, workers, CAP_SECONDS)
         opened: Final = await _sockets_on_every_worker(proxy, key, workers)
         capped: Final = await asyncio.gather(*tuple(_capped_close(socket) for socket in opened))
         earlier_result: Final = await _held_turn(earlier, model, accepted_at)
     delete: Final = await asyncio.to_thread(_delete_limit, candidate)
-    deleted_at: Final = time.monotonic()
     stored_after_delete: Final = await asyncio.to_thread(_general_settings_row, database_url)
-    await asyncio.to_thread(_settled_on_every_worker, deleted_at)
+    await asyncio.to_thread(_settled_on_every_worker, candidate, workers, None)
     restored: Final = await _idle_turn(
         proxy,
         key,
@@ -1341,6 +1360,39 @@ def test_session_cap_closes_never_started_socket(cap_results: CapResults) -> Non
     )
 
 
+async def test_session_cap_keeps_transport_open_until_peer_replies_to_close(tmp_path: Path) -> None:
+    config: Final = _session_config(tmp_path / "config.yaml", CAP_SECONDS)
+    with (
+        gateway_from_environment() as base,
+        owned_proxy(base, tmp_path, {}, config=config) as candidate,
+    ):
+        uri: Final = parse_uri(_proxy_ws_url(candidate, "/v1/responses"))
+        reader, writer = await asyncio.open_connection(uri.host, uri.port)
+        try:
+            protocol: Final = ClientProtocol(uri)
+            request: Final = protocol.connect()
+            request.headers["Authorization"] = f"Bearer {candidate.key}"
+            protocol.send_request(request)
+
+            async with asyncio.timeout(CAP_SECONDS + CAP_CLOSE_SLACK_SECONDS):
+                while protocol.close_rcvd is None:
+                    writer.writelines(protocol.data_to_send())
+                    await writer.drain()
+                    data: Final = await reader.read(65536)
+                    assert data, "TCP closed before the WebSocket close frame arrived"
+                    protocol.receive_data(data)
+
+            assert protocol.close_rcvd == Close(1000, LIMIT_CLOSE_REASON)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), timeout=1)
+            writer.writelines(protocol.data_to_send())
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(1), timeout=5) == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 def test_session_cap_closes_active_socket_and_provider(cap_results: CapResults) -> None:
     assert cap_results.active.turn_error is None, cap_results.active
     assert _completed_text(cap_results.active.turn) == PEER_TEXT
@@ -1442,8 +1494,9 @@ def test_db_override_caps_new_sessions_on_every_worker_without_restart(override_
     assert tuple(socket.path for socket in capped) == tuple(
         CAPPED_PATHS[i % len(CAPPED_PATHS)] for i in range(len(capped))
     )
-    assert all(socket.close.outcome.closed and socket.close.outcome.close_code == 1000 for socket in capped), capped
-    assert all(socket.close.outcome.close_reason == LIMIT_CLOSE_REASON for socket in capped), capped
+    assert tuple(socket.close.outcome for socket in capped) == (
+        ReceiveResult(False, True, None, 1000, LIMIT_CLOSE_REASON),
+    ) * len(capped)
     for socket in capped:
         assert_enforced_within(
             socket.close.elapsed, configured=CAP_SECONDS, slack=CAP_CLOSE_SLACK_SECONDS, not_before=CAP_SECONDS - 1
