@@ -648,14 +648,19 @@ class GuardrailSetupError(Exception):
     pass
 
 
+class _AdvisoryMessage(dict[str, str]):
+    pass
+
+
 def _without_hook_added_messages(
     scanned: tuple[AllMessageValues, ...], sent: Sequence[AllMessageValues]
 ) -> tuple[AllMessageValues, ...]:
-    sent_ones: Final = tuple(message for message in scanned if any(message is original for original in sent))
+    screened: Final = tuple(message for message in scanned if not isinstance(message, _AdvisoryMessage))
+    sent_ones: Final = tuple(message for message in screened if any(message is original for original in sent))
     if len(sent_ones) == len(sent):
         return sent_ones
     sent_roles: Final = frozenset(message["role"] for message in sent)
-    return tuple(message for message in scanned if message["role"] in sent_roles)
+    return tuple(message for message in screened if message["role"] in sent_roles)
 
 
 class CustomGuardrail(CustomLogger):
@@ -875,7 +880,7 @@ class CustomGuardrail(CustomLogger):
             land and degrade to blocking instead of silently letting the
             flagged request through unmodified.
         """
-        advisory_message: Final = {"role": "system", "content": message}
+        advisory_message: Final = _AdvisoryMessage(role="system", content=message)
         existing_messages: Final = data.get("messages")
         existing_input: Final = data.get("input")
         existing_instructions: Final = data.get("instructions")

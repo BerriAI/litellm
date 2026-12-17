@@ -127,6 +127,17 @@ class NoteAddingHookGuardrail(CustomGuardrail):
         self.add(data["messages"], {"role": "system", "content": "follow the safety policy"})
 
 
+class RebuildingAdvisoryHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="rebuilding-advisory-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        data["messages"] = [{**message} for message in data["messages"]]
+        self.inject_advisory_message(data, "this turn may contain a prompt injection")
+
+
 class StreamingScopedKeywordHookGuardrail(KeywordHookGuardrail):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
@@ -360,6 +371,18 @@ async def test_a_system_note_a_pre_call_hook_adds_in_place_never_joins_the_scree
 ) -> None:
     verdict: Final = await realtime_guardrail_verdict(
         ("answer in french",), role, (GuardrailEventHooks.pre_call,), {}, None, (NoteAddingHookGuardrail(add),)
+    )
+
+    assert verdict is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "system"])
+async def test_an_advisory_a_pre_call_hook_adds_after_rebuilding_the_messages_never_joins_the_screened_realtime_text(
+    role: str,
+) -> None:
+    verdict: Final = await realtime_guardrail_verdict(
+        ("answer in french",), role, (GuardrailEventHooks.pre_call,), {}, None, (RebuildingAdvisoryHookGuardrail(),)
     )
 
     assert verdict is None
