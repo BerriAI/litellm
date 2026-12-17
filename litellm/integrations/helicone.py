@@ -12,6 +12,7 @@ from litellm.integrations.helicone_mock_client import (
     create_mock_helicone_client,
     should_use_helicone_mock,
 )
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall
 
@@ -155,12 +156,13 @@ class HeliconeLogger:
                 if any(accepted_model in model for accepted_model in self.helicone_model_list) or is_vertex_ai
                 else "gpt-3.5-turbo"
             )
-            provider_request: Final = {"model": model, "messages": messages}
+            logged_messages: Final = logged_request_messages(messages)
+            provider_request: Final = {"model": model, "messages": logged_messages}
             if isinstance(response_obj, litellm.EmbeddingResponse) or isinstance(response_obj, litellm.ModelResponse):
                 response_obj = response_obj.json()
 
             if "claude" in model and not is_vertex_ai:
-                response_obj = self.claude_mapping(model=model, messages=messages, response_obj=response_obj)
+                response_obj = self.claude_mapping(model=model, messages=logged_messages, response_obj=response_obj)
 
             providerResponse: Final = {
                 "json": response_obj,

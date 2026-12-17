@@ -200,6 +200,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
+    logged_call_details,
     logged_request_messages,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
@@ -2650,9 +2651,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
         try:
-            return copy.deepcopy(self.model_call_details)
+            return logged_call_details(copy.deepcopy(self.model_call_details))
         except Exception:
-            return self.model_call_details
+            return logged_call_details(self.model_call_details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:

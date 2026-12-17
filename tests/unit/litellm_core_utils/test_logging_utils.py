@@ -45,6 +45,7 @@ from litellm.types.llms.anthropic import (
     AnthropicMessagesUserMessageParam,
 )
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ChatCompletionAudioResponse
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from typing import Final, Literal
 
@@ -500,6 +501,13 @@ class TestStripFilePartsFromMessages:
         ]
         assert items[2]["output"] == screenshot
 
+    def test_drops_the_plots_of_a_replayed_code_interpreter_call_and_keeps_its_logs(self) -> None:
+        logs: Final = {"type": "logs", "logs": "42"}
+        plot: Final = {"type": "image", "url": "data:image/png;base64,QUJD"}
+        call: Final = {"type": "code_interpreter_call", "id": "ci_1", "code": "plot()", "outputs": [plot, logs]}
+
+        assert strip_file_parts_from_messages([call]) == [{**call, "outputs": [logs]}]
+
     def test_drops_a_content_value_that_is_a_single_attachment(self) -> None:
         assert strip_file_parts_from_messages([{"role": "user", "content": _IMAGE_PART}]) == [{"role": "user"}]
 
@@ -559,6 +567,18 @@ class TestStripFilePartsFromMessages:
 
         assert stripped == [{**reply.model_dump(), "images": []}, {"role": "user", "content": "Make it blue"}]
         assert reply.images is not None and reply.images[0]["image_url"] == _IMAGE_PART["image_url"]
+
+    @pytest.mark.parametrize("as_object", [True, False])
+    def test_drops_the_audio_data_and_keeps_the_transcript_of_a_replayed_spoken_reply(self, as_object: bool) -> None:
+        spoken: Final = ChatCompletionAudioResponse(id="audio_1", data="QUJD", expires_at=1767225600, transcript="Hi")
+        reply: Final = Message(role="assistant", content=None, audio=spoken)
+
+        stripped: Final = strip_file_parts_from_messages([reply if as_object else reply.model_dump()])
+
+        assert stripped == [
+            {**reply.model_dump(), "audio": {"id": "audio_1", "expires_at": 1767225600, "transcript": "Hi"}}
+        ]
+        assert reply.audio is not None and reply.audio.data == "QUJD"
 
     def test_drops_a_generated_image_object_replayed_as_a_responses_item(self) -> None:
         generated: Final = ImageGenerationCall(

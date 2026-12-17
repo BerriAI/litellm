@@ -7136,6 +7136,37 @@ def test_standard_logging_payload_drops_file_parts_only_under_strip_base64_files
     assert request_messages == [{"role": "user", "content": [image, text, document]}]
 
 
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("moment", ["_log_provider_request_sent", "_log_provider_response_received"])
+def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, moment: str
+) -> None:
+    breadcrumb: Final = MagicMock()
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", breadcrumb)
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this scan"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+            ],
+        }
+    ]
+    logging_obj.model_call_details = {
+        "messages": messages,
+        "input": messages,
+        "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
+        "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
+    }
+
+    getattr(logging_obj, moment)("sentry", None)
+
+    logged: Final = breadcrumb.call_args.kwargs["message"]
+    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((4, 0) if strip else (4, 4))
+    assert logging_obj.model_call_details["messages"][0]["content"][1]["type"] == "image_url"
+
+
 class _PayloadMessagesRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

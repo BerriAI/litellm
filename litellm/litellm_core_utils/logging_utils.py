@@ -219,8 +219,9 @@ _ATTACHMENT_PART_TYPES: Final = frozenset(
 )
 
 
-_PART_LIST_KEYS: Final = ("content", "output", "images")
+_PART_LIST_KEYS: Final = ("content", "output", "outputs", "images")
 _IMAGE_LIST_KEY: Final = "images"
+_REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
 
 
 _LoggedValue = TypeVar("_LoggedValue")
@@ -255,7 +256,7 @@ def strip_file_parts_from_messages(
 ) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
     """
     Return a copy of *messages* without the file, image, audio, and video parts under each ``content``,
-    ``output``, or ``images`` key, including those nested inside a kept part such as a tool result. SDK
+    ``output``, ``outputs``, or ``images`` key, including those nested inside a kept part such as a tool result. SDK
     callers can pass tuples and pydantic objects, which come back as lists and dicts.
     """
     entries: Final = _as_parts(messages)
@@ -283,6 +284,9 @@ def strip_file_parts_from_messages(
             kept = tuple(_copy_of(part) for part in parts if key != _IMAGE_LIST_KEY and not _is_attachment_part(part))
             holder[key] = [copy for copy, _ in kept]
             stack.extend(nested for _, nested in kept if nested is not None)
+        audio = as_str_mapping(_plain(holder.get("audio")))
+        if audio is not None and "data" in audio:
+            holder["audio"] = {key: value for key, value in audio.items() if key != "data"}
     return [copy for copy, _ in copies]
 
 
@@ -292,6 +296,45 @@ def logged_request_messages(messages: _LoggedValue) -> _LoggedValue:
         return messages
     stripped: Final = strip_file_parts_from_messages(messages)
     return cast(_LoggedValue, stripped)  # cast-ok: a list comes back as copies of its entries minus attachments
+
+
+def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **source,
+        **{key: logged_request_messages(source[key]) for key in _REQUEST_MESSAGE_KEYS if key in source},
+    }
+
+
+def _logged_provider_args(details: Mapping[str, object]) -> Mapping[str, object]:
+    additional_args: Final = as_str_mapping(details.get("additional_args"))
+    complete_input: Final = as_str_mapping(additional_args.get("complete_input_dict")) if additional_args else None
+    if additional_args is None or complete_input is None:
+        return {}
+    return {"additional_args": {**additional_args, "complete_input_dict": _with_logged_messages(complete_input)}}
+
+
+def _logged_client_request(details: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(details.get("litellm_params"))
+    proxy_request: Final = as_str_mapping(litellm_params.get("proxy_server_request")) if litellm_params else None
+    body: Final = as_str_mapping(proxy_request.get("body")) if proxy_request else None
+    if litellm_params is None or proxy_request is None or body is None:
+        return {}
+    return {
+        "litellm_params": {
+            **litellm_params,
+            "proxy_server_request": {**proxy_request, "body": _with_logged_messages(body)},
+        }
+    }
+
+
+def logged_call_details(
+    details: dict[str, object],  # mutable-ok: callbacks take the call details as a dict
+) -> dict[str, object]:  # mutable-ok: callbacks take the call details as a dict
+    """Return *details* for a logger that records them whole, with every copy of the request messages in them passed
+    through ``logged_request_messages``."""
+    if litellm.strip_base64_files_from_logs is not True:
+        return details
+    return {**_with_logged_messages(details), **_logged_provider_args(details), **_logged_client_request(details)}
 
 
 _StringTree = str | Sequence["_StringTree"] | Mapping[str, "_StringTree"] | None

@@ -1,54 +1,9 @@
 import datetime
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Final
 
-from pydantic import TypeAdapter
-
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.logging_utils import logged_request_messages
-
-_REQUEST_MESSAGES: Final = TypeAdapter(object)
-_REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
-
-
-def _logged_keys(source: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the logged request
-    return {
-        key: logged_request_messages(_REQUEST_MESSAGES.validate_python(source[key]))
-        for key in _REQUEST_MESSAGE_KEYS
-        if key in source
-    }
-
-
-def _logged_provider_args(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the request
-    additional_args: Final = as_str_mapping(kwargs.get("additional_args"))
-    complete_input: Final = as_str_mapping(additional_args.get("complete_input_dict")) if additional_args else None
-    if additional_args is None or complete_input is None:
-        return {}
-    return {
-        "additional_args": {
-            **additional_args,
-            "complete_input_dict": {**complete_input, **_logged_keys(complete_input)},
-        }
-    }
-
-
-def _logged_client_request(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: merged into the request
-    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
-    proxy_request: Final = as_str_mapping(litellm_params.get("proxy_server_request")) if litellm_params else None
-    body: Final = as_str_mapping(proxy_request.get("body")) if proxy_request else None
-    if litellm_params is None or proxy_request is None or body is None:
-        return {}
-    return {
-        "litellm_params": {
-            **litellm_params,
-            "proxy_server_request": {**proxy_request, "body": {**body, **_logged_keys(body)}},
-        }
-    }
-
-
-def _logged_request(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: serialized with json.dumps
-    return {**kwargs, **_logged_keys(kwargs), **_logged_provider_args(kwargs), **_logged_client_request(kwargs)}
+from litellm.litellm_core_utils.logging_utils import logged_call_details
 
 
 class AthinaLogger:
@@ -96,9 +51,10 @@ class AthinaLogger:
             else:
                 # Log the completion response in non streaming mode
                 response_json = response_obj.model_dump() if response_obj else {}
+            request: Final = logged_call_details(kwargs)
             data: Final = {
                 "language_model_id": kwargs.get("model"),
-                "request": _logged_request(kwargs),
+                "request": request,
                 "response": response_json,
                 "prompt_tokens": response_json.get("usage", {}).get("prompt_tokens"),
                 "completion_tokens": response_json.get("usage", {}).get("completion_tokens"),
@@ -109,9 +65,7 @@ class AthinaLogger:
                 data["response_time"] = int((end_time - start_time).total_seconds() * 1000)
 
             if "messages" in kwargs:
-                data["prompt"] = logged_request_messages(
-                    _REQUEST_MESSAGES.validate_python(kwargs.get("messages", None))
-                )
+                data["prompt"] = request.get("messages", None)
 
             # Directly add tools or functions if present
             optional_params: Final = kwargs.get("optional_params", {})
