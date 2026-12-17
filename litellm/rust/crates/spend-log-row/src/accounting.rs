@@ -219,7 +219,7 @@ impl SpendLogRow {
         }
         match self.call_type.as_str() {
             "aretrieve_batch" => self.request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
-            "aget_3d_generation" | "aget_3d_generation_content" => {
+            "aget_3d_generation" | "aget_3d_generation_content" | "adelete_3d_generation" => {
                 self.request_id.ends_with(GENERATION_3D_COST_SUFFIX)
             }
             kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
@@ -399,6 +399,7 @@ mod tests {
     #[rstest]
     #[case::poll("aget_3d_generation", true, true)]
     #[case::download("aget_3d_generation_content", true, true)]
+    #[case::delete("adelete_3d_generation", true, true)]
     #[case::failed_download("aget_3d_generation_content", false, false)]
     #[case::unrelated("acompletion", true, false)]
     fn generation_cost_receipt_replaces_the_delivery_id(
