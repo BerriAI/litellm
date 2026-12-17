@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     requests_persistent_reasoning,
     with_deployment_persistent_reasoning,
     with_hosted_clock,
+    without_dropped_reasoning_fields,
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -112,7 +113,6 @@ from litellm.responses.utils import (
     answered_by_the_chat_bridge,
     native_reasoning,
     raise_refused_reasoning_fields,
-    without_dropped_reasoning_fields,
 )
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (

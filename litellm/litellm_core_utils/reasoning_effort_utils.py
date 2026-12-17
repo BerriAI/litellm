@@ -2,9 +2,10 @@ import hashlib
 import json
 import re
 import reprlib
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, get_args
 
@@ -20,6 +21,7 @@ from litellm.constants import (
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.reasoning_effort_strength import DEFAULT_REASONING_EFFORT
+from litellm.litellm_core_utils.tool_fields import drop_policy
 
 OpenAIStyleReasoningEffort = Literal["minimal", "low", "medium", "high"]
 
@@ -159,16 +161,49 @@ def persistent_reasoning_items(items: Iterable[object]) -> tuple[Mapping[str, ob
     return tuple(carried for item in items if (carried := persistent_reasoning_item(item)) is not None)
 
 
-def _sent_reasoning(request: Mapping[str, object]) -> object:
+def without_dropped_reasoning_fields(
+    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
+) -> Mapping[str, object]:
+    requested: Final = as_str_mapping(fields.get(key))
+    if requested is None:
+        return fields
+    names: Final = frozenset({"reasoning", key, sent_as})
+    rest: Final = {name: value for name, value in fields.items() if name != key}
+    if not names.isdisjoint(dropped):
+        return rest
+    kept: Final = {
+        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
+    }
+    if len(kept) == len(requested):
+        return fields
+    return {**rest, key: kept} if kept else rest
+
+
+ReasoningSource: TypeAlias = Literal[
+    "extra_body.reasoning", "extra_body.reasoning_effort", "reasoning", "reasoning_effort"
+]
+ReasoningDrops: TypeAlias = Callable[[object, ReasoningSource], object]
+
+
+def _undropped(reasoning: object, source: ReasoningSource) -> object:
+    return reasoning
+
+
+def responses_reasoning_drops(dropped: frozenset[str], reasoning: object, source: ReasoningSource) -> object:
+    sent_as: Final = "reasoning_effort" if source.endswith("reasoning_effort") else "reasoning"
+    return without_dropped_reasoning_fields({"reasoning": reasoning}, dropped, sent_as=sent_as).get("reasoning")
+
+
+def _sent_reasoning(request: Mapping[str, object], drops: ReasoningDrops = _undropped) -> object:
     extra_body: Final = as_str_mapping(request.get("extra_body")) or {}
     if "reasoning" in extra_body:
-        return extra_body["reasoning"]
-    candidates: Final = (
-        extra_body.get("reasoning_effort"),
-        request.get("reasoning"),
-        request.get("reasoning_effort"),
+        return drops(extra_body["reasoning"], "extra_body.reasoning")
+    candidates: Final[tuple[tuple[object, ReasoningSource], ...]] = (
+        (extra_body.get("reasoning_effort"), "extra_body.reasoning_effort"),
+        (request.get("reasoning"), "reasoning"),
+        (request.get("reasoning_effort"), "reasoning_effort"),
     )
-    return next((candidate for candidate in candidates if candidate is not None), None)
+    return next((drops(candidate, source) for candidate, source in candidates if candidate is not None), None)
 
 
 def _allowed_tool(tool: object) -> Mapping[str, object] | None:
@@ -298,7 +333,9 @@ def without_persistent_reasoning_items(request: Mapping[str, object]) -> Mapping
 def with_persistent_reasoning_requirements(
     request: Mapping[str, object], now: datetime | None = None
 ) -> Mapping[str, object]:
-    sent: Final = _sent_reasoning(request)
+    sent: Final = _sent_reasoning(
+        request, partial(responses_reasoning_drops, drop_policy(request).additional_drop_params)
+    )
     if not requests_persistent_reasoning(sent):
         return without_persistent_reasoning_items(request)
     window: Final = _persistent_deadline_window(sent)
@@ -318,8 +355,10 @@ def persistent_reasoning_over_effort(reasoning: object, persistent: object) -> o
     return {**{key: value for key, value in target.items() if key != "effort"}, **override}
 
 
-def persistent_reasoning_setting(request: Mapping[str, object]) -> Mapping[str, object] | None:
-    sent: Final = as_str_mapping(_sent_reasoning(request))
+def persistent_reasoning_setting(
+    request: Mapping[str, object], drops: ReasoningDrops = _undropped
+) -> Mapping[str, object] | None:
+    sent: Final = as_str_mapping(_sent_reasoning(request, drops))
     return sent if requests_persistent_reasoning(sent) else None
 
 

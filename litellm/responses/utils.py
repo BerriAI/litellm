@@ -2026,24 +2026,6 @@ def _judge_reasoning(
     )
 
 
-def without_dropped_reasoning_fields(
-    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
-) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(fields.get(key))
-    if requested is None:
-        return fields
-    names: Final = frozenset({"reasoning", key, sent_as})
-    rest: Final = {name: value for name, value in fields.items() if name != key}
-    if not names.isdisjoint(dropped):
-        return rest
-    kept: Final = {
-        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
-    }
-    if len(kept) == len(requested):
-        return fields
-    return {**rest, key: kept} if kept else rest
-
-
 def native_reasoning(
     requested: Mapping[str, object],
     *,
@@ -2070,6 +2052,20 @@ def native_reasoning(
     return RefusedReasoningFields(verdict.refused) if verdict.backend_stays_silent else requested
 
 
+def bridged_effort_after_drops(
+    requested: Mapping[str, object], additional_drop_params: object
+) -> Mapping[str, object] | None:
+    drop_paths: Final = _additional_drop_paths(additional_drop_params)
+    if "reasoning_effort" in drop_paths:
+        return None
+    return (
+        as_str_mapping(
+            _apply_nested_drop_params({"reasoning_effort": {**requested}}, list(drop_paths)).get("reasoning_effort")
+        )
+        or {}
+    )
+
+
 def bridge_reasoning(
     *,
     requested: Mapping[str, object],
@@ -2084,17 +2080,11 @@ def bridge_reasoning(
     additional_drop_params: object,
     collapses_to_effort: bool = False,
 ) -> Mapping[str, object] | RefusedReasoningFields | None:
-    drop_paths: Final = _additional_drop_paths(additional_drop_params)
-    if "reasoning_effort" in drop_paths:
-        return None
     kept: Final = requested if effort_kept else {key: value for key, value in requested.items() if key != "effort"}
     with_summary: Final = reasoning_with_summary_default(kept, summary_alias, model, custom_llm_provider)
-    sent: Final = (
-        as_str_mapping(
-            _apply_nested_drop_params({"reasoning_effort": {**with_summary}}, list(drop_paths)).get("reasoning_effort")
-        )
-        or {}
-    )
+    sent: Final = bridged_effort_after_drops(with_summary, additional_drop_params)
+    if sent is None:
+        return None
     from litellm.utils import ProviderConfigManager
 
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(

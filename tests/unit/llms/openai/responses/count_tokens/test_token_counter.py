@@ -1415,6 +1415,16 @@ async def _persistent_conversation(with_history: bool) -> list[dict[str, object]
             False,
             id="persistent-dropped-by-additional-drop-params",
         ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "additional_drop_params": ["reasoning_effort"]},
+            True,
+            id="persistent-history-dropped-by-its-param-name",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "additional_drop_params": ["reasoning"]},
+            True,
+            id="persistent-history-dropped-by-the-responses-field-name",
+        ),
     ],
 )
 async def test_count_sends_the_persistent_reasoning_setup_messages_generation_sends(
@@ -1596,8 +1606,19 @@ async def test_native_count_leaves_out_the_persistent_setup_a_client_reasoning_r
         pytest.param(({"role": "developer", "content": "Answer in one word."},), True, id="developer-message"),
     ],
 )
+@pytest.mark.parametrize(
+    "client_fields",
+    [
+        pytest.param({}, id="no-drop-list"),
+        pytest.param({"additional_drop_params": ["reasoning"]}, id="drops-a-name-chat-does-not-send"),
+        pytest.param({"additional_drop_params": ["reasoning_effort"]}, id="drops-reasoning-effort"),
+    ],
+)
 async def test_count_sends_the_persistent_reasoning_history_chat_generation_sends(
-    monkeypatch: pytest.MonkeyPatch, opening: tuple[dict[str, str], ...], sends_full_message: bool
+    monkeypatch: pytest.MonkeyPatch,
+    opening: tuple[dict[str, str], ...],
+    sends_full_message: bool,
+    client_fields: dict[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = _persistent_router({})
@@ -1619,7 +1640,9 @@ async def test_count_sends_the_persistent_reasoning_history_chat_generation_send
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
         )
-        await router.acompletion(model="astra", messages=messages, reasoning_effort=PERSISTENT_REASONING)
+        await router.acompletion(
+            model="astra", messages=messages, reasoning_effort=PERSISTENT_REASONING, **client_fields
+        )
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 610}))
         result: Final = await OpenAITokenCounter().count_tokens(
             model_to_use="gpt-6.3-astra",
@@ -1627,7 +1650,7 @@ async def test_count_sends_the_persistent_reasoning_history_chat_generation_send
             contents=None,
             deployment={"litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>"}},
             request_model="openai/gpt-6.3-astra",
-            chat_params={"reasoning_effort": PERSISTENT_REASONING},
+            chat_params={"reasoning_effort": PERSISTENT_REASONING, **client_fields},
         )
     generated: Final = json.loads(generation.calls.last.request.content)
     counted: Final = json.loads(route.calls.last.request.content)

@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_level,
     requests_persistent_reasoning,
     with_persistent_reasoning_requirements,
+    without_dropped_reasoning_fields,
     without_persistent_reasoning_items,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
@@ -482,6 +483,14 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
+def _without_dropped_persistent_effort(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if not requests_persistent_reasoning(forwarded_kwargs.get("reasoning_effort")):
+        return forwarded_kwargs
+    return without_dropped_reasoning_fields(
+        forwarded_kwargs, drop_policy(forwarded_kwargs).additional_drop_params, key="reasoning_effort"
+    )
+
+
 def _forwarded_reasoning(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     return as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(forwarded_kwargs.get("reasoning_effort"))
 
@@ -638,7 +647,9 @@ def _build_responses_kwargs(
     """
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    forwarded_kwargs: Final = _without_dropped_persistent_effort(
+        drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
     unsupported_param_error: Final = previous_response_id_error(forwarded_kwargs)
     if unsupported_param_error is not None:

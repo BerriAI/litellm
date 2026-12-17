@@ -4,6 +4,7 @@ OpenAI Token Counter implementation using the Responses API /input_tokens endpoi
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -16,10 +17,12 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params, str_param
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ReasoningSource,
     extra_body_sets_reasoning,
     is_hosted_clock_tool,
     persistent_reasoning_setting,
     requests_persistent_reasoning,
+    responses_reasoning_drops,
     with_deployment_persistent_reasoning,
     with_persistent_reasoning_requirements,
 )
@@ -53,6 +56,7 @@ from litellm.llms.openai.workload_identity import (
     resolve_openai_workload_identity_config,
 )
 from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.responses.utils import bridged_effort_after_drops
 from litellm.rust_bridge.catalog import Target
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import structured_messages_from_response
@@ -141,25 +145,22 @@ def _reasoning_inference_keeps(
     return None if isinstance(checked, RefusedReasoningFields) else checked
 
 
-def _persistent_reasoning_inference_sends(
-    params: Mapping[str, object], model: str, policy: DropPolicy
-) -> Mapping[str, object] | None:
-    from litellm.responses.utils import without_dropped_reasoning_fields
+def _chat_reasoning_drops(dropped: frozenset[str], reasoning: object, source: ReasoningSource) -> object:
+    requested: Final = as_str_mapping(reasoning)
+    if source != "reasoning_effort" or requested is None:
+        return responses_reasoning_drops(dropped, reasoning, source)
+    return bridged_effort_after_drops(requested, list(dropped))
 
-    persistent: Final = persistent_reasoning_setting(params)
-    not_explicitly_dropped: Final = (
-        None
-        if persistent is None
-        else as_str_mapping(
-            without_dropped_reasoning_fields(
-                {"reasoning": persistent}, policy.additional_drop_params, sent_as="reasoning_effort"
-            ).get("reasoning")
-        )
+
+def _persistent_reasoning_inference_sends(
+    params: Mapping[str, object], model: str, policy: DropPolicy, *, chat: bool = False
+) -> Mapping[str, object] | None:
+    persistent: Final = persistent_reasoning_setting(
+        params,
+        partial(_chat_reasoning_drops if chat else responses_reasoning_drops, policy.additional_drop_params),
     )
     kept: Final = (
-        None
-        if not_explicitly_dropped is None
-        else _reasoning_inference_keeps(not_explicitly_dropped, params, model, policy.drop_params)
+        None if persistent is None else _reasoning_inference_keeps(persistent, params, model, policy.drop_params)
     )
     if kept is None or not requests_persistent_reasoning(kept):
         return None
@@ -505,7 +506,9 @@ class OpenAITokenCounter(BaseTokenCounter):
             request_parts,
             None
             if generate_content_sends_no_deployment_reasoning
-            else _persistent_reasoning_inference_sends(sent_params, model_to_use, drop_policy(sent_params)),
+            else _persistent_reasoning_inference_sends(
+                sent_params, model_to_use, drop_policy(sent_params), chat=messages_format == "openai"
+            ),
         )
 
         return await self._counted(

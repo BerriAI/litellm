@@ -2497,6 +2497,51 @@ async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
     assert "tools" not in body
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped", [["reasoning_effort"], ["reasoning"], ["reasoning_effort.experimental"], ["reasoning.experimental"]]
+)
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"reasoning_effort": PERSISTENT_REASONING}, id="deployment-effort"),
+        pytest.param(
+            {
+                "reasoning_effort": PERSISTENT_REASONING,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"},
+            },
+            id="deployment-effort-under-client-thinking",
+        ),
+    ],
+)
+async def test_messages_sends_no_persistent_setup_when_the_client_drops_the_persistent_reasoning(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    dropped: list[str],
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "user", "content": "and again"},
+        ],
+        additional_drop_params=dropped,
+        **request_fields,
+    )
+
+    sent_types: Final = [item.get("type") for item in cast(list[dict[str, object]], body["input"])]
+    assert "experimental" not in cast(Mapping[str, object], body.get("reasoning") or {})
+    assert "tools" not in body
+    assert PERSISTENT_REASONING_ITEM_TYPES.isdisjoint(sent_types)
+
+
 @pytest.mark.parametrize(
     ("thinking_fields", "sent_effort"),
     [({}, None), ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "high")],
