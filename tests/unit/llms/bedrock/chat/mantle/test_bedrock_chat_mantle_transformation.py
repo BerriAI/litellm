@@ -268,9 +268,17 @@ def _json_tool_message(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("model", ("bedrock_mantle/anthropic.claude-opus-5-5",))
-def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_tool(model: str) -> None:
-    respond: Final = MagicMock(wraps=_json_tool_message)
+@pytest.mark.parametrize(
+    "model",
+    (
+        "bedrock_mantle/anthropic.claude-opus-5-5",
+        "bedrock_mantle/claude-opus-latest",
+        "bedrock_mantle/anthropic.claude-fable-5-1",
+        "bedrock_mantle/us-gov-west-1/anthropic.claude-fable-5-1",
+    ),
+)
+def test_mantle_claude_that_cannot_force_a_tool_sends_json_schema_natively(model: str) -> None:
+    respond: Final = MagicMock(wraps=_text_answer)
 
     response: Final = litellm.completion(
         **{**_json_schema_stream_kwargs(model), "stream": False},
@@ -279,9 +287,7 @@ def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_to
 
     sent: Final = tuple(json.loads(call.args[0].content) for call in respond.call_args_list)
     assert json.loads(response.choices[0].message.content) == RISK_ANSWER
-    assert [
-        (body.get("output_config", {}).get("format"), [tool["name"] for tool in body["tools"]]) for body in sent
-    ] == [(None, ["json_tool_call"])]
+    assert [("format" in body.get("output_config", {}), "tools" in body) for body in sent] == [(True, False)]
 
 
 def _text_answer(request: httpx.Request) -> httpx.Response:

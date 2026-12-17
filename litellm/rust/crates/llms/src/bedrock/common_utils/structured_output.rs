@@ -464,8 +464,8 @@ pub(crate) fn native_output_schema(schema: &Schema) -> Result<Option<Schema>, Er
     filter_output_schema(schema).map(Some)
 }
 
-/// Port of Python's `bedrock_native_output_format`, with `bedrock_native_output_schema` and
-/// `bedrock_cleaned_output_schema` inlined.
+/// Port of Python's `bedrock_native_output_format`, with `bedrock_native_output_schema` inlined, except
+/// that a deployment opt-in on a model the map does not list keeps the 64-property cap Python chat dropped.
 pub(crate) fn bedrock_native_output_format(
     output_format: &Schema,
     native: NativeOutputSupport,

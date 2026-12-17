@@ -365,7 +365,8 @@ def _bedrock_native_output_flag(
 
     provider_model: Final = model if model.startswith(f"{custom_llm_provider}/") else f"{custom_llm_provider}/{model}"
     if custom_llm_provider == "bedrock_mantle":
-        return _map_native_output_flag((provider_model,)) is True
+        mantle_flag: Final = _map_native_output_flag((provider_model,))
+        return mantle_flag if mantle_flag is not None else AnthropicModelInfo.forced_tool_use_unsupported(model)
     routed_model: Final = strip_bedrock_routing_prefix(model)
     map_flag: Final = _map_native_output_flag(
         tuple(
