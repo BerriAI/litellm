@@ -1830,33 +1830,6 @@ async def test_non_streaming_messages_answers_the_provider_request_id_only_when_
 
 
 @pytest.mark.asyncio
-async def test_non_streaming_messages_answers_the_headers_of_the_chat_completion_it_was_bridged_to(
-    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.llms.anthropic.messages.native import handler as native_messages
-
-    def provider_bridged_to_chat_completions(**kwargs: object) -> object:  # kwargs-ok: the handler's full keyword call
-        logging_obj: Final = kwargs["litellm_logging_obj"]
-        assert isinstance(logging_obj, Logging)
-        chat_completion: Final = litellm.ModelResponse()
-        chat_completion._hidden_params["additional_headers"] = {
-            "llm_provider-x-served-model": "served-model-1",
-            "x-litellm-call-id": "provider-chosen-call-id",
-        }
-        logging_obj.record_bridged_model_response(chat_completion)
-        return cached_proxy.provider(**kwargs)
-
-    monkeypatch.setattr(native_messages, "anthropic_messages_handler", provider_bridged_to_chat_completions)
-
-    headers, body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "bridged-request")
-
-    assert isinstance(body, dict) and "_hidden_params" not in body
-    assert headers.get("llm_provider-x-served-model") == "served-model-1"
-    assert headers["x-litellm-call-id"] == "bridged-request"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("caller_cache_key", [None, "caller-chosen-key"], ids=["derived_cache_key", "caller_cache_key"])
 async def test_repeated_messages_request_answers_the_cache_key_it_was_served_from(

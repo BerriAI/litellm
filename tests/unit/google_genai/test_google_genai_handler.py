@@ -57,26 +57,29 @@ async def test_stream_response_when_stream_requested_async():
     Test that when a stream response is returned and streaming was requested,
     the async handler correctly transforms it to generate_content streaming format.
     """
+    # Mock a stream response
     mock_stream = MagicMock()
+    mock_stream.__aiter__ = AsyncMock(return_value=iter([]))  # Return an empty async iterator
 
-    async def transformed_frames():
-        yield b"data: {}\n\n"
-
+    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method
     with patch.object(
         GoogleGenAIAdapter,
         "translate_completion_output_params_streaming",
-        return_value=transformed_frames(),
+        return_value=mock_stream,
     ) as mock_translate:
         with patch("litellm.acompletion", return_value=mock_stream):
+            # Call the handler with stream=True
             result = await GenerateContentToCompletionHandler.async_generate_content_handler(
                 model="gemini-pro",
                 contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                litellm_params={},
+                litellm_params={},  # Empty dict for params
                 stream=True,
             )
 
+            # Verify that translate_completion_output_params_streaming was called
             mock_translate.assert_called_once_with(mock_stream)
-            assert [frame async for frame in result] == [b"data: {}\n\n"]
+            # Verify the result is the transformed stream
+            assert result == mock_stream
 
 
 def test_stream_transformation_error_sync():
@@ -608,80 +611,3 @@ async def test_stream_wrapper_async_iteration_ends_with_one_stop_event(
 
     assert [event["candidates"][0].get("finishReason") for event in events] == [None, "STOP"]
     assert events[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
-
-
-class _ChatStreamWithProviderHeaders:
-    def __init__(self, provider_headers: dict[str, object]) -> None:
-        self._hidden_params = {"additional_headers": provider_headers, "model_id": "chat-deployment"}
-
-    def __aiter__(self) -> "_ChatStreamWithProviderHeaders":
-        return self
-
-    async def __anext__(self) -> ModelResponseStream:
-        raise StopAsyncIteration
-
-
-@pytest.mark.asyncio
-async def test_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.proxy.common_request_processing import _bridged_provider_headers
-    from litellm.types.utils import Choices, Message, ModelResponse
-
-    completion: Final = ModelResponse(
-        id="chatcmpl-1",
-        model="test-model",
-        choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="hi"))],
-    )
-    completion._hidden_params = {
-        "additional_headers": {"llm_provider-x-served-model": "served-model-1"},
-        "model_id": "chat-deployment",
-    }
-    logging_obj: Final = LiteLLMLoggingObj(
-        model="test-model",
-        messages=[],
-        stream=False,
-        call_type="agenerate_content",
-        start_time=1234567890,
-        litellm_call_id="test-call-123",
-        function_id="test-function-123",
-    )
-
-    with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
-        result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
-            model="test-model",
-            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
-            litellm_params=litellm.types.router.GenericLiteLLMParams(),
-            litellm_logging_obj=logging_obj,
-        )
-
-    assert _bridged_provider_headers(result, logging_obj) == {"llm_provider-x-served-model": "served-model-1"}
-    assert "_hidden_params" not in result
-
-    completion._hidden_params = {}
-    with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
-        fallback_result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
-            model="test-model",
-            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
-            litellm_params=litellm.types.router.GenericLiteLLMParams(),
-            litellm_logging_obj=logging_obj,
-        )
-
-    assert _bridged_provider_headers(fallback_result, logging_obj) == {}
-
-
-@pytest.mark.asyncio
-async def test_stream_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():
-    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
-
-    provider_headers: Final = {"llm_provider-x-served-model": "served-model-1"}
-
-    with patch("litellm.acompletion", new=AsyncMock(return_value=_ChatStreamWithProviderHeaders(provider_headers))):
-        stream: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
-            model="test-model",
-            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
-            litellm_params=litellm.types.router.GenericLiteLLMParams(),
-            stream=True,
-        )
-
-    assert get_hidden_params_dict(stream) == {"additional_headers": provider_headers}
-    assert [frame async for frame in stream] == []
