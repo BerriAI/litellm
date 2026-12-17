@@ -14,7 +14,7 @@ import asyncio
 import datetime
 import itertools
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -1712,16 +1712,19 @@ def _requested_model_entry(litellm_params: BaseModel | None) -> Mapping[str, obj
 def _prices_typed_on_model_info(
     incoming_model_info: Mapping[str, object],
     cost_map_entries: Sequence[Mapping[str, object]],
-    sent_litellm_params: Collection[str],
+    sent_litellm_params: Mapping[str, object],
 ) -> Mapping[str, int | float]:
     """Prices a caller set on ``model_info``, to be stored on ``litellm_params`` where a deployment bills from.
 
     Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
     sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
     same display value from a client that dropped the markers. Storing either would freeze the deployment at
-    that day's price. A price the same request also sets on ``litellm_params`` wins.
+    that day's price. A request that sets any price on ``litellm_params`` is priced from there alone, so
+    its ``model_info`` prices are not mixed in field by field.
     """
     if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
+        return MappingProxyType({})
+    if any(is_server_derived_pricing_key(k) and v is not None for k, v in sent_litellm_params.items()):
         return MappingProxyType({})
     return MappingProxyType(
         {
@@ -1730,7 +1733,6 @@ def _prices_typed_on_model_info(
             if is_server_derived_pricing_key(k)
             and isinstance(v, (int, float))
             and not isinstance(v, bool)
-            and k not in sent_litellm_params
             and not any(k in entry and entry[k] == v for entry in cost_map_entries)
         }
     )
@@ -1945,7 +1947,7 @@ def update_db_model(
                     *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
                     _requested_model_entry(updated_patch.litellm_params),
                 ),
-                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else (),
+                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
             )
         )
 

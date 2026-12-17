@@ -5065,11 +5065,15 @@ class TestModelInfoServerDerivedPricingFilter:
             db_model=db_model,
             updated_patch=updateDeployment(
                 litellm_params=updateLiteLLMParams(input_cost_per_token=0.25),
-                model_info=ModelInfo.model_validate({"id": "dep-typed-1", "input_cost_per_token": 0.5}),
+                model_info=ModelInfo.model_validate(
+                    {"id": "dep-typed-1", "input_cost_per_token": 0.5, "output_cost_per_token": 0.75}
+                ),
             ),
         )
 
-        assert json.loads(result["litellm_params"])["input_cost_per_token"] == 0.25
+        params = json.loads(result["litellm_params"])
+        assert params["input_cost_per_token"] == 0.25
+        assert not params.get("output_cost_per_token")
 
     @pytest.mark.parametrize("marker", [{"key": "gpt-5.6"}, {"pricing_overrides": []}])
     def test_patch_does_not_store_a_price_from_a_model_info_response_sent_back(self, marker: dict[str, object]):
@@ -5161,7 +5165,7 @@ class TestModelInfoServerDerivedPricingFilter:
             "input_cost_per_token": shown * 3.7
         }
 
-    def test_legacy_update_stores_a_price_sent_only_in_model_info_unless_litellm_params_sets_it(self):
+    def test_legacy_update_stores_model_info_prices_unless_litellm_params_sets_a_price(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import legacy_update_model_info_prices
 
         db_model = Deployment(
@@ -5177,8 +5181,10 @@ class TestModelInfoServerDerivedPricingFilter:
             "input_cost_per_token": 0.5,
             "output_cost_per_token_above_200k_tokens": 0.75,
         }
-        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=0.25)) == {
-            "output_cost_per_token_above_200k_tokens": 0.75
+        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(input_cost_per_token=0.25)) == {}
+        assert legacy_update_model_info_prices(db_model, sent, updateLiteLLMParams(rpm=5)) == {
+            "input_cost_per_token": 0.5,
+            "output_cost_per_token_above_200k_tokens": 0.75,
         }
 
     def test_output_vector_size_and_client_owned_fields_survive(self):
