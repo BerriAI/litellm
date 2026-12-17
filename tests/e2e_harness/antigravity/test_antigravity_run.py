@@ -123,10 +123,20 @@ def test_written_files_are_the_edits_and_writes_that_did_not_fail() -> None:
             "error": {"type": "TOOL_ERROR", "message": "permission denied"},
         },
     )
+    write_that_ended_in_the_error_state: Final = _step(
+        "tool",
+        "ERROR",
+        tool_info={
+            "name": "write_file",
+            "parameters": {"Path": "/work/locked/f.txt"},
+            "error": {"type": "TOOL_ERROR", "message": "open /work/locked/f.txt: permission denied"},
+        },
+    )
     stdout: Final = "\n".join(
         (
             _tool("edit_file", {"Path": "/work/notes.txt"}, ""),
             failed_write,
+            write_that_ended_in_the_error_state,
             _tool("write_file", {"Path": "/work/new.txt"}, ""),
         )
     )
@@ -134,6 +144,12 @@ def test_written_files_are_the_edits_and_writes_that_did_not_fail() -> None:
     run: Final = antigravity_run(exit_code=0, stdout=stdout, stderr="")
 
     assert run.written_files == (Path("/work/notes.txt"), Path("/work/new.txt"))
+    assert tuple(call.error for call in run.tool_calls) == (
+        "",
+        "permission denied",
+        "open /work/locked/f.txt: permission denied",
+        "",
+    )
 
 
 def test_a_success_status_with_a_failing_exit_code_is_not_a_success() -> None:

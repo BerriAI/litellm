@@ -21,6 +21,7 @@ FILE_WRITE_TOOLS: Final = frozenset(
     {"write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"}
 )
 _KNOWN_EVENTS: Final = frozenset({"step_update", "result"})
+_FINISHED_STATES: Final = frozenset({"DONE", "ERROR"})
 
 
 class _Frozen(BaseModel):
@@ -160,7 +161,9 @@ def _total(usages: tuple[TokenUsage, ...]) -> TokenUsage:
 def antigravity_run(*, exit_code: int, stdout: str, stderr: str) -> AntigravityRun:
     events: Final = tuple(_EVENT.validate_json(line) for line in stdout.splitlines() if line.strip())
     done: Final = tuple(
-        event.step_update for event in events if isinstance(event, _StepUpdate) and event.step_update.state == "DONE"
+        event.step_update
+        for event in events
+        if isinstance(event, _StepUpdate) and event.step_update.state in _FINISHED_STATES
     )
     result: Final = next((event.result for event in events if isinstance(event, _ResultEvent)), None)
     request_usages: Final = tuple(step.usage for step in done if step.step_type == "agent_response" and step.usage)
