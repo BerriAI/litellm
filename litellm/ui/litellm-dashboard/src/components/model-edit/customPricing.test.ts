@@ -248,8 +248,14 @@ describe("editedModelInfoBox", () => {
 describe("pricesDeletedFromModelInfoBox", () => {
   const stored = {
     litellm_params: { output_cost_per_token: 0.000026 },
-    model_info: { pricing_overrides: ["output_cost_per_token"] },
+    model_info: { output_cost_per_token: 0.000026, pricing_overrides: ["output_cost_per_token"] },
   };
+
+  it("reports nothing for a stored price the Model Info box never showed", () => {
+    const unbilled = { ...stored, model_info: { output_cost_per_token: null } };
+
+    expect(pricesDeletedFromModelInfoBox(unbilled, { mode: "chat", output_cost_per_token: null })).toEqual([]);
+  });
 
   it("reports a custom price the operator deleted from the Model Info box", () => {
     expect(pricesDeletedFromModelInfoBox(stored, { mode: "chat", input_cost_per_token: 0.00000015 })).toEqual([
@@ -269,7 +275,7 @@ describe("pricesDeletedFromModelInfoBox", () => {
 describe("pricesRemovedBySave", () => {
   const stored = {
     litellm_params: { output_cost_per_token: 0.000026 },
-    model_info: { pricing_overrides: ["output_cost_per_token"] },
+    model_info: { output_cost_per_token: 0.000026, pricing_overrides: ["output_cost_per_token"] },
   };
 
   it("keeps a price the pricing boxes set in the same save, even when it was deleted from the Model Info box", () => {

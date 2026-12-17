@@ -731,7 +731,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
                       aria-label={t("modelInfoEditForm.fields.modelInfo.label")}
                       rows={4}
                       placeholder={codeSamples.models.perModelLimitsJson}
-                      defaultValue={JSON.stringify(modelData.model_info, null, 2)}
+                      defaultValue={JSON.stringify(localModelData.model_info, null, 2)}
                     />
                   )}
                 </FormField>

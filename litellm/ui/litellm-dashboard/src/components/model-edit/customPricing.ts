@@ -80,21 +80,23 @@ export const buildPricingPatch = ({
     return { set: {}, remove: customPricingParams(stored) };
   }
 
-  const set: Record<string, number | null> = {};
-  for (const field of Object.keys(BASE_PRICING_PARAMS) as BasePricingField[]) {
-    if (isFieldTouched(field)) set[BASE_PRICING_PARAMS[field]] = values[field];
-  }
+  const baseEntries = (Object.keys(BASE_PRICING_PARAMS) as BasePricingField[])
+    .filter((field) => isFieldTouched(field))
+    .map((field): [string, number | null] => [BASE_PRICING_PARAMS[field], values[field]]);
   const cacheReadFollowsInput =
     !isFieldTouched("cache_read_cost") && isFieldTouched("input_cost") && values.cache_read_cost === null;
-  if (cacheReadFollowsInput && values.input_cost !== null) set.cache_read_input_token_cost = values.input_cost;
+  const longContextEntries = Object.entries(values.long_context_costs ?? {}).filter(
+    ([param]) => isLongContextPricingParam(param) && isFieldTouched(param),
+  );
 
-  const remove: string[] = [];
-  for (const [param, rate] of Object.entries(values.long_context_costs ?? {})) {
-    if (!isLongContextPricingParam(param) || !isFieldTouched(param)) continue;
-    if (rate === null) remove.push(param);
-    else set[param] = rate;
-  }
-  return { set, remove };
+  return {
+    set: {
+      ...Object.fromEntries(baseEntries),
+      ...(cacheReadFollowsInput && values.input_cost !== null && { cache_read_input_token_cost: values.input_cost }),
+      ...Object.fromEntries(longContextEntries.filter(([, rate]) => rate !== null)),
+    },
+    remove: longContextEntries.filter(([, rate]) => rate === null).map(([param]) => param),
+  };
 };
 
 export const withoutPricingOverrides = (
@@ -108,15 +110,15 @@ export const withoutPricingOverrides = (
 });
 
 /**
- * `/model/info` shows every custom price inside model_info, so a custom price missing from the edited
- * Model Info box is one the operator deleted there.
+ * A custom price the Model Info box showed and the operator deleted there. `/model/info` lists a stored
+ * price that does not bill as null, so one the box never showed is not a deletion.
  */
 export const pricesDeletedFromModelInfoBox = (
   stored: PricedModel,
   modelInfoBox: Readonly<Record<string, unknown>>,
-): string[] => customPricingParams(stored).filter((param) => modelInfoBox[param] == null);
+): string[] =>
+  customPricingParams(stored).filter((param) => stored.model_info?.[param] != null && modelInfoBox[param] == null);
 
-/** Every price a save removes: the ones the pricing boxes clear plus the ones deleted from the Model Info box. */
 export const pricesRemovedBySave = (
   stored: PricedModel,
   modelInfoBox: Readonly<Record<string, unknown>> | undefined,
