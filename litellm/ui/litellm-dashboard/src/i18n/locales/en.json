@@ -15708,6 +15708,7 @@
         "copied": "Copied!",
         "errorCode": "Error Code:",
         "errorMessage": "Message:",
+        "providerSpecificFields": "Provider Details:",
         "tags": "Tags",
         "maskedCount": "{{count}} masked"
       },
