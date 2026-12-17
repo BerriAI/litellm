@@ -78702,10 +78702,10 @@
         "supported_output_modalities": [
             "text"
         ],
-        "supports_max_completion_tokens": false,
+        "supports_max_completion_tokens": true,
         "supports_pdf_input": false,
         "supports_response_schema": true,
-        "supports_stream_options": false,
+        "supports_stream_options": true,
         "supports_vision": true
     },
     "azure_ai/deepseek-r1": {
@@ -112591,11 +112591,11 @@
         "source": "https://docs.mistral.ai/models/mistral-large-4-0",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
-        "supports_max_completion_tokens": false,
+        "supports_max_completion_tokens": true,
         "supports_pdf_input": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_stream_options": false,
+        "supports_stream_options": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },

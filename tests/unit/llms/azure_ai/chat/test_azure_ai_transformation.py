@@ -2908,6 +2908,26 @@ def test_stream_options_reach_only_the_foundry_deployments_that_accept_them(
     assert params.get("stream_options") == sent
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["mistral-medium-3-5", "mistral-large-4-latest"])
+def test_a_foundry_mistral_model_that_declares_support_keeps_max_completion_tokens_and_stream_options(
+    model: str,
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="azure_ai",
+        max_completion_tokens=50,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+
+    assert {name: params.get(name) for name in ("max_tokens", "max_completion_tokens", "stream_options")} == {
+        "max_tokens": None,
+        "max_completion_tokens": 50,
+        "stream_options": {"include_usage": True},
+    }
+
+
 _GET_WEATHER_TOOL: Final = {
     "type": "function",
     "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
