@@ -59173,6 +59173,30 @@
         "supports_box_questions": true,
         "supports_vision": true
     },
+    "vercel_ai_gateway/typesafe-ai/jev-1.16.0": {
+        "input_cost_per_token": 2.1e-08,
+        "litellm_provider": "vercel_ai_gateway",
+        "max_input_tokens": 32000,
+        "metadata": {
+            "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.16.0, read 2026-12-16: input 0.000000021 per token, output 0, context window 32000. That is TypeSafe's introductory rate. Vercel's list states no end date, so the scheduled price follows TypeSafe's models page, which applies the standard $0.042 per million input tokens from January 1, 2027 at 00:00 UTC."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-01T00:00:00Z",
+                "input_cost_per_token": 4.2e-08,
+                "source": "https://docs.typesafe.ai/models"
+            }
+        ],
+        "source": "https://ai-gateway.vercel.sh/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supports_box_questions": true,
+        "supports_vision": true
+    },
     "vercel_ai_gateway/vercel/v0-1.0-md": {
         "input_cost_per_token": 3e-06,
         "litellm_provider": "vercel_ai_gateway",
@@ -74037,8 +74061,8 @@
             },
             {
                 "name": "typesafe-jev-ids",
-                "pattern": "^jev-(?:latest|preview|1\\.13\\.0|1\\.14\\.0)$",
-                "description": "A bare Jev id that has a typesafe/ price entry (jev-latest, jev-preview, jev-1.13.0, jev-1.14.0), the name the /typesafe pass-through forwards to TypeSafe. Listed by name, matched case-insensitively like every rule here, so foo/jev-latest or a model group named like a Jev id TypeSafe does not serve, such as jev-1.0 or jev-internal-router, never resolves to typesafe. A new Jev version goes here together with its price entry. Provider inference feeds the proxy's provider/* wildcard access checks, so this rule is what lets typesafe/* on a key, team or project allowlist cover a jev-latest request.",
+                "pattern": "^jev-(?:latest|preview|1\\.13\\.0|1\\.14\\.0|1\\.16\\.0)$",
+                "description": "A bare Jev id that has a typesafe/ price entry (jev-latest, jev-preview, jev-1.13.0, jev-1.14.0, jev-1.16.0), the name the /typesafe pass-through forwards to TypeSafe. Listed by name, matched case-insensitively like every rule here, so foo/jev-latest or a model group named like a Jev id TypeSafe does not serve, such as jev-1.0 or jev-internal-router, never resolves to typesafe. A new Jev version goes here together with its price entry. Provider inference feeds the proxy's provider/* wildcard access checks, so this rule is what lets typesafe/* on a key, team or project allowlist cover a jev-latest request.",
                 "model_info": {
                     "litellm_provider": "typesafe"
                 }
@@ -85268,6 +85292,26 @@
         "supports_box_questions": true,
         "supports_vision": true
     },
+    "typesafe/jev-1.16.0": {
+        "input_cost_per_token": 2.1e-08,
+        "litellm_provider": "typesafe",
+        "max_input_tokens": 65536,
+        "metadata": {
+            "notes": "TypeSafe's models page, read 2026-12-16: 50% off Jev 1.16 API usage through December 31, 2026 (UTC), the introductory rate for jev-1.16.0 is $0.021 per million input tokens and the standard rate of $0.042 applies from January 1, 2027 at 00:00 UTC."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-01T00:00:00Z",
+                "input_cost_per_token": 4.2e-08,
+                "source": "https://docs.typesafe.ai/models"
+            }
+        ],
+        "source": "https://docs.typesafe.ai/models",
+        "supports_box_questions": true,
+        "supports_vision": true
+    },
     "typesafe/jev-latest": {
         "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
@@ -85279,11 +85323,21 @@
         "supports_vision": true
     },
     "typesafe/jev-preview": {
-        "input_cost_per_token": 4.2e-08,
+        "input_cost_per_token": 2.1e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
+        "metadata": {
+            "notes": "The models page, read 2026-12-16, points the jev-preview alias to jev-1.16.0, so it carries that row's price. TypeSafe's models page, read 2026-12-16: 50% off Jev 1.16 API usage through December 31, 2026 (UTC), the introductory rate for jev-1.16.0 is $0.021 per million input tokens and the standard rate of $0.042 applies from January 1, 2027 at 00:00 UTC."
+        },
         "mode": "decisions",
         "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {
+                "effective_at": "2027-01-01T00:00:00Z",
+                "input_cost_per_token": 4.2e-08,
+                "source": "https://docs.typesafe.ai/models"
+            }
+        ],
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
         "supports_vision": true
