@@ -3294,6 +3294,7 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_model_name: str | None = None,
         router_model_id: str | None = None,
         ignore_stamped_cost: bool = False,
+        custom_llm_provider: str | None = None,
     ) -> float | None:
         """
         Calculate response cost using result + logging object variables.
@@ -3381,7 +3382,7 @@ class Logging(LiteLLMLoggingBaseClass):
         cost_cache_hit: Final[bool | None] = cast(  # cast-ok: callback metadata is caller-provided
             bool | None, cost_cache_hit_value
         )
-        provider_value: Final = self.model_call_details.get("custom_llm_provider", None)
+        provider_value: Final = custom_llm_provider or self.model_call_details.get("custom_llm_provider", None)
         cost_custom_llm_provider: Final[str | None] = cast(  # cast-ok: callback metadata is caller-provided
             str | None, provider_value
         )
@@ -3519,11 +3520,21 @@ class Logging(LiteLLMLoggingBaseClass):
         return self._price_without_recording(result, cache_hit=False, ignore_stamped_cost=True)
 
     def _price_without_recording(
-        self, result: object, *, cache_hit: bool | None, ignore_stamped_cost: bool
+        self,
+        result: object,
+        *,
+        cache_hit: bool | None,
+        ignore_stamped_cost: bool,
+        litellm_model_name: str | None = None,
+        custom_llm_provider: str | None = None,
     ) -> UncachedPrice:
         with self.pricing_left_unrecorded():
             cost: Final = self.response_cost_calculator(
-                result=result, cache_hit=cache_hit, ignore_stamped_cost=ignore_stamped_cost
+                result=result,
+                cache_hit=cache_hit,
+                litellm_model_name=litellm_model_name,
+                ignore_stamped_cost=ignore_stamped_cost,
+                custom_llm_provider=custom_llm_provider,
             )
             return UncachedPrice(cost=cost, cost_breakdown=self.cost_breakdown)
 
@@ -7398,6 +7409,24 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_bridged_cost_breakdown(self, response: ModelResponse) -> None:
+        """Prices a bridged chat completion again under the model and provider its own call priced it
+        under, so the :generateContent response sends the parts of the billed cost. The parts are kept
+        only when they add up to the stamped cost, since a price set for that call alone stays on its
+        own logging object."""
+        hidden_params: Final = get_hidden_params(response) or {}
+        priced_model: Final = hidden_params.get("litellm_model_name")
+        priced_provider: Final = hidden_params.get("custom_llm_provider")
+        price: Final = self._price_without_recording(
+            response,
+            cache_hit=False,
+            ignore_stamped_cost=True,
+            litellm_model_name=priced_model if isinstance(priced_model, str) else None,
+            custom_llm_provider=priced_provider if isinstance(priced_provider, str) else None,
+        )
+        if price.cost == hidden_params.get("response_cost"):
+            self.cost_breakdown = price.cost_breakdown
 
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix

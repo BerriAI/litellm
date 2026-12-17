@@ -33,6 +33,7 @@ def _bridged_completion(adapter_kwargs: Mapping[str, object], completion_respons
     outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.record_bridged_model_response(response)
+        outer_logging_obj.record_bridged_cost_breakdown(response)
     return response
 
 
