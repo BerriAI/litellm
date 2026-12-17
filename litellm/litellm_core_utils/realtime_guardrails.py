@@ -143,14 +143,17 @@ def _prompt_variable_fields(settings: Mapping[str, object]) -> tuple[_PromptVari
     return tuple(_PromptVariableField(name=name, text=text) for name, text in texts if text)
 
 
-def _instruction_fields(settings: Mapping[str, object]) -> tuple[_InstructionField, ...]:
+def _instruction_fields(settings: Mapping[str, object], *, prompt_variables: bool) -> tuple[_InstructionField, ...]:
     instructions: Final[object] = settings.get("instructions")
     leading: Final = (_InstructionsField(text=instructions),) if isinstance(instructions, str) and instructions else ()
-    return (*leading, *_prompt_variable_fields(settings))
+    return (*leading, *_prompt_variable_fields(settings)) if prompt_variables else leading
 
 
-def _instructions(client_event: Mapping[str, object], container: _InstructionsContainer) -> RealtimeInstructions | None:
-    fields: Final = _instruction_fields(_json_object(client_event.get(container)) or {})
+def _instructions(
+    client_event: Mapping[str, object], container: _InstructionsContainer, *, prompt_variables: bool
+) -> RealtimeInstructions | None:
+    settings: Final = _json_object(client_event.get(container)) or {}
+    fields: Final = _instruction_fields(settings, prompt_variables=prompt_variables)
     return RealtimeInstructions(texts=tuple(field.text for field in fields)) if fields else None
 
 
@@ -170,14 +173,15 @@ def realtime_guarded_item(
     forwards_response_instructions: bool = True,
     *,
     forwards_session_instructions: bool = True,
+    forwards_prompt_variables: bool = True,
 ) -> RealtimeGuardedItem | None:
     match client_event.get("type"):
         case "conversation.item.create":
             return _conversation_item(client_event)
         case "session.update" if forwards_session_instructions:
-            return _instructions(client_event, "session")
+            return _instructions(client_event, "session", prompt_variables=forwards_prompt_variables)
         case "response.create" if forwards_response_instructions:
-            return _instructions(client_event, "response")
+            return _instructions(client_event, "response", prompt_variables=forwards_prompt_variables)
         case _:
             return None
 
@@ -218,21 +222,27 @@ def _with_masked_variables(settings: Mapping[str, object], masked: Mapping[str, 
 
 
 def _with_instructions(
-    client_event: Mapping[str, object], container: _InstructionsContainer, texts: tuple[str, ...]
+    client_event: Mapping[str, object],
+    container: _InstructionsContainer,
+    texts: tuple[str, ...],
+    *,
+    prompt_variables: bool,
 ) -> Mapping[str, object]:
     settings: Final = _json_object(client_event.get(container)) or {}
-    screened: Final = tuple(zip(_instruction_fields(settings), texts))
+    screened: Final = tuple(zip(_instruction_fields(settings, prompt_variables=prompt_variables), texts))
     instructions: Final = {"instructions": text for field, text in screened if isinstance(field, _InstructionsField)}
     variables: Final = {field.name: text for field, text in screened if isinstance(field, _PromptVariableField)}
     return {**client_event, container: {**settings, **instructions, **_with_masked_variables(settings, variables)}}
 
 
-def rewritten_event(client_event: Mapping[str, object], texts: tuple[str, ...]) -> Mapping[str, object]:
+def rewritten_event(
+    client_event: Mapping[str, object], texts: tuple[str, ...], *, prompt_variables: bool = True
+) -> Mapping[str, object]:
     match client_event.get("type"):
         case "session.update":
-            return _with_instructions(client_event, "session", texts)
+            return _with_instructions(client_event, "session", texts, prompt_variables=prompt_variables)
         case "response.create":
-            return _with_instructions(client_event, "response", texts)
+            return _with_instructions(client_event, "response", texts, prompt_variables=prompt_variables)
         case _:
             return {**client_event, "item": rewritten_item(client_event, texts)}
 

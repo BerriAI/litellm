@@ -506,6 +506,14 @@ class _ClientEventRoute(Enum):
     END_SESSION = auto()
 
 
+def _locked_settings_rejection(
+    transformation_config: BedrockRealtimeConfig, client_event: Mapping[str, JsonValue]
+) -> RealtimeSessionUpdateRejection | None:
+    if client_event.get("type") != "session.update":
+        return None
+    return transformation_config.locked_settings_rejection(client_event)
+
+
 async def _rejection_route(
     client_ws: RealtimeClientWebSocket,
     parsed_client_message: Mapping[str, JsonValue],
@@ -626,7 +634,9 @@ class BedrockRealtimeGuardrails:
         if event_type == "conversation.item.create":
             self._drop_next_response_create = False
         guarded_item: Final = realtime_guarded_item(
-            client_event, transformation_config.forwards_response_instructions()
+            client_event,
+            transformation_config.forwards_response_instructions(),
+            forwards_prompt_variables=transformation_config.forwards_prompt_variables(),
         )
         if guarded_item is None:
             return _ForwardClientEvent(message, client_event)
@@ -637,17 +647,18 @@ class BedrockRealtimeGuardrails:
                 return _ForwardClientEvent(message, client_event)
             case RealtimeGuardrailRewrite(texts=texts):
                 rewritten: Final = _json_dict(
-                    _CLIENT_MESSAGE_ADAPTER.validate_python(rewritten_event(client_event, texts))
+                    _CLIENT_MESSAGE_ADAPTER.validate_python(
+                        rewritten_event(
+                            client_event, texts, prompt_variables=transformation_config.forwards_prompt_variables()
+                        )
+                    )
                 )
                 return _ForwardClientEvent(json.dumps(rewritten), rewritten)
+            case RealtimeGuardrailBlock() | RealtimeGuardrailUnavailable() if (
+                locked := _locked_settings_rejection(transformation_config, client_event)
+            ) is not None:
+                return await _rejection_route(client_ws, client_event, locked)
             case RealtimeGuardrailBlock() as block:
-                locked: Final = (
-                    transformation_config.locked_settings_rejection(client_event)
-                    if event_type == "session.update"
-                    else None
-                )
-                if locked is not None:
-                    return await _rejection_route(client_ws, client_event, locked)
                 return await self._route_blocked_item(block, guarded_item, client_ws, forward_to_bedrock, turn_limits)
             case RealtimeGuardrailUnavailable():
                 await close_after_guardrail_outage(client_ws)

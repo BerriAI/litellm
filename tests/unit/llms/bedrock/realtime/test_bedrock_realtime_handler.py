@@ -1889,6 +1889,19 @@ class SystemSkippingGuardrail(BlockedWordGuardrail):
     skip_system_message_in_guardrail: Final = True
 
 
+class UnreachableOnWordGuardrail(BlockedWordGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(self.blocked_word in text for text in inputs["texts"]):
+            raise ConnectionError("guardrail service unreachable")
+        return inputs
+
+
 class CrashingGuardrail(BlockedWordGuardrail):
     async def apply_guardrail(
         self,
@@ -2248,8 +2261,9 @@ class TestBedrockRealtimeGuardrails:
         assert any("audioInput" in event for event in self._bedrock_events(stream)), "the response.create runs"
 
     @pytest.mark.asyncio
-    async def test_a_blocked_session_update_after_the_prompt_starts_gets_novas_refusal_not_a_violation(
-        self, stub_aws_models: None
+    @pytest.mark.parametrize("guardrail_type", (BlockedWordGuardrail, UnreachableOnWordGuardrail), ids=("block", "outage"))
+    async def test_a_session_update_nova_refuses_after_the_prompt_starts_gets_that_refusal_whatever_its_screen(
+        self, stub_aws_models: None, guardrail_type: type[BlockedWordGuardrail]
     ) -> None:
         late_update: Final = json.dumps(
             {"type": "session.update", "event_id": "evt_late", "session": {"instructions": self.BLOCKED_TEXT}}
@@ -2262,7 +2276,13 @@ class TestBedrockRealtimeGuardrails:
                 late_update,
                 self._user_text(self.CLEAN_TEXT),
             ],
-            self._guardrail(end_session_after_n_fails=1),
+            guardrail_type(
+                "hunter2",
+                guardrail_name="no_secrets",
+                event_hook=GuardrailEventHooks.pre_call,
+                default_on=True,
+                end_session_after_n_fails=1,
+            ),
             logging_obj=FakeLogging(),
         )
 
@@ -2270,6 +2290,28 @@ class TestBedrockRealtimeGuardrails:
         assert [(error["code"], error["event_id"]) for error in errors] == [("session_update_not_applied", "evt_late")]
         assert self._text_inputs(stream) == [self.CLEAN_TEXT, self.CLEAN_TEXT]
         assert self._system_prompts(stream) == ["Be brief."]
+
+    @pytest.mark.asyncio
+    async def test_stored_prompt_variables_nova_never_reads_are_not_screened(self, stub_aws_models: None) -> None:
+        update: Final = json.dumps(
+            {
+                "type": "session.update",
+                "session": {
+                    "instructions": "Be brief.",
+                    "prompt": {"id": "pmpt_1", "variables": {"secret": self.BLOCKED_TEXT}},
+                },
+            }
+        )
+
+        stream, client_ws = await self._forward_client(
+            [update, self._user_text(self.CLEAN_TEXT)],
+            self._guardrail(end_session_after_n_fails=1),
+            logging_obj=FakeLogging(),
+        )
+
+        assert self._guardrail_errors(client_ws) == []
+        assert self._system_prompts(stream) == ["Be brief."]
+        assert self._text_inputs(stream) == [self.CLEAN_TEXT]
 
     @pytest.mark.asyncio
     async def test_instructions_pass_a_guardrail_that_skips_system_messages(self, stub_aws_models: None) -> None:

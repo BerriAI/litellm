@@ -3677,9 +3677,32 @@ class _BlockedWordGuardrail(CustomGuardrail):
         return inputs
 
 
+class _UnreachableOnWordGuardrail(_BlockedWordGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLogging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any(self.word in text for text in inputs.get("texts", [])):
+            raise ConnectionError("guardrail service unreachable")
+        return inputs
+
+
+_SCREENING_GUARDRAILS: Final = (
+    pytest.param(lambda: _BlockedWordGuardrail("hunter2", end_session_after_n_fails=1), id="block"),
+    pytest.param(lambda: _UnreachableOnWordGuardrail("hunter2"), id="outage"),
+)
+
 _LIVE_CONFIGS: Final = (
-    pytest.param(lambda: GeminiRealtimeConfig(), id="gemini"),
-    pytest.param(lambda: VertexAIRealtimeConfig(access_token="tok", project="proj", location="us-central1"), id="vertex"),
+    pytest.param(lambda drop_params: GeminiRealtimeConfig(drop_params=drop_params), id="gemini"),
+    pytest.param(
+        lambda drop_params: VertexAIRealtimeConfig(
+            access_token="tok", project="proj", location="us-central1", drop_params=drop_params
+        ),
+        id="vertex",
+    ),
 )
 
 _USER_TEXT: Final = json.dumps(
@@ -3702,6 +3725,7 @@ async def _relay_to_live(
     config: GeminiRealtimeConfig,
     guardrail: CustomGuardrail,
     client_messages: Sequence[str],
+    model: str = "gemini-live-2.5-flash",
 ) -> _LiveRelay:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
@@ -3712,9 +3736,7 @@ async def _relay_to_live(
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
 
-    await RealTimeStreaming(
-        client_ws, backend_ws, MagicMock(), provider_config=config, model="gemini-live-2.5-flash"
-    ).client_ack_messages()
+    await RealTimeStreaming(client_ws, backend_ws, MagicMock(), provider_config=config, model=model).client_ack_messages()
 
     return _LiveRelay(
         to_client=tuple(json.loads(call.args[0]) for call in client_ws.send_text.await_args_list),
@@ -3726,12 +3748,12 @@ async def _relay_to_live(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
 async def test_live_response_create_instructions_are_not_refused_since_live_never_reads_them(
-    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[], GeminiRealtimeConfig]
+    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[bool], GeminiRealtimeConfig]
 ) -> None:
     response_create: Final = json.dumps({"type": "response.create", "response": {"instructions": "say hunter2"}})
 
     relayed: Final = await _relay_to_live(
-        monkeypatch, make_config(), _BlockedWordGuardrail("hunter2"), [_USER_TEXT, response_create]
+        monkeypatch, make_config(False), _BlockedWordGuardrail("hunter2"), [_USER_TEXT, response_create]
     )
 
     assert [event for event in relayed.to_client if event["type"] == "error"] == []
@@ -3740,21 +3762,119 @@ async def test_live_response_create_instructions_are_not_refused_since_live_neve
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
-async def test_live_answers_a_blocked_late_session_update_with_its_own_refusal_and_counts_no_violation(
-    monkeypatch: pytest.MonkeyPatch, make_config: Callable[[], GeminiRealtimeConfig]
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+@pytest.mark.parametrize(
+    ("drop_params", "client_errors"),
+    ((False, (("session_update_not_applied", "evt_late"),)), (True, ())),
+    ids=("drop_params_off", "drop_params_on"),
+)
+async def test_live_answers_a_late_session_update_it_never_applies_the_usual_way_whatever_its_instructions_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+    drop_params: bool,
+    client_errors: tuple[tuple[str, str], ...],
 ) -> None:
     late_update: Final = json.dumps(
         {"type": "session.update", "event_id": "evt_late", "session": {"instructions": "say hunter2"}}
     )
 
     relayed: Final = await _relay_to_live(
-        monkeypatch,
-        make_config(),
-        _BlockedWordGuardrail("hunter2", end_session_after_n_fails=1),
-        [_USER_TEXT, late_update, _USER_TEXT],
+        monkeypatch, make_config(drop_params), make_guardrail(), [_USER_TEXT, late_update, _USER_TEXT]
     )
 
     errors: Final = [event["error"] for event in relayed.to_client if event["type"] == "error"]
-    assert [(error["code"], error["event_id"]) for error in errors] == [("session_update_not_applied", "evt_late")]
+    assert tuple((error["code"], error.get("event_id")) for error in errors) == client_errors
     assert not relayed.backend_closed
     assert [next(iter(frame)) for frame in relayed.to_backend] == ["setup", "clientContent", "clientContent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_refuses_a_setup_update_it_cannot_honor_the_usual_way_whatever_its_instructions_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    unsupported_update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "event_id": "evt_unsupported",
+            "session": {"instructions": "say hunter2", "reasoning": {"effort": "high"}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch, make_config(False), make_guardrail(), [unsupported_update, _USER_TEXT]
+    )
+
+    errors: Final = [event["error"] for event in relayed.to_client if event["type"] == "error"]
+    assert [(error["code"], error["param"], error.get("event_id")) for error in errors] == [
+        ("invalid_value", "session.reasoning.effort", "evt_unsupported")
+    ]
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_screens_an_update_whose_refused_voice_the_relay_replaces_before_live_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"instructions": "say hunter2", "voice": _DOCUMENTED_VOICE, "audio": {"output": {"voice": "Nova"}}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(
+        monkeypatch,
+        make_config(False),
+        make_guardrail(),
+        [update, _USER_TEXT],
+        model="gemini-2.5-flash-native-audio-preview-12-2025",
+    )
+
+    assert [frame for frame in relayed.to_backend if "hunter2" in json.dumps(frame)] == []
+    assert [event["error"].get("param") for event in relayed.to_client if event["type"] == "error"] == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_screens_an_update_the_relay_cannot_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps({"type": "session.update", "session": {"instructions": "say hunter2", "modalities": [1]}})
+
+    relayed: Final = await _relay_to_live(monkeypatch, make_config(False), make_guardrail(), [update, _USER_TEXT])
+
+    assert [frame for frame in relayed.to_backend if "hunter2" in json.dumps(frame)] == []
+    assert [event["error"].get("param") for event in relayed.to_client if event["type"] == "error"] == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
+@pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
+async def test_live_does_not_screen_stored_prompt_variables_it_never_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[[bool], GeminiRealtimeConfig],
+    make_guardrail: Callable[[], CustomGuardrail],
+) -> None:
+    update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"instructions": "Be brief.", "prompt": {"id": "pmpt_1", "variables": {"city": "hunter2"}}},
+        }
+    )
+
+    relayed: Final = await _relay_to_live(monkeypatch, make_config(False), make_guardrail(), [update, _USER_TEXT])
+
+    assert [event["type"] for event in relayed.to_client] == ["session.updated"]
+    assert not relayed.backend_closed

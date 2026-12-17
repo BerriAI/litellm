@@ -221,14 +221,24 @@ def _setting_names(settings: Iterable[_ZoomSetting]) -> str:
     return ", ".join(f"session.{'.'.join(setting.path)}" for setting in settings)
 
 
+def _unhonored_settings(session: Mapping[str, object]) -> tuple[_ZoomSetting, ...]:
+    return tuple(setting for setting in _ZOOM_SETTINGS if not setting.honored(_setting(session, setting.path)))
+
+
+def _refused_settings(unhonored: tuple[_ZoomSetting, ...], *, drop_params: bool) -> tuple[_ZoomSetting, ...]:
+    return unhonored if not drop_params else tuple(setting for setting in unhonored if not setting.droppable)
+
+
+def zoom_refuses_session(session: Mapping[str, object], *, drop_params: bool) -> bool:
+    return bool(_refused_settings(_unhonored_settings(session), drop_params=drop_params))
+
+
 def zoom_honored_session(session: Mapping[str, object], *, drop_params: bool) -> Mapping[str, object]:
     """The session with every setting Zoom cannot honor refused, or with drop_params, dropped"""
-    unhonored: Final = tuple(
-        setting for setting in _ZOOM_SETTINGS if not setting.honored(_setting(session, setting.path))
-    )
+    unhonored: Final = _unhonored_settings(session)
     if not unhonored:
         return session
-    refused: Final = unhonored if not drop_params else tuple(setting for setting in unhonored if not setting.droppable)
+    refused: Final = _refused_settings(unhonored, drop_params=drop_params)
     if refused:
         hint: Final = (
             ". Set drop_params to drop unsupported settings instead"

@@ -6883,6 +6883,23 @@ async def test_later_ga_session_update_without_turn_detection_is_forwarded_witho
     assert later == {"type": "realtime", "instructions": "later"}
 
 
+@pytest.mark.asyncio
+async def test_ga_session_update_whose_session_is_not_an_object_reaches_the_backend_as_sent() -> None:
+    update: Final = json.dumps({"type": "session.update", "session": "hello"})
+    client_ws: Final = AsyncMock()
+    client_ws.scope = {"headers": []}
+    client_ws.receive_text = AsyncMock(side_effect=[update, ConnectionClosed(None, None)])
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    logging_obj: Final = MagicMock()
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+
+    await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
+
+    assert [call.args[0] for call in backend_ws.send.await_args_list] == [update]
+
+
 _XAI_TYPED_VAD_SESSION: Final = {
     "type": "realtime",
     "audio": {"input": {"turn_detection": {"type": "server_vad", "silence_duration_ms": 700}}},

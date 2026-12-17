@@ -6,7 +6,7 @@ This requires websockets, and is currently only supported on LiteLLM Proxy.
 
 import asyncio
 import ssl
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from pydantic import TypeAdapter
@@ -199,6 +199,12 @@ class OpenAIRealtime(OpenAIChatCompletion):
     def _forwards_response_instructions(self, *, drop_params: bool) -> bool:
         return True
 
+    def _forwards_prompt_variables(self) -> bool:
+        return True
+
+    def _session_update_refusal(self, *, drop_params: bool) -> Callable[[Mapping[str, object]], bool] | None:
+        return None
+
     async def async_realtime(
         self,
         model: str,
@@ -275,6 +281,8 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     drop_params=drop_params,
                     listens_only=bool((query_params or {}).get("call_id")),
                     forwards_response_instructions=self._forwards_response_instructions(drop_params=drop_params),
+                    forwards_prompt_variables=self._forwards_prompt_variables(),
+                    refuses_session_update=self._session_update_refusal(drop_params=drop_params),
                 )
                 await realtime_streaming.bidirectional_forward()
 
