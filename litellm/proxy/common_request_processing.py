@@ -2662,8 +2662,9 @@ def _override_openai_response_model(
     including dict responses with no `model` key.
 
     Exceptions:
-    1. If a fallback occurred (indicated by x-litellm-attempted-fallbacks header),
-       we preserve the actual model that was used (the fallback model).
+    1. If a fallback to another model group occurred (x-litellm-attempted-fallbacks > 0 and
+       x-litellm-model-group is not the requested model), we preserve the actual model that
+       was used (the fallback model). An order fallback stays in the requested group.
     2. If the request was to an Azure Model Router, we preserve the actual model
        that was used (e.g., gpt-5-nano-2025-08-07) instead of the router model.
     3. If this was a fastest_response batch completion, use the winning model's
@@ -2679,7 +2680,8 @@ def _override_openai_response_model(
         # Check if a fallback occurred - if so, preserve the actual model used
         fallback_headers: Final = hidden_params.get("additional_headers", {}) or {}
         attempted_fallbacks: Final = fallback_headers.get("x-litellm-attempted-fallbacks", None)
-        if attempted_fallbacks is not None and attempted_fallbacks > 0:
+        serving_model_group: Final = fallback_headers.get("x-litellm-model-group")
+        if attempted_fallbacks is not None and attempted_fallbacks > 0 and serving_model_group != requested_model:
             verbose_proxy_logger.debug(
                 "%s: fallback detected (attempted_fallbacks=%d), preserving actual model used instead of overriding to requested model.",
                 log_context,
@@ -2690,15 +2692,14 @@ def _override_openai_response_model(
         # For fastest_response batch completions, use the winning model's group
         # name rather than the comma-separated list the client sent.
         if hidden_params.get("fastest_response_batch_completion"):
-            winning_model: Final = fallback_headers.get("x-litellm-model-group")
-            if winning_model:
+            if serving_model_group:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected, using winning model group=%r instead of requested=%r.",
                     log_context,
-                    winning_model,
+                    serving_model_group,
                     requested_model,
                 )
-                requested_model = winning_model
+                requested_model = serving_model_group
             else:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected but no model group header found, preserving actual model from response.",
