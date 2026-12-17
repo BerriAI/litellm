@@ -453,12 +453,12 @@ async def test_a_dismissed_prompt_cache_incident_stays_the_only_one_for_its_conf
 @pytest.mark.asyncio
 async def test_daily_summaries_carry_only_latency_and_reliability_alerts(alerts: Alerts) -> None:
     for kind in ("latency", "reliability"):
-        sent = await alerts.repository.record(alerts.detection(kind))
+        sent: Final = await alerts.repository.record(alerts.detection(kind))
         assert [summary.id for summary in await alerts.repository.summaries(int(sent.id) - 1, int(sent.id))] == [
             sent.id
         ], kind
     for kind in ("spend", "traffic", "prompt_cache"):
-        left_out = await alerts.repository.record(alerts.detection(kind))
+        left_out: Final = await alerts.repository.record(alerts.detection(kind))
         assert await alerts.repository.summaries(int(left_out.id) - 1, int(left_out.id)) == (), kind
 
 
@@ -512,7 +512,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
 
     destination: Final = f"test:{alerts.resource_id}"
     notifier: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
-    first: Final = await alerts.repository.record(alerts.detection())
+    first: Final = await alerts.repository.record(alerts.detection("latency"))
     now: Final = first.created_at + timedelta(minutes=1)
     delivered: Final[list[str]] = []  # mutable-ok: captures the external delivery boundary
 
@@ -526,7 +526,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
     await notifier.deliver(destination, send, now)
     assert len(delivered) == 1
     for day in range(1, 8):
-        await alerts.repository.record(alerts.detection(day=day))
+        await alerts.repository.record(alerts.detection("latency", day))
     restarted: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
     await restarted.deliver(destination, send, now + timedelta(hours=23))
     assert len(delivered) == 1
@@ -552,7 +552,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    saved: Final = await alerts.repository.record(alerts.detection())
+    saved: Final = await alerts.repository.record(alerts.detection("latency"))
     delivered: Final[list[tuple[AlertSummary, ...]]] = []  # mutable-ok: captures the external delivery boundary
 
     async def send(rows: Sequence[AlertSummary], receipt: str) -> bool:
@@ -563,7 +563,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     now: Final = saved.created_at + timedelta(days=2)
     await notifier.deliver(f"test:{alerts.resource_id}", send, now)
     assert delivered == []
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     await notifier.deliver(f"test:{alerts.resource_id}", send, now + timedelta(minutes=5))
     assert tuple(row.id for row in delivered[0]) == (recent.id,)
 
@@ -574,8 +574,8 @@ async def test_failed_first_summary_does_not_replay_old_alerts_on_retry(alerts: 
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    old: Final = await alerts.repository.record(alerts.detection())
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    old: Final = await alerts.repository.record(alerts.detection("latency"))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     now: Final = recent.created_at + timedelta(days=2)
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now, int(recent.id)))
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now - timedelta(days=2), int(old.id)))
