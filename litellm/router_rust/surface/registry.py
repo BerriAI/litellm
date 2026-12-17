@@ -189,6 +189,13 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
+_FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_NON_FLAT_TOKEN_PRICING_FIELDS: Final = (
+    "cost_per_second",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "tiered_pricing",
+)
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -419,6 +426,24 @@ def _inherited_base_rates_for_service_tier_only(
     }
 
 
+def _inherited_flat_token_rates(
+    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
+) -> Mapping[str, object]:
+    """The flat input and output rates a custom-priced entry leaves unset, read from the backend model's cost map
+    row. An explicit 0 is a set price and stays."""
+    missing_fields: Final = tuple(field for field in _FLAT_TOKEN_RATE_FIELDS if model_info.get(field) is None)
+    if not missing_fields or declares_ptu(model_info):
+        return {}
+    if any(model_info.get(field) is not None for field in _NON_FLAT_TOKEN_PRICING_FIELDS):
+        return {}
+    if all(model_info.get(field) is None for field in CustomPricingLiteLLMParams.model_fields):
+        return {}
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
+    if backend_entry is None:
+        return {}
+    return {field: backend_entry[field] for field in missing_fields if backend_entry.get(field) is not None}
+
+
 def _inherited_tiered_output_rate(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -574,10 +599,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
     }
     off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
+    flat: Final = {**off_peak, **_inherited_flat_token_rates(host, off_peak, rates_model, provider)}
     cached: Final = (
-        {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
-        if off_peak.get("input_cost_per_token") is not None
-        else off_peak
+        {**flat, **_inherited_cache_pricing(host, flat, rates_model, provider)}
+        if flat.get("input_cost_per_token") is not None
+        else flat
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
