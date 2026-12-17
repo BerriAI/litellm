@@ -58,26 +58,43 @@ async def test_uniform_pick_when_every_configured_weight_is_zero():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", [
-    "get_available_deployment", "async_get_available_deployment",
-    "get_available_deployment_for_pass_through", "async_get_available_deployment_for_pass_through",
-])
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "get_available_deployment",
+        "async_get_available_deployment",
+        "get_available_deployment_for_pass_through",
+        "async_get_available_deployment_for_pass_through",
+    ],
+)
 async def test_scoped_weights_are_request_local_and_respect_eligibility(selector: str) -> None:
-    router = Router(model_list=[
-        {
-            **_deployment(deployment_id, {
-                "weight": 100 if deployment_id == "global" else 0, "use_in_pass_through": True,
-            }),
-            "model_name": f"model_name_{team_id}_{deployment_id}",
-            "model_info": {
-                "id": deployment_id, "team_id": team_id, "team_public_model_name": "test-model", "blocked": blocked,
-            },
-        }
-        for deployment_id, team_id, blocked in (
-            ("global", "team-a", False), ("scoped", "team-a", False),
-            ("blocked", "team-a", True), ("foreign", "other-team", False),
-        )
-    ], num_retries=0)
+    router = Router(
+        model_list=[
+            {
+                **_deployment(
+                    deployment_id,
+                    {
+                        "weight": 100 if deployment_id == "global" else 0,
+                        "use_in_pass_through": True,
+                    },
+                ),
+                "model_name": f"model_name_{team_id}_{deployment_id}",
+                "model_info": {
+                    "id": deployment_id,
+                    "team_id": team_id,
+                    "team_public_model_name": "test-model",
+                    "blocked": blocked,
+                },
+            }
+            for deployment_id, team_id, blocked in (
+                ("global", "team-a", False),
+                ("scoped", "team-a", False),
+                ("blocked", "team-a", True),
+                ("foreign", "other-team", False),
+            )
+        ],
+        num_retries=0,
+    )
 
     for weights, expected in (
         ({"test-model": {"global": 0, "scoped": 100, "blocked": 100, "foreign": 100}}, "scoped"),
@@ -108,8 +125,24 @@ def test_scoped_weights_approximate_the_configured_split() -> None:
 
 @pytest.mark.parametrize(
     "metric",
-    [{"weight": -1}, {"weight": -0.5}, {"weight": float("nan")}, {"weight": float("inf")}, {"rpm": -5}, {"tpm": -5}],
-    ids=["weight-negative", "weight-negative-float", "weight-nan", "weight-inf", "rpm-negative", "tpm-negative"],
+    [
+        {"weight": -1},
+        {"weight": -0.5},
+        {"weight": float("nan")},
+        {"weight": float("inf")},
+        {"rpm": -5},
+        {"tpm": -5},
+        {"rpm": "-5"},
+    ],
+    ids=[
+        "weight-negative",
+        "weight-negative-float",
+        "weight-nan",
+        "weight-inf",
+        "rpm-negative",
+        "tpm-negative",
+        "rpm-negative-string",
+    ],
 )
 def test_router_rejects_a_negative_or_non_finite_shuffle_metric(metric: LiteLLMParamsTypedDict) -> None:
     with pytest.raises(ValidationError, match=next(iter(metric))):
@@ -149,3 +182,16 @@ def test_simple_shuffle_refuses_an_unvalidated_negative_or_non_finite_metric(met
 
     with pytest.raises(ValueError, match=metric):
         simple_shuffle(lambda _: None, candidates, "group", None)
+
+
+def test_router_skips_a_stored_deployment_with_a_negative_weight_and_serves_the_rest() -> None:
+    router = Router(
+        model_list=[_deployment("invalid", {"weight": -1}), _deployment("valid", {"weight": 1})],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        ignore_invalid_deployments=True,
+    )
+
+    picked = {router.get_available_deployment(model="test-model")["model_info"]["id"] for _ in range(50)}
+
+    assert picked == {"valid"}

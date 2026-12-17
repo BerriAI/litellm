@@ -407,20 +407,3 @@ def test_reject_server_owned_wif_params_names_each_openai_field(param_name: str)
 def test_reject_server_owned_wif_params_catches_the_array_form_key(param_name: str):
     with pytest.raises(ValueError, match=param_name):
         reject_server_owned_wif_params({f"{param_name}[]": "client-supplied"})
-
-
-@pytest.mark.parametrize(
-    "metric",
-    [{"weight": -1}, {"weight": float("nan")}, {"weight": float("inf")}, {"rpm": -5}, {"tpm": -5}],
-    ids=["weight-negative", "weight-nan", "weight-inf", "rpm-negative", "tpm-negative"],
-)
-def test_stored_litellm_params_drop_a_negative_or_non_finite_shuffle_metric(metric: dict[str, float]) -> None:
-    params: Final = LiteLLM_Params.model_validate({"model": "gpt-4o", **metric})
-
-    assert getattr(params, next(iter(metric))) is None
-
-
-def test_stored_litellm_params_keep_valid_shuffle_metrics() -> None:
-    params: Final = LiteLLM_Params.model_validate({"model": "gpt-4o", "weight": 0.5, "rpm": 0, "tpm": "7"})
-
-    assert (params.weight, params.rpm, params.tpm) == (0.5, 0, 7)

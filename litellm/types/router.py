@@ -601,12 +601,12 @@ def _none_when_malformed_outside_strict_validation(
 def _refuse_negative_or_non_finite_number(
     value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
 ) -> object:
-    if not isinstance(value, (int, float)) or (math.isfinite(value) and value >= 0):
-        return _OPAQUE_VALUE.validate_python(handler(value))
-    if info.context is _STRICT_LITELLM_PARAMS:
+    validated: Final = _OPAQUE_VALUE.validate_python(handler(value))
+    if info.context is not _STRICT_LITELLM_PARAMS or not isinstance(validated, (int, float)):
+        return validated
+    if not math.isfinite(validated) or validated < 0:
         raise ValueError("must be a finite number >= 0")
-    verbose_logger.warning("Ignoring deployment %s=%r: it must be a finite number >= 0", info.field_name, value)
-    return None
+    return validated
 
 
 def assign_litellm_param_strictly(params: BaseModel, name: str, value: object) -> None:
