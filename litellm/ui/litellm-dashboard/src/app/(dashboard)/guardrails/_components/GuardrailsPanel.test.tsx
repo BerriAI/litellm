@@ -246,4 +246,20 @@ describe("GuardrailsPanel", () => {
       expect(await screen.findByText("Mock Guardrail Table")).toBeInTheDocument();
     });
   });
+
+  describe("non-admin guardrails view", () => {
+    it("should default non-admin users to the Submitted Guardrails tab and skip fetching admin guardrails", () => {
+      renderWithProviders(<GuardrailsPanel accessToken="test-token" userRole="Internal User" />);
+
+      expect(screen.getByText("Mock Team Guardrails Tab")).toBeInTheDocument();
+      expect(screen.queryByText("Mock Guardrail Table")).not.toBeInTheDocument();
+      expect(getGuardrailsList).not.toHaveBeenCalled();
+    });
+
+    it("should hide the Add New Guardrail button for view-only admins", () => {
+      renderWithProviders(<GuardrailsPanel accessToken="test-token" userRole="admin" isViewOnly />);
+
+      expect(screen.queryByRole("button", { name: /add new guardrail/i })).not.toBeInTheDocument();
+    });
+  });
 });

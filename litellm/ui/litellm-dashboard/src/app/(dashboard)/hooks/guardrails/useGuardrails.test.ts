@@ -292,4 +292,22 @@ describe("useGuardrails", () => {
     expect(result.current.data?.globalGuardrailNames).toEqual(new Set(["global-guard-a", "global-guard-b"]));
     expect(result.current.data?.optionalGuardrailNames).toEqual(new Set(["optional-guard-a", "optional-guard-b"]));
   });
+
+  it("should not fetch guardrails for Internal Viewer role", () => {
+    mockUseAuthorized.mockReturnValue({
+      accessToken: "test-access-token",
+      userId: "test-user-id",
+      userRole: "Internal Viewer",
+      token: "test-token",
+      userEmail: "viewer@example.com",
+      premiumUser: false,
+      disabledPersonalKeyCreation: null,
+      showSSOBanner: false,
+    });
+
+    const { result } = renderHook(() => useGuardrails(), { wrapper });
+
+    expect(result.current.fetchStatus).toBe("idle");
+    expect(getGuardrailsList).not.toHaveBeenCalled();
+  });
 });

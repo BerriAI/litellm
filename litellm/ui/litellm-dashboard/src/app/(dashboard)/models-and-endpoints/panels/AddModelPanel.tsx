@@ -19,16 +19,17 @@ import { useProviderFields } from "@/app/(dashboard)/hooks/providers/useProvider
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { buildDecisionCatalog } from "@/lib/decisionModels";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const PREFILL_URL_PARAMS = { provider: parseAsString, litellm_model: parseAsString };
 
 export default function AddModelPanel() {
-  const { accessToken } = useAuthorized();
+  const { accessToken, userRole } = useAuthorized();
   const { form, rules } = useDeploymentForm(deploymentDefaults);
   const registry = useMountRegistry();
   const queryClient = useQueryClient();
   const { data: modelCostMapData } = useModelCostMap(true, true);
-  const { data: credentialsResponse } = useCredentials();
+  const { data: credentialsResponse } = useCredentials({ enabled: isProxyAdminRole(userRole ?? "") });
   const { data: teams } = useTeams();
   const [selectedProvider, setSelectedProvider] = useState<string | null>(Providers.Anthropic);
   const [{ provider: prefillProviderSlug, litellm_model: prefillModel }, setPrefillParams] =

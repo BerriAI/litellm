@@ -12,11 +12,11 @@ export const readsEveryApp = (userRole: string, isViewOnly: boolean): boolean =>
 export const grantedAppsFailed = (error: unknown): boolean =>
   error != null && !(error instanceof ApiError && error.status === 403);
 
-export function useGrantedApps() {
+export function useGrantedApps({ enabled = true }: { enabled?: boolean } = {}) {
   const { accessToken, userRole, isViewOnly } = useAuthorized();
   const isProxyAdmin = readsEveryApp(userRole, isViewOnly);
-  const enabled = Boolean(accessToken) && !isProxyAdmin;
-  const query = { queryKey: grantedAppsKey, queryFn: () => loadApps(), enabled, retry: false };
+  const queryEnabled = enabled && Boolean(accessToken) && !isProxyAdmin;
+  const query = { queryKey: grantedAppsKey, queryFn: () => loadApps(), enabled: queryEnabled, retry: false };
   const apps = useQuery(query);
   const hasGrant = (apps.data?.length ?? 0) > 0;
   const failed = grantedAppsFailed(apps.error);

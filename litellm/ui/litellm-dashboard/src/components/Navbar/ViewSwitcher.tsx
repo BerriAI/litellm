@@ -1,6 +1,6 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
-import React from "react";
+import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePathname, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
@@ -118,7 +118,10 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
 
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
   const chatHref = uiHref(uiSettings?.values?.enable_new_chat_ui ? CHAT_PAGE : CHAT);
-  const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const { isProxyAdmin, opensCustomerManagement } = useGrantedApps({
+    enabled: dropdownOpen || mode === CUSTOMER_PORTAL,
+  });
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
   const isChatRoute = isChatWorkspace(normalizedPathname);
@@ -230,7 +233,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   ];
 
   return (
-    <DropdownMenu>
+    <DropdownMenu open={dropdownOpen} onOpenChange={setDropdownOpen}>
       <WorkspaceSwitcherTrigger
         activeLabel={activeLabel}
         className={className}
