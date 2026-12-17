@@ -288,5 +288,34 @@ def test_gpt_image_usage_with_output_breakdown_keeps_input_cache_modalities(
     ) == pytest.approx(expected_input_cost + 10 * 3e-5)
 
 
+@pytest.mark.parametrize(
+    ("provider", "expected_input_cost"),
+    (
+        ("openai", 4 * 1.25e-6 + 6 * 2e-6),
+        ("azure", 4 * 1.25e-6 + 6 * 2e-6),
+        ("minimax", 10 * 1.25e-6),
+    ),
+)
+def test_fully_cached_image_usage_without_split_infers_modalities_only_for_openai_and_azure(
+    provider: str, expected_input_cost: float
+) -> None:
+    from litellm.cost.image.providers.openai import cost_calculator
+
+    response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
+    response.usage = ImageUsage(
+        input_tokens=10,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=4, image_tokens=6, cached_tokens=10),
+        output_tokens=10,
+        total_tokens=20,
+    )
+
+    assert cost_calculator(
+        model="gpt-image-cache-probe",
+        image_response=response,
+        custom_llm_provider=provider,
+        model_info=_CACHE_PROBE_PRICES,
+    ) == pytest.approx(expected_input_cost + 10 * 3e-5)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

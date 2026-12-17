@@ -17,6 +17,8 @@ from litellm.cost.shared.image_token_cost import (
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import ImageResponse, ModelInfo, Usage
 
+_FULL_CACHE_SPLIT_PROVIDERS: Final = frozenset({"openai", "azure"})
+
 
 def cost_calculator(
     model: str,
@@ -79,7 +81,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
-            infer_full_cache_split=True,
+            infer_full_cache_split=provider in _FULL_CACHE_SPLIT_PROVIDERS,
         )
         if token_based_cost is not None:
             return token_based_cost
