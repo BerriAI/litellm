@@ -1,5 +1,7 @@
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import Final
 
 import pytest
@@ -40,7 +42,13 @@ class Postgres:
         row: Final = self.rows.get(credential)
         return row is not None and (row["user_id"] == user or row["team_id"] in _listed(managed))
 
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta) -> AsyncIterator["Postgres"]:
+        yield self
+
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        if "pg_advisory_xact_lock" in query:
+            return [{"locked": 1}]
         if '"LiteLLM_CredentialGrant" g' in query:
             held: Final = self.grants.get((args[0], args[1]))
             row: Final = self.rows.get(args[1])
@@ -104,6 +112,8 @@ class Gateway:
         return UserAPIKeyAuth(user_id=request.headers["x-user"], user_role=LitellmUserRoles(role))
 
     async def user(self, user_id: str) -> LiteLLM_UserTable | str:
+        if user_id == "outage":
+            return "unavailable"
         return (
             LiteLLM_UserTable(user_id=user_id, teams=self.teams[user_id]) if user_id in self.teams else "no_active_key"
         )
@@ -254,6 +264,7 @@ def test_only_the_owner_rotates_and_the_sandbox_gets_the_new_value(gateway: Gate
 
 def test_user_without_a_gateway_account_is_refused(gateway: Gateway) -> None:
     assert gateway.http.get("/scoped-credentials", headers={"x-user": "stranger"}).status_code == 403
+    assert gateway.http.get("/scoped-credentials", headers={"x-user": "outage"}).status_code == 503
     forged: Final = "/scoped-credentials/sandboxes/Box%0Aforged"
     assert gateway.http.put(forged, json={"credentials": []}, headers=_BOB).status_code == 422
 

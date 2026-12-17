@@ -55,6 +55,8 @@ class Member:
 
 async def load_member(user_id: str | None, admin: bool) -> Member:
     user: Final = await load_active_user_by_id(user_id) if user_id else None
+    if isinstance(user, str) and user != "no_active_key":
+        raise HTTPException(503, "Credential storage unavailable")
     if user is None or isinstance(user, str):
         raise HTTPException(403, "Sign in with a LiteLLM account to use credentials.")
     return Member(user.user_id, tuple(user.teams), tuple(user.teams) if admin else ())
