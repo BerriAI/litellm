@@ -212,13 +212,13 @@ describe("LoginPage submit payload", () => {
     expect(checkbox).toBeChecked();
 
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
-    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "sk-9876" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
     await user.click(screen.getByRole("button", { name: "Login" }));
 
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
     const expectedOptIn = {
       username: "admin",
-      password: "sk-9876",
+      password: "test-password",
       useV3: false,
       ossTelemetryOptIn: true,
     };
@@ -248,13 +248,13 @@ describe("LoginPage submit payload", () => {
     expect(checkbox).not.toBeChecked();
 
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
-    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "sk-9876" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
     await user.click(screen.getByRole("button", { name: "Login" }));
 
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
     const expectedOptOut = {
       username: "admin",
-      password: "sk-9876",
+      password: "test-password",
       useV3: false,
       ossTelemetryOptIn: false,
     };
