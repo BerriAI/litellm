@@ -42,6 +42,7 @@ from litellm.llms.base_llm.base_utils import (
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
+    decode_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -264,7 +265,7 @@ async def make_call(
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=await e.response.aread(),
+                message=decode_error_body(await e.response.aread(), e.response),
                 headers=error_headers,
             ),
             e.response,
@@ -330,7 +331,7 @@ def make_sync_call(
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=e.response.read(),
+                message=decode_error_body(e.response.read(), e.response),
                 headers=error_headers,
             ),
             e.response,
@@ -346,7 +347,7 @@ def make_sync_call(
         raise with_provider_reply(
             AnthropicError(
                 status_code=response.status_code,
-                message=response.read(),
+                message=decode_error_body(response.read(), response),
                 headers=response_headers,
             ),
             response,

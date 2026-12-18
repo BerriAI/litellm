@@ -17,7 +17,7 @@ from litellm import LlmProviders
 from litellm.litellm_core_utils.core_helpers import keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, decode_error_body
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -96,7 +96,7 @@ def make_sync_call(
     response: Final = client.post(api_base, headers=headers, data=data, stream=not fake_stream, timeout=timeout)
 
     if response.status_code != 200:
-        raise OpenAILikeError(status_code=response.status_code, message=response.read())
+        raise OpenAILikeError(status_code=response.status_code, message=decode_error_body(response.read(), response))
 
     if streaming_decoder is not None:
         completion_stream = streaming_decoder.iter_bytes(response.iter_bytes(chunk_size=1024))
