@@ -7128,6 +7128,58 @@ async def test_async_mock_streaming_request():
     assert complete_response == "LiteLLM is awesome", f"Unexpected response got {complete_response}"
 
 
+_MOCK_TOOL_CALLS: Final = (
+    {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "SF"}'}},
+    {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": '{"tz": "UTC"}'}},
+)
+_EXPECTED_MOCK_TOOL_CALLS: Final = [
+    ("call_a", "get_weather", '{"city": "SF"}'),
+    ("call_b", "get_time", '{"tz": "UTC"}'),
+]
+
+
+def _tool_call_fields(tool_calls) -> list[tuple[str, str, str]]:
+    return [(call.id, call.function.name, call.function.arguments) for call in tool_calls or []]
+
+
+def _rebuilt_choices(chunks) -> list[tuple[str, list[tuple[str, str, str]]]]:
+    return [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.stream_chunk_builder(chunks).choices
+    ]
+
+
+@pytest.mark.parametrize("n", [None, 2])
+def test_mock_tool_calls_reach_the_stream_like_the_non_streaming_response(n):
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": "checking",
+        "mock_tool_calls": list(_MOCK_TOOL_CALLS),
+        "n": n,
+    }
+    non_streaming: Final = [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.completion(**kwargs).choices
+    ]
+
+    assert non_streaming[0] == ("checking", _EXPECTED_MOCK_TOOL_CALLS)
+    assert _rebuilt_choices(list(litellm.completion(**kwargs, stream=True))) == non_streaming
+
+
+@pytest.mark.asyncio
+async def test_mock_tool_calls_reach_the_async_stream():
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="checking",
+        mock_tool_calls=list(_MOCK_TOOL_CALLS),
+        stream=True,
+    )
+
+    assert _rebuilt_choices([chunk async for chunk in stream]) == [("checking", _EXPECTED_MOCK_TOOL_CALLS)]
+
+
 def test_mock_request_n_greater_than_1():
     try:
         model = "gpt-3.5-turbo"

@@ -9610,12 +9610,31 @@ def mock_stream_usage_chunk(model_response: ModelResponseStream, model: str, pro
     )
 
 
+def mock_stream_tool_calls_chunk(
+    model_response: ModelResponseStream, mock_tool_calls: Sequence[Mapping[str, object]]
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=model_response.id,
+        model=model_response.model,
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    tool_calls=[{**tool_call, "index": index} for index, tool_call in enumerate(mock_tool_calls)],
+                ),
+            )
+        ],
+    )
+
+
 def mock_completion_streaming_obj(
     model_response: ModelResponseStream,
     mock_response: str | MockException | ModelResponseStream,
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    mock_tool_calls: Sequence[Mapping[str, object]] | None = None,
 ) -> Iterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9636,6 +9655,8 @@ def mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if mock_tool_calls:
+        yield mock_stream_tool_calls_chunk(model_response, mock_tool_calls)
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9646,6 +9667,7 @@ async def async_mock_completion_streaming_obj(
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    mock_tool_calls: Sequence[Mapping[str, object]] | None = None,
 ) -> AsyncIterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9666,6 +9688,8 @@ async def async_mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if mock_tool_calls:
+        yield mock_stream_tool_calls_chunk(model_response, mock_tool_calls)
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
