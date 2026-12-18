@@ -12,7 +12,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.content_filter_data import POLICY_TEMPLATES_DIR
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import SemanticGuardRouteLoader
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import SemanticGuardrail
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, EmbeddingResponse
 
 
 class TestRouteLoader:
@@ -580,30 +580,35 @@ def test_empty_routes_raises() -> None:
         )
 
 
+def _unit_embeddings(input: list[str], **_: object) -> EmbeddingResponse:
+    return EmbeddingResponse(data=[{"embedding": [1.0, 0.0], "index": index} for index, _ in enumerate(input)])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("call_type", "data", "expected_router_calls"),
+    ("call_type", "data", "expected_encoded"),
     [
-        (CallTypes.acompletion.value, {"messages": [{"role": "user", "content": "first second"}]}, 1),
-        (CallTypes.aembedding.value, {"input": ["first", "second"]}, 0),
-        (CallTypes.embedding.value, {"input": "first second"}, 0),
+        (CallTypes.acompletion.value, {"messages": [{"role": "user", "content": "first second"}]}, [["first second"]]),
+        (CallTypes.aembedding.value, {"input": ["first", "second"]}, []),
+        (CallTypes.embedding.value, {"input": "first second"}, []),
     ],
 )
 async def test_pre_call_hook_matches_chat_text_and_skips_embedding_input(
-    call_type: str, data: dict[str, object], expected_router_calls: int, monkeypatch: pytest.MonkeyPatch
+    call_type: str, data: dict[str, object], expected_encoded: list[list[str]]
 ) -> None:
-    semantic_router: Final = MagicMock(return_value=None)
-    monkeypatch.setattr(SemanticGuardRouteLoader, "build_semantic_router", MagicMock(return_value=semantic_router))
+    llm_router: Final = MagicMock()
+    llm_router.embedding.side_effect = _unit_embeddings
     guardrail: Final = SemanticGuardrail(
         guardrail_name="semantic",
-        llm_router=MagicMock(),
+        llm_router=llm_router,
         embedding_model="text-embedding-3-small",
-        similarity_threshold=0.75,
-        route_templates=["prompt_injection"],
+        similarity_threshold=2.0,
+        custom_routes=[{"route_name": "blocked", "utterances": ["blocked text"]}],
     )
+    llm_router.embedding.reset_mock()
 
     await guardrail.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type=call_type
     )
 
-    assert semantic_router.call_count == expected_router_calls
+    assert [call.kwargs["input"] for call in llm_router.embedding.call_args_list] == expected_encoded
