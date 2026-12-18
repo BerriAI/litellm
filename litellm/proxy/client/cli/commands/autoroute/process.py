@@ -16,9 +16,8 @@ from typing import Final
 
 import click
 import requests
+from dotenv import dotenv_values
 from pydantic import TypeAdapter, ValidationError
-
-from litellm._process_defaults import load_dev_dotenv
 
 from ..up import UpError, secure_create
 
@@ -145,20 +144,40 @@ def _start_folder() -> Path | None:
         return None
 
 
-def _search_reaches_home_dotenv(start_folder: Path | None) -> bool:
-    if start_folder is None:
-        return False
+def _search_reaches_home_dotenv(start_folder: Path) -> bool:
     nearest: Final = next(
         (folder / ".env" for folder in (start_folder, *start_folder.parents) if os.path.isfile(folder / ".env")), None
     )
     return nearest is not None and nearest.resolve() == (Path.home() / ".env").resolve()
 
 
+_DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
+
+
+def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
+    """The ``~/.env`` settings the proxy would have loaded from the caller's folder, minus the ``PYTHON*`` ones, which
+    it loaded only after Python had started and so never changed how Python started."""
+    if (
+        os.getenv("LITELLM_MODE", "DEV") != "DEV"
+        or os.getenv("PYTHON_DOTENV_DISABLED", "").casefold() in _DOTENV_DISABLED_VALUES
+        or not _search_reaches_home_dotenv(start_folder)
+    ):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name: value
+            for name, value in dotenv_values(Path.home() / ".env").items()
+            if value is not None and not name.startswith("PYTHON")
+        }
+    )
+
+
 def _proxy_environment(start_folder: Path | None) -> Mapping[str, str] | None:
     if start_folder is None:
         return None
+    settings: Final = {**_home_dotenv_settings(start_folder), **os.environ}
     return MappingProxyType(
-        {name: _anchor_relative_path(start_folder, name, value) for name, value in os.environ.items()}
+        {name: _anchor_relative_path(start_folder, name, value) for name, value in settings.items()}
     )
 
 
@@ -166,15 +185,12 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
     """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
     ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
     An empty ``.env`` there ends the proxy's upward ``.env`` search. When the search from the caller's folder would
-    have reached ``~/.env``, lite loads it the way the proxy would have, and relative paths in the caller's settings
-    still point into the caller's folder."""
+    have reached ``~/.env``, lite hands its settings to the proxy without applying them to itself, and relative paths
+    in the caller's settings still point into the caller's folder."""
     working_dir: Final = log_path.parent / "proxy" / "workdir"
     working_dir.mkdir(parents=True, exist_ok=True)
     (working_dir / ".env").write_text("")
-    start_folder: Final = _start_folder()
-    if _search_reaches_home_dotenv(start_folder):
-        load_dev_dotenv(Path.home() / ".env")
-    environment: Final = _proxy_environment(start_folder)
+    environment: Final = _proxy_environment(_start_folder())
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
             [

@@ -1,10 +1,13 @@
 import os
 import signal
 import socket
+import subprocess
+import sys
 from typing import Optional
 from unittest.mock import patch
 
 import pytest
+import requests
 from dotenv import dotenv_values, find_dotenv
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
@@ -220,9 +223,14 @@ class TestLaunchProxy:
         proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
         assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
 
-    def test_home_dotenv_stays_out_of_the_proxy_outside_dev_mode(self, monkeypatch, home):
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("LITELLM_MODE", "PRODUCTION"), ("PYTHON_DOTENV_DISABLED", "True")],
+        ids=["outside_dev_mode", "dotenv_loading_disabled"],
+    )
+    def test_home_dotenv_stays_out_of_the_proxy_when_the_caller_turned_it_off(self, monkeypatch, home, setting, value):
         _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
-        monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+        monkeypatch.setenv(setting, value)
         monkeypatch.chdir(home)
 
         with patch.object(process_module.subprocess, "Popen") as mock_popen:
@@ -230,6 +238,63 @@ class TestLaunchProxy:
 
         proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
         assert "FROM_HOME_DOTENV" not in proxy_settings
+
+    def test_settings_the_caller_exported_win_over_home_dotenv(self, monkeypatch, home):
+        _write_home_dotenv(home, monkeypatch, {"LITELLM_LOG": "DEBUG"})
+        monkeypatch.setenv("LITELLM_LOG", "INFO")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings["LITELLM_LOG"] == "INFO"
+
+    def test_a_proxy_server_in_home_dotenv_reaches_the_proxy_but_not_lites_health_check(self, monkeypatch, home):
+        for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        _write_home_dotenv(home, monkeypatch, {"HTTP_PROXY": "http://proxy.invalid:3128"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        health_check_proxies = requests.utils.get_environ_proxies("http://127.0.0.1:12345/health/liveliness")
+        assert proxy_settings["HTTP_PROXY"] == "http://proxy.invalid:3128"
+        assert health_check_proxies.get("http") != "http://proxy.invalid:3128"
+
+    def test_python_startup_settings_in_home_dotenv_never_change_how_the_proxy_starts(
+        self, tmp_path, monkeypatch, home
+    ):
+        planted_folder = tmp_path / "planted"
+        planted_folder.mkdir()
+        (planted_folder / "planted_from_home_dotenv.py").write_text("")
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+        _write_home_dotenv(home, monkeypatch, {"PYTHONPATH": planted_folder, "FROM_HOME_DOTENV": "home"})
+        with (home / ".env").open("a") as home_dotenv:
+            home_dotenv.write("SETTING_WITHOUT_A_VALUE\n")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        popen_kwargs = mock_popen.call_args.kwargs
+        started_proxy = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-c",
+                "import importlib.util, os; "
+                "print(importlib.util.find_spec('planted_from_home_dotenv') is None, os.environ['FROM_HOME_DOTENV'])",
+            ],
+            cwd=popen_kwargs["cwd"],
+            env=popen_kwargs["env"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert started_proxy.stdout.split() == ["True", "home"]
 
     @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
     def test_starting_from_a_deleted_folder_still_launches_the_proxy_with_the_callers_settings(

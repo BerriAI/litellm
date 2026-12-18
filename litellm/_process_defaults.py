@@ -1,6 +1,5 @@
 import os
 import warnings
-from pathlib import Path
 
 import dotenv
 
@@ -21,9 +20,5 @@ def apply_process_defaults() -> None:
     # ReadOnly on TypedDict fields is repo-wide static discipline (LIT012); pydantic warns it
     # cannot enforce it at runtime, which floods proxy boot once such a type is schema-walked
     warnings.filterwarnings("ignore", message=".*`ReadOnly` qualifier.*")
-    load_dev_dotenv()
-
-
-def load_dev_dotenv(dotenv_path: Path | None = None) -> None:
     if os.getenv("LITELLM_MODE", "DEV") == "DEV":
-        dotenv.load_dotenv(dotenv_path, override=_dev_env_hot_reload_enabled())
+        dotenv.load_dotenv(override=_dev_env_hot_reload_enabled())
