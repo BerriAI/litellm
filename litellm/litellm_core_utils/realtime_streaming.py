@@ -1278,14 +1278,14 @@ class RealTimeStreaming:
         return self._refuses_session_update is not None and self._provider_refuses_forwarded(client_event)
 
     def _provider_refuses_forwarded(self, client_event: Mapping[str, object]) -> bool:
-        """An update the relay cannot rewrite goes to the backend as the client sent it, so only its screen counts"""
+        """An update the relay cannot rewrite is refused only by the setup check the relay runs on it as sent"""
         try:
             forwarded: Final = _session_update_fields(self._forwarded_session_update(client_event)[0])
             return (
                 self._refuses_session_update is not None and self._refuses_session_update(forwarded)
             ) or self._setup_update_rejection(forwarded) is not None
         except (AttributeError, TypeError):
-            return False
+            return self._setup_update_rejection(_session_update_fields(client_event)) is not None
 
     def _forwarded_session_update(self, client_event: Mapping[str, object]) -> tuple[Mapping[str, object], bool]:
         """The session.update as the backend gets it, and whether it carries the first guardrail turn_detection gate.

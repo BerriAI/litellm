@@ -637,8 +637,16 @@ class _SecretWordGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_a_guardrail_screens_the_stored_prompt_variables_openai_fills_in(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "backend_events", "client_errors"),
+    [
+        ("openai/gpt-realtime-2.1", ["conversation.item.create"], ["guardrail_violation"]),
+        ("xai/grok-voice-3.0", ["session.update", "conversation.item.create"], []),
+    ],
+    ids=["openai fills them in", "xai drops them"],
+)
+async def test_a_guardrail_screens_stored_prompt_variables_only_where_the_provider_fills_them_in(
+    monkeypatch: pytest.MonkeyPatch, model: str, backend_events: list[str], client_errors: list[str]
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -651,7 +659,8 @@ async def test_a_guardrail_screens_the_stored_prompt_variables_openai_fills_in(
         await connection.send(json.dumps({"type": "session.created", "session": {"id": "sess_1"}}))
         async for message in connection:
             openai_received.append(json.loads(message))
-            return
+            if openai_received[-1]["type"] == "conversation.item.create":
+                return
 
     client_messages: Final = asyncio.Queue[str]()
     client_messages.put_nowait(
@@ -681,7 +690,7 @@ async def test_a_guardrail_screens_the_stored_prompt_variables_openai_fills_in(
                 {
                     "model_name": "realtime",
                     "litellm_params": {
-                        "model": "openai/gpt-realtime-2.1",
+                        "model": model,
                         "api_base": f"http://127.0.0.1:{port}/v1",
                         "api_key": "<OPENAI_KEY>",
                     },
@@ -690,7 +699,7 @@ async def test_a_guardrail_screens_the_stored_prompt_variables_openai_fills_in(
         )
         await asyncio.wait_for(router._arealtime(model="realtime", websocket=client), timeout=10)
 
-    assert [event["type"] for event in openai_received] == ["conversation.item.create"]
+    assert [event["type"] for event in openai_received] == backend_events
     assert [
         event["error"]["type"] for event in map(_EVENT.validate_json, client_received) if event["type"] == "error"
-    ] == ["guardrail_violation"]
+    ] == client_errors

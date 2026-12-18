@@ -3846,7 +3846,7 @@ async def test_live_screens_an_update_whose_refused_voice_the_relay_replaces_bef
 @pytest.mark.asyncio
 @pytest.mark.parametrize("make_config", _LIVE_CONFIGS)
 @pytest.mark.parametrize("make_guardrail", _SCREENING_GUARDRAILS)
-async def test_live_screens_an_update_the_relay_cannot_rewrite(
+async def test_live_refuses_an_update_it_refuses_as_sent_whatever_the_guardrail_says(
     monkeypatch: pytest.MonkeyPatch,
     make_config: Callable[[bool], GeminiRealtimeConfig],
     make_guardrail: Callable[[], CustomGuardrail],
@@ -3856,7 +3856,12 @@ async def test_live_screens_an_update_the_relay_cannot_rewrite(
     relayed: Final = await _relay_to_live(monkeypatch, make_config(False), make_guardrail(), [update, _USER_TEXT])
 
     assert [frame for frame in relayed.to_backend if "hunter2" in json.dumps(frame)] == []
-    assert [event["error"].get("param") for event in relayed.to_client if event["type"] == "error"] == [None]
+    assert [
+        (event["error"].get("code"), event["error"].get("param"))
+        for event in relayed.to_client
+        if event["type"] == "error"
+    ] == [("invalid_value", "session.modalities")]
+    assert not relayed.backend_closed
 
 
 @pytest.mark.asyncio
