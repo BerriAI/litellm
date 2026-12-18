@@ -685,6 +685,16 @@ AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
 AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION: Final = frozenset(
     f"azure/{zone}/{model}" for zone, model in product(("eu", "us"), ("gpt-5.2", "gpt-5.4-mini", "gpt-5.4-nano"))
 )
+# TODO: align these once accepting none no longer makes LiteLLM refuse top_p on requests that set no effort, which
+# these rows answer 200 today
+AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION: Final = frozenset(
+    ("azure/eu/gpt-5.5-2026-04-23", "azure/us/gpt-5.5-2026-04-23")
+)
+AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN: Final = (
+    AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION
+)
 
 
 def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
@@ -699,7 +709,7 @@ def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
     return tuple(
         (name, global_row)
         for name in prices
-        if name not in AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
+        if name not in AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN
         and (global_row := _azure_data_zone_global_row(name, prices)) is not None
     )
 
