@@ -87,6 +87,24 @@ def test_budget_model_candidates():
             ),
         ),
         (
+            "bedrock/in.openai.gpt-5.6-luna[1m]",
+            (
+                "bedrock/in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna[1m]",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+            (
+                "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna[1m]",
+                "openai.gpt-5.6-luna",
+                "gpt-5.6-luna",
+            ),
+        ),
+        (
             "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
             (
                 "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",

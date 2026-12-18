@@ -40,6 +40,7 @@ from litellm.llms.bedrock.common_utils import (
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
     split_bedrock_region_path,
+    strip_bedrock_throughput_suffix,
 )
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
@@ -666,9 +667,12 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
 
 def _bedrock_profile_id(model: str) -> str:
     _, bedrock_model_id = split_bedrock_region_path(model)
-    if not contains_bedrock_arn(bedrock_model_id):
-        return bedrock_model_id
-    return extract_model_name_from_bedrock_arn(bedrock_model_id)
+    profile_id: Final = (
+        extract_model_name_from_bedrock_arn(bedrock_model_id)
+        if contains_bedrock_arn(bedrock_model_id)
+        else bedrock_model_id
+    )
+    return strip_bedrock_throughput_suffix(profile_id)
 
 
 def _bedrock_names(base_model: str) -> tuple[str, ...]:
