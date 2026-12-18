@@ -49,6 +49,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.route_checks import SCOPED_CREDENTIAL_PATTERN
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
@@ -382,6 +383,8 @@ async def create_credential(
         _reject_non_admin_wif_fields(
             await named_credential_wif_fields(credential.credential_name, prisma_client), user_api_key_dict
         )
+        if SCOPED_CREDENTIAL_PATTERN.fullmatch(f"/credentials/{credential.credential_name}"):
+            raise HTTPException(400, "The scoped/<UUID> name is reserved for scoped credentials.")
         _reject_config_defined_name(credential.credential_name)
         processed_credential: Final = CredentialItem(
             credential_name=credential.credential_name,
@@ -1089,7 +1092,7 @@ async def update_credential(
             credential_object_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
                 "dict[str, object]", jsonify_object(merged_credential.model_dump(exclude_none=True))
             )
-            await credentials_repository.update_by_name(
+            updated: Final = await credentials_repository.update_by_name(
                 credential_name,
                 data={
                     **credential_object_jsonified,
@@ -1097,6 +1100,8 @@ async def update_credential(
                     "updated_by": user_api_key_dict.user_id,
                 },
             )
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Credential not found")
             # Sync in-memory credential_list (skip if not in memory - e.g., proxy restarted)
             _sync_in_memory_credential(normalized_patch, credential_name)
 

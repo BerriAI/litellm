@@ -137,9 +137,25 @@ def _repository_holding(stored: CredentialItem | None):
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
         repository.return_value.create = AsyncMock(return_value=None)
-        repository.return_value.update_by_name = AsyncMock(return_value=None)
+        repository.return_value.update_by_name = AsyncMock(return_value=stored)
         repository.return_value.delete_by_name = AsyncMock(return_value=stored)
         yield repository.return_value
+
+
+def test_scoped_prefix_keeps_ordinary_admin_names_editable(restore_credential_list):
+    stored = CredentialItem(credential_name="scoped/production", credential_values={}, credential_info={})
+    with _repository_holding(stored):
+        assert (
+            _patch_credential(stored.credential_name, {"display_name": "New", "credential_info": {}}).status_code == 200
+        )
+        assert _delete_credential(stored.credential_name).status_code == 200
+    with _repository_holding(None):
+        reserved = {
+            "credential_name": "scoped/00000000-0000-0000-0000-000000000001",
+            "credential_info": {},
+            "credential_values": {"api_key": "test-value"},
+        }
+        assert _post_credential(reserved).status_code == 400
 
 
 def test_create_credential_write_omits_the_patch_only_deletion_field(restore_credential_list):
@@ -197,7 +213,7 @@ def test_update_credential_still_answers_200_on_a_successful_write(credential_st
         credential_values={"api_key": "sk-old"},
         credential_info={"custom_llm_provider": "openai"},
     )
-    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=AsyncMock(return_value=None))
+    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=AsyncMock(return_value=stored))
 
     response = _patch_credential(
         "existing",
@@ -222,7 +238,7 @@ def _credentials_table(row: dict | None) -> SimpleNamespace:
         find_many=AsyncMock(),
         create=AsyncMock(),
         find_unique=AsyncMock(return_value=row),
-        update=AsyncMock(return_value=None),
+        update=AsyncMock(return_value=row),
     )
 
 
@@ -301,7 +317,7 @@ def test_update_credential_deletion_removes_the_key_from_the_db_write(restore_cr
         ) as repository,  # test-quality-ok: the proxy wiring under test is what this patches
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
-        update_mock = AsyncMock(return_value=None)
+        update_mock = AsyncMock(return_value=stored)
         repository.return_value.update_by_name = update_mock
 
         response = _patch_credential(
@@ -351,7 +367,7 @@ def test_update_credential_deletion_updates_in_memory_credential_list(restore_cr
         ) as repository,  # test-quality-ok: the proxy wiring under test is what this patches
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
-        repository.return_value.update_by_name = AsyncMock(return_value=None)
+        repository.return_value.update_by_name = AsyncMock(return_value=stored)
 
         response = _patch_credential(
             "wif-cred",
@@ -390,7 +406,7 @@ def test_update_credential_leaves_untouched_fields_alone():
         ) as repository,  # test-quality-ok: the proxy wiring under test is what this patches
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
-        update_mock = AsyncMock(return_value=None)
+        update_mock = AsyncMock(return_value=stored)
         repository.return_value.update_by_name = update_mock
 
         response = _patch_credential(
@@ -514,7 +530,7 @@ def _serve_credential(
     served: CredentialItem,
     in_memory: tuple[CredentialItem, ...] | None = None,
 ) -> AsyncMock:
-    update_by_name = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=served)
     credential_store(
         in_memory=(served,) if in_memory is None else in_memory,
         find_by_name=AsyncMock(side_effect=lambda _name: _encrypted_row(served)),
@@ -1065,7 +1081,7 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
             ) as repository,  # test-quality-ok: the proxy wiring under test is what this patches
         ):
             repository.return_value.find_by_name = AsyncMock(return_value=stored)
-            update_mock = AsyncMock(return_value=None)
+            update_mock = AsyncMock(return_value=stored)
             repository.return_value.update_by_name = update_mock
 
             response = _patch_credential(
@@ -1086,7 +1102,7 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         naming a federated deployment through ``model_id`` had its WIF fields copied onto an
         ordinary credential unchecked, while POST already gated the resolved values."""
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
-        update_by_name = AsyncMock(return_value=None)
+        update_by_name = AsyncMock(return_value=stored)
         router = MagicMock()
         router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
         router.registry.return_value.credentials.return_value = {
@@ -1106,7 +1122,7 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
 
     def test_proxy_admin_can_patch_wif_fields_onto_a_credential_through_model_id(self, credential_store):
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
-        update_by_name = AsyncMock(return_value=None)
+        update_by_name = AsyncMock(return_value=stored)
         router = MagicMock()
         router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
         router.registry.return_value.credentials.return_value = {
@@ -1142,7 +1158,7 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
             ) as repository,  # test-quality-ok: the proxy wiring under test is what this patches
         ):
             repository.return_value.find_by_name = AsyncMock(return_value=stored)
-            update_mock = AsyncMock(return_value=None)
+            update_mock = AsyncMock(return_value=stored)
             repository.return_value.update_by_name = update_mock
 
             response = _patch_credential(
@@ -2005,7 +2021,7 @@ def test_update_credential_resolves_credential_values_from_model_id_like_create(
         credential_values={"api_key": "sk-old"},
         credential_info={},
     )
-    update_by_name = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=stored)
     router = MagicMock()
     router.registry.return_value.deployment.return_value = {"model_name": "gpt-5.2"}
     router.registry.return_value.credentials.return_value = {"api_key": "sk-from-deployment"}
@@ -2028,7 +2044,7 @@ def test_update_credential_answers_404_when_model_id_names_no_deployment(credent
     stored = CredentialItem(
         credential_name="from-deployment", credential_values={"api_key": "sk-old"}, credential_info={}
     )
-    update_by_name = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=stored)
     router = MagicMock()
     router.registry.return_value.deployment.return_value = None
     credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update_by_name, llm_router=router)
@@ -2046,7 +2062,7 @@ def test_update_credential_answers_500_when_model_id_is_given_but_no_router_is_l
     stored = CredentialItem(
         credential_name="from-deployment", credential_values={"api_key": "sk-old"}, credential_info={}
     )
-    update_by_name = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=stored)
     credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update_by_name, llm_router=None)
 
     response = _patch_credential(
@@ -2061,7 +2077,7 @@ def test_update_credential_answers_500_when_model_id_is_given_but_no_router_is_l
 def test_update_credential_still_accepts_a_body_without_credential_values(credential_store):
     """Renaming or re-tagging a credential sends only ``credential_info``; that must not 422."""
     stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
-    update_by_name = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=stored)
     credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update_by_name)
 
     response = _patch_credential(
@@ -3078,6 +3094,15 @@ class TestCredentialDisplayName:
             ("openai-prod", "Staging OpenAI", {"api_key": "sk-old"})
         ]
 
+    def test_patch_losing_the_global_row_does_not_publish_the_change(self, restore_credential_list, monkeypatch):
+        monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
+        with _repository_holding(_labeled_credential()) as repository:
+            repository.update_by_name.return_value = None
+            response = _patch_credential("openai-prod", {"display_name": "Staging OpenAI", "credential_info": {}})
+
+        assert response.status_code == 404, response.text
+        assert litellm.credential_list[0].display_name == "Prod OpenAI"
+
     def test_patch_without_display_name_keeps_the_stored_one(self, restore_credential_list, monkeypatch):
         monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
         with _repository_holding(_labeled_credential()) as repository:
@@ -3139,7 +3164,11 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"display_name": display_name, "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        assert table.update.await_args.kwargs["where"] == {"credential_name": "openai-prod"}
+        assert table.update.await_args.kwargs["where"] == {
+            "credential_name": "openai-prod",
+            "user_id": None,
+            "team_id": None,
+        }
         assert table.update.await_args.kwargs["data"]["display_name"] == display_name
 
     def test_create_rejects_a_control_character_in_display_name(self, restore_credential_list):
@@ -3426,7 +3455,7 @@ class TestCredentialWritesHoldTheReconcileLock:
         credential_store(
             in_memory=(stored,),
             find_by_name=AsyncMock(return_value=stored),
-            update_by_name=AsyncMock(return_value=None),
+            update_by_name=AsyncMock(return_value=stored),
         )
 
         async def call_endpoint() -> dict[str, object]:

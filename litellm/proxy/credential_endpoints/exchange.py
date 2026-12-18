@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
-from litellm.proxy.credential_endpoints.scoped import load_member, repository, router, usable
-from litellm.proxy.credential_endpoints.targets import PLACEHOLDER, Target, resolver_endpoint
+from litellm.proxy.credential_endpoints.scoped import current_target, repository, router
+from litellm.proxy.credential_endpoints.targets import PLACEHOLDERS, Target, resolver_endpoint
 from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
 
 _FORBIDDEN_HEADERS: Final = frozenset(
@@ -73,16 +73,28 @@ def check_destination(target: Target, resource: str | None, exchange: Exchange) 
     headers: Final = {name.lower(): value for name, value in request.headers.items()}
     if len(headers) != len(request.headers) or _FORBIDDEN_HEADERS & headers.keys():
         raise HTTPException(403, "Unsupported request header")
+    placeholders: Final = tuple(target.header_value(value) for value in PLACEHOLDERS)
     for name in ("authorization", "x-api-key"):
-        if name in headers and (name != target.header.lower() or headers[name] != target.header_value(PLACEHOLDER)):
+        if name in headers and (name != target.header.lower() or headers[name] not in placeholders):
             raise HTTPException(403, "Unexpected identity")
 
 
-def caller(endpoint: str, jwks: str, credential: str, subject: str) -> str:
+def configured_verifier() -> Verifier:
+    endpoint: Final = resolver_endpoint()
+    jwks: Final = os.getenv("LITELLM_CREDENTIAL_JWKS", "")
+    if not endpoint or not jwks:
+        raise HTTPException(404, "Unavailable")
+    try:
+        return verifier(endpoint, jwks)
+    except (ValueError, OSError):
+        raise HTTPException(503, "Resolver configuration unavailable") from None
+
+
+def caller(auth: Verifier, credential: str, subject: str) -> str:
     from opensandbox.resolver_auth import VerifyError
 
     try:
-        return verifier(endpoint, jwks).verify_caller(credential, document_subject=subject)
+        return auth.verify_caller(credential, document_subject=subject)
     except (ValueError, OSError):
         raise HTTPException(503, "Resolver configuration unavailable") from None
     except VerifyError as exc:
@@ -92,17 +104,13 @@ def caller(endpoint: str, jwks: str, credential: str, subject: str) -> str:
         raise HTTPException(401, "Invalid egress caller") from None
 
 
-async def verified(request: Request) -> Exchange:
-    endpoint: Final = resolver_endpoint()
-    jwks: Final = os.getenv("LITELLM_CREDENTIAL_JWKS", "")
-    if not endpoint or not jwks:
-        raise HTTPException(404, "Unavailable")
+async def verified(request: Request, auth: Annotated[Verifier, Depends(configured_verifier)]) -> Exchange:
     try:
         exchange: Final = Exchange.model_validate_json(await request.body())
     except ValidationError:
         raise HTTPException(400, "Invalid resolver request") from None
     token: Final = request.headers.get("OpenSandbox-Egress-Credential", "")
-    if await asyncio.to_thread(caller, endpoint, jwks, token, exchange.subject) != exchange.subject:
+    if await asyncio.to_thread(caller, auth, token, exchange.subject) != exchange.subject:
         raise HTTPException(403, "Wrong sandbox")
     return exchange
 
@@ -115,16 +123,12 @@ async def exchange_headers(
     row: Final = await store.granted(exchange.subject, exchange.credential.removeprefix("cred-"))
     if row is None:
         raise HTTPException(403, "Credential unavailable")
-    grantee: Final = await load_member(str(row["grantee"]), False)
-    target: Final = usable(row, grantee)
-    resource: Final = row["resource"]
-    if target is None or not isinstance(row["encrypted"], str) or not (resource is None or isinstance(resource, str)):
+    target: Final = current_target(row)
+    if target is None:
         raise HTTPException(403, "Credential unavailable")
-    check_destination(target, resource, exchange)
-    value: Final = decrypt_value_helper(row["encrypted"], "scoped credential")
+    check_destination(target, row.resource, exchange)
+    value: Final = decrypt_value_helper(row.encrypted, "scoped credential")
     if not value:
         raise HTTPException(403, "Credential unavailable")
-    verbose_proxy_logger.info(
-        "Scoped credential used id=%s sandbox=%s by=%s", row["id"], exchange.subject, grantee.user
-    )
+    verbose_proxy_logger.info("Scoped credential used id=%s sandbox=%s by=%s", row.id, exchange.subject, row.grantee)
     return JSONResponse({"headers": {target.header: target.header_value(value)}}, headers={"Cache-Control": "no-store"})

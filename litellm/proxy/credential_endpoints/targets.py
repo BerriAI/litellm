@@ -13,7 +13,8 @@ from typing import Final, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
-PLACEHOLDER: Final = "moyai-placeholder"
+# The first hosted client already sends this literal. Keep it valid during client upgrades.
+PLACEHOLDERS: Final = ("litellm-placeholder", "moyai-placeholder")
 
 
 class Target(BaseModel):

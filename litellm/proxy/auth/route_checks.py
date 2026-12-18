@@ -6,6 +6,7 @@ from typing import Final, cast
 
 import httpx
 from fastapi import HTTPException, Request, status
+from starlette.routing import compile_path
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import (
@@ -86,11 +87,15 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spe
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
+# Global credential names can contain slashes. The router and both authorization checks
+# must agree on which paths address a scoped ID and which address a global name.
+SCOPED_CREDENTIAL_PATH: Final = "/credentials/scoped/{credential_id:uuid}"
+SCOPED_CREDENTIAL_PATTERN: Final = compile_path(SCOPED_CREDENTIAL_PATH)[0]
 _SCOPED_CREDENTIAL_ROUTES: Final = (
     ("GET", "/credentials/scoped"),
     ("POST", "/credentials/scoped"),
-    ("PATCH", "/credentials/scoped/{credential_id}"),
-    ("DELETE", "/credentials/scoped/{credential_id}"),
+    ("PATCH", SCOPED_CREDENTIAL_PATH),
+    ("DELETE", SCOPED_CREDENTIAL_PATH),
     ("PUT", "/credentials/scoped/sandboxes/{sandbox_id}"),
 )
 _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
@@ -822,7 +827,12 @@ class RouteChecks:
     def _is_method_scoped_route(route: str, request: Request | None, scoped_routes: Iterable[tuple[str, str]]) -> bool:
         method: Final = RouteChecks.get_request_method(request)
         return any(
-            method == expected_method and RouteChecks.check_route_access(route=route, allowed_routes=(pattern,))
+            method == expected_method
+            and (
+                SCOPED_CREDENTIAL_PATTERN.fullmatch(route) is not None
+                if pattern == SCOPED_CREDENTIAL_PATH
+                else RouteChecks.check_route_access(route=route, allowed_routes=(pattern,))
+            )
             for expected_method, pattern in scoped_routes
         )
 

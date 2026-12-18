@@ -739,7 +739,7 @@ from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
 from litellm.proxy.credential_endpoints.exchange import router as scoped_credential_router
-from litellm.proxy.credential_endpoints.scoped import expire_scoped_credentials
+from litellm.proxy.credential_endpoints.scoped import CREDENTIAL_EXPIRY_JOB
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
     rust_connections,
@@ -5741,10 +5741,18 @@ _SPEND_LOG_CLEANUP_POLLS: Final = (
 )
 
 
-def _register_spend_log_cleanup_jobs(
+def _register_cleanup_jobs(
     job_scheduler: JobScheduler, db: PrismaClient | None, settings: Mapping[str, object]
 ) -> None:
-    """Poll LiteLLM_ScheduledJobRun for each cleanup job the settings ask for. Every pod polls, one claims each run."""
+    register_poll(
+        job_scheduler,
+        db,
+        CREDENTIAL_EXPIRY_JOB.name,
+        CREDENTIAL_EXPIRY_JOB,
+        wanted=db is not None,
+        poll_seconds=SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
+        misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+    )
     for job_id, wanted, job in _SPEND_LOG_CLEANUP_POLLS:
         register_poll(
             job_scheduler,
@@ -8417,7 +8425,7 @@ class ProxyConfig:
         """Add or remove the cleanup polls when the settings that ask for them change."""
         if scheduler is None:
             return
-        _register_spend_log_cleanup_jobs(scheduler, prisma_client, general_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
+        _register_cleanup_jobs(scheduler, prisma_client, general_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
 
     async def _update_general_settings(self, db_general_settings: Mapping[str, SettingsJsonValue] | str | None) -> None:
         global general_settings
@@ -11675,14 +11683,6 @@ class ProxyStartupEvent:
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
 
-        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler has no type stubs
-            traced_background_job("expire_scoped_credentials", expire_scoped_credentials),
-            "interval",
-            hours=1,
-            id="expire_scoped_credentials",
-            replace_existing=True,
-        )
-
         ### RESET BUDGET ###
         if general_settings.get("disable_reset_budget", False) is False:
             budget_reset_job: Final = ResetBudgetJob(
@@ -12040,7 +12040,7 @@ class ProxyStartupEvent:
 
         ### SPEND LOG CLEANUP ###
         cleanup_settings: Final = current_general_settings()
-        _register_spend_log_cleanup_jobs(scheduler, prisma_client, cleanup_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
+        _register_cleanup_jobs(scheduler, prisma_client, cleanup_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
         if _wants_cleanup_jobs(cleanup_settings):
             proxy_config.record_cleanup_schedule_attempt(cleanup_settings)
         ### CHECK BATCH COST ###

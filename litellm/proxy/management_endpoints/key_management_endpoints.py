@@ -76,7 +76,6 @@ from litellm.litellm_core_utils.duration_parser import (
     normalize_budget_window_start,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
@@ -137,7 +136,11 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
-from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
+from litellm.proxy.db.master_key_migration import (
+    reencrypt_auth_profile_secrets,
+    reencrypt_scoped_credentials,
+    reencrypt_stored_values,
+)
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
@@ -461,12 +464,6 @@ def _deleted_verification_token_table(
 
 def _user_table(prisma_client: PrismaClient) -> TableActions[_UserRowLike]:
     return UserRepository(prisma_client).table
-
-
-def _credentials_table(prisma_client: PrismaClient) -> TableActions[CredentialItem]:
-    return cast(  # cast-ok: the rotation loop reads and rewrites these rows through CredentialItem names only
-        "TableActions[CredentialItem]", CredentialsRepository(prisma_client).table
-    )
 
 
 def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
@@ -7103,39 +7100,31 @@ async def reencrypt_credentials_for_aes_migration(
     except Exception as e:  # noqa: BLE001  # one store's failure must not abort the master-key rotation
         verbose_proxy_logger.warning("Failed to rotate search tool credentials: %s", str(e))
 
-    # 5. process credentials table
+    # 5. Scoped tokens use the same conditional column update as master key rotation.
     try:
-        credentials = await _credentials_table(prisma_client).find_many()
+        await reencrypt_scoped_credentials(prisma_client.writer_db, from_key=stored_key, to_key=encryption_key)
+    except Exception as exc:  # noqa: BLE001  # continue with global credentials if this store is unavailable
+        verbose_proxy_logger.warning("Failed to migrate scoped credentials: %s", type(exc).__name__)
+
+    repository: Final = CredentialsRepository(prisma_client)
+    try:
+        credentials = await repository.find_all()
     except Exception:
         credentials = None
     if credentials:
-        from litellm.proxy.credential_endpoints.endpoints import update_db_credential
+        from litellm.proxy.credential_endpoints.endpoints import CredentialHelperUtils
 
         for cred in credentials:
             try:
                 decrypted_cred = proxy_config.decrypt_credentials(cred)
-                encrypted_cred = update_db_credential(
-                    db_credential=cred,
-                    updated_patch=decrypted_cred,
-                    new_encryption_key=encryption_key,
-                )
-                _cred_data = dict[str, object](_as_object_dict(encrypted_cred.model_dump(exclude_none=True)))
-                if "credential_values" in _cred_data:
-                    _cred_data["credential_values"] = prisma.Json(_cred_data["credential_values"])
-                if "credential_info" in _cred_data:
-                    _cred_data["credential_info"] = prisma.Json(_cred_data["credential_info"])
-                await _credentials_table(prisma_client).update(
-                    where={"credential_name": cred.credential_name},
-                    data={
-                        **_cred_data,
-                        "updated_by": user_api_key_dict.user_id,
-                    },
-                )
+                encrypted_cred = CredentialHelperUtils.encrypt_credential_values(decrypted_cred, encryption_key)
+                if not await repository.reencrypt_if_unchanged(cred, encrypted_cred, user_api_key_dict.user_id):
+                    verbose_proxy_logger.warning("Credential %s changed during re-encryption", cred.credential_name)
             except Exception as e:
                 verbose_proxy_logger.error("Failed to re-encrypt credential %s: %s", cred.credential_name, e)
                 # Continue with next credential instead of failing entire rotation
                 continue
-        verbose_proxy_logger.debug("Successfully re-encrypted %s credentials with new master key", len(credentials))
+        verbose_proxy_logger.debug("Processed %s credentials for re-encryption", len(credentials))
 
 
 async def rotate_master_key(prisma_client: PrismaClient, current_master_key: str, new_master_key: str) -> None:
