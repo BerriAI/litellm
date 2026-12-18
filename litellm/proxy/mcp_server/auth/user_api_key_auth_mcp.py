@@ -2811,7 +2811,7 @@ class MCPRequestHandler:
     async def guardrail_auth_for_listing(user_api_key_auth: UserAPIKeyAuth, server: MCPServer) -> UserAPIKeyAuth:
         """The auth whose guardrail selections apply to listing ``server``'s tools: the caller, or for a
         personal key reaching the server only through a team's grant, a copy carrying the lowest granting
-        ``team_id`` and its metadata, the team ``guardrail_auth_for_call`` picks when every tool is allowed."""
+        ``team_id``, alias, and metadata, the team ``guardrail_auth_for_call`` picks when every tool is allowed."""
         if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
             return user_api_key_auth
         source: Final = min(
@@ -2826,7 +2826,9 @@ class MCPRequestHandler:
         if source is None or not source.team_id:
             return user_api_key_auth
         return user_api_key_auth.model_copy(
-            update=MappingProxyType({"team_id": source.team_id, "team_metadata": source.team_metadata})
+            update=MappingProxyType(
+                {"team_id": source.team_id, "team_alias": source.team_alias, "team_metadata": source.team_metadata}
+            )
         )
 
     @staticmethod
@@ -2971,6 +2973,7 @@ class MCPRequestHandler:
                 update=MappingProxyType(
                     {
                         "team_id": team.team_id,
+                        "team_alias": team.team_alias,
                         "org_id": auth.org_id or team.organization_id,
                         "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                             team.model_dump().get("metadata") or {}

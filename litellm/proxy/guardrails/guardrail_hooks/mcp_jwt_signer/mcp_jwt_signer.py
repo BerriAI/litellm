@@ -86,8 +86,10 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.constants import MCP_SPEND_LOG_MODEL_PREFIX
 from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
@@ -941,11 +943,12 @@ async def inject_mcp_jwt_headers_for_upstream(
     Used by tools/list paths that do not go through proxy pre_call_hook.
     """
     merged: Final = dict(extra_headers or {})
-    signer: Final = get_mcp_jwt_signer()
-    if signer is None or user_api_key_dict is None:
+    latest_signer: Final = get_mcp_jwt_signer()
+    if latest_signer is None or user_api_key_dict is None:
         return merged
 
     from litellm.proxy.litellm_pre_call_utils import (
+        LiteLLMProxyRequestSetup,
         add_guardrails_from_auth_metadata,
         add_guardrails_from_policy_engine,
     )
@@ -953,20 +956,39 @@ async def inject_mcp_jwt_headers_for_upstream(
 
     selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
         MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
+        "model": f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}",
         "metadata": {
             "user_api_key_metadata": (
                 user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
             ),
             "user_api_key_team_metadata": user_api_key_dict.team_metadata,
             "user_api_key_team_id": user_api_key_dict.team_id,
+            "tags": list(LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)),
         },
     }
     with contextlib.suppress(HTTPException):
         add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
     await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
-    if not signer.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
-        data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
-    ):
+    signer: Final = next(
+        (
+            candidate
+            for candidate in (
+                latest_signer,
+                *(
+                    registered
+                    for registered in reversed(
+                        litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner)
+                    )
+                    if isinstance(registered, MCPJWTSigner)
+                ),
+            )
+            if candidate.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+                data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
+            )
+        ),
+        None,
+    )
+    if signer is None:
         return merged
 
     incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)

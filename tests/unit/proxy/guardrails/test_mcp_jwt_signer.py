@@ -1415,14 +1415,26 @@ async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("attachment", "signed"),
+    ("attachment", "team_metadata", "signed"),
     [
-        pytest.param({"policy": "sign-mcp", "scope": "*"}, True, id="policy-attached-globally"),
-        pytest.param({"policy": "sign-mcp", "teams": ["another-team"]}, False, id="policy-attached-to-another-team"),
+        pytest.param({"policy": "sign-mcp", "scope": "*"}, None, True, id="policy-attached-globally"),
+        pytest.param({"policy": "sign-mcp", "teams": ["docs-team"]}, None, True, id="policy-attached-to-the-team"),
+        pytest.param(
+            {"policy": "sign-mcp", "teams": ["another-team"]}, None, False, id="policy-attached-to-another-team"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]}, {"tags": ["signed"]}, True, id="policy-attached-to-a-team-tag"
+        ),
+        pytest.param({"policy": "sign-mcp", "tags": ["signed"]}, None, False, id="policy-attached-to-an-absent-tag"),
+        pytest.param({"policy": "sign-mcp", "models": ["MCP: *"]}, None, True, id="policy-attached-to-mcp-models"),
+        pytest.param({"policy": "sign-mcp", "models": ["gpt-*"]}, None, False, id="policy-attached-to-llm-models"),
     ],
 )
 async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attached_policy(
-    monkeypatch: pytest.MonkeyPatch, attachment: dict[str, object], signed: bool
+    monkeypatch: pytest.MonkeyPatch,
+    attachment: dict[str, object],
+    team_metadata: dict[str, object] | None,
+    signed: bool,
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
@@ -1437,7 +1449,9 @@ async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attach
     get_attachment_registry().load_attachments([attachment])
     try:
         headers: Final = await inject_mcp_jwt_headers_for_upstream(
-            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_alias="docs-team"),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", user_id="alice", team_alias="docs-team", team_metadata=team_metadata
+            ),
             for_list_tools=True,
         )
     finally:
@@ -1445,6 +1459,45 @@ async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attach
         get_attachment_registry().clear()
 
     assert ("Authorization" in headers) is signed, headers.keys()
+
+
+@pytest.mark.asyncio
+async def test_inject_mcp_jwt_signs_tools_list_with_an_earlier_signer_the_server_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        MCPJWTSigner,
+        inject_mcp_jwt_headers_for_upstream,
+    )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    first_signer: Final = MCPJWTSigner(
+        guardrail_name="first-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://first.example.com"
+    )
+    MCPJWTSigner(
+        guardrail_name="second-signer", event_hook="pre_mcp_call", default_on=False, issuer="https://second.example.com"
+    )
+    monkeypatch.setattr(litellm, "callbacks", [first_signer])
+
+    signed_by: Final = {
+        attached: _decode_unverified(
+            (
+                await inject_mcp_jwt_headers_for_upstream(
+                    user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice"),
+                    for_list_tools=True,
+                    server_guardrails=(attached,),
+                )
+            )["Authorization"].removeprefix("Bearer ")
+        )["iss"]
+        for attached in ("first-signer", "second-signer")
+    }
+
+    assert signed_by == {
+        "first-signer": "https://first.example.com",
+        "second-signer": "https://second.example.com",
+    }
 
 
 @pytest.mark.asyncio

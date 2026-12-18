@@ -8727,15 +8727,22 @@ class TestMCPServerManager:
         assert listed is not None and listed.description == "listed catalog"
 
     @pytest.mark.parametrize(
-        ("default_on", "server_guardrails", "granting_team_metadata", "signed"),
+        ("default_on", "server_guardrails", "granting_team_metadata", "policy_team", "signed"),
         [
-            pytest.param(False, None, None, False, id="off-by-default-and-unattached"),
-            pytest.param(False, ("mcp-jwt-signer",), None, True, id="attached-to-mcp-server"),
-            pytest.param(True, None, None, True, id="on-by-default"),
-            pytest.param(False, None, {"guardrails": ["mcp-jwt-signer"]}, True, id="attached-to-granting-team"),
+            pytest.param(False, None, None, None, False, id="off-by-default-and-unattached"),
+            pytest.param(False, ("mcp-jwt-signer",), None, None, True, id="attached-to-mcp-server"),
+            pytest.param(True, None, None, None, True, id="on-by-default"),
+            pytest.param(False, None, {"guardrails": ["mcp-jwt-signer"]}, None, True, id="attached-to-granting-team"),
             pytest.param(
-                True, None, {"opted_out_global_guardrails": ["mcp-jwt-signer"]}, False, id="granting-team-opted-out"
+                True,
+                None,
+                {"opted_out_global_guardrails": ["mcp-jwt-signer"]},
+                None,
+                False,
+                id="granting-team-opted-out",
             ),
+            pytest.param(False, None, {}, "docs-team", True, id="policy-attached-to-granting-team"),
+            pytest.param(False, None, {}, "another-team", False, id="policy-attached-to-another-team"),
         ],
     )
     @pytest.mark.asyncio
@@ -8745,12 +8752,15 @@ class TestMCPServerManager:
         default_on: bool,
         server_guardrails: tuple[str, ...] | None,
         granting_team_metadata: dict[str, object] | None,
+        policy_team: str | None,
         signed: bool,
     ) -> None:
         import litellm
         from litellm.proxy import proxy_server
         from litellm.proxy.auth import auth_checks
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
         monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -8770,6 +8780,7 @@ class TestMCPServerManager:
         if granting_team_metadata is not None:
             team: Final = LiteLLM_TeamTable(
                 team_id="team-a",
+                team_alias="docs-team",
                 object_permission_id="perm-team-a",
                 metadata=granting_team_metadata,
                 object_permission=LiteLLM_ObjectPermissionTable(
@@ -8794,7 +8805,14 @@ class TestMCPServerManager:
             monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", AsyncMock(return_value=True))
             monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
-        await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
+        if policy_team is not None:
+            get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
+            get_attachment_registry().load_attachments([{"policy": "sign-mcp", "teams": [policy_team]}])
+        try:
+            await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
+        finally:
+            get_policy_registry().clear()
+            get_attachment_registry().clear()
 
         upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
         assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
