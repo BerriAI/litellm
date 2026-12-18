@@ -376,6 +376,30 @@ def test_both_mantle_routes_send_a_claude_json_schema_the_same_way() -> None:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_mantle_chat_routes_a_claude_json_schema_like_the_bare_bedrock_row() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    mantle_rows: Final = tuple(
+        key
+        for key in litellm.model_cost
+        if key.startswith(("bedrock_mantle/anthropic.claude", "bedrock/mantle/anthropic.claude"))
+        and isinstance(bedrock_native_output_default(litellm.model_cost.get(key.rsplit("/", 1)[1], {})), bool)
+    )
+    request: Final = {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}
+    }
+    disagreements: Final = {
+        key: native
+        for key in mantle_rows
+        if (native := "format" in _sent_mantle_body(key, _text_answer, **request).get("output_config", {}))
+        is not bedrock_chat_uses_native_structured_output(key.rsplit("/", 1)[1])
+    }
+
+    assert {"bedrock_mantle/anthropic.claude-opus-5", "bedrock/mantle/anthropic.claude-opus-4-7"} <= set(mantle_rows)
+    assert disagreements == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
     "model", ("bedrock_mantle/anthropic.claude-opus-4-8", "bedrock/mantle/anthropic.claude-haiku-4-5")
 )
