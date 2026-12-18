@@ -39,12 +39,14 @@ function usePageForRange(startDate: string, endDate: string) {
   return [page, setPage] as const;
 }
 
-function useLastKnownTotal(logsResponse: { total: number } | undefined) {
-  const [lastKnown, setLastKnown] = useState(0);
-  if (logsResponse !== undefined && logsResponse.total !== lastKnown) {
-    setLastKnown(logsResponse.total);
+function useLastKnownTotal(logsResponse: { total: number } | undefined, isPlaceholder: boolean, rangeKey: string) {
+  const [lastKnown, setLastKnown] = useState({ rangeKey, total: 0 });
+  const loadedTotal = isPlaceholder ? undefined : logsResponse?.total;
+  if (loadedTotal !== undefined && (loadedTotal !== lastKnown.total || rangeKey !== lastKnown.rangeKey)) {
+    setLastKnown({ rangeKey, total: loadedTotal });
   }
-  return logsResponse?.total ?? lastKnown;
+  if (logsResponse !== undefined) return logsResponse.total;
+  return lastKnown.rangeKey === rangeKey ? lastKnown.total : 0;
 }
 
 export function GuardrailDetail({ guardrailId, onBack, accessToken = null, startDate, endDate }: GuardrailDetailProps) {
@@ -76,7 +78,7 @@ export function GuardrailDetail({ guardrailId, onBack, accessToken = null, start
     enabled: !!accessToken && !!guardrailId,
     placeholderData: keepPreviousData,
   });
-  const logsTotal = useLastKnownTotal(logsData);
+  const logsTotal = useLastKnownTotal(logsData, showingPreviousLogs, JSON.stringify([guardrailId, startDate, endDate]));
 
   const logs: LogEntry[] = useMemo(() => {
     const list = logsData?.logs ?? [];

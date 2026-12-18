@@ -202,4 +202,58 @@ describe("Guardrails Monitor guardrail logs", () => {
     expect(await screen.findByText("prompt 1")).toBeInTheDocument();
     expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 3");
   });
+
+  it("keeps the latest total when a later page fails to load", async () => {
+    const user = userEvent.setup();
+    const respond = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(requestUrl(input), "http://dashboard.test");
+      const page = url.searchParams.get("page");
+      if (!url.pathname.endsWith("/guardrails/usage/logs") || page === "1") return respond(input);
+      if (page === "2") return jsonResponse({ ...runsPage(Object.fromEntries(url.searchParams)), total: 170 });
+      return new Response(JSON.stringify({ detail: "page 3 failed" }), { status: 500 });
+    });
+    renderWithProviders(<GuardrailsMonitor />, { searchParams: `?guardrail=${GUARDRAIL_ID}` });
+
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 3");
+
+    await user.click(screen.getByRole("button", { name: "Go to next page" }));
+    expect(await screen.findByText("prompt 51")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 2 of 4");
+
+    await user.click(screen.getByRole("button", { name: "Go to next page" }));
+    await waitFor(() => expect(screen.queryByText("prompt 51")).not.toBeInTheDocument());
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 3 of 4");
+  });
+
+  it("hides the pager when the first page of a new date range fails to load", async () => {
+    const user = userEvent.setup();
+    const respond = fetchMock.getMockImplementation()!;
+    let firstRangeStart: string | null = null;
+    let failedRangeRequests = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(requestUrl(input), "http://dashboard.test");
+      if (!url.pathname.endsWith("/guardrails/usage/logs")) return respond(input);
+      const start = url.searchParams.get("start_date");
+      firstRangeStart ??= start;
+      if (start === firstRangeStart) return respond(input);
+      failedRangeRequests += 1;
+      return new Response(JSON.stringify({ detail: "range failed" }), { status: 500 });
+    });
+    renderWithProviders(<GuardrailsMonitor />, { searchParams: `?guardrail=${GUARDRAIL_ID}` });
+
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("prompt 1")).toBeInTheDocument();
+    expect(screen.getByTestId("pagination-page")).toHaveTextContent("Page 1 of 3");
+
+    await user.click(screen.getByRole("button", { name: /\d{4} - \d/ }));
+    await user.click(screen.getByRole("button", { name: /Last 30 days/ }));
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => expect(failedRangeRequests).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.queryByText("prompt 1")).not.toBeInTheDocument());
+    expect(screen.queryByTestId("pagination-page")).not.toBeInTheDocument();
+  });
 });
