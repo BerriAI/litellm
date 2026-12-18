@@ -4054,12 +4054,14 @@ CLOUDFLARE_AZURE_GATEWAY: Final = "https://gateway.ai.cloudflare.com/v1/account/
         ),
     ),
 )
+@pytest.mark.parametrize("caller_token", (None, "caller-entra-token"))
 def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_in_the_body(
     call: Callable[..., object],
     request_fields: Mapping[str, object],
     api_base: str,
     url: str,
     reply: Mapping[str, object],
+    caller_token: str | None,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4074,6 +4076,7 @@ def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_i
         api_version="2024-10-21",
         azure_ad_token="deployment-entra-token",
         valkey_password="deployment-valkey-password",
+        extra_body=None if caller_token is None else {"azure_ad_token": caller_token},
     )
 
     sent: Final = upstream.calls.last.request
