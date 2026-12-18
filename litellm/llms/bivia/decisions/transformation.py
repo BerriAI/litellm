@@ -62,7 +62,11 @@ def _with_criteria(instructions: object, criteria: Mapping[str, object]) -> str:
     folded: Final = "; ".join(f"{key}: {value}" for key, value in criteria.items())
     if _is_blank(instructions):
         return folded
-    text: Final = instructions if isinstance(instructions, str) else json.dumps(instructions, separators=(",", ":"))
+    text: Final = (
+        instructions
+        if isinstance(instructions, str)
+        else json.dumps(instructions, separators=(",", ":"), ensure_ascii=False)
+    )
     return f"{text}\n{folded}"
 
 

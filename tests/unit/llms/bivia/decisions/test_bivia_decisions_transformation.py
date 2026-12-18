@@ -289,8 +289,12 @@ _REFUND_CRITERIA: Final = {"true": "Asks for money back", "false": "No refund as
             {"ask": "Does the customer ask for a refund?"},
             '{"ask":"Does the customer ask for a refund?"}\ntrue: Asks for money back; false: No refund ask',
         ),
+        (
+            {"ask": "お客様は返金を求めていますか?"},
+            '{"ask":"お客様は返金を求めていますか?"}\ntrue: Asks for money back; false: No refund ask',
+        ),
     ),
-    ids=("text_instructions", "json_instructions"),
+    ids=("text_instructions", "json_instructions", "non_ascii_json_instructions"),
 )
 def test_bivia_noul_sends_the_callers_instructions_with_its_criteria(
     instructions: str | dict[str, str], sent: str
