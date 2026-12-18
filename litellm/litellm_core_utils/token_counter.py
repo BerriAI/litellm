@@ -680,20 +680,14 @@ def _provider_image_family(model: str) -> str | None:
     return _anthropic_image_family(model) or _cohere_embed_image_family(model)
 
 
-def _canonical_openai_image_model(model: str) -> str | None:
-    provider_model: Final = _image_policy_model_name(model)
-    if provider_model is None:
-        return None
-    family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
-    return litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
-
-
 def _image_model_family(model: str) -> str | None:
     if model.startswith("voyage/"):
         return "voyage"
-    canonical: Final = _canonical_openai_image_model(model)
-    if canonical is None:
+    provider_model: Final = _image_policy_model_name(model)
+    if provider_model is None:
         return _provider_image_family(model)
+    family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
+    canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
     return (
         canonical
         if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
@@ -710,69 +704,6 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     unread_pixels: Final = most if inline else fewest
     pixels: Final = unread_pixels if dimensions is None else min(max(dimensions[0] * dimensions[1], fewest), most)
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
-
-
-_ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES: Final = MappingProxyType(
-    {
-        "gpt-5.5-pro": (6000, 10_000, 1.2),
-        **dict.fromkeys(
-            (
-                "gpt-5.6",
-                "gpt-6-luna",
-                "gpt-6-sol",
-                "gpt-6.1-sol",
-                "gpt-6.1-terra",
-                "gpt-6.2-astra",
-                "gpt-6.2-sol",
-                "gpt-6.3-astra",
-            ),
-            (65_535, None, 1.2),
-        ),
-    }
-)
-
-
-def original_detail_image_policy(model: str) -> tuple[int, int | None, float] | None:
-    original_only: Final = _ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES.get(_canonical_openai_image_model(model) or "")
-    if original_only is not None:
-        return original_only
-    family: Final = _image_model_family(model)
-    multiplier: Final = None if family is None else _PATCH_IMAGE_MULTIPLIERS.get(family)
-    limits: Final = None if family is None else _patch_image_limits(family, "original")
-    return None if multiplier is None or limits is None else (*limits, multiplier)
-
-
-def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int | None:
-    policies: Final = tuple(policy for policy in map(original_detail_image_policy, models) if policy is not None)
-    if not policies:
-        return None
-    dimensions: Final = _inline_image_dimensions(data)
-    if dimensions is None:
-        return None if data.startswith("data:") else DEFAULT_IMAGE_TOKEN_COUNT
-    return max(
-        math.ceil(_image_patch_count(*dimensions, max_dimension, budget) * multiplier)
-        for max_dimension, budget, multiplier in policies
-    )
-
-
-def _patch_image_tokens(
-    dimensions: tuple[int, int] | None, max_dimension: int, patch_budget: int | None, multiplier: float
-) -> int:
-    patches: Final = (
-        min(math.ceil(max_dimension / 32) ** 2, patch_budget if patch_budget is not None else _MAX_IMAGE_PATCHES)
-        if dimensions is None
-        else _image_patch_count(*dimensions, max_dimension, patch_budget)
-    )
-    return math.ceil(patches * multiplier)
-
-
-def _original_detail_only_policies(models: Sequence[str], detail: str) -> tuple[tuple[int, int | None, float], ...]:
-    if detail != "original":
-        return ()
-    policies: Final = (
-        _ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES.get(_canonical_openai_image_model(model) or "") for model in models
-    )
-    return tuple(policy for policy in policies if policy is not None)
 
 
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
@@ -803,7 +734,13 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     limits: Final = _patch_image_limits(family, detail)
     if limits is None or multiplier is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
-    return _patch_image_tokens(dimensions, *limits, multiplier)
+    max_dimension, patch_budget = limits
+    patches: Final = (
+        min(math.ceil(max_dimension / 32) ** 2, patch_budget if patch_budget is not None else _MAX_IMAGE_PATCHES)
+        if dimensions is None
+        else _image_patch_count(*dimensions, max_dimension, patch_budget)
+    )
+    return math.ceil(patches * multiplier)
 
 
 def estimate_image_tokens(
@@ -817,22 +754,11 @@ def estimate_image_tokens(
     families: Final = tuple(
         dict.fromkeys(_image_model_family(candidate) or fallback_family for candidate in models or ("",))
     )
-    original_only: Final = _original_detail_only_policies(models, detail)
-    if not original_only and all(family is None for family in families):
+    if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
     inline: Final = data.startswith("data:")
-    sized_original: Final = (
-        ()
-        if dimensions is None
-        else tuple(
-            math.ceil(_image_patch_count(*dimensions, max_dimension, budget) * multiplier)
-            for max_dimension, budget, multiplier in original_only
-        )
-    )
-    if all(family is None for family in families):
-        return max(sized_original, default=DEFAULT_IMAGE_TOKEN_COUNT)
-    return max((*sized_original, *(_image_policy_tokens(family, dimensions, detail, inline) for family in families)))
+    return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
@@ -1940,7 +1866,6 @@ def _fix_model_name(model: str) -> str:
 def _count_image_tokens(
     image_url: object,
     use_default_image_token_count: bool,
-    media_models: Sequence[str] = (),
     *,
     upscale_short_side: bool = True,
 ) -> int:
@@ -1950,7 +1875,6 @@ def _count_image_tokens(
     Args:
         image_url: The image URL data - can be a string URL or dict with 'url' and 'detail'
         use_default_image_token_count: Whether to use default image token counts
-        media_models: Models whose image policy sizes a detail "original" image; other models read it as "auto"
         upscale_short_side: When False, an image within the high detail limits keeps its own size
 
     Returns:
@@ -1961,15 +1885,11 @@ def _count_image_tokens(
     """
     if isinstance(image_url, dict):
         detail: Final = image_url.get("detail", "auto")
-        if detail not in ("low", "high", "auto", "original"):
+        if detail not in ["low", "high", "auto", "original"]:
             raise ValueError(f"Invalid detail value: {detail}. Expected 'low', 'high', 'auto', or 'original'.")
         url: Final = image_url.get("url")
         if not url:
             raise ValueError("Missing required key 'url' in image_url dict.")
-        if detail == "original" and not use_default_image_token_count:
-            model_tokens: Final = _model_original_detail_image_tokens(url, media_models)
-            if model_tokens is not None:
-                return model_tokens
         return calculate_img_tokens(
             data=url,
             mode="auto" if detail == "original" else detail,
@@ -2663,27 +2583,6 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
 
-def contains_original_detail_image(*values: object) -> bool:
-    """True when any of a request's messages, Responses input, or system blocks carry a ``detail: original`` image."""
-    pending: Final[list[object]] = list(values)  # mutable-ok: explicit stack, deep nesting cannot overflow
-    seen: Final[dict[int, object]] = {}  # mutable-ok: walked containers by id, held so an id is never reused
-    while pending:
-        value = pending.pop()
-        normalized: object = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
-        mapping = as_str_mapping(normalized)
-        identity = id(normalized)
-        if identity in seen or (mapping is None and not isinstance(normalized, (list, tuple))):
-            continue
-        seen[identity] = normalized
-        if mapping is None:
-            pending.extend(cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
-        elif mapping.get("detail") == "original" and ("url" in mapping or "image_url" in mapping):
-            return True
-        else:
-            pending.extend(mapping.values())
-    return False
-
-
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
     """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
     body: Final = as_str_mapping(entry.get("body"))
@@ -2747,7 +2646,6 @@ def _count_content_list(
                 num_tokens += _count_image_tokens(
                     image_url,
                     use_default_image_token_count,
-                    media_models,
                     upscale_short_side=not _bills_small_images_at_native_size(media_models),
                 )
             elif c["type"] == "image":
