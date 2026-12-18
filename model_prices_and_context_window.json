@@ -139157,13 +139157,13 @@
         "supports_function_calling": true
     },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot": {
-        "cache_read_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 7.5e-10,
         "input_cost_per_token": 3.75e-08,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 1.5e-07,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
