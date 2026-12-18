@@ -2125,10 +2125,14 @@ def test_every_bedrock_gpt_grok_and_kimi_row_floors_max_tokens_at_its_own_value_
         ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 8}, 8),
         ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16.0}, 16),
         ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": 0}, 1),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": 0.0}, 1),
+        ("us.example.chat-v1", {"bedrock_converse_min_max_tokens": 16.5}, 1),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": True}, 16),
+        ("us.openai.gpt-example-v1", {"bedrock_converse_min_max_tokens": -1}, 16),
     ],
 )
 def test_max_tokens_floor_follows_the_cost_map_row_over_the_model_name(
-    model: str, row: dict[str, float], expected_max_tokens: int, local_model_cost_map: None
+    model: str, row: dict[str, object], expected_max_tokens: int, local_model_cost_map: None
 ) -> None:
     litellm.register_model({model: {"litellm_provider": "bedrock_converse", "mode": "chat", **row}})
     optional_params: Final = AmazonConverseConfig().map_openai_params(
@@ -2267,6 +2271,35 @@ def self_hosted_cost_map_with_rows_that_leave_out_the_floor_field(local_model_co
 def test_max_tokens_floor_for_a_self_hosted_cost_map_row_that_leaves_out_the_floor_field(
     model: str, expected_max_tokens: int, self_hosted_cost_map_with_rows_that_leave_out_the_floor_field: None
 ) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
+    ("floor", "model", "expected_max_tokens"),
+    [
+        ("16", "us.example.chat-v3", 1),
+        ("0", "us.openai.gpt-7-example", 16),
+        (True, "us.openai.gpt-7-example", 16),
+    ],
+)
+def test_max_tokens_floor_ignores_a_self_hosted_floor_that_is_not_a_json_number(
+    floor: str | bool, model: str, expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    bundled: Final = GetModelCostMap.load_local_model_cost_map()
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "input_cost_per_token": 1e-06,
+        "bedrock_converse_min_max_tokens": floor,
+    }
+    assert isinstance(install_model_cost_map(json.dumps({**bundled, model: row}).encode()), ModelCostMapReloaded)
     optional_params: Final = AmazonConverseConfig().map_openai_params(
         non_default_params={"max_tokens": 1},
         optional_params={},

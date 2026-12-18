@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from .base_aws_llm import BaseAWSLLM
 
 import httpx
-from pydantic import ConfigDict, NonNegativeInt, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -2265,7 +2265,6 @@ def _bedrock_model_id_without_region(model: str) -> str:
 
 
 _CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
-_CONVERSE_MIN_MAX_TOKENS_ADAPTER: Final = TypeAdapter[int](NonNegativeInt)
 
 
 def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
@@ -2280,10 +2279,15 @@ def bedrock_model_is_in_catalog(model: str) -> bool:
 
 
 def _converse_min_max_tokens_value(value: object) -> int | None:
-    try:
-        return _CONVERSE_MIN_MAX_TOKENS_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
+    match value:
+        case bool():
+            return None
+        case int() if value >= 0:
+            return value
+        case float() if value >= 0 and value.is_integer():
+            return int(value)
+        case _:
+            return None
 
 
 def bedrock_converse_min_max_tokens(model: str) -> int | None:
