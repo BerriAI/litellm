@@ -3732,9 +3732,9 @@ async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_s
 
     from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
 
-    managed = _RecordingManagedVectorStores()
+    managed: Final = _RecordingManagedVectorStores()
     _install_managed_vector_stores(monkeypatch, managed)
-    body_identity = {"user_api_key_end_user_id": "body-end-user", "user_api_key_team_id": "body-team"}
+    body_identity: Final = {"user_api_key_end_user_id": "body-end-user", "user_api_key_team_id": "body-team"}
 
     await vector_store_create(
         request=_vector_store_create_request(
@@ -3751,7 +3751,7 @@ async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_s
     )
 
     (call,) = managed.calls
-    create_request = call["create_request"]
+    create_request: Final = call["create_request"]
     assert create_request["name"] == "docs"
     assert [key for key in create_request if key.startswith("user_api_key_")] == []
     assert create_request["metadata"] == {"project": "search"}
