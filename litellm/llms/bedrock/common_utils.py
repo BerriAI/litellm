@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from .base_aws_llm import BaseAWSLLM
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, NonNegativeInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -2264,6 +2264,10 @@ def _bedrock_model_id_without_region(model: str) -> str:
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
+_CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
+_CONVERSE_MIN_MAX_TOKENS_ADAPTER: Final = TypeAdapter[int](NonNegativeInt)
+
+
 def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
     model_id: Final = _bedrock_model_id_without_region(model)
     base: Final = get_bedrock_base_model(model_id)
@@ -2275,10 +2279,26 @@ def bedrock_model_is_in_catalog(model: str) -> bool:
     return any(_cost_map_row_names_a_provider(key) for key in _bedrock_catalog_keys(model))
 
 
+def _converse_min_max_tokens_value(value: object) -> int | None:
+    try:
+        return _CONVERSE_MIN_MAX_TOKENS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
 def bedrock_converse_min_max_tokens(model: str) -> int | None:
     entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
-    floors: Final = (entry.get("bedrock_converse_min_max_tokens") for entry in entries if entry is not None)
-    return next((floor for floor in floors if isinstance(floor, int)), None)
+    values: Final = (entry.get(_CONVERSE_MIN_MAX_TOKENS_FIELD) for entry in entries if entry is not None)
+    floors: Final = (_converse_min_max_tokens_value(value) for value in values)
+    return next((floor for floor in floors if floor is not None), None)
+
+
+def bedrock_converse_min_max_tokens_is_catalogued(model: str) -> bool:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    rows: Final = (catalog.get(key) for key in _bedrock_catalog_keys(model))
+    return _CONVERSE_MIN_MAX_TOKENS_FIELD in GetModelCostMap.loaded_model_cost_map_fields() and any(
+        row is not None and row.get("litellm_provider") is not None for row in rows
+    )
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
