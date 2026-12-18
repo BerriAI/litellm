@@ -26,10 +26,21 @@ if TYPE_CHECKING:
     from litellm.types.router import Deployment
 
 
+_NO_STATUS_CODE: Final = object()
+
+
 def raised_status(error: object) -> object:
-    """The error's ``status_code``, else its response's: an ``httpx.HTTPStatusError`` from a pass-through
-    route carries the provider's status on the response alone. An error with neither reads as ``""``."""
-    return getattr(error, "status_code", getattr(getattr(error, "response", None), "status_code", ""))
+    """The error's ``status_code``, else its response's when a retry can clear it (408, 409, 429, 5xx): an
+    ``httpx.HTTPStatusError`` from a pass-through route carries the provider's status on the response alone.
+    Any other 4xx there may answer the caller's own path, body, or credentials, so like an error with no
+    status at all it reads as ``""`` and says nothing about the deployment."""
+    from litellm.utils import should_retry
+
+    own: Final = getattr(error, "status_code", _NO_STATUS_CODE)
+    if own is not _NO_STATUS_CODE:
+        return own
+    provider: Final = getattr(getattr(error, "response", None), "status_code", None)
+    return provider if isinstance(provider, int) and should_retry(provider) else ""
 
 
 def _cast_status(exception_status: object) -> int | None:
@@ -314,7 +325,6 @@ class RustHealthCallbacks:
             is_caller_timeout_408,
             is_failure_outside_selected_deployment,
             is_message_thread_not_found,
-            is_passthrough_route_not_found,
             is_response_lookup_not_found,
             is_video_lookup_not_found,
         )
@@ -327,7 +337,6 @@ class RustHealthCallbacks:
             or is_video_lookup_not_found(exception, logged)
             or is_response_lookup_not_found(exception, logged)
             or is_message_thread_not_found(exception)
-            or is_passthrough_route_not_found(status, logged)
             or is_caller_timeout_408(
                 logged,
                 status,  # pyright: ignore[reportArgumentType]  # the status as raised

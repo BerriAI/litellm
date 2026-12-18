@@ -665,17 +665,29 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
     )
 
 
-@pytest.mark.parametrize(("status", "cools"), [(404, False), (429, True)], ids=["caller-picked-path", "rate-limit"])
-async def test_a_pass_through_404_is_the_callers_and_leaves_the_deployment_selectable(
-    make_core: MakeCore, host: EndpointHost, status: int, cools: bool
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+async def test_a_pass_through_4xx_a_retry_cannot_clear_is_retried_and_cools_no_deployment(
+    make_core: MakeCore, host: EndpointHost, status: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(status)), None)
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (len(host.deployments_called()), list(cooled_down(core, ["a", "b"]))) == (2, [])
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 503])
+async def test_a_pass_through_status_a_retry_can_clear_cools_the_deployment_that_answered_it(
+    make_core: MakeCore, host: EndpointHost, status: int
 ) -> None:
     core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0)
     host.answer("*", fresh(provider_status_error(status)))
 
     with pytest.raises(httpx.HTTPStatusError):
-        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/does-not-exist")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
 
-    assert list(cooled_down(core, ["a", "b"])) == (host.deployments_called() if cools else [])
+    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called()
 
 
 @pytest.mark.parametrize(

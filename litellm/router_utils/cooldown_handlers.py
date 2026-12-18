@@ -206,14 +206,6 @@ def is_response_lookup_not_found(exception: object, failure_kwargs: Mapping[str,
     return getattr(exception, "status_code", None) == 404 and failure_kwargs.get("call_type") in RESPONSE_ID_CALL_TYPES
 
 
-PASSTHROUGH_ROUTE_CALL_TYPES: Final = frozenset({"allm_passthrough_route", "llm_passthrough_route"})
-
-
-def is_passthrough_route_not_found(exception_status: object, failure_kwargs: Mapping[str, object]) -> bool:
-    """Whether a pass-through call failed with a provider 404: the caller picks the provider path."""
-    return exception_status == 404 and failure_kwargs.get("call_type") in PASSTHROUGH_ROUTE_CALL_TYPES
-
-
 _EXCEPTION_POLICY_FIELDS: Final[tuple[tuple[type, str], ...]] = (
     # ContentPolicyViolationError subclasses BadRequestError, so it must be checked first.
     (litellm.ContentPolicyViolationError, "ContentPolicyViolationErrorAllowedFails"),
