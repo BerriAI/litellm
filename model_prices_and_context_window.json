@@ -138765,6 +138765,11 @@
             "audio",
             "video"
         ],
+        "supported_regions": [
+            "global",
+            "us",
+            "eu"
+        ],
         "supports_audio_input": true,
         "supports_audio_output": false,
         "supports_computer_use": false,
