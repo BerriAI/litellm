@@ -3272,6 +3272,23 @@ def test_stop_sequences_translated_to_stop_for_non_claude_model():
     assert "stop_sequences" not in openai_request
 
 
+@pytest.mark.parametrize(
+    ("anthropic_tier", "openai_tier"),
+    [("standard_only", "default"), ("auto", "auto")],
+)
+def test_anthropic_service_tier_translated_to_openai_tier_for_non_claude_model(
+    anthropic_tier: str, openai_tier: str
+) -> None:
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=64,
+        messages=[{"role": "user", "content": "hi"}],
+        model="azure/gpt-4.1",
+        extra_kwargs={"service_tier": anthropic_tier},
+    )
+
+    assert completion_kwargs.get("service_tier") == openai_tier, completion_kwargs
+
+
 def test_empty_stop_sequences_does_not_set_stop():
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
 

@@ -6759,6 +6759,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6803,6 +6804,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6847,6 +6849,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6891,6 +6894,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6984,6 +6988,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -13020,6 +13025,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -13064,6 +13070,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -38859,7 +38866,7 @@
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
         "deprecation_date": "2026-12-18",
-        "deprecation_source": "https://github.blog/changelog/2026-12-15-github-copilot-models-deprecated-on-december-14-2026",
+        "deprecation_source": "https://github.blog/changelog/2026-12-18-github-copilot-models-deprecated-on-december-18-2026",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 917504,
@@ -38867,6 +38874,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/kimi-k3.1-pro",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
@@ -38876,7 +38884,7 @@
         "supports_vision": true
     },
     "github_copilot/kimi-latest": {
-        "alias_of": "github_copilot/kimi-k3"
+        "alias_of": "github_copilot/kimi-k3.1-pro"
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
@@ -74500,9 +74508,9 @@
             },
             {
                 "name": "gemini-implicit-caching-only",
-                "pattern": "^gemini/gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))(?:[4-9]|[1-9][0-9]+)(?:[.-]|$)",
+                "pattern": "^gemini/gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))(?:(?:[4-9]|[1-9][0-9]+)(?:[.-]|$)|helium(?:-|$))",
                 "fill_missing_for_providers": ["gemini", "vertex_ai", "vertex_ai_beta", "vertex_ai-language-models"],
-                "description": "Gemini 4 and later cache prompts implicitly and answer 400 to cachedContents creation on Vertex AI and Google AI Studio, so no explicit cache is created for them. Source check 2026-11-28: gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen and gemini-4-neon return INVALID_ARGUMENT 'does not support explicit context caching' on both, while gemini-3.8-flash and gemini-3.5-flash-lite create one. An exact entry that sets the flag wins over this rule.",
+                "description": "Gemini 4 and later, and Gemini Helium, cache prompts implicitly and answer 400 to cachedContents creation on Vertex AI and Google AI Studio, so no explicit cache is created for them. Source check 2026-11-28: gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen and gemini-4-neon return INVALID_ARGUMENT 'does not support explicit context caching' on both, while gemini-3.8-flash and gemini-3.5-flash-lite create one. Source check 2026-12-18: gemini-helium returns the same 400 on both. An exact entry that sets the flag wins over this rule.",
                 "model_info": {
                     "supports_explicit_context_caching": false
                 }
@@ -82884,7 +82892,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/eu/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
@@ -82905,7 +82914,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/eu/gpt-4.1-nano": {
         "deprecation_date": "2027-04-14",
@@ -83537,7 +83547,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/us/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
@@ -83558,7 +83569,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/us/gpt-4.1-nano": {
         "deprecation_date": "2027-04-14",
@@ -83920,6 +83932,7 @@
         "litellm_provider": "azure",
         "mode": "realtime",
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "successor_model": "azure/gpt-live-1.1",
         "supported_endpoints": [
             "/v1/live/sessions"
         ],
@@ -114639,6 +114652,131 @@
         "supports_xhigh_reasoning_effort": true,
         "web_search_billing_unit": "per_query"
     },
+    "gemini/gemini-helium": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "cache_read_input_token_cost_batches": 3.75e-08,
+        "cache_read_input_token_cost_flex": 3.75e-08,
+        "cache_read_input_token_cost_priority": 1.35e-07,
+        "google_maps_grounding_cost_per_query": 0.014,
+        "input_cost_per_token": 1.5e-06,
+        "input_cost_per_token_batches": 7.5e-07,
+        "input_cost_per_token_flex": 7.5e-07,
+        "input_cost_per_token_priority": 2.7e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_reasoning_token": 7.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "output_cost_per_token_batches": 3.75e-06,
+        "output_cost_per_token_flex": 3.75e-06,
+        "output_cost_per_token_priority": 1.35e-05,
+        "prompt_cache_min_tokens": 4096.0,
+        "rpm": 2000.0,
+        "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-helium",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/completions"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": false,
+        "supports_computer_use": true,
+        "supports_continuation": true,
+        "supports_function_calling": true,
+        "supports_logprobs": false,
+        "supports_minimal_reasoning_effort": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_url_context": true,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "supports_search_tools_with_functions": true,
+        "supports_xhigh_reasoning_effort": true,
+        "tpm": 800000.0,
+        "web_search_billing_unit": "per_query"
+    },
+    "gemini/gemini-4-helium": {
+        "alias_of": "gemini/gemini-helium"
+    },
+    "gemini/gemini-4-helium-eap": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "cache_read_input_token_cost_batches": 3.75e-08,
+        "cache_read_input_token_cost_flex": 3.75e-08,
+        "cache_read_input_token_cost_priority": 1.35e-07,
+        "google_maps_grounding_cost_per_query": 0.014,
+        "input_cost_per_token": 1.5e-06,
+        "input_cost_per_token_batches": 7.5e-07,
+        "input_cost_per_token_flex": 7.5e-07,
+        "input_cost_per_token_priority": 2.7e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_reasoning_token": 7.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "output_cost_per_token_batches": 3.75e-06,
+        "output_cost_per_token_flex": 3.75e-06,
+        "output_cost_per_token_priority": 1.35e-05,
+        "prompt_cache_min_tokens": 4096.0,
+        "rpm": 2000.0,
+        "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-helium",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/completions"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": false,
+        "supports_computer_use": true,
+        "supports_continuation": true,
+        "supports_function_calling": true,
+        "supports_logprobs": false,
+        "supports_minimal_reasoning_effort": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_url_context": true,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "supports_search_tools_with_functions": true,
+        "supports_xhigh_reasoning_effort": true,
+        "tpm": 800000.0,
+        "web_search_billing_unit": "per_query"
+    },
     "together_ai/thinkingmachines/Inkling-2-Small": {
         "cache_read_input_token_cost": 3e-08,
         "input_cost_per_token": 3e-07,
@@ -136760,11 +136898,12 @@
     },
     "runwayml/happywan_prime": {
         "litellm_provider": "runwayml",
-        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 4.08/8.4/16.8 credits per input second is not modeled"},
+        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p and 51 at 4K SDR @ $0.01 per credit; the 4K HDR rate (59 credits per output second, dynamicRange: hdr) and input video billed additionally at 4.08/8.4/16.8/31 credits per input second at 480p/720p/1080p/4K are not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.14,
         "output_cost_per_second_1080p": 0.28,
         "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.51,
         "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
@@ -137179,12 +137318,12 @@
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
-        "metadata": {"notes":"Databricks has not published a rate for GLM 5.4 yet. Costs per token are inherited from databricks/databricks-glm-5-3 (the published 'GLM-5.2, 5.3' Global DBU rates times $0.070 per DBU) until the pricing page lists GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU, from the pricing page's 'GLM-5.2, 5.3, 5.4' Pay Per Token row. The Priority Pay Per Token table lists only 'GLM-5.2, 5.3', so the '*_priority' costs are inherited from databricks/databricks-glm-5-3 until the page lists a Priority rate for GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "chat",
         "output_cost_per_token": 4.39999e-06,
         "output_cost_per_token_priority": 7.7e-06,
         "output_dbu_cost_per_token": 6.2857e-05,
-        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
             "text",
             "image"
@@ -139131,5 +139270,213 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "azure/gpt-live-1.1": {
+        "deprecation_date": "2027-02-19",
+        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus2/models?api-version=2024-10-01",
+        "input_cost_per_second": 0.000833333333333,
+        "litellm_provider": "azure",
+        "mode": "realtime",
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/live/sessions"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot": {
+        "cache_read_input_token_cost": 7.5e-10,
+        "input_cost_per_token": 3.75e-08,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-07,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "vertex_ai/gemini-helium": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "cache_read_input_token_cost_batches": 3.75e-08,
+        "cache_read_input_token_cost_priority": 1.35e-07,
+        "google_maps_grounding_cost_per_query": 0.014,
+        "input_cost_per_audio_token": 1.5e-06,
+        "input_cost_per_audio_token_batches": 7.5e-07,
+        "input_cost_per_audio_token_priority": 2.7e-06,
+        "input_cost_per_token": 1.5e-06,
+        "input_cost_per_token_batches": 7.5e-07,
+        "input_cost_per_token_priority": 2.7e-06,
+        "litellm_provider": "vertex_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_reasoning_token": 7.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "output_cost_per_token_batches": 3.75e-06,
+        "output_cost_per_token_priority": 1.35e-05,
+        "prompt_cache_min_tokens": 4096.0,
+        "regional_endpoint_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {"search_context_size_high":0.014,"search_context_size_low":0.014,"search_context_size_medium":0.014},
+        "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/batch"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": false,
+        "supports_computer_use": true,
+        "supports_continuation": true,
+        "supports_function_calling": true,
+        "supports_logprobs": false,
+        "supports_minimal_reasoning_effort": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_search_tools_with_functions": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_url_context": true,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true,
+        "web_search_billing_unit": "per_query"
+    },
+    "gpt-live-1.2": {
+        "input_cost_per_second": 0.000833333333333,
+        "litellm_provider": "openai",
+        "mode": "realtime",
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "supported_endpoints": [
+            "/v1/live/sessions"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true,
+        "supports_video_input": true
+    },
+    "github_copilot/gemini-helium": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "databricks/databricks-deepseek-v4-1-flash-1214-fast": {
+        "cache_creation_input_token_cost": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 384000,
+        "metadata": {"notes":"Databricks has not published a rate for DeepSeek V4.1 Flash 1214 Fast yet, so the prices are those of databricks/databricks-deepseek-v4-1-flash-1214, which are DeepSeek's own peak rates for DeepSeek-V4.1-Flash-1214 ($0.30 input, $1.20 output, $0.006 cache hit per 1M tokens), until the Databricks pricing page lists the endpoint. Databricks charges twice the regular rate for the 1017 Fast endpoint, so the published 1214 Fast rate may be higher. Cache writes are billed at the input rate, as on every Databricks row with no published cache write DBU."},
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://api-docs.deepseek.com/quick_start/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "runwayml/seedance2_6": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 32/72/117 credits per second at 720p/1080p/4K @ $0.01 per credit; input and reference video billed additionally at 16/36/61 credits per input second and the 128 credit minimum per generation are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.32,
+        "output_cost_per_second_1080p": 0.72,
+        "output_cost_per_second_4k": 1.17,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/krea_image_3": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"6 credits per image (any ratio, thinking mode or variant) @ $0.01 per credit = $0.06 per image"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
+    },
+    "runwayml/fish_s2_1_pro": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "runwayml/fish_drama_3": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
     }
 }

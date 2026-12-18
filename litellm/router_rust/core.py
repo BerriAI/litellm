@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     complexity_router_decision_headers,
     ensure_response_additional_headers,
     prepare_response_for_header_attachment,
+    response_has_hidden_params,
 )
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.attempt_settlement import (
@@ -65,6 +66,7 @@ from litellm.litellm_core_utils.core_helpers import (
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
     ROUTER_OUTCOME_LEAD,
@@ -216,6 +218,7 @@ from litellm.router_rust.surface.health import (
     failure_status,
     first_cooldown,
     logged_call,
+    raised_status,
 )
 from litellm.router_rust.surface.health_routing import (
     HealthRouting,
@@ -644,7 +647,7 @@ def retry_after_seconds(error: BaseException) -> float | None:
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = getattr(error, "status_code", None)
+    status: Final = raised_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -654,7 +657,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "ok": False,
         "kind": failure_kind(error),
         "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-        "status_absent": getattr(error, "status_code", "") == "",
+        "status_absent": status == "",
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
@@ -2849,7 +2852,7 @@ class RustCore(
         return self._call_sync(plan_for("completion"), request_from_call("completion", args, kwargs))
 
     def text_completion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
-        return self._endpoints.text_completion(request_from_call("text_completion", args, kwargs))
+        return self._call_sync(plan_for("text_completion"), request_from_call("text_completion", args, kwargs))
 
     def embedding(
         self,
@@ -4760,6 +4763,7 @@ _ATTEMPT_LOG_NAMES: Final = MappingProxyType(
         "aspeech": "litellm.aspeech",
         "arerank": "litellm.arerank",
         "atext_completion": "litellm.atext_completion",
+        "text_completion": "litellm.text_completion",
         "aadapter_completion": "litellm.aadapter_completion",
     }
 )
@@ -5185,7 +5189,7 @@ class _Driver:
         with contextlib.suppress(RuntimeError):
             fire(
                 deployment_id,
-                getattr(self._last_error, "status_code", ""),
+                raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
             )
 
@@ -6263,7 +6267,11 @@ class _Driver:
     def _head_response(self) -> object | None:
         """``set_response_headers`` up to its usage read: the deployment id, the model group the
         response was served as and the routers' decisions."""
-        response: Final = prepare_response_for_header_attachment(self._last_response)
+        last: Final = self._last_response
+        sync_stream: Final = self._plan.sync and hasattr(last, "__next__")
+        if sync_stream and hasattr(last, "__dict__") and not response_has_hidden_params(last):
+            set_hidden_params(last, {})
+        response: Final = last if sync_stream else prepare_response_for_header_attachment(last)
         if response is None:
             return None
         name, kwargs = self._served
