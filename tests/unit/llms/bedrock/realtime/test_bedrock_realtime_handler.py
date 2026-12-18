@@ -2394,6 +2394,42 @@ class TestBedrockRealtimeGuardrails:
         assert logging_obj.model_call_details.get(REALTIME_SESSION_ENDED_ABNORMALLY_KEY) is True
 
     @pytest.mark.asyncio
+    async def test_an_outage_on_a_session_update_nova_refuses_anyway_does_not_count_the_session_as_failed(
+        self, stub_aws_models: None
+    ) -> None:
+        guardrail: Final = UnreachableOnWordGuardrail(
+            "hunter2", guardrail_name="flaky", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+        late_update: Final = json.dumps(
+            {"type": "session.update", "event_id": "evt_late", "session": {"instructions": self.BLOCKED_TEXT}}
+        )
+        stream: Final = SessionBoundBedrockStream()
+        client_ws: Final = RealtimeClientWS(
+            [self._user_text(self.CLEAN_TEXT), late_update, self._user_text(self.CLEAN_TEXT)]
+        )
+        logging_obj: Final = FakeLogging()
+
+        async def open_stream() -> SessionBoundBedrockStream:
+            return stream
+
+        await asyncio.wait_for(
+            BedrockRealtime()._run_session(
+                client_ws,
+                open_stream,
+                self.MODEL,
+                logging_obj,
+                None,
+                guardrails=BedrockRealtimeGuardrails(callbacks=lambda: (guardrail,)),
+            ),
+            timeout=2,
+        )
+
+        errors: Final = [event["error"] for event in self._client_events(client_ws) if event["type"] == "error"]
+        assert [(error["code"], error["event_id"]) for error in errors] == [("session_update_not_applied", "evt_late")]
+        assert self._text_inputs(stream) == [self.CLEAN_TEXT, self.CLEAN_TEXT]
+        assert REALTIME_SESSION_ENDED_ABNORMALLY_KEY not in logging_obj.model_call_details
+
+    @pytest.mark.asyncio
     async def test_blocked_tool_output_is_replaced_and_answered_by_the_model_itself(
         self, stub_aws_models: None
     ) -> None:

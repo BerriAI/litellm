@@ -582,13 +582,9 @@ class BedrockRealtimeGuardrails:
     def failed(self) -> bool:
         return self._failed
 
-    async def _verdict(
-        self, pending: Awaitable[RealtimeGuardrailVerdict]
-    ) -> RealtimeGuardrailVerdict | RealtimeGuardrailUnavailable:
-        verdict: Final = await realtime_verdict_or_unavailable(pending)
-        if isinstance(verdict, RealtimeGuardrailUnavailable):
-            self._failed = True
-        return verdict
+    async def _end_after_outage(self, client_ws: RealtimeClientWebSocket) -> None:
+        self._failed = True
+        await close_after_guardrail_outage(client_ws)
 
     async def _texts_verdict(
         self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks"
@@ -642,7 +638,7 @@ class BedrockRealtimeGuardrails:
             return _ForwardClientEvent(message, client_event)
         held: Final = json.dumps(client_event)
         client_ws.scope[BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY] = held  # rebind-ok: replayed on fallback
-        match await self._verdict(self._client_item_verdict(guarded_item)):
+        match await realtime_verdict_or_unavailable(self._client_item_verdict(guarded_item)):
             case None:
                 return _ForwardClientEvent(message, client_event)
             case RealtimeGuardrailRewrite(texts=texts):
@@ -661,7 +657,7 @@ class BedrockRealtimeGuardrails:
             case RealtimeGuardrailBlock() as block:
                 return await self._route_blocked_item(block, guarded_item, client_ws, forward_to_bedrock, turn_limits)
             case RealtimeGuardrailUnavailable():
-                await close_after_guardrail_outage(client_ws)
+                await self._end_after_outage(client_ws)
                 return _ClientEventRoute.END_SESSION
 
     async def _route_blocked_item(
@@ -701,7 +697,7 @@ class BedrockRealtimeGuardrails:
             or not transcript
         ):
             return True
-        match await self._verdict(
+        match await realtime_verdict_or_unavailable(
             self._texts_verdict((transcript,), "user", GuardrailEventHooks.realtime_input_transcription)
         ):
             case RealtimeGuardrailBlock() as block:
@@ -709,7 +705,7 @@ class BedrockRealtimeGuardrails:
                     await _end_guarded_session(client_ws)
                 return False
             case RealtimeGuardrailUnavailable():
-                await close_after_guardrail_outage(client_ws)
+                await self._end_after_outage(client_ws)
                 return False
             case None | RealtimeGuardrailRewrite():
                 return True
