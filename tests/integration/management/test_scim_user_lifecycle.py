@@ -829,18 +829,50 @@ def test_scim_id_mode_rejects_a_different_user_id_for_the_same_email(scim_id_gat
         }
         scenario.cleanups.callback(_delete_user_if_present, gateway, other)
         assert _scim_request(gateway, "POST", "/scim/v2/Users", profile).status_code == 409
-        assert _scim_request(gateway, "PUT", path, profile).status_code == 400
+        refused: Final = _scim_request(gateway, "PUT", path, profile)
+        assert refused.status_code == 400 and object_value(refused.json())["scimType"] == "mutability", refused.text
+        qualified: Final = f"{SCIM_CORE_USER_SCHEMA}:userName"
         for operation in (
             {"op": "Replace", "path": "userName", "value": other},
             {"op": "Replace", "value": {"userName": other}},
             {"op": "Remove", "path": "userName"},
+            {"op": "Replace", "path": qualified, "value": other},
+            {"op": "Replace", "value": {qualified: other}},
+            {"op": "Remove", "path": qualified},
         ):
             patched = _scim_request(
-                gateway, "PATCH", path, {"schemas": [SCIM_PATCH_OP_SCHEMA], "Operations": [operation]}
+                gateway,
+                "PATCH",
+                path,
+                {
+                    "schemas": [SCIM_PATCH_OP_SCHEMA],
+                    "Operations": [{"op": "Replace", "path": "active", "value": False}, operation],
+                },
             )
             assert patched.status_code == 400, patched.text
+            assert object_value(patched.json())["scimType"] == "mutability", patched.text
         assert _scim_request(gateway, "GET", path).json() == before.json()
         assert not gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (other,))
+
+        replaced: Final = _scim_request(gateway, "PUT", path, {**profile, "userName": user_id})
+        assert replaced.status_code == 200 and ScimUserResponse.model_validate(replaced.json()).userName == user_id
+        accepted: Final = _scim_request(
+            gateway,
+            "PATCH",
+            path,
+            {
+                "schemas": [SCIM_PATCH_OP_SCHEMA],
+                "Operations": [
+                    {"op": "Replace", "path": qualified, "value": user_id},
+                    {"op": "Replace", "path": "userName", "value": user_id},
+                    {"op": "Replace", "value": {"userName": user_id}},
+                    {"op": "Replace", "path": "name.familyName", "value": "Updated"},
+                ],
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        current: Final = ScimUserResponse.model_validate(accepted.json())
+        assert current.userName == user_id and current.name is not None and current.name.familyName == "Updated"
 
 
 @pytest.mark.parametrize(

@@ -2058,6 +2058,8 @@ async def update_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2607,9 +2609,12 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
         metadata[path] = value
 
 
+_USERNAME_PATHS: Final = frozenset({"username", "urn:ietf:params:scim:schemas:core:2.0:user:username"})
+
+
 def _validate_mapped_username(user_id: str, value: object) -> None:
     if value != user_id:
-        raise HTTPException(status_code=400, detail="userName must match the immutable user ID.")
+        raise ScimError(status_code=400, detail="userName must match the immutable user ID.", scim_type="mutability")
 
 
 def _apply_patch_ops(
@@ -2648,7 +2653,7 @@ def _apply_patch_ops(
                 if _enterprise_extension_sub_path(key) is not None:
                     continue
                 key_lower = key.lower()
-                if mapped and key_lower == "username":
+                if mapped and key_lower in _USERNAME_PATHS:
                     _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else val)
                 elif key_lower == "active":
                     _handle_active_update(op_type, val, metadata)
@@ -2670,7 +2675,7 @@ def _apply_patch_ops(
                             )
             continue
 
-        if mapped and path == "username":
+        if mapped and path in _USERNAME_PATHS:
             _validate_mapped_username(existing_user.user_id, None if op_type == "remove" else value)
         elif path == "displayname":
             _handle_displayname_update(op_type, value, update_data)
@@ -2917,6 +2922,8 @@ async def patch_user(
 
         return scim_user
 
+    except ScimError:
+        raise
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
