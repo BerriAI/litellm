@@ -1682,6 +1682,16 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
     assert unflagged == (), unflagged
 
 
+_ANTHROPIC_BILLED_PROVIDERS: Final = ("anthropic", "anthropic_google_cloud")
+_CLAUDE_PLATFORM_PREFIX: Final = "bedrock/claude_platform/"
+
+
+def _anthropic_billing_group(key: str, row: dict[str, JsonValue]) -> str | None:
+    if key.startswith(_CLAUDE_PLATFORM_PREFIX):
+        return _CLAUDE_PLATFORM_PREFIX
+    return next((provider for provider in _ANTHROPIC_BILLED_PROVIDERS if row.get("litellm_provider") == provider), None)
+
+
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
@@ -1689,10 +1699,11 @@ def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
         key: row
         for key, row in prices.items()
         if isinstance(row, dict)
-        and row.get("litellm_provider") in ("anthropic", "anthropic_google_cloud")
         and row.get("supports_web_search") is True
+        and _anthropic_billing_group(key, row) is not None
     }
-    assert web_search_rows
+    groups: Final = frozenset(_anthropic_billing_group(key, row) for key, row in web_search_rows.items())
+    assert groups == {*_ANTHROPIC_BILLED_PROVIDERS, _CLAUDE_PLATFORM_PREFIX}, groups
     unpriced: Final = tuple(key for key, row in web_search_rows.items() if not row.get("search_context_cost_per_query"))
     assert unpriced == (), unpriced
 
