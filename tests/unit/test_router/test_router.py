@@ -61,6 +61,7 @@ from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
 from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
 from litellm.router_rust.invoke.streaming import (
@@ -5204,6 +5205,17 @@ def test_count_pre_call_check_tokens_skips_the_history_a_compaction_item_replace
     assert compacted_tokens == router._count_pre_call_check_tokens(
         messages=None, input=[{"role": "user", "content": summary}, next_turn]
     )
+
+
+def test_count_pre_call_check_tokens_skips_resent_gemini_web_searches() -> None:
+    router: Final = litellm.Router(model_list=[{"model_name": "m", "litellm_params": {"model": "gpt-3.5-turbo"}}])
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = router._count_pre_call_check_tokens(messages=None, input=[question, *searches, follow_up])
+
+    assert with_searches == router._count_pre_call_check_tokens(messages=None, input=[question, follow_up])
 
 
 @pytest.mark.asyncio
@@ -15218,22 +15230,20 @@ class TestAutoRouterTraceProvenance:
         request: Final = {"metadata": {**stale}, "litellm_metadata": {**stale}}
         with logger.tracer.start_as_current_span("request") as root:
             set_request_root_span(root)
-            call: Final = router.async_get_available_deployment(
+            deployment: Final = await router.async_get_available_deployment(
                 model="semantic", request_kwargs=request, messages=[{"role": "user", "content": "query-retry"}]
             )
-            if build_fails:
-                with pytest.raises(ValueError, match="API call failed"):
-                    await call
-            else:
-                await call
         spans: Final = {span.name: span for span in exporter.get_finished_spans()}
+        assert deployment["model_name"] == "answer"
         assert spans["route semantic"].attributes["litellm.routing.router_config_id"] == "semantic-definition"
         assert not any(event.name == "litellm.routing.retry" for event in spans["request"].events)
+        assert "routing_decision" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["litellm_metadata"]
         if build_fails:
-            assert all(
-                "routing_decision" not in bucket and "_autorouter_baseline_route" not in bucket
-                for bucket in (request["metadata"], request["litellm_metadata"])
-            )
+            assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_error"
+            assert request["litellm_metadata"]["routing_decision"]["routed_model"] == "answer"
+            assert request["litellm_metadata"]["routing_decision"]["router_model_name"] == "semantic"
         else:
             assert sum(json.loads(call.request.content)["input"] == ["query-retry"] for call in upstream.calls) == 2
             assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_match"

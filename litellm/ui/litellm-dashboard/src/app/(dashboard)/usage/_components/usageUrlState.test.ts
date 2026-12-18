@@ -141,7 +141,7 @@ describe("entity selection", () => {
 
 describe("date range", () => {
   it("stores a preset as a rolling range key", () => {
-    const lastThirtyDays = { from: moment().subtract(30, "days").startOf("day").toDate(), to: new Date() };
+    const lastThirtyDays = { from: moment().subtract(29, "days").startOf("day").toDate(), to: new Date() };
 
     expect(applyPatch("?from=a&to=b", dateRangePatch(lastThirtyDays, "30d"))).toBe("?range=30d");
   });
@@ -198,7 +198,7 @@ describe("date range", () => {
   it("re-resolves a rolling range against the current day", () => {
     const range = dateRangeFromParams(load("?range=7d"));
 
-    expect(moment(range?.from).isSame(moment().subtract(7, "days"), "day")).toBe(true);
+    expect(moment(range?.from).isSame(moment().subtract(6, "days"), "day")).toBe(true);
     expect(moment(range?.to).isSame(moment(), "day")).toBe(true);
   });
 
@@ -388,16 +388,6 @@ describe("configured Usage default", () => {
     });
   });
 
-  it("preserves the rolling seven-day range when explicitly configured", () => {
-    vi.useFakeTimers();
-    const now = new Date(2026, 9, 24, 12, 34, 56, 789);
-    vi.setSystemTime(now);
-    expect(defaultUsageDateRange("last_7_days")).toEqual({
-      value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now },
-      preset: null,
-    });
-  });
-
   it.each([
     ["America/Los_Angeles", 2, 9],
     ["Europe/London", 2, 30],
@@ -440,8 +430,12 @@ describe("configured Usage default", () => {
             value: { from: new Date(year, month, day), to: end },
             preset: "today",
           });
+          expect(defaultUsageDateRange("last_7_days")).toEqual({
+            value: { from: new Date(year, month, day - 6), to: end },
+            preset: "7d",
+          });
           expect(defaultUsageDateRange("last_30_days")).toEqual({
-            value: { from: new Date(year, month, day - 30), to: end },
+            value: { from: new Date(year, month, day - 29), to: end },
             preset: "30d",
           });
         }

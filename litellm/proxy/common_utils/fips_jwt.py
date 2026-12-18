@@ -22,7 +22,7 @@ class _ProviderHMAC(HMACAlgorithm):
     def prepare_key(self, key: str | bytes) -> bytes:
         key_bytes: Final = super().prepare_key(key)
         if len(key_bytes) < MIN_HMAC_KEY_BYTES:
-            raise InvalidKeyError("general_settings.fips_mode is on and needs an HMAC key of at least 112 bits")
+            raise InvalidKeyError("fips_mode is on and needs an HMAC key of at least 112 bits")
         return key_bytes
 
     def sign(self, msg: bytes, key: bytes) -> bytes:
