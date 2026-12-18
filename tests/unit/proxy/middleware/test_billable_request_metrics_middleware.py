@@ -14,6 +14,7 @@ from itertools import chain
 from typing import Final, List, Optional, Tuple
 
 import pytest
+from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -254,8 +255,13 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_SINGLE_SEGMENT_BILLABLE_PASSTHROUGH_PREFIXES: Final = tuple(
-    prefix for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1
+_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
+    *(
+        (prefix, (BillableCategory.LLM, prefix))
+        for prefix in billable_route_passthrough_prefixes()
+        if prefix.count("/") == 1
+    ),
+    ("/mcp", (BillableCategory.MCP, "/mcp")),
 )
 
 
@@ -264,10 +270,21 @@ def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
     return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
 
 
-@pytest.mark.parametrize("provider_prefix", _SINGLE_SEGMENT_BILLABLE_PASSTHROUGH_PREFIXES)
-def test_provider_scoped_routes_count_like_the_route_that_serves_them(provider_prefix: str) -> None:
+async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
+    from litellm.proxy._lazy_features import LAZY_FEATURES, _force_load
+
+    for feature in LAZY_FEATURES:
+        if feature.matches(f"{prefix}/"):
+            await _force_load(app, feature)
+
+
+@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(
+    prefix: str, catch_all_classification: tuple[BillableCategory, str]
+) -> None:
     from litellm.proxy.proxy_server import app as proxy_app
 
+    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
     provider_scoped_routes: Final = tuple(
         route
         for route in proxy_app.routes
@@ -282,11 +299,11 @@ def test_provider_scoped_routes_count_like_the_route_that_serves_them(provider_p
     )
 
     assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
-    assert {path: classify_billable_request(f"{provider_prefix}{path}") for path in paths_and_their_neighbours} == {
+    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
         path: (
             classify_billable_request(path)
-            if _first_route_serving(proxy_app, f"{provider_prefix}{path}") in provider_scoped_routes
-            else (BillableCategory.LLM, provider_prefix)
+            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
+            else catch_all_classification
         )
         for path in paths_and_their_neighbours
     }

@@ -131,7 +131,7 @@ fn is_dynamic_mcp_transport(path: &str) -> bool {
 }
 
 /// Matched on the raw path like the router does, so a trailing slash or a deeper path still
-/// reaches the provider's pass-through route.
+/// reaches the provider's pass-through route or the `/mcp` mount.
 fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
     path.strip_prefix('/')
         .and_then(|path| path.split_once('/'))
@@ -190,7 +190,10 @@ fn llm_route(path: &str) -> Option<&'static str> {
 /// does not count. MCP and A2A count on any method, an inference route only on `POST`: non-POST
 /// calls that log (pass-through reads) never count, so any drift is an undercount.
 pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
-    let served_by_native_handler = is_native_provider_scoped_file_or_batch_route(path);
+    let is_post = method.eq_ignore_ascii_case("POST");
+    if is_post && is_native_provider_scoped_file_or_batch_route(path) {
+        return None;
+    }
     let path = match path.trim_end_matches('/') {
         "" => "/",
         trimmed => trimmed,
@@ -201,7 +204,7 @@ pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
     if let Some(route) = a2a_route(path) {
         return Some((Category::A2a, route));
     }
-    if !method.eq_ignore_ascii_case("POST") || served_by_native_handler {
+    if !is_post {
         return None;
     }
     llm_route(path).map(|route| (Category::Llm, route))
@@ -251,6 +254,10 @@ mod tests {
         "/azure/v1/batches/batch_abc/cancel/extra",
         Some((Category::Llm, "/azure"))
     )]
+    #[case::mcp_scoped_file_upload("/mcp/v1/files", None)]
+    #[case::mcp_scoped_batch_create("/mcp/v1/batches", None)]
+    #[case::mcp_scoped_batch_cancel("/mcp/v1/batches/batch_abc/cancel", None)]
+    #[case::mcp_below_scoped_files("/mcp/v1/files/", Some((Category::Mcp, "/mcp")))]
     #[case::openai_passthrough_batch_create(
         "/openai_passthrough/v1/batches",
         Some((Category::Llm, "/openai_passthrough"))
@@ -296,6 +303,14 @@ mod tests {
         #[case] expected: Option<(Category, &'static str)>,
     ) {
         assert_eq!(classify(path, "GET"), expected);
+    }
+
+    #[rstest]
+    fn a_delete_on_a_native_file_route_path_reaches_mcp() {
+        assert_eq!(
+            classify("/mcp/v1/files", "DELETE"),
+            Some((Category::Mcp, "/mcp"))
+        );
     }
 
     #[rstest]
