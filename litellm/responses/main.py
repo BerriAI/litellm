@@ -1006,7 +1006,11 @@ def _with_clock_in_sent_tools(
     if extra_body is None or extra_body.keys().isdisjoint(("tools", "tool_choice")):
         return with_hosted_clock(params), extra_body
     sent: Final = with_hosted_clock({**params, **extra_body})
-    return params, {**extra_body, **{field: sent[field] for field in ("tools", "tool_choice") if field in sent}}
+    sent_tool_fields: Final = {field: sent[field] for field in ("tools", "tool_choice") if field in sent}
+    return (
+        {**params, **{field: value for field, value in sent_tool_fields.items() if field not in extra_body}},
+        {**extra_body, **{field: value for field, value in sent_tool_fields.items() if field in extra_body}},
+    )
 
 
 def _ignores_persistent_reasoning(responses_config: BaseResponsesAPIConfig | None) -> bool:
