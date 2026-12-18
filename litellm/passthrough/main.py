@@ -49,6 +49,9 @@ def raise_for_provider_status(response: httpx.Response) -> None:
         response.raise_for_status()
     except httpx.HTTPStatusError as error:
         _provider_errors.add(error)
+        # Router/proxy error handling reads ``status_code`` off the exception;
+        # httpx only carries it on ``error.response``, so mirror it here.
+        error.status_code = response.status_code  # type: ignore[attr-defined]
         raise
 
 
@@ -392,7 +395,7 @@ async def allm_passthrough_route(
 
             # Only call raise_for_status if it's a Response object (not a generator)
             if isinstance(response, httpx.Response):
-                response.raise_for_status()
+                raise_for_provider_status(response)
 
             return response
         else:
