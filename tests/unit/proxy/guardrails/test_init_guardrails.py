@@ -700,6 +700,26 @@ def test_init_guardrails_v2_refuses_an_invalid_stream_scope_only_when_failing_on
     assert "Ignoring invalid stored stream_scope" in caplog.text
 
 
+@pytest.mark.parametrize("stream_scope", (pytest.param("", id="empty"), pytest.param("   ", id="whitespace")))
+def test_init_guardrails_v2_loads_a_blank_stream_scope_with_the_default_scope_when_failing_on_invalid_guardrails(
+    stream_scope: str,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+    from litellm.types.guardrails import DEFAULT_GUARDRAIL_STREAM_SCOPE
+
+    IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.clear()
+    IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.clear()
+
+    init_guardrails_v2(
+        all_guardrails=[_presidio_guardrail_with({"mode": "pre_call", "stream_scope": stream_scope})],
+        fail_on_invalid_guardrail=True,
+    )
+
+    loaded: Final = tuple(IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.values())
+    assert len(loaded) == 1, loaded
+    assert (loaded[0].stream_scope_default, loaded[0].stream_scope_by_hook) == (DEFAULT_GUARDRAIL_STREAM_SCOPE, ())
+
+
 def test_init_guardrails_v2_names_a_guardrail_whose_setup_raises_any_error_only_when_failing_on_invalid_guardrails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

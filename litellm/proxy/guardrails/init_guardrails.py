@@ -10,7 +10,7 @@ from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_pr
 from litellm.router_api import ChangeSet
 
 # v2 implementation
-from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope
+from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope, is_blank
 
 all_guardrails: list[GuardrailItem] = []
 
@@ -63,8 +63,9 @@ def _initialize_config_guardrail(
 
 def _reject_invalid_stream_scope(guardrail: Mapping[str, object]) -> None:
     litellm_params: Final = as_str_mapping(guardrail.get("litellm_params"))
-    if litellm_params is not None:
-        coerce_stream_scope(litellm_params.get("stream_scope"))
+    stream_scope: Final = None if litellm_params is None else litellm_params.get("stream_scope")
+    if not is_blank(stream_scope):
+        coerce_stream_scope(stream_scope)
 
 
 def init_guardrails_v2(
