@@ -292,6 +292,11 @@ _FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_STAMP, "
             {"metadata": _FORGED_IDENTITY},
             id="client-metadata-beside-a-litellm_metadata-stamp",
         ),
+        pytest.param(
+            {"litellm_metadata": _JWT_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-jwt-stamp",
+        ),
         pytest.param({"metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-metadata"),
         pytest.param({"litellm_metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-litellm_metadata"),
     ],
@@ -327,6 +332,47 @@ def test_semantic_cache_scope_comes_only_from_the_proxy_stamp(
     ],
 )
 def test_semantic_cache_scope_without_a_proxy_stamp_reads_metadata_first_field_by_field(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-1"},
+                "litellm_metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"},
+            },
+            {"metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"}},
+            id="identity-beside-a-stamp-without-it",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_metadata": {"user_api_key_team_id": "team-y"},
+            },
+            {"metadata": {"user_api_key": "tenant-3", "user_api_key_team_id": "team-y"}},
+            id="team-beside-a-stamp-without-one",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_params": {"metadata": {"user_api_key_team_id": "team-y"}},
+            },
+            {"metadata": {"user_api_key": "tenant-3"}},
+            id="never-from-a-litellm_params-copy",
+        ),
+    ],
+)
+def test_semantic_cache_scope_fills_fields_a_stamp_lacks_from_the_request_metadata(
     request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
 ):
     messages: Final = [{"role": "user", "content": "What color is the sky?"}]
