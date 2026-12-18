@@ -591,7 +591,8 @@ class _CredentialsTable:
     def __init__(self, rows: "tuple[CredentialItem, ...]") -> None:
         self.rows = rows
 
-    async def find_many(self) -> "tuple[CredentialItem, ...]":
+    async def find_many(self, *, where: Mapping[str, object] | None = None) -> "tuple[CredentialItem, ...]":
+        _ = where
         return self.rows
 
 
