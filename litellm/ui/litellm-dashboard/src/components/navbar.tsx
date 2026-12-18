@@ -5,8 +5,7 @@ import { useWorker } from "@/hooks/useWorker";
 import { getProxyBaseUrl } from "@/components/networking";
 import { uiHref } from "@/utils/uiHref";
 import { useTheme } from "@/contexts/ThemeContext";
-import { revokeSessionAndClearClientState, useLogout } from "@/app/(dashboard)/hooks/useLogout";
-import { getLoginUrl } from "@/utils/returnUrlUtils";
+import { useLogout } from "@/app/(dashboard)/hooks/useLogout";
 import { Badge } from "@/components/ui/badge";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import Link from "next/link";
@@ -50,19 +49,13 @@ const Navbar: React.FC<NavbarProps> = ({
   const version = healthData?.litellm_version;
   const disableBouncingIcon = useDisableBouncingIcon();
   const hideCommunityLinks = useDisableShowPrompts();
-  const { isControlPlane, selectedWorker } = useWorker();
+  const { isControlPlane, selectedWorker, switchWorker } = useWorker();
   const showWorkerSwitch = isControlPlane && selectedWorker !== null;
 
   const imageUrl = logoUrl || `${baseUrl}/get_image`;
   const darkImageUrl = logoUrlDark || logoUrl || `${baseUrl}/get_image?theme=dark`;
 
   const handleLogout = useLogout(accessToken);
-
-  const handleWorkerSwitch = (workerId: string) => {
-    void revokeSessionAndClearClientState(accessToken).finally(() => {
-      window.location.href = `${getLoginUrl()}?worker=${encodeURIComponent(workerId)}`;
-    });
-  };
 
   return (
     <nav className="sticky top-0 z-chrome border-b border-border bg-card">
@@ -145,7 +138,7 @@ const Navbar: React.FC<NavbarProps> = ({
           <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-4">
             {showWorkerSwitch && (
               <div className="flex shrink-0 items-center">
-                <WorkerDropdown onWorkerSwitch={handleWorkerSwitch} />
+                <WorkerDropdown onWorkerSwitch={switchWorker} />
               </div>
             )}
 

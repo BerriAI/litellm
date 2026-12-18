@@ -16,7 +16,7 @@ import { changePasswordCall, getProxyBaseUrl, getUiPageUrl } from "@/components/
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
-import { revokeSessionAndClearClientState } from "@/app/(dashboard)/hooks/useLogout";
+import { revokeCurrentSessionAndClearClientState } from "@/app/(dashboard)/hooks/useLogout";
 import { buildLoginUrlWithReturn, getLoginUrl, getReturnUrlFromParams, isValidReturnUrl } from "@/utils/returnUrlUtils";
 import i18n from "@/i18n/i18n";
 
@@ -66,7 +66,7 @@ export function ChangePasswordForm() {
       // re-render without the token cookie makes the sign-in guard redirect
       // first, with this page as the return.
       toast.success(t("changePassword.form.toasts.updatedSignIn"));
-      await revokeSessionAndClearClientState(accessToken);
+      await revokeCurrentSessionAndClearClientState(accessToken);
       window.location.replace(getUiPageUrl(signInAgainUrl()));
       return;
     }

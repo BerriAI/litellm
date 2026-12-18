@@ -23,6 +23,18 @@ let baseUrlGetter: Getter<string> = () => resolveApiBase({ explicitBase: process
 let authHeaderNameGetter: Getter<string> = () => "Authorization";
 let authTokenGetter: Getter<string | null> = () => null;
 let errorHandler: (message: string) => void = () => {};
+let requestGuard: () => void = () => {};
+
+export const registerRequestGuard = (guard: () => void): void => {
+  requestGuard = guard;
+};
+
+export const assertRequestAllowed = (): void => requestGuard();
+
+export const guardedFetch: typeof fetch = async (...args) => {
+  assertRequestAllowed();
+  return globalThis.fetch(...args);
+};
 
 export const registerBaseUrlGetter = (getter: Getter<string>): void => {
   baseUrlGetter = getter;
