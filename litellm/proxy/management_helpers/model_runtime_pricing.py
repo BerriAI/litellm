@@ -126,11 +126,12 @@ def _served_mode(model: object, provider: object, model_info: Mapping[str, objec
     if not isinstance(model, str):
         return None
     try:
-        return get_model_info(model=model, custom_llm_provider=provider if isinstance(provider, str) else None).get(
-            "mode"
-        )
+        cost_map_mode: Final[object] = get_model_info(
+            model=model, custom_llm_provider=provider if isinstance(provider, str) else None
+        ).get("mode")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
         return None
+    return cost_map_mode if isinstance(cost_map_mode, str) else None
 
 
 def _serving_provider(model: str | None, provider: object) -> str | None:
