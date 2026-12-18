@@ -621,7 +621,9 @@ def pricing_entry_for_cost_calc(
     router_model_id: str | None,
     region_name: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    invoked_model_id: str | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
+    invoked: Final = invoked_model_id or invoked_model_id_for_cost(None, litellm_logging_obj)
     deployment_entry: Final = deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id)
     deployment_key: Final = router_model_id or model
     if deployment_entry is not None and deployment_key is not None:
@@ -634,11 +636,11 @@ def pricing_entry_for_cost_calc(
         custom_llm_provider=custom_llm_provider,
         router_model_id=router_model_id,
         region_name=region_name,
-        invoked_model_id=invoked_model_id_for_cost(None, litellm_logging_obj),
+        invoked_model_id=invoked,
     )
     bedrock_model_info: Final = bedrock_pricing_info(
         model or _get_response_model(completion_response),
-        invoked_model_id_for_cost(None, litellm_logging_obj),
+        invoked,
         get_provider_for_cost_calc(model, custom_llm_provider),
         custom_pricing is True or base_model_for_pricing(base_model) is not None,
     )
