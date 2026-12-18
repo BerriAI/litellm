@@ -1427,3 +1427,86 @@ async def test_inject_mcp_jwt_never_introspects_the_admission_key(
             await sign()
     else:
         assert (await sign())["Authorization"].startswith("Bearer ")
+
+
+@pytest.mark.asyncio
+async def test_inject_mcp_jwt_skips_when_default_on_false_and_unattached():
+    """default_on=False without key, team, or server attachment must not sign tools/list."""
+    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    mod._mcp_jwt_signer_instance = None
+    mod.MCPJWTSigner(guardrail_name="test-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+    user_dict = UserAPIKeyAuth(api_key="sk-test", user_id="alice")
+
+    result = await mod.inject_mcp_jwt_headers_for_upstream(
+        user_api_key_dict=user_dict,
+        extra_headers={"X-Trace": "1"},
+        for_list_tools=True,
+    )
+    assert result == {"X-Trace": "1"}
+    assert "Authorization" not in result
+
+
+@pytest.mark.asyncio
+async def test_inject_mcp_jwt_signs_when_default_on_false_and_key_or_team_or_server_attached(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """default_on=False still signs when attached via key metadata, team metadata, or server guardrails."""
+    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    mod._mcp_jwt_signer_instance = None
+    mod.MCPJWTSigner(guardrail_name="test-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+
+    key_attached = UserAPIKeyAuth(
+        api_key="sk-test",
+        user_id="alice",
+        metadata={"guardrails": ["test-jwt-signer"]},
+    )
+    team_attached = UserAPIKeyAuth(
+        api_key="sk-test",
+        user_id="alice",
+        team_metadata={"guardrails": ["test-jwt-signer"]},
+    )
+    unattached = UserAPIKeyAuth(api_key="sk-test", user_id="alice")
+
+    # Server-level attachment works without Enterprise license
+    server_res = await mod.inject_mcp_jwt_headers_for_upstream(
+        user_api_key_dict=unattached,
+        for_list_tools=True,
+        server_guardrails=["test-jwt-signer"],
+    )
+    assert server_res["Authorization"].startswith("Bearer ")
+
+    # Key/team metadata guardrail attachment uses add_guardrails_from_auth_metadata (Enterprise-gated)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    for user_dict in (key_attached, team_attached):
+        result = await mod.inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=user_dict,
+            for_list_tools=True,
+        )
+        assert result["Authorization"].startswith("Bearer ")
+
+
+@pytest.mark.asyncio
+async def test_inject_mcp_jwt_respects_opted_out_global_guardrails():
+    """default_on=True honors opted_out_global_guardrails on key/team metadata for tools/list."""
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+
+    _make_signer()
+    opted_out_key = UserAPIKeyAuth(
+        api_key="sk-test",
+        user_id="alice",
+        metadata={"opted_out_global_guardrails": ["test-jwt-signer"]},
+    )
+    result = await inject_mcp_jwt_headers_for_upstream(
+        user_api_key_dict=opted_out_key,
+        extra_headers={"X-Trace": "1"},
+        for_list_tools=True,
+    )
+    assert result == {"X-Trace": "1"}
+    assert "Authorization" not in result

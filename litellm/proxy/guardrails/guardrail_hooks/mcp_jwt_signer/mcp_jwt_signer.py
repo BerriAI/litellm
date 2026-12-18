@@ -930,9 +930,10 @@ async def inject_mcp_jwt_headers_for_upstream(
     *,
     for_list_tools: bool = False,
     mcp_tool_name: str = "",
+    server_guardrails: Sequence[str] | None = None,
 ) -> dict[str, str]:
     """
-    Sign outbound MCP headers when MCPJWTSigner is configured.
+    Sign outbound MCP headers when MCPJWTSigner is configured and enabled for the request.
 
     Used by tools/list paths that do not go through proxy pre_call_hook.
     """
@@ -941,15 +942,43 @@ async def inject_mcp_jwt_headers_for_upstream(
     if signer is None or user_api_key_dict is None:
         return merged
 
+    from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+    from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
-    incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)
+    metadata: dict[str, object] = {}
+    key_meta = getattr(user_api_key_dict, "metadata", None)
+    team_meta = getattr(user_api_key_dict, "team_metadata", None)
+    if isinstance(key_meta, Mapping):
+        metadata["user_api_key_metadata"] = dict(key_meta)
+    if isinstance(team_meta, Mapping):
+        metadata["user_api_key_team_metadata"] = dict(team_meta)
 
-    hook_data: Final = {
+    team_id = getattr(user_api_key_dict, "team_id", None)
+    hook_data: Final[dict[str, object]] = {
         "mcp_tool_name": "" if for_list_tools else mcp_tool_name,
-        "incoming_bearer_token": incoming_bearer_token.get_secret_value() if incoming_bearer_token else None,
         "extra_headers": merged,
+        "metadata": metadata,
+        **({"user_api_key_team_id": team_id} if isinstance(team_id, str) and team_id else {}),
+        **({MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)} if server_guardrails else {}),
     }
+    if isinstance(user_api_key_dict, UserAPIKeyAuth):
+        add_guardrails_from_auth_metadata(
+            user_api_key_dict=user_api_key_dict,
+            data=hook_data,
+            metadata_variable_name="metadata",
+        )
+
+    should_run: Final = getattr(signer, "should_run_guardrail", None)
+    if callable(should_run) and not should_run(
+        data=hook_data,
+        event_type=GuardrailEventHooks.pre_mcp_call,
+    ):
+        return merged
+
+    incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)
+    hook_data["incoming_bearer_token"] = incoming_bearer_token.get_secret_value() if incoming_bearer_token else None
+
     call_type: Final[CallTypesLiteral] = "list_mcp_tools" if for_list_tools else "call_mcp_tool"
     try:
         from litellm.proxy.proxy_server import (  # noqa: PLC0415
