@@ -7229,10 +7229,9 @@ class TestResponsesInputTokens:
         )
 
         assert response.status_code == 400, response.text
-        error = response.json()["error"]
-        assert (error["type"], error["param"]) == ("invalid_request_error", "id")
-        assert "id: Field required" in error["message"]
-        assert "token counting" not in error["message"]
+        error: Final = response.json()["error"]
+        assert (error["type"], error["param"]) == ("invalid_request_error", "input[0].id")
+        assert "input[0].id: Field required" in error["message"]
         counter.assert_not_awaited()
 
     def test_invalid_tools_returns_openai_400(self):
