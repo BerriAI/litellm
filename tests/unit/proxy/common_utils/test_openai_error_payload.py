@@ -19,6 +19,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
+    openai_shaped_proxy_exception,
     proxy_exception_for,
     relayed_provider_specific_fields,
     route_failure_proxy_exception,
@@ -942,3 +943,12 @@ def test_a_provider_403_keeps_the_numeric_code_through_the_catch_all_handler() -
     answered: Final = proxy_exception_for(provider_denial, default_status_code=500)
 
     assert answered.to_dict()["code"] == "403"
+
+
+def test_a_blocked_model_keeps_the_headers_its_caller_set_through_the_catch_all_handler() -> None:
+    answered: Final = openai_shaped_proxy_exception(
+        litellm.ModelBlockedError(model="gpt-4o"), "blocked", 403, {"x-litellm-call-id": "call-1"}
+    )
+
+    assert answered.headers["x-litellm-call-id"] == "call-1"
+    assert answered.to_dict()["code"] == "model_blocked"
