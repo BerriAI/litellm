@@ -251,24 +251,27 @@ def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
     }
 
 
+def _placeholder_prefix_overlap(text: str, token: str) -> int:
+    min_overlap: Final = max(1, min(20, len(token) // 2))
+    sizes: Final = range(min(len(text), len(token) - 1), min_overlap - 1, -1)
+    return next((size for size in sizes if token.startswith(text[-size:])), 0)
+
+
 def _cut_off_placeholder(
     text: str, pii_tokens: Mapping[str, str], reused: _TokenCounts, streamed: _TokenCounts
 ) -> tuple[str, str]:
     """Split off a truncated placeholder before any original values are substituted."""
     repeats: Final[list[tuple[int, str]]] = []  # mutable-ok: collect matching repeated placeholders
     for token, original in pii_tokens.items():
-        seen = streamed.get(token, 0) + text.count(token)
-        if seen >= reused.get(token, 1):
+        if (seen := streamed.get(token, 0) + text.count(token)) >= reused.get(token, 1):
             continue
-        min_overlap = max(1, min(20, len(token) // 2))
-        for size in range(min(len(text), len(token) - 1), min_overlap - 1, -1):
-            if token.startswith(text[-size:]):
-                # Prefer the first value not yet returned. Only fall back
-                # to a repeated value if the fragment identifies a single repeat.
-                if not seen:
-                    return text[:-size], original
-                repeats.append((size, original))
-                break
+        if not (size := _placeholder_prefix_overlap(text, token)):
+            continue
+        # Prefer the first value not yet returned. Only fall back
+        # to a repeated value if the fragment identifies a single repeat.
+        if not seen:
+            return text[:-size], original
+        repeats.append((size, original))
     if len(repeats) == 1:
         overlap, value = repeats[0]
         return text[:-overlap], value
