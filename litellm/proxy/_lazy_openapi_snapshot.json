@@ -20848,6 +20848,20 @@
               "title": "Gateway Turn",
               "type": "boolean"
             },
+            "gateway_turn_request_fields": {
+              "default": [],
+              "description": "Off by default. Request fields the gateway turn may also change, beyond messages, system prompt and tools; any other change Headroom makes to the request is dropped. 'model' moves the request to the model Headroom returns, but only when it is a model on this proxy that the key, its team and its user may call, and never when the guardrail's `model` is set; otherwise the request keeps its model. Per-model rate limits and budgets enforced before this guardrail runs see the model the caller asked for. 'reasoning_effort' takes the effort level Headroom returns in place of the one the caller set (`reasoning_effort`, `reasoning.effort` or `output_config.effort`), never adding one, and LiteLLM then fits it to the deployment as it does a caller's own. Spend is tracked on the model the request is sent to.",
+              "items": {
+                "enum": [
+                  "model",
+                  "reasoning_effort"
+                ],
+                "type": "string"
+              },
+              "title": "Gateway Turn Request Fields",
+              "type": "array",
+              "uniqueItems": true
+            },
             "grounding_check": {
               "anyOf": [
                 {

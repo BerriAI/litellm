@@ -57,6 +57,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     carries_tool_credentials,
     client_anthropic_beta,
     compression_stats,
+    effort_rewrites,
     extra_headers_with_beta,
     gateway_payload,
     gateway_session_id,
@@ -77,6 +78,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HEADROOM_REQUEST_CONTEXT_KEY,
     HeadroomCompressionMode,
     HeadroomRequestContext,
+    HeadroomRequestField,
 )
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
 
@@ -431,6 +433,32 @@ def _session_affinity(request_data: Mapping[str, object]) -> str | None:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+async def _caller_may_use(request_data: Mapping[str, object], model: str) -> bool:
+    """Whether the proxy serves ``model`` to this caller, checked as a per-request model alias target is: as the
+    name the router gets, since no alias is applied after this guardrail."""
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+    from litellm.proxy.proxy_server import llm_router
+
+    auth: Final = request_user_api_key_auth(request_data)
+    if llm_router is None or not isinstance(auth, UserAPIKeyAuth):
+        return False
+    if not llm_router.registry().deployments(model, source="for_request", request=request_data):
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is not a model on this proxy", model)
+        return False
+    try:
+        await can_key_call_resolved_model(
+            model=ResolvedModelTarget(model),
+            llm_model_list=llm_router.registry().all(),
+            valid_token=auth,
+            llm_router=llm_router,
+        )
+    except Exception as e:  # noqa: BLE001  # a model the caller may not use, or cannot be checked for, keeps the requested one
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; caller may not use %s: %s", model, e)
+        return False
+    return True
+
+
 def _json_or_none(response: HttpxResponse) -> object:
     try:
         return _json_body(response)
@@ -577,6 +605,7 @@ class HeadroomGuardrail(CustomGuardrail):
         ccr_retrieval: bool = True,
         gateway_turn: bool = False,
         compression_mode: HeadroomCompressionMode = "lossless",
+        gateway_turn_request_fields: frozenset[HeadroomRequestField] = frozenset(),
         async_handler: AsyncHTTPHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -594,6 +623,7 @@ class HeadroomGuardrail(CustomGuardrail):
         self.ccr_retrieval = ccr_retrieval
         self.gateway_turn = gateway_turn
         self.compression_mode: HeadroomCompressionMode = compression_mode
+        self.gateway_turn_request_fields = gateway_turn_request_fields
         self._gateway_turn_retry_at = 0.0
         self._clock = clock
         self.async_handler = async_handler or get_async_httpx_client(
@@ -825,6 +855,7 @@ class HeadroomGuardrail(CustomGuardrail):
             self.compression_mode,
             gateway_session_id(request_data, rows, model, self.compression_mode, tenant),
             client_anthropic_beta(request_data),
+            self.gateway_turn_request_fields,
         )
         if self._gateway_turn_retry_at:
             self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
@@ -874,12 +905,43 @@ class HeadroomGuardrail(CustomGuardrail):
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats):
                 self._gateway_turn_retry_at = 0.0
                 rewrites, dropped = request_rewrites(payload, body)
+                fields: Final = await self._request_field_rewrites(request_data, payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
+                applied: Final = {
+                    key: {"sent": request_data.get(key), "applied": value} for key, value in fields.items()
+                }
                 for key in dropped:
                     _ = request_data.pop(key, None)
-                request_data.update({**rewrites, **({"extra_headers": extra_headers} if extra_headers else {})})
-                self._record_outcome(request_data, "success", stats, start_time, end_time)
+                request_data.update(
+                    {**rewrites, **fields, **({"extra_headers": extra_headers} if extra_headers else {})}
+                )
+                self._record_outcome(
+                    request_data,
+                    "success",
+                    {**stats, **({"applied_request_fields": applied} if applied else {})},
+                    start_time,
+                    end_time,
+                )
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
+
+    async def _request_field_rewrites(
+        self, request_data: Mapping[str, object], payload: Mapping[str, object], body: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """The request fields beyond rows and tools that the config lets Headroom change, as Headroom returned them."""
+        efforts: Final[Mapping[str, object]] = (
+            effort_rewrites(payload, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
+        )
+        returned: Final = body.get("model")
+        model: Final = (
+            returned
+            if "model" in self.gateway_turn_request_fields
+            and self.headroom_model is None
+            and isinstance(returned, str)
+            and returned not in (payload.get("model"), request_data.get("model"))
+            else None
+        )
+        permitted: Final = model is not None and await _caller_may_use(request_data, model)
+        return {**efforts, **({"model": model} if permitted else {})}
 
     def _after_failed_gateway_turn(
         self,
