@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from typing import Final, Literal
 
 _INPUT_CALL_TYPES: Final = frozenset({"embedding", "aembedding", "moderation", "amoderation"})
@@ -45,7 +46,18 @@ def get_formatted_prompt(
         if isinstance(value, str):
             return value
         if isinstance(value, list):
-            return "".join(item for item in value if isinstance(item, str))
+
+            def text_items() -> Iterator[str]:
+                for item in value:
+                    match item:
+                        case str():
+                            yield item
+                        case {"text": str(text)}:
+                            yield text
+                        case _:
+                            pass
+
+            return "".join(text_items())
         return ""
     prompt = ""
     if call_type in {"acompletion", "completion"}:
