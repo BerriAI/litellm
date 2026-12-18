@@ -309,7 +309,7 @@ def _caching_requested(kwargs: Mapping[str, object]) -> bool:
 
 
 def _cache_reads_disabled(kwargs: Mapping[str, object]) -> bool:
-    cache_controls: Final = require_attributes(kwargs.get("cache", {}), _CacheControls, "get")
+    cache_controls: Final = require_attributes(kwargs.get("cache") or {}, _CacheControls, "get")
     return cache_controls.get("no-cache", False) is True
 
 
