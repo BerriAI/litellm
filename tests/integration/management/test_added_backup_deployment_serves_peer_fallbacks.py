@@ -103,7 +103,7 @@ def test_a_backup_added_on_one_proxy_catches_the_peers_failing_primary_right_awa
             return_last_on_timeout=True,
         )
 
-    assert on_writer.status_code == 200, on_writer.text
-    assert object_value(on_writer.json())["model"] == backup, on_writer.text
-    assert on_peer.status_code == 200, on_peer.text
-    assert object_value(on_peer.json())["model"] == backup, on_peer.text
+    for response in (on_writer, on_peer):
+        assert response.status_code == 200, response.text
+        assert object_value(response.json())["model"] == group, response.text
+        assert response.headers["x-litellm-model-name"] == f"openai/{backup}"
