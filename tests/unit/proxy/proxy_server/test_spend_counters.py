@@ -212,14 +212,16 @@ async def test_get_current_spend_floors_end_user_tag_against_fallback(monkeypatc
     assert [command for command in spend.commands if command.startswith("SETMAX")] == []
 
 
-def _make_prisma_with_tag_row(spend: float):
+def _make_prisma_with_tag_row(spend: float) -> MagicMock:
     prisma: Final = MagicMock()
     prisma.db.litellm_tagtable.find_unique = AsyncMock(return_value=MagicMock(spend=spend))
     return prisma
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_rejects_a_cold_tag_counter_whose_cached_spend_is_stale(monkeypatch):
+async def test_get_current_spend_rejects_a_cold_tag_counter_whose_cached_spend_is_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A worker's cached tag object can miss spend other workers recorded. When the shared
     counter is cold, the tag row decides, so an over-budget tag is not admitted on the stale copy."""
     spend: Final = _spend_counters(monkeypatch)
@@ -239,7 +241,9 @@ async def test_get_current_spend_rejects_a_cold_tag_counter_whose_cached_spend_i
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_floors_a_warm_tag_counter_without_a_tag_row_read(monkeypatch):
+async def test_get_current_spend_floors_a_warm_tag_counter_without_a_tag_row_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     spend: Final = _spend_counters(monkeypatch, redis={"spend:tag:t1": 2.0})
     prisma: Final = _make_prisma_with_tag_row(spend=0.0)
     monkeypatch.setattr(ps, "prisma_client", prisma)
@@ -992,7 +996,9 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
 
 @pytest.mark.asyncio
 async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set_when_none():
-    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(budget_reservation=None, response_cost=1.0)
+    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(
+        budget_reservation=None, response_cost=1.0
+    )
     assert result.reserved_counter_keys == frozenset()
     assert result.pending == ()
 
