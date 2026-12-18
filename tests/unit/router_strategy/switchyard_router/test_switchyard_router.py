@@ -454,3 +454,110 @@ async def test_judge_cancellation_propagates() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await route(config(classifier={}), HELLO, completion=cancelled)
+
+
+PRICES: Final = {
+    "strong": {"input_cost_per_token": 10e-6, "output_cost_per_token": 30e-6},
+    "fast": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+    "judge": {"input_cost_per_token": 5e-6, "output_cost_per_token": 5e-6},
+}
+
+
+def priced_router(route_config: Mapping[str, object], judge_reply: object = None) -> litellm.Router:
+    def deployment(name: str, reply: object) -> Mapping[str, object]:
+        return {
+            "model_name": name,
+            "litellm_params": {"model": f"openai/{name}", "api_key": "k", "mock_response": reply},
+            "model_info": {"id": f"{name}-id", **PRICES[name]},
+        }
+
+    return litellm.Router(
+        model_list=[
+            deployment("strong", "strong"),
+            deployment("fast", "fast"),
+            *((deployment("judge", judge_reply),) if judge_reply is not None else ()),
+            switchyard_deployment(route_config),
+        ]
+    )
+
+
+async def routed_decision(
+    monkeypatch: pytest.MonkeyPatch, proxy: litellm.Router, messages: list[dict[str, object]]
+) -> tuple[str, Mapping[str, object]]:
+    seen: Final[list[tuple[str, Mapping[str, object]]]] = []  # mutable-ok: collects the routed call
+
+    class RecordDecision(CustomLogger):
+        def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
+            metadata: Final = kwargs["litellm_params"]["metadata"]  # pyright: ignore[reportIndexIssue]  # the call's litellm_params dict
+            if "routing_decision" in metadata:
+                seen.append((model, metadata["routing_decision"]))
+
+    monkeypatch.setattr(litellm, "callbacks", [RecordDecision()])
+    await proxy.acompletion(model="route", messages=messages)
+    (routed,) = seen
+    return routed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edits", "routed", "expected_savings"),
+    [
+        (("Edit applied",) * 3, "fast", 1000 * (10e-6 - 1e-6) + 100 * (30e-6 - 2e-6)),
+        (("CUDA out of memory",), "strong", 0.0),
+    ],
+)
+async def test_savings_are_priced_against_the_capable_model(
+    edits: tuple[str, ...], routed: str, expected_savings: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.spend_tracking.savings import autorouter_savings_for_request
+
+    proxy: Final = priced_router({"models": {"capable": "strong", "efficient": "fast"}})
+    model, decision = await routed_decision(monkeypatch, proxy, transcript("acompletion", "Edit", edits))
+    assert model == routed
+    assert (decision["savings_baseline_model"], decision["savings_baseline_deployment_id"]) == (
+        "openai/strong",
+        "strong-id",
+    )
+    assert "classifier_cost" not in decision
+    savings: Final = autorouter_savings_for_request(
+        model=f"openai/{routed}",
+        custom_llm_provider="openai",
+        routing_decision=decision,
+        usage_object={"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100},
+        model_id=f"{routed}-id",
+        llm_router=lambda: proxy,
+    )
+    assert savings == pytest.approx(expected_savings)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_to_capable_still_names_the_capable_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy: Final = priced_router({"models": {"capable": "strong", "efficient": "fast"}})
+    unsupported: Final = [{"role": "user", "content": [{"type": "input_audio"}]}]
+    _, decision = await routed_decision(monkeypatch, proxy, unsupported)
+    assert decision["switchyard_fallback_reason"] == "unsupported_content"
+    assert decision["savings_baseline_model"] == "openai/strong"
+
+
+@pytest.mark.asyncio
+async def test_the_judge_call_is_recorded_as_the_classifier_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdict: Final = {"crux": "c", "primary_rule": "none", "capability_boundary": "unmatched", "p_solve": 1.0}
+    proxy: Final = priced_router(
+        {
+            "models": {"capable": "strong", "efficient": "fast", "judge": "judge"},
+            "classifier": {},
+            "options": {"confidence_threshold": 1.0},
+        },
+        judge_reply=json.dumps(verdict),
+    )
+    _, decision = await routed_decision(monkeypatch, proxy, HELLO)
+    assert decision["classifier_cost"] > 0  # pyright: ignore[reportOperatorIssue]  # a recorded float
+
+
+@pytest.mark.asyncio
+async def test_a_failed_judge_records_no_classifier_cost() -> None:
+    async def failing(request: Mapping[str, object]) -> ModelResponse:
+        raise RuntimeError("judge down")
+
+    _, decision = await route(config(classifier={}, threshold=1.0), HELLO, completion=failing)
+    assert "classifier_cost" not in decision
