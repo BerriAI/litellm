@@ -290,6 +290,8 @@ class AnthropicSearchResultParam(TypedDict, total=False):
     source: Required[ReadOnly[str]]
     title: Required[ReadOnly[str]]
     content: Required[ReadOnly[Iterable[AnthropicMessagesTextParam]]]
+    citations: ReadOnly["CitationsObject"]
+    cache_control: ReadOnly[ChatCompletionCachedContent]
 
 
 class AnthropicMessagesToolUseParam(TypedDict, total=False):
@@ -910,7 +912,9 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
-LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = frozenset(("anthropic", "azure_ai", "vertex_ai"))
+FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
+
+LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 class ANTHROPIC_HOSTED_TOOLS(str, Enum):

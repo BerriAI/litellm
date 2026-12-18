@@ -398,7 +398,7 @@ pub(super) async fn find_once(
         return Ok(found);
     };
     connections
-        .with(Side::Read, async |db| {
+        .with(side, async |db| {
             queries::find_user_by_email(db, user_email, unlinked_only).await
         })
         .await

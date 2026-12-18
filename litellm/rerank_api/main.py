@@ -1,14 +1,17 @@
 import asyncio
 import contextvars
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal
+
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
-from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -18,6 +21,7 @@ from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
+from litellm.types.utils import StandardLoggingUserAPIKeyMetadata
 from litellm.utils import ProviderConfigManager, client, exception_type
 
 _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
@@ -25,6 +29,93 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
     litellm.LlmProviders.QWENCLOUD,
     litellm.LlmProviders.QWEN_AI_PLATFORM,
 )
+
+_RERANK_INPUT: Final = frozenset(("query", "documents"))
+_REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
+_REQUEST_SNAPSHOT: Final = "proxy_server_request"
+_CALLER_TRANSPORT_FIELDS: Final = TypeAdapter(
+    tuple[Literal["api_key", "extra_headers", "headers", "organization", "provider_specific_header"], ...]
+)
+_NON_CREDENTIAL_FIELDS: Final = {
+    "user_api_key",
+    *StandardLoggingUserAPIKeyMetadata.__annotations__,
+    "user_api_key_object_permission_id",
+    "user_api_key_team_object_permission_id",
+    "access_groups",
+    "cache_key",
+    "partition_key",
+    "return_token_count",
+    "sort_key",
+    "token_count",
+    "token_limit",
+}
+
+
+class _RerankCredentialNames(SensitiveDataMasker):
+    def is_sensitive_key(
+        self,
+        key: str,
+        excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
+    ) -> bool:
+        return super().is_sensitive_key(key, _NON_CREDENTIAL_FIELDS | (excluded_keys or set()))
+
+
+_CREDENTIAL_NAMES: Final = _RerankCredentialNames(
+    extra_sensitive_patterns=frozenset(
+        ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
+    ),
+    split_camel_case=True,
+    visible_prefix=0,
+    visible_suffix=0,
+)
+
+
+def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: _request_snapshot_safe_to_log(value) if name == _REQUEST_SNAPSHOT else value
+        for name, value in _request_fields_safe_to_log(optional_rerank_params).items()
+    }
+
+
+def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: value
+        if name in _RERANK_INPUT or name == _REQUEST_SNAPSHOT
+        else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+        for name, value in request.items()
+        if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
+    }
+
+
+def _caller_field_names_safe_to_log(request_line: Mapping[str, object]) -> Mapping[str, object]:
+    if "caller_credential_fields" not in request_line:
+        return {}
+    try:
+        return {
+            "caller_credential_fields": _CALLER_TRANSPORT_FIELDS.validate_python(
+                request_line["caller_credential_fields"], strict=True
+            )
+        }
+    except ValidationError:
+        return {}
+
+
+def _request_snapshot_safe_to_log(value: object) -> object:
+    snapshot: Final = as_str_mapping(value)
+    body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
+    if snapshot is None or body is None:
+        return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+    request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
+    safe_line: Final = as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}
+    return {
+        **safe_line,
+        **_caller_field_names_safe_to_log(request_line),
+        "body": {
+            name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
+            for name, item in _request_fields_safe_to_log(body).items()
+        },
+    }
+
 
 ####### ENVIRONMENT VARIABLES ###################
 # Initialize any necessary instances or variables here
@@ -199,7 +290,8 @@ def rerank(
             instruction=instruction,
             non_default_params=kwargs,
         )
-        verbose_logger.debug("optional_rerank_params: %s", optional_rerank_params)
+        logged_rerank_params: Final = _params_safe_to_log(optional_rerank_params)
+        verbose_logger.debug("optional_rerank_params: %s", logged_rerank_params)
         if isinstance(optional_params.timeout, str):
             optional_params.timeout = float(optional_params.timeout)
 
@@ -221,7 +313,7 @@ def rerank(
             kwargs=kwargs,
             model=model,
             user=user,
-            optional_params=dict(optional_rerank_params),
+            optional_params=dict(logged_rerank_params),
             litellm_params=dict(rerank_litellm_params),
             custom_llm_provider=_custom_llm_provider,
         )
