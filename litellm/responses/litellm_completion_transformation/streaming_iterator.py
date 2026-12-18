@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
@@ -242,6 +243,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
         # repeated Pydantic attribute access in end-of-stream assembly.
         self.collected_chat_completion_chunks: list[dict[str, object]] = []
+        self._next_chat_chunk: int | None = 0
+        self._chat_response: ModelResponse | None = None
         self.finished: bool = False
         self.litellm_logging_obj = litellm_custom_stream_wrapper.logging_obj
         self.sent_response_created_event: bool = False
@@ -1059,6 +1062,42 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         for key, val in src.items():
             self._accumulated_provider_specific_fields[key] = val
 
+    def _track_chat_response(self, received: ModelResponseStream) -> None:
+        wrapper: Final = self.litellm_custom_stream_wrapper
+        start: Final = self._next_chat_chunk
+        if start is None or not isinstance(wrapper, litellm.CustomStreamWrapper):
+            self._chat_response = None
+            return
+        chunks: Final = wrapper.chunks
+        if wrapper.pending_usage_response is None:
+            if not received.choices:
+                return
+            for index in range(start, len(chunks)):
+                if chunks[index].choices:
+                    self._next_chat_chunk = index + 1 if chunks[index] is received else None
+                    return
+            self._next_chat_chunk = None
+            return
+
+        self._next_chat_chunk = None
+        built: Final = wrapper.pending_usage_response
+        usage: Final = getattr(received, "usage", None)
+        if (
+            not isinstance(built, ModelResponse)
+            or not isinstance(usage, Usage)
+            or usage != getattr(built, "usage", None)
+        ):
+            return
+        if not start or any(chunks[i].choices for i in range(start, len(chunks))):
+            return
+        if self._compaction_summary is not None or self._accumulated_provider_specific_fields:
+            return
+        # Snapshot before the next read hands the original to the logging callbacks.
+        try:
+            self._chat_response = built.model_copy(deep=True)
+        except RuntimeError:
+            self._chat_response = None
+
     def create_litellm_model_response(self) -> ModelResponse | None:
         response: Final = cast(
             ModelResponse | None,
@@ -1341,42 +1380,70 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._merge_provider_specific_fields(dict(self._compaction_summary.provider_specific_fields(reply.model)))
         return reply
 
-    def common_done_event_logic(self, sync_mode: bool = True) -> BaseLiteLLMOpenAIResponseObject:
-        if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
-            self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
-        if self.litellm_model_response:
-            self._queue_compaction_item_added()
-            self._queue_compaction_item_done()
-            self._queue_held_annotations()
-            if self._pending_response_events:
-                return self._pending_response_events.pop(0)
-            # If tool calls exist, emit tool events before finishing/response.completed.
-            if isinstance(self.litellm_model_response, ModelResponse):
-                self._queue_final_tool_call_done_events(self.litellm_model_response)
-            if self._pending_tool_events:
-                return self._pending_tool_events.pop(0)
+    def _built_model_response(self) -> ModelResponse | None:
+        response: Final = self.litellm_model_response
+        if not response or isinstance(response, TextCompletionResponse):
+            return None
+        return response
 
-            done_event: Final = self.return_default_done_events(self.litellm_model_response)
-            if done_event:
-                return done_event
-        else:
-            if sync_mode:
-                raise StopIteration
-            else:
-                raise StopAsyncIteration
+    def _build_model_response(self) -> ModelResponse | None:
+        response: Final = self._with_compaction_summary(self.create_litellm_model_response())
+        self.litellm_model_response = response
+        return response
 
+    def _next_done_event(self, litellm_model_response: ModelResponse) -> BaseLiteLLMOpenAIResponseObject | None:
+        self._queue_compaction_item_added()
+        self._queue_compaction_item_done()
+        self._queue_held_annotations()
+        if self._pending_response_events:
+            return self._pending_response_events.pop(0)
+        # If tool calls exist, emit tool events before finishing/response.completed.
+        self._queue_final_tool_call_done_events(litellm_model_response)
+        if self._pending_tool_events:
+            return self._pending_tool_events.pop(0)
+        return self.return_default_done_events(litellm_model_response)
+
+    def _finish_with_terminal_event(
+        self, litellm_model_response: ModelResponse
+    ) -> ResponseCompletedEvent | ResponseIncompleteEvent | None:
         self.finished = self.is_stream_finished()
-        response_completed_event: Final = self._emit_terminal_response_event(self.litellm_model_response)
+        response_completed_event: Final = self._emit_terminal_response_event(litellm_model_response)
         if response_completed_event:
             # Latch so wrappers (FallbackResponsesStreamWrapper) + proxy
             # container-ownership hook can read completed_response.
             self.completed_response = response_completed_event
-            return response_completed_event
-        else:
-            if sync_mode:
-                raise StopIteration
-            else:
-                raise StopAsyncIteration
+        return response_completed_event
+
+    def common_done_event_logic(self, sync_mode: bool = True) -> BaseLiteLLMOpenAIResponseObject:
+        litellm_model_response: Final = self._built_model_response() or self._build_model_response()
+        if litellm_model_response:
+            done_event: Final = self._next_done_event(litellm_model_response)
+            if done_event:
+                return done_event
+            response_completed_event: Final = self._finish_with_terminal_event(litellm_model_response)
+            if response_completed_event:
+                return response_completed_event
+        if sync_mode:
+            raise StopIteration
+        raise StopAsyncIteration
+
+    async def _acommon_done_event_logic(self) -> BaseLiteLLMOpenAIResponseObject:
+        if self._chat_response is not None:
+            self.litellm_model_response = self._chat_response
+            self._chat_response = None
+        litellm_model_response: Final = self._built_model_response() or await finish_even_if_cancelled(
+            asyncify(self._build_model_response)()
+        )
+        if litellm_model_response:
+            done_event: Final = self._next_done_event(litellm_model_response)
+            if done_event:
+                return done_event
+            response_completed_event: Final = await finish_even_if_cancelled(
+                asyncify(self._finish_with_terminal_event)(litellm_model_response)
+            )
+            if response_completed_event:
+                return response_completed_event
+        raise StopAsyncIteration
 
     def _ensure_output_item_for_chunk(self, chunk: ModelResponseStream) -> None:
         # Change: Never return a value, just enqueue output item events
@@ -1524,6 +1591,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self.collected_chat_completion_chunks.append(
                             self._snapshot_chunk_for_stream_chunk_builder(received)
                         )
+                        self._track_chat_response(received)
                         self._queue_reasoning_done_events_on_reasoning_end(chunk)
                         self._queue_arrived_web_search_calls(chunk)
                         self._queue_chunk_events(chunk)
@@ -1532,7 +1600,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         return self._pending_response_events.pop(0)
 
                 except StopAsyncIteration:
-                    return self.common_done_event_logic(sync_mode=False)
+                    return await self._acommon_done_event_logic()
 
         except Exception as e:
             # Handle HTTP errors
