@@ -570,6 +570,21 @@ class BaseConfig(ABC):
         """
         return True
 
+    def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
+        """The model name streamed chunks report."""
+        return model
+
+    def add_stream_param_to_request_body(
+        self,
+        data: dict[str, object],  # mutable-ok: the http handler sends this dict as the request body
+        fake_stream: bool,
+    ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
+        if fake_stream is True:
+            return {name: value for name, value in data.items() if name != "stream"}
+        if self.supports_stream_param_in_request_body is True:
+            data["stream"] = True
+        return data
+
     @property
     def accepts_reasoning_summary_in_reasoning_effort(self) -> bool:
         return False

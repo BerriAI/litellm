@@ -712,3 +712,60 @@ def test_watsonx_chat_global_drop_params_drops_a_logit_bias_watsonx_rejects(monk
     )
 
     assert optional_params == {"stream": False}
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_watsonx_chat_request_carries_the_model_and_project_and_an_explicit_stream_flag(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    requests: Final[list[httpx.Request]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    if sync_mode:
+        response = litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=messages,
+            max_tokens=5,
+            headers={"X-Call": "call"},
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+        )
+    else:
+        response = await litellm.acompletion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=messages,
+            max_tokens=5,
+            headers={"X-Call": "call"},
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(handle_request)),
+        )
+
+    assert response.choices[0].message.content == "hi"
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://us-south.ml.cloud.ibm.com/ml/v1/text/chat?version=2024-03-13"
+    assert requests[0].headers["authorization"] == "Bearer mock-watsonx-token"
+    assert requests[0].headers["x-call"] == "call"
+    assert json.loads(requests[0].content) == {
+        "model": "ibm/granite-3-8b-instruct",
+        "model_id": "ibm/granite-3-8b-instruct",
+        "project_id": "mock-project-id",
+        "messages": messages,
+        "max_tokens": 5,
+        "stream": False,
+    }

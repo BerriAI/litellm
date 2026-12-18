@@ -16314,7 +16314,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "gigachat":
         return "with_provider_config"
     if custom_llm_provider == "sap":
-        return "sap"
+        return "with_provider_config"
     if custom_llm_provider == "aiohttp_openai":
         return "aiohttp_openai"
     if custom_llm_provider == "cometapi":
@@ -16412,7 +16412,7 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider == "bedrock":
         return "bedrock"
     if custom_llm_provider == "watsonx":
-        return "watsonx"
+        return "with_provider_config"
     if custom_llm_provider == "watsonx_text":
         return "with_provider_config"
     if custom_llm_provider == "vllm":

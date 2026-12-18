@@ -1594,7 +1594,7 @@ class BaseLLMHTTPHandler:
             )
             return CustomStreamWrapper(
                 completion_stream=completion_stream,
-                model=model,
+                model=provider_config.streamed_chunk_model(model=model, optional_params=optional_params),
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
                 _response_headers=headers,
@@ -1765,7 +1765,7 @@ class BaseLLMHTTPHandler:
         )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
-            model=model,
+            model=provider_config.streamed_chunk_model(model=model, optional_params=optional_params),
             custom_llm_provider=custom_llm_provider,
             logging_obj=logging_obj,
             _response_headers=_response_headers,
@@ -1861,18 +1861,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig,
         fake_stream: bool,
     ) -> dict[str, object]:
-        """
-        Some providers like Bedrock invoke do not support the stream parameter in the request body, we only pass `stream` in the request body the provider supports it.
-        """
-
-        if fake_stream is True:
-            # remove 'stream' from data
-            new_data: Final = data.copy()
-            new_data.pop("stream", None)
-            return new_data
-        if provider_config.supports_stream_param_in_request_body is True:
-            data["stream"] = True
-        return data
+        return provider_config.add_stream_param_to_request_body(data=data, fake_stream=fake_stream)
 
     def embedding(
         self,

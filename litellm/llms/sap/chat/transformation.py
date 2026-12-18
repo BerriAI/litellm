@@ -4,6 +4,7 @@ Translate from OpenAI's `/v1/chat/completions` to SAP Generative AI Hub's Orches
 
 import types
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Final, Union
 
@@ -14,7 +15,7 @@ import litellm
 from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.prompt_templates.common_utils import message_with_file_parts_as_image_urls
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -157,6 +158,28 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         self._base_url = None
         self._resource_group = None
         self._request_authorization: str | None = None
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            headers=target.headers or litellm.headers,
+            optional_params=with_class_defaults(target.optional_params, type(self).get_config()),
+        )
+
+    def add_stream_param_to_request_body(
+        self,
+        data: dict[str, object],  # mutable-ok: the http handler sends this dict as the request body
+        fake_stream: bool,
+    ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
+        config: Final = data["config"]
+        if not isinstance(config, dict):
+            return data
+        stream: Final[object] = config.get("stream")
+        if isinstance(stream, dict):
+            stream["enabled"] = True
+        else:
+            config["stream"] = {"enabled": True}
+        return data
 
     def run_env_setup(self, service_key: str | None = None) -> None:
         try:
