@@ -2210,9 +2210,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     if prisma_client is not None:
         await ProxyStartupEvent.update_default_team_member_budget()
         if proxy_config.config.get("mcp_toolsets"):
-            from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+            from litellm.proxy.mcp_server import mcp_server_manager
 
-            await global_mcp_server_manager.reconcile_config_toolsets_with_database(prisma_client)
+            await mcp_server_manager.global_mcp_server_manager.reconcile_config_toolsets_with_database(prisma_client)
 
         ## SYNC UI SETTINGS ##
         await ProxyStartupEvent.sync_ui_settings_to_general_settings()
@@ -7703,13 +7703,11 @@ class ProxyConfig:
 
             await global_mcp_server_manager.load_servers_from_config(mcp_servers_config, mcp_aliases)
 
-        mcp_toolsets_config: Final = config.get("mcp_toolsets", None)
+        mcp_toolsets_config: Final = self.config.get("mcp_toolsets")
         if mcp_toolsets_config:
-            from litellm.proxy.mcp_server.mcp_server_manager import (
-                global_mcp_server_manager,
-            )
+            from litellm.proxy.mcp_server import mcp_server_manager
 
-            global_mcp_server_manager.load_toolsets_from_config(mcp_toolsets_config)
+            mcp_server_manager.global_mcp_server_manager.load_toolsets_from_config(mcp_toolsets_config)
 
         ## VECTOR STORES
         vector_store_registry_config: Final = config.get("vector_store_registry", None)

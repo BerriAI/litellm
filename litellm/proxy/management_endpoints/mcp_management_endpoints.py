@@ -3742,12 +3742,12 @@ if MCP_AVAILABLE:
         UpdateMCPToolsetRequest,
     )
 
-    def _config_toolsets_in(toolset_ids: Container[str] | None) -> list[MCPToolset]:
-        return [
+    def _config_toolsets_in(toolset_ids: Container[str] | None) -> tuple[MCPToolset, ...]:
+        return tuple(
             toolset
             for toolset in global_mcp_server_manager.config_mcp_toolsets.values()
             if toolset_ids is None or toolset.toolset_id in toolset_ids
-        ]
+        )
 
     def _config_toolset_name_taken(toolset_name: str | None) -> bool:
         return any(

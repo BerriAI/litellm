@@ -4593,8 +4593,6 @@ class MCPServerManager:
             [toolset_id for toolset_id in toolset_ids if toolset_id not in self.config_mcp_toolsets],
             requires_fresh_policy=requires_fresh_policy,
         )
-        if not config_toolsets:
-            return database_permissions
         granted: Final = tuple(
             chain(
                 chain.from_iterable(
@@ -4611,8 +4609,8 @@ class MCPServerManager:
         }
 
     async def _resolve_database_toolset_tool_permissions(
-        self, toolset_ids: list[str], *, requires_fresh_policy: bool
-    ) -> dict[str, list[str]]:
+        self, toolset_ids: Sequence[str], *, requires_fresh_policy: bool
+    ) -> Mapping[str, Sequence[str]]:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
         from litellm.repositories.strict_cache_refill import strict_cache_refill
