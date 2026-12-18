@@ -34,7 +34,7 @@ export type CredentialSubmission = {
 };
 
 export const buildCredential = (submission: CredentialSubmission, credentialValues: Record<string, unknown>) => ({
-  credential_name: submission.credential_name,
+  credential_name: submission.credential_name.trim(),
   ...(submission.display_name !== undefined ? { display_name: submission.display_name } : {}),
   credential_values: credentialValues,
   credential_info: {
