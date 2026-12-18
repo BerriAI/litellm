@@ -1,5 +1,5 @@
 import re
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, count, islice, takewhile
 from types import MappingProxyType
@@ -54,19 +54,19 @@ class _NamedImage:
     asset: DecisionsAsset
 
 
-def _free_names(taken: Container[str], width: int) -> Iterator[str]:
+def _free_names(taken: Collection[str], width: int) -> Iterator[str]:
     indexes: Final = takewhile(lambda index: len(str(index)) <= width, count(1))
     candidates: Final = (f"{IMAGE_NAME_PREFIX}{index:0{width}d}" for index in indexes)
-    return (name for name in candidates if name not in taken)
+    return (name for name in candidates if not any(other.startswith(name) for other in taken))
 
 
-def _position_names(positions: int, taken: Container[str]) -> tuple[str, ...]:
+def _position_names(positions: int, taken: Collection[str]) -> tuple[str, ...]:
     batches: Final = (tuple(islice(_free_names(taken, width), positions)) for width in count(len(str(positions))))
     return next(names for names in batches if len(names) == positions)
 
 
 def _named_images(
-    image_urls: Sequence[str], taken: Container[str], dropped: frozenset[int]
+    image_urls: Sequence[str], taken: Collection[str], dropped: frozenset[int]
 ) -> tuple[_NamedImage | None, ...]:
     assets: Final = tuple(map(_image_asset, image_urls))
     names: Final = _position_names(len(assets) + len(dropped), taken)

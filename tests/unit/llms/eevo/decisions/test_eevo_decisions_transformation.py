@@ -226,6 +226,31 @@ async def test_ten_or_more_images_get_same_width_names_so_no_name_is_a_prefix_of
 
 
 @pytest.mark.asyncio
+async def test_image_names_widen_rather_than_prefix_a_name_the_caller_gave_an_asset(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state="The parcel: litellm_image_10",
+        questions=_QUESTIONS,
+        assets={"litellm_image_10": dict(_PHOTO_ASSET)},
+        images=tuple(f"data:image/png;base64,iVBO{index}" for index in range(9)),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    names: Final = tuple(f"litellm_image_{index:02d}" for index in range(1, 10))
+    assert body["assets"] == {
+        "litellm_image_10": dict(_PHOTO_ASSET),
+        **{name: {"type": "image", "format": "png", "data_base64": f"iVBO{index}"} for index, name in enumerate(names)},
+    }
+    assert body["state"] == "\n\n".join(("The parcel: litellm_image_10", *names))
+    assert not any(a != b and b.startswith(a) for a in body["assets"] for b in body["assets"])
+
+
+@pytest.mark.asyncio
 async def test_an_image_after_a_repeated_one_keeps_the_name_of_its_position(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
 
