@@ -15,6 +15,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.secret_managers.cache_write_guard import CacheWriteGuard
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -128,6 +129,7 @@ class HashicorpSecretManager(BaseSecretManager):
         _refresh_interval = os.environ.get("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else SECRET_MANAGER_REFRESH_INTERVAL
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
+        self._cache_guard: Final = CacheWriteGuard()
 
     def _verify_required_credentials_exist(self) -> None:
         """
@@ -412,6 +414,7 @@ class HashicorpSecretManager(BaseSecretManager):
         )
         try:
             target: Final = self._build_secret_target(secret_name, optional_params)
+            epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
@@ -420,12 +423,15 @@ class HashicorpSecretManager(BaseSecretManager):
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
-            self.cache.set_cache(target["url"], json_resp)
+            self._cache_guard.store_if_current(self.cache, target["url"], epoch, json_resp)
             return self._get_secret_value_from_json_response(json_resp, target["data_key"])
 
         except Exception as e:
             verbose_logger.exception("Error reading secret from Hashicorp Vault: %s", e)
             return None
+
+    def forget_cached_secret(self, secret_name: str) -> None:
+        self._cache_guard.forget(self.cache, self._build_secret_target(secret_name, None)["url"])
 
     def sync_read_secret(
         self,
@@ -441,6 +447,7 @@ class HashicorpSecretManager(BaseSecretManager):
         sync_client: Final = get_httpx_client()
         try:
             target: Final = self._build_secret_target(secret_name, optional_params)
+            epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
@@ -449,7 +456,7 @@ class HashicorpSecretManager(BaseSecretManager):
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
-            self.cache.set_cache(target["url"], json_resp)
+            self._cache_guard.store_if_current(self.cache, target["url"], epoch, json_resp)
             return self._get_secret_value_from_json_response(json_resp, target["data_key"])
 
         except Exception as e:
