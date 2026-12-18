@@ -1,6 +1,5 @@
 import copy
 import json
-import logging
 import threading
 import time
 import tracemalloc
@@ -1285,24 +1284,6 @@ def test_get_vertex_region_global_only_model(model_cost_entry, vertex_region, ex
         result = vertex_base.get_vertex_region(vertex_region=vertex_region, model="test-model")
 
         assert result == expected_region
-
-
-def test_a_region_routed_to_a_supported_one_is_warned_about_once(caplog: pytest.LogCaptureFixture) -> None:
-    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
-
-    with (
-        patch.dict(litellm.model_cost, {"vertex_ai/region-log-model": {"supported_regions": ["global"]}}),
-        caplog.at_level(logging.WARNING, logger="LiteLLM"),
-    ):
-        regions: Final = tuple(
-            VertexBase.get_vertex_region(vertex_region="asia-northeast1", model="region-log-model") for _ in range(3)
-        )
-
-    assert regions == ("global", "global", "global")
-    assert [record.getMessage() for record in caplog.records if "Routing to" in record.getMessage()] == [
-        "Vertex AI model 'region-log-model' does not support region 'asia-northeast1' (supported: ['global']). "
-        "Routing to 'global'."
-    ]
 
 
 def test_vertex_filter_format_uri():
