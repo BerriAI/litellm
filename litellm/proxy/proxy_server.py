@@ -6373,6 +6373,7 @@ class ProxyConfig:
         self._environment_read_numbers: Final = itertools.count(1)
         self._latest_applied_environment_read: int = 0
         self._db_environment_keys: frozenset[str] = frozenset()
+        self._db_environment_values_the_bucket_file_overrides: Mapping[str, str] = MappingProxyType({})
         self._sso_environment_removals: frozenset[str] = frozenset()
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
@@ -8678,7 +8679,10 @@ class ProxyConfig:
     _encrypt_env_variables = encrypt_env_variables
 
     def decrypt_and_set_db_env_variables(
-        self, environment_variables: dict, return_original_value: bool = False
+        self,
+        environment_variables: dict,
+        return_original_value: bool = False,
+        leave_unset: frozenset[str] = frozenset(),
     ) -> dict[str, object]:
         """
         Decrypts a dictionary of environment variables and then sets them in the environment
@@ -8686,6 +8690,8 @@ class ProxyConfig:
         Args:
             environment_variables: dict - dictionary of environment variables to decrypt and set
             eg. `{"LANGFUSE_PUBLIC_KEY": "kFiKa1VZukMmD8RB6WXB9F......."}`
+            return_original_value: bool - return a value that fails to decrypt as stored instead of dropping it
+            leave_unset: frozenset[str] - keys to decrypt and return without setting them in the environment
         """
         decrypted_env_vars: Final = {}
         for k, v in environment_variables.items():
@@ -8699,9 +8705,11 @@ class ProxyConfig:
                 continue
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
-                if decrypted_value is not None:
+                if decrypted_value is None:
+                    continue
+                if k not in leave_unset:
                     os.environ[k] = decrypted_value
-                    decrypted_env_vars[k] = decrypted_value
+                decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
         return decrypted_env_vars
@@ -9238,10 +9246,24 @@ class ProxyConfig:
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
         row: Final = _as_settings_mapping(value)
-        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
-            self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        owned_by_bucket_file: Final = self._environment_variables_owned_by_bucket_file(
+            frozenset((*row, *(key.upper() for key in row)))
         )
-        applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
+        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
+            self.decrypt_and_set_db_env_variables(
+                dict(row), return_original_value=True, leave_unset=owned_by_bucket_file
+            )
+        )
+        stored_values: Final = {
+            **decrypted,
+            **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()},
+        }
+        applied: Final = {
+            key: decrypted_value for key, decrypted_value in stored_values.items() if key not in owned_by_bucket_file
+        }
+        self._db_environment_values_the_bucket_file_overrides = MappingProxyType(
+            {key: decrypted_value for key, decrypted_value in stored_values.items() if key in owned_by_bucket_file}
+        )
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
@@ -9256,8 +9278,13 @@ class ProxyConfig:
             ) - still_stored
             self._db_environment_keys = (self._db_environment_keys & still_stored) | frozenset(applied)
             self._db_environment_revision = revision
-        self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(applied))
+        self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(stored_values))
         self._apply_otel_background_service_spans(applied, previous_keys - self._db_environment_keys)
+
+    def _environment_variables_owned_by_bucket_file(self, keys: frozenset[str]) -> frozenset[str]:
+        if not ProxyStartupEvent.bucket_config_reload_enabled():
+            return frozenset()
+        return frozenset(key for key in keys if self.environment_variables.owned_by_config(key))
 
     @staticmethod
     def _apply_otel_background_service_spans(environment: Mapping[str, str], removed: frozenset[str]) -> None:
@@ -9380,6 +9407,7 @@ class ProxyConfig:
         async with DB_RECONCILE_LOCK:
             environment_before: Final = MappingProxyType(dict(os.environ))
             environment_before_db: Final = self._environment_before_db
+            db_environment_keys: Final = self._db_environment_keys
             license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
             premium_before: Final = premium_user
             upload: Final = self._prepared_bucket_config(content, location=location)
@@ -9387,6 +9415,7 @@ class ProxyConfig:
                 return
             _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
             self._environment_before_db = environment_before_db
+            self._db_environment_keys = db_environment_keys
             _license_check.license_str, _license_check.airgapped_license_data = license_before
             _set_premium_user(premium_before)
 
@@ -9488,9 +9517,6 @@ class ProxyConfig:
         if content.get("environment_variables") == self._bucket_config_accepted.get("environment_variables"):
             return
         set_by_files: Final = _environment_keys(self._bucket_config_accepted) | _environment_keys(content)
-        db_values: Final = MappingProxyType(
-            {key: os.environ[key] for key in self._db_environment_keys & set_by_files if key in os.environ}
-        )
         _restore_environment(set_by_files, self._captured_environment_before_config())
         self._load_environment_variables(config={"environment_variables": content.get("environment_variables")})
         if self._environment_before_db is not None:
@@ -9500,8 +9526,15 @@ class ProxyConfig:
                     **{key: os.environ[key] for key in set_by_files if key in os.environ},
                 }
             )
+        dropped_by_the_file: Final = set_by_files - _environment_keys(content)
+        db_values: Final = {
+            key: value
+            for key, value in self._db_environment_values_the_bucket_file_overrides.items()
+            if key in dropped_by_the_file
+        }
         os.environ.update(db_values)
-        if "LITELLM_LICENSE" in set_by_files - _environment_keys(content):
+        self._db_environment_keys = self._db_environment_keys | frozenset(db_values)
+        if "LITELLM_LICENSE" in dropped_by_the_file:
             _license_check.license_str = os.getenv("LITELLM_LICENSE")
             _set_premium_user(_license_check.is_premium())
 

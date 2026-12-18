@@ -48,7 +48,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
-from litellm.proxy.config_resolvers.settings_store import SettingsStore
+from litellm.proxy.config_resolvers.settings_store import SettingsStore, config_ownership_message
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
 from litellm.proxy.proxy_server import (
     BucketConfigReader,
@@ -2732,28 +2732,31 @@ async def _keys_sent_by_the_file_key_models(router: litellm.Router, respx_mock: 
     return tuple(call.request.headers["authorization"] for call in upstream.calls[calls_before:])
 
 
+def _file_key_upload(*extra_models: Mapping[str, object]) -> Mapping[str, object]:
+    direct_model: Final = _luna_entry(
+        "luna-direct", {"api_key": "os.environ/LUNA_FILE_KEY", "api_base": "https://luna.invalid/v1"}
+    )
+    return {
+        **_vault_upload("https://luna.invalid/v1", "os.environ/LUNA_FILE_KEY", direct_model, *extra_models),
+        "environment_variables": {"LUNA_FILE_KEY": "luna-file-key"},
+    }
+
+
 async def _boot_from_the_file_key_upload(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, bucket: _FakeBucket
 ) -> tuple[ProxyConfig, litellm.Router]:
     monkeypatch.setenv("LUNA_FILE_KEY", "luna-file-unset")
     monkeypatch.delenv("LUNA_FILE_KEY")
     monkeypatch.setenv("OPENAI_API_KEY", "luna-pod-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    direct_model: Final = _luna_entry(
-        "luna-direct", {"api_key": "os.environ/LUNA_FILE_KEY", "api_base": "https://luna.invalid/v1"}
-    )
-    upload: Final = {
-        **_vault_upload("https://luna.invalid/v1", "os.environ/LUNA_FILE_KEY", direct_model),
-        "environment_variables": {"LUNA_FILE_KEY": "luna-file-key"},
-    }
-    return await _boot_from_bucket(monkeypatch, _FakeBucket(upload))
+    return await _boot_from_bucket(monkeypatch, bucket)
 
 
 @pytest.mark.asyncio
 async def test_bucket_config_boot_and_an_identical_reload_send_the_key_the_files_environment_variables_set(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
 ) -> None:
-    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch)
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, _FakeBucket(_file_key_upload()))
     sent_at_boot: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
     with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         await proxy_config.reload_bucket_config_models()
@@ -2764,14 +2767,14 @@ async def test_bucket_config_boot_and_an_identical_reload_send_the_key_the_files
 
 
 @pytest.mark.asyncio
-async def test_bucket_config_boot_and_an_identical_reload_keep_the_files_key_when_a_db_row_sets_the_same_variable(
+async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_when_a_db_row_sets_the_same_variable(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
-    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch)
-    sent_at_boot: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    bucket: Final = _FakeBucket(_file_key_upload())
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, bucket)
     sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
     db_environment: Final = SimpleNamespace(
         param_name="environment_variables", param_value={"LUNA_FILE_KEY": encrypt_value_helper("luna-db-key")}
@@ -2785,14 +2788,23 @@ async def test_bucket_config_boot_and_an_identical_reload_keep_the_files_key_whe
         AsyncMock(side_effect=lambda _db, section: db_environment if section == "environment_variables" else None),
     )
 
-    await sync_db_models()
     with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await sync_db_models()
+        after_the_db_sync: Final = os.environ.get("LUNA_FILE_KEY")
         await proxy_config.reload_bucket_config_models()
+        bucket.config = _file_key_upload(_luna_entry("luna-other"))
+        await proxy_config.reload_bucket_config_models()
+        sent_after_the_upload: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+        await sync_db_models()
 
-    assert os.environ["LUNA_FILE_KEY"] == "luna-db-key"
-    assert sent_at_boot == ("Bearer luna-file-key", "Bearer luna-file-key")
-    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_at_boot
-    assert _reload_summaries(caplog) == ()
+    assert sent_after_the_upload == ("Bearer luna-file-key", "Bearer luna-file-key")
+    assert _reload_summaries(caplog) == ("Bucket config reload: added=['luna-other'] changed=[] removed=[]",)
+    assert (after_the_db_sync, os.environ.get("LUNA_FILE_KEY")) == ("luna-file-key", "luna-file-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_after_the_upload
+    assert (
+        config_ownership_message(section="environment_variables", key="LUNA_FILE_KEY", shadows_db_value=True)
+        in caplog.messages
+    )
 
 
 @pytest.mark.asyncio
@@ -7465,7 +7477,7 @@ async def test_deleting_a_stored_environment_variable_restores_the_config_files_
     await _sync_environment_variables_row(proxy_config, stored, revision=3)
     bucket.config = config_file({"REVISION_TEST_CONFIG_FILE": "from-edited-file"})
     await proxy_config.reload_bucket_config_models()
-    assert file_key_and_pod_key() == ("from-db", "from-db")
+    assert file_key_and_pod_key() == ("from-edited-file", "from-db")
 
     await _sync_environment_variables_row(proxy_config, dict.fromkeys(stored), revision=4)
     assert file_key_and_pod_key() == ("from-edited-file", "from-pod")
