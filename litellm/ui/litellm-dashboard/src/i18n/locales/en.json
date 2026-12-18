@@ -16842,8 +16842,8 @@
       "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
-      "requestCount_one": "{{count, number}} request",
-      "requestCount_other": "{{count, number}} requests",
+      "requestCount_one": "{{total}} request",
+      "requestCount_other": "{{total}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },

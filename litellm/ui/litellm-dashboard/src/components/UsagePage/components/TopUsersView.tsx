@@ -99,7 +99,10 @@ const TopUsersView: React.FC<TopUsersViewProps> = ({ fetchUserPage, compact = fa
               {formatUserSpend(row.spend)}
               {compact && (
                 <span className="block text-xs text-muted-foreground">
-                  {t("usage.overview.requestCount", { count: row.api_requests })}
+                  {t("usage.overview.requestCount", {
+                    count: row.api_requests,
+                    total: t("format.number", { val: row.api_requests }),
+                  })}
                 </span>
               )}
             </span>

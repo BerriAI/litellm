@@ -50,7 +50,10 @@ export default function TopTeams({
                 <span className="text-right text-sm tabular-nums">
                   {t("format.usd", { val: team.spend })}
                   <span className="block text-xs text-muted-foreground">
-                    {t("usage.overview.requestCount", { count: team.requests })}
+                    {t("usage.overview.requestCount", {
+                      count: team.requests,
+                      total: t("format.number", { val: team.requests }),
+                    })}
                   </span>
                 </span>
               </button>

@@ -16443,8 +16443,8 @@
       "trendControls": "用量趋势控件",
       "topVirtualKeys": "热门虚拟密钥",
       "topUsersBySpend": "费用最高的用户",
-      "requestCount_one": "{{count, number}} 次请求",
-      "requestCount_other": "{{count, number}} 次请求",
+      "requestCount_one": "{{total}} 次请求",
+      "requestCount_other": "{{total}} 次请求",
       "otherSeries": "其他",
       "weekOf": "{{date}} 当周"
     },
