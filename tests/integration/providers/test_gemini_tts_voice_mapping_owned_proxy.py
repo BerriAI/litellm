@@ -203,8 +203,8 @@ def test_unknown_health_check_voice_reports_the_vendor_rejection(owned: OwnedPro
 
 
 @pytest.mark.parametrize(
-    ("deployment_voice", "model_info"),
-    [({"voice": "Puck"}, {}), ({}, {"health_check_params": {"voice": "Puck"}})],
+    ("deployment_voice", "model_info", "voice"),
+    [({"voice": "Puck"}, {}, "Puck"), ({}, {"health_check_params": {"voice": "Charon"}}, "Charon")],
     ids=["litellm_params", "health_check_params"],
 )
 def test_audio_speech_health_check_sends_the_configured_voice(
@@ -212,6 +212,7 @@ def test_audio_speech_health_check_sends_the_configured_voice(
     shared_wire: Wire,
     deployment_voice: dict[str, JsonValue],
     model_info: dict[str, JsonValue],
+    voice: str,
 ) -> None:
     with owned.gateway.scenario() as scenario:
         model: Final = scenario.model(
@@ -224,7 +225,7 @@ def test_audio_speech_health_check_sends_the_configured_voice(
         shared_wire.drain()
         report: Final = _health(owned.gateway, model)
         assert _counts(report) == (1, 0), report
-        assert _only_voice(shared_wire) == "Puck"
+        assert _only_voice(shared_wire) == voice
 
 
 @pytest.mark.parametrize(
