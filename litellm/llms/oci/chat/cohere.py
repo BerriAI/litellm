@@ -14,7 +14,7 @@ from typing import Final
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.oci.chat.generic import (
     normalize_oci_finish_reason,
     synthesize_oci_tool_call_id,
@@ -307,7 +307,7 @@ def handle_cohere_stream_chunk(
     except (TypeError, ValidationError) as e:
         raise OCIError(
             status_code=500,
-            message=f"Chunk cannot be parsed as CohereStreamChunk: {parse_failure_reason(e)}",
+            message=f"Chunk cannot be parsed as CohereStreamChunk: {parse_failure_reason(e)}{reply_wording_note(dict_chunk)}",
         ) from None
 
     if typed_chunk.index is None:

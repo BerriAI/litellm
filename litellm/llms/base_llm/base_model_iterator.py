@@ -10,7 +10,11 @@ from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    parse_failure_reason,
+    reply_wording_note,
+)
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
 if TYPE_CHECKING:
@@ -247,7 +251,10 @@ class BaseModelResponseIterator:
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}") from None
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     # Async iterator
     def __aiter__(self):
@@ -284,7 +291,10 @@ class BaseModelResponseIterator:
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}") from None
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
 
 class MockResponseIterator:  # for returning ai21 streaming responses

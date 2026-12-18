@@ -15,6 +15,7 @@ import respx
 from pydantic import BaseModel
 
 import litellm
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, convert_model_response_to_streaming
@@ -587,3 +588,35 @@ def test_response_that_cannot_become_a_stream_chunk_keeps_the_reply_out_of_the_e
 
     assert _REPLY_TEXT not in str(raised.value)
     assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+
+
+class _ChoicesChunk(BaseModel):
+    choices: list[object]
+
+
+class _ChoicesValidatingIterator(BaseModelResponseIterator):
+    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk:
+        _ = _ChoicesChunk.model_validate(chunk)
+        return GenericStreamingChunk(text="", is_finished=False, finish_reason="", usage=None, index=0, tool_use=None)
+
+
+_RATE_LIMIT_ERROR_FRAME: Final = json.dumps(
+    {"error": {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}, "trace": _REPLY_TEXT}
+).join(("data: ", "\n\n")).encode()
+
+
+async def _first_validated_chunk(sync_mode: bool) -> object:
+    if sync_mode:
+        return next(_ChoicesValidatingIterator(streaming_response=iter((_RATE_LIMIT_ERROR_FRAME,)), sync_stream=True))
+    return await anext(
+        aiter(_ChoicesValidatingIterator(streaming_response=_aiter_frames((_RATE_LIMIT_ERROR_FRAME,)), sync_stream=False))
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_stream_error_frame_that_fails_validation_keeps_the_providers_error(sync_mode: bool) -> None:
+    with pytest.raises(RuntimeError) as raised:
+        await _first_validated_chunk(sync_mode)
+
+    assert ExceptionCheckers.is_error_str_rate_limit(str(raised.value), status_code=200)
+    assert _REPLY_TEXT not in str(raised.value)

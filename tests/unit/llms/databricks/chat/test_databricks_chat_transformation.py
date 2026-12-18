@@ -3721,3 +3721,38 @@ async def test_acompletion_sends_prompt_cache_breakpoint_as_cache_control_on_dat
     assert download.call_count == len(leading_parts)
     assert sent_parts[-1] == {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}
     assert "prompt_cache_breakpoint" not in json.dumps(sent_parts)
+
+
+_CONTEXT_LENGTH_ERROR: Final = {
+    "message": "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+    "type": "invalid_request_error",
+    "code": "context_length_exceeded",
+}
+
+
+def _databricks_completion(stream: bool) -> object:
+    response: Final = litellm.completion(
+        model="databricks/databricks-llama-4-maverick",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        stream=stream,
+        num_retries=0,
+    )
+    return list(response) if stream else response
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "non-stream"])
+def test_databricks_2xx_event_stream_carrying_a_context_length_error_is_a_context_window_error(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps({'error': _CONTEXT_LENGTH_ERROR})}\n\n".encode(),
+        )
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        _databricks_completion(stream)

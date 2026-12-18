@@ -324,9 +324,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     azure_client=azure_client, data=data, timeout=timeout, logging_obj=logging_obj
                 )
                 if not isinstance(response, BaseModel):
+                    reply_note: Final = reply_wording_note(response if isinstance(response, (str, bytes)) else None)
                     raise AzureOpenAIError(
                         status_code=500,
-                        message="Unexpected response from Azure: not a chat completion",
+                        message=f"Unexpected response from Azure: not a chat completion{reply_note}",
                     ) from None
                 stringified_response: Final = model_dump_provider_response(response)
                 ## LOGGING
@@ -420,9 +421,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             logging_obj.model_call_details["response_headers"] = headers
 
             if not isinstance(response, BaseModel):
+                reply_note: Final = reply_wording_note(response if isinstance(response, (str, bytes)) else None)
                 raise AzureOpenAIError(
                     status_code=500,
-                    message="Unexpected response from Azure: not a chat completion",
+                    message=f"Unexpected response from Azure: not a chat completion{reply_note}",
                 ) from None
             stringified_response: Final = model_dump_provider_response(response)
             logging_obj.post_call(

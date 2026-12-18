@@ -8,14 +8,18 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers, exception_type
 from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.cohere.common_utils import CohereError
 from litellm.llms.base_llm.unparseable_response import (
     UnparseableReplyError,
     parse_failure_reason,
     unparseable_response_message,
     without_reply_content,
 )
+from litellm.llms.vertex_ai.common_utils import VertexAIError
 
 _REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+_UTF8_BOM: Final = "\ufeff".encode()
 _CUT_REPLY: Final = f'{{"choices":[{{"message":{{"content":"My account number is {_REPLY_TEXT} and'.encode()
 
 
@@ -166,12 +170,12 @@ def _mapped_parse_failure(content: bytes) -> Exception:
 
 
 def _mapped(message: str) -> Exception:
+    return _mapped_from("anthropic", "claude-haiku-5-5", AnthropicError(status_code=200, message=message))
+
+
+def _mapped_from(provider: str, model: str, error: BaseLLMException) -> Exception:
     try:
-        exception_type(
-            model="claude-haiku-5-5",
-            original_exception=AnthropicError(status_code=200, message=message),
-            custom_llm_provider="anthropic",
-        )
+        exception_type(model=model, original_exception=error, custom_llm_provider=provider)
     except Exception as mapped:
         return mapped
     raise AssertionError("expected exception_type to raise")
@@ -192,8 +196,9 @@ def test_a_2xx_text_page_keeps_the_error_class_its_wording_implies(content: byte
     assert _REPLY_TEXT not in str(mapped)
 
 
-def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class() -> None:
-    content: Final = b'{"choices":[{"message":{"content":"Request timed out. Overloaded. Invalid API Key'
+@pytest.mark.parametrize("prefix", [pytest.param(b"", id="plain"), pytest.param(_UTF8_BOM, id="bom")])
+def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class(prefix: bytes) -> None:
+    content: Final = prefix + b'{"choices":[{"message":{"content":"Request timed out. Overloaded. Invalid API Key'
 
     mapped: Final = _mapped_parse_failure(content)
 
@@ -201,12 +206,21 @@ def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class() 
     assert not isinstance(mapped, litellm.Timeout)
 
 
+_QUOTING_DELTA: Final = b'data: {"delta":"Rate limit reached. Request timed out. Overloaded. Invalid API Key"}'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"event: response.output_text.delta\n" + _QUOTING_DELTA + b"\n\n", id="lf-lines"),
+        pytest.param(b"id: 1\revent: response.output_text.delta\r" + _QUOTING_DELTA + b"\r\r", id="cr-lines"),
+        pytest.param(_UTF8_BOM + _QUOTING_DELTA, id="bom-before-first-field"),
+    ],
+)
 @pytest.mark.parametrize("content_type", ["text/event-stream; charset=utf-8", "text/plain"])
-def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class(content_type: str) -> None:
-    content: Final = (
-        b"event: response.output_text.delta\n"
-        b'data: {"delta":"Rate limit reached. Request timed out. Overloaded. Invalid API Key"}\n\n'
-    )
+def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class(
+    content: bytes, content_type: str
+) -> None:
     reply: Final = _reply(200, content, content_type)
     message: Final = unparseable_response_message(reply, "no completed event in the stream")
 
@@ -238,10 +252,11 @@ def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class(
         pytest.param("Rate limit reached for requests", True, False, id="rate-limit-string"),
     ],
 )
+@pytest.mark.parametrize("prefix", [pytest.param(b"", id="plain"), pytest.param(_UTF8_BOM, id="bom")])
 def test_a_2xx_json_reply_holding_a_provider_error_keeps_that_error_in_the_message(
-    error: dict[str, str] | str, reads_as_rate_limit: bool, reads_as_context_window: bool
+    error: dict[str, str] | str, reads_as_rate_limit: bool, reads_as_context_window: bool, prefix: bytes
 ) -> None:
-    content: Final = json.dumps({"error": error, "trace": _REPLY_TEXT}).encode()
+    content: Final = prefix + json.dumps({"error": error, "trace": _REPLY_TEXT}).encode()
 
     message: Final = unparseable_response_message(_reply(200, content), KeyError("choices"))
 
@@ -301,4 +316,66 @@ def test_a_text_page_labeled_as_an_event_stream_keeps_the_error_class_its_wordin
     mapped: Final = _mapped(unparseable_response_message(reply, _json_decode_error(content)))
 
     assert isinstance(mapped, litellm.Timeout)
+    assert _REPLY_TEXT not in str(mapped)
+
+
+@pytest.mark.parametrize(
+    ("content", "reads_as_rate_limit", "reads_as_context_window"),
+    [
+        pytest.param(
+            f'data: {{"delta": "{_REPLY_TEXT}"}}\n\n'
+            'data: {"error": {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}}\n\n'.encode(),
+            True,
+            False,
+            id="rate-limit-after-a-delta",
+        ),
+        pytest.param(
+            b'data: {"error": {"message": "This model\'s maximum context length is 8192 tokens.", '
+            b'"code": "context_length_exceeded"}}\r\r',
+            False,
+            True,
+            id="context-window-cr-lines",
+        ),
+    ],
+)
+def test_a_2xx_event_stream_holding_a_provider_error_keeps_that_error_in_the_message(
+    content: bytes, reads_as_rate_limit: bool, reads_as_context_window: bool
+) -> None:
+    reply: Final = _reply(200, content, "text/event-stream")
+
+    message: Final = unparseable_response_message(reply, _json_decode_error(content))
+
+    assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is reads_as_rate_limit
+    assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
+    assert _REPLY_TEXT not in message
+
+
+def test_a_2xx_event_stream_carrying_an_overloaded_error_event_is_classified_as_overloaded() -> None:
+    content: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
+
+    mapped: Final = _mapped(
+        unparseable_response_message(_reply(200, content, "text/event-stream"), "no completed event in the stream")
+    )
+
+    assert isinstance(mapped, litellm.InternalServerError)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "error_class", "page"),
+    [
+        pytest.param("cohere", "command-a-03-2025", CohereError, "internal server error", id="cohere"),
+        pytest.param("vertex_ai", "gemini-3-pro", VertexAIError, "<h1>500 Internal Server Error</h1>", id="vertex"),
+    ],
+)
+def test_a_2xx_internal_server_error_page_keeps_the_providers_internal_server_error_class(
+    provider: str, model: str, error_class: type[CohereError] | type[VertexAIError], page: str
+) -> None:
+    content: Final = f"{page} {_REPLY_TEXT}".encode()
+    message: Final = unparseable_response_message(_reply(200, content, "text/html"), _json_decode_error(content))
+
+    mapped: Final = _mapped_from(provider, model, error_class(status_code=200, message=message))
+
+    assert isinstance(mapped, litellm.InternalServerError)
     assert _REPLY_TEXT not in str(mapped)

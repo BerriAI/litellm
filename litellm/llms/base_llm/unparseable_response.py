@@ -1,7 +1,7 @@
 import json
 import re
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import PurePath
 from typing import Final, Protocol
 
@@ -19,7 +19,8 @@ from litellm.litellm_core_utils.error_wording import (
 
 _FIELD_NAME: Final = re.compile(r"[A-Za-z_][\w\-\[\],]{0,63}")
 _MAX_LISTED_PROBLEMS: Final = 5
-_EVENT_STREAM_LINE: Final = re.compile(r"^(?:event|data):", re.MULTILINE)
+_EVENT_STREAM_LINE: Final = re.compile(r"(?:\A|[\r\n])(?:event|data):")
+_INTERNAL_SERVER_ERROR_WORDING: Final = re.compile(r"(?:500 )?internal server error", re.IGNORECASE)
 _TEXT_PAGE_NOTES: Final = (
     (mentions_rate_limit, "; the reply text reads as a rate limit"),
     (mentions_context_window_exceeded, "; the reply text says the input is longer than the model's context length"),
@@ -114,25 +115,54 @@ class _ProviderErrorReply(BaseModel):
     error: Mapping[str, JsonValue] | str
 
 
-def _provider_error(reply: object) -> Mapping[str, JsonValue] | str | None:
+def _error_member(document: object) -> Mapping[str, JsonValue] | str | None:
     try:
         parsed: Final = (
-            _ProviderErrorReply.model_validate_json(reply)
-            if isinstance(reply, str)
-            else _ProviderErrorReply.model_validate(reply)
+            _ProviderErrorReply.model_validate_json(document)
+            if isinstance(document, str)
+            else _ProviderErrorReply.model_validate(document)
         )
     except ValidationError:
         return None
     return parsed.error or None
 
 
+def _event_stream_data(reply: str) -> Iterator[str]:
+    return (line.removeprefix("data:") for line in reply.splitlines() if line.startswith("data:") and "error" in line)
+
+
+def _provider_error(reply: object) -> Mapping[str, JsonValue] | str | None:
+    if not isinstance(reply, str):
+        return _error_member(reply)
+    return next(
+        (error for document in (reply, *_event_stream_data(reply)) if (error := _error_member(document)) is not None),
+        None,
+    )
+
+
+def _as_text(reply: object) -> object:
+    match reply:
+        case bytes():
+            return reply.decode(errors="replace").removeprefix("\ufeff")
+        case str():
+            return reply.removeprefix("\ufeff")
+        case _:
+            return reply
+
+
+def _internal_server_error_note(body: str) -> str:
+    found: Final = _INTERNAL_SERVER_ERROR_WORDING.search(body)
+    return f"; the reply text says {found.group()}" if found else ""
+
+
 def reply_wording_note(reply: object) -> str:
-    error: Final = _provider_error(reply)
+    body: Final = _as_text(reply)
+    error: Final = _provider_error(body)
     if error is not None:
         return f"; the reply holds the provider's error {json.dumps(error, ensure_ascii=False)}"
-    if not isinstance(reply, str) or reply.lstrip().startswith(("{", "[")) or _EVENT_STREAM_LINE.search(reply):
+    if not isinstance(body, str) or body.lstrip().startswith(("{", "[")) or _EVENT_STREAM_LINE.search(body):
         return ""
-    return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(reply))
+    return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(body)) + _internal_server_error_note(body)
 
 
 def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:

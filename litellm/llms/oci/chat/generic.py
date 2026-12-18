@@ -12,9 +12,9 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from litellm.llms.base_llm.unparseable_response import parse_failure_reason
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.oci.common_utils import (
     OCIError,
     resolve_oci_schema_anyof,
@@ -51,6 +51,8 @@ open_ai_to_generic_oci_role_map: Final[dict[str, OCIRoles]] = {
     "assistant": "ASSISTANT",
     "tool": "TOOL",
 }
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 # ---------------------------------------------------------------------------
@@ -379,9 +381,10 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
     try:
         typed_chunk: Final = OCIStreamChunk(**dict_chunk)
     except (TypeError, ValidationError) as e:
+        reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(dict_chunk))
         raise OCIError(
             status_code=500,
-            message=f"Chunk cannot be parsed as OCIStreamChunk: {parse_failure_reason(e)}",
+            message=f"Chunk cannot be parsed as OCIStreamChunk: {parse_failure_reason(e)}{reply_note}",
         ) from None
 
     if typed_chunk.index is None:

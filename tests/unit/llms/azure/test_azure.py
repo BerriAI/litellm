@@ -802,38 +802,42 @@ def _non_json_reply(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, content=_REPLY_TEXT.encode(), headers={"content-type": "text/plain"})
 
 
-def _sync_azure_client() -> AzureOpenAI:
+def _sync_azure_client(
+    reply: Callable[[httpx.Request], httpx.Response] = _non_json_reply,
+) -> AzureOpenAI:
     return AzureOpenAI(
         api_key="test-key",
         api_version="2024-10-21",
         azure_endpoint=_AZURE_ENDPOINT,
         max_retries=0,
-        http_client=httpx.Client(transport=httpx.MockTransport(_non_json_reply)),
+        http_client=httpx.Client(transport=httpx.MockTransport(reply)),
     )
 
 
-def _async_azure_client() -> AsyncAzureOpenAI:
+def _async_azure_client(
+    reply: Callable[[httpx.Request], httpx.Response] = _non_json_reply,
+) -> AsyncAzureOpenAI:
     return AsyncAzureOpenAI(
         api_key="test-key",
         api_version="2024-10-21",
         azure_endpoint=_AZURE_ENDPOINT,
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_non_json_reply)),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(reply)),
     )
 
 
-def _completion() -> object:
+def _completion(reply: Callable[[httpx.Request], httpx.Response] = _non_json_reply) -> object:
     return litellm.completion(
         model="azure/gpt-5.4-mini",
         messages=[{"role": "user", "content": "hi"}],
         api_base=_AZURE_ENDPOINT,
         api_key="test-key",
         api_version="2024-10-21",
-        client=_sync_azure_client(),
+        client=_sync_azure_client(reply),
     )
 
 
-def _acompletion() -> object:
+def _acompletion(reply: Callable[[httpx.Request], httpx.Response] = _non_json_reply) -> object:
     return asyncio.run(
         litellm.acompletion(
             model="azure/gpt-5.4-mini",
@@ -841,7 +845,7 @@ def _acompletion() -> object:
             api_base=_AZURE_ENDPOINT,
             api_key="test-key",
             api_version="2024-10-21",
-            client=_async_azure_client(),
+            client=_async_azure_client(reply),
         )
     )
 
@@ -884,3 +888,23 @@ def test_non_json_azure_reply_keeps_the_reply_out_of_the_error(send: Callable[[]
     assert _REPLY_TEXT not in str(raised.value)
     assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
     assert "Unexpected" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("page", "expected"),
+    [
+        pytest.param("Request timed out.", litellm.Timeout, id="timeout-page"),
+        pytest.param("<html>Internal server error</html>", litellm.InternalServerError, id="internal-server-error-page"),
+    ],
+)
+@pytest.mark.parametrize("send", [_completion, _acompletion], ids=["completion", "acompletion"])
+def test_azure_chat_2xx_text_page_keeps_the_error_class_its_wording_implies(
+    page: str, expected: type[Exception], send: Callable[[Callable[[httpx.Request], httpx.Response]], object]
+) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=f"{page} {_REPLY_TEXT}".encode(), headers={"content-type": "text/html"})
+
+    with pytest.raises(expected) as raised:
+        send(reply)
+
+    assert _REPLY_TEXT not in str(raised.value)

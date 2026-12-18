@@ -548,7 +548,7 @@ def _json_field(value: object, key: str) -> object:
 
 
 def _output_item_type(item: object) -> str:
-    item_type: Final = _json_field(item, "type") if isinstance(item, dict) else getattr(item, "type", None)
+    item_type: Final = _json_field(item, "type") or getattr(item, "type", None)
     return item_type if isinstance(item_type, str) else type(item).__name__
 
 

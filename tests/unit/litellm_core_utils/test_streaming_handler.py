@@ -13067,3 +13067,29 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+def test_replicate_stream_error_chunk_keeps_the_providers_error() -> None:
+    logging_obj: Final = Logging(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="replicate-stream-error",
+        function_id="replicate-stream-error",
+    )
+    logging_obj.update_environment_variables(
+        model="test-model", optional_params={}, litellm_params=get_litellm_params(custom_llm_provider="replicate")
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(({"error": "CUDA out of memory on the prediction worker"},)),
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="replicate",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as raised:
+        list(wrapper)
+
+    assert "CUDA out of memory on the prediction worker" in str(raised.value)

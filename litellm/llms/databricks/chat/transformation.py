@@ -36,7 +36,7 @@ from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS
-from litellm.llms.base_llm.unparseable_response import unparseable_response_message
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.types.llms.anthropic import AllAnthropicToolsValues
 from litellm.types.llms.databricks import (
     AllDatabricksContentValues,
@@ -81,6 +81,7 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
     Final[TypeAdapter[dict[str, object] | None]]
 ) = TypeAdapter(dict[str, object] | None)
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -1180,8 +1181,9 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                 usage=chunk.get("usage"),
             )
         except KeyError as e:
+            reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(chunk))
             raise DatabricksException(
-                message=f"KeyError: {e}, Got unexpected response from Databricks",
+                message=f"KeyError: {e}, Got unexpected response from Databricks{reply_note}",
                 status_code=400,
             ) from None
         except Exception as e:

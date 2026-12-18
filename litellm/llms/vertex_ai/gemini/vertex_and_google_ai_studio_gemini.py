@@ -5687,7 +5687,10 @@ class ModelResponseIterator:
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}") from None
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     # Async iterator
     def __aiter__(self):
@@ -5733,7 +5736,10 @@ class ModelResponseIterator:
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}") from None
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     async def aclose(self) -> None:
         iterator: Final = getattr(  # pyright: ignore[reportUnknownVariableType]  # sync or async line iterator
