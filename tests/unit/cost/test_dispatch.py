@@ -1548,7 +1548,7 @@ def test_only_an_opted_in_deployment_bills_the_reported_cost_over_its_own_prices
 
 
 @pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
-def test_an_opted_in_deployment_bills_the_reported_usage_cost_over_its_base_model(
+def test_a_usage_block_total_is_billed_over_a_base_model_with_the_setting_on_or_off(
     monkeypatch: pytest.MonkeyPatch, bill_provider_reported_cost: bool
 ) -> None:
     _register_header_cost_chat(monkeypatch)
@@ -1566,7 +1566,31 @@ def test_an_opted_in_deployment_bills_the_reported_usage_cost_over_its_base_mode
         litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
     )
 
-    assert cost == pytest.approx(_REPORTED_COST if bill_provider_reported_cost else 30 * 0.003)
+    assert cost == pytest.approx(_REPORTED_COST)
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+@pytest.mark.parametrize("channel", ("usage", "header"))
+@pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
+def test_only_an_opted_in_deployment_with_a_custom_price_and_a_base_model_bills_the_reported_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    channel: Literal["usage", "header"],
+    bill_provider_reported_cost: bool,
+) -> None:
+    _register_header_cost_chat(monkeypatch)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", True)
+
+    cost: Final = _price_chat_response(
+        entry_point,
+        _chat_response_reporting(channel),
+        base_model="cc-header-cost-chat",
+        custom_pricing=True,
+        router_model_id="deployment-id",
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+    )
+
+    assert cost == pytest.approx(_REPORTED_COST if bill_provider_reported_cost else 10 * 0.001 + 20 * 0.002)
 
 
 @pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
