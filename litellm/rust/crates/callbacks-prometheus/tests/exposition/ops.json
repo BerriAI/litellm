@@ -15,6 +15,7 @@
    "id",
    "id2",
    "x",
+   "completion",
    "y",
    "z"
   ],
@@ -37,6 +38,7 @@
    "id",
    "id2",
    "x",
+   "completion",
    "y",
    "z"
   ],
@@ -60,6 +62,7 @@
    "None",
    "line\nbreak",
    "a",
+   "completion",
    "b",
    "c"
   ],
@@ -93,6 +96,7 @@
    "id",
    "openai",
    "None",
+   "completion",
    "o",
    "oa"
   ],
@@ -114,6 +118,7 @@
    "id",
    "openai",
    "None",
+   "completion",
    "o",
    "oa"
   ],

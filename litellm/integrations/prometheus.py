@@ -435,6 +435,34 @@ def _cleanup_interval_or_default(value: object) -> float | None:
     return _DEFAULT_SERIES_CLEANUP_INTERVAL_SECONDS
 
 
+_ASYNC_CALL_TYPE_PREFIXES: Final = ("a_", "a")
+
+
+def _sync_twin(name: str, values_by_name: Mapping[str, str]) -> str | None:
+    return next(
+        (
+            values_by_name[name.removeprefix(prefix)]
+            for prefix in _ASYNC_CALL_TYPE_PREFIXES
+            if name.startswith(prefix) and name.removeprefix(prefix) in values_by_name
+        ),
+        None,
+    )
+
+
+def _sync_names_by_async_call_type() -> Mapping[str, str]:
+    values_by_name: Final = MappingProxyType({member.name: str(member.value) for member in CallTypes})
+    return MappingProxyType(
+        {
+            value: twin
+            for name, value in values_by_name.items()
+            if (twin := _sync_twin(name, values_by_name)) is not None
+        }
+    )
+
+
+_SYNC_NAME_BY_ASYNC_CALL_TYPE: Final = _sync_names_by_async_call_type()
+
+
 def _get_budget_metrics_per_request_timeout() -> float:
     raw: Final = os.getenv("PROMETHEUS_BUDGET_METRICS_PER_REQUEST_TIMEOUT")
     if raw is None:
@@ -2178,6 +2206,7 @@ class PrometheusLogger(CustomLogger):
             model_id=standard_logging_payload["model_id"],
             api_base=standard_logging_payload["api_base"],
             api_provider=standard_logging_payload["custom_llm_provider"],
+            call_type=self._normalize_call_type(standard_logging_payload.get("call_type")),
             exception_status=None,
             exception_class=None,
             custom_metadata_labels=get_custom_labels_from_metadata(metadata=combined_metadata),
@@ -3498,6 +3527,12 @@ class PrometheusLogger(CustomLogger):
         return False
 
     @staticmethod
+    def _normalize_call_type(call_type: object) -> str | None:
+        if not isinstance(call_type, str) or not call_type:
+            return None
+        return _SYNC_NAME_BY_ASYNC_CALL_TYPE.get(call_type, call_type)
+
+    @staticmethod
     def _google_pass_through_provider(request_data: Mapping[str, object]) -> str | None:
         declared_provider: Final = request_data.get("custom_llm_provider")
         if request_data.get("call_type") != CallTypes.pass_through.value or not isinstance(declared_provider, str):
@@ -3661,6 +3696,7 @@ class PrometheusLogger(CustomLogger):
                 model_id=model_id,
                 api_provider=api_provider,
                 service_tier=service_tier,
+                call_type=self._normalize_call_type(standard_logging_payload.get("call_type")),
                 stream=(str(request_data.get("stream")) if litellm.prometheus_emit_stream_label else None),
                 custom_metadata_labels=get_custom_labels_from_metadata(
                     metadata=without(logged_metadata, "user_api_key_hash") if status_code == 401 else logged_metadata
@@ -3959,6 +3995,7 @@ class PrometheusLogger(CustomLogger):
                 tags=standard_logging_payload.get("request_tags", []),
                 client_ip=client_ip,
                 user_agent=user_agent,
+                call_type=self._normalize_call_type(standard_logging_payload.get("call_type")),
                 custom_metadata_labels=get_custom_labels_from_metadata(
                     metadata=_get_combined_custom_metadata_from_standard_logging_payload(
                         standard_logging_payload=dict(standard_logging_payload)

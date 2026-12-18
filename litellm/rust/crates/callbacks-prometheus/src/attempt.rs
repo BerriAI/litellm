@@ -76,6 +76,8 @@ pub struct AttemptFacts {
     pub settings: Settings,
     /// The deployment labels as the logging payload spells them.
     pub deployment_labels: Map<String, Value>,
+    /// The `call_type` label.
+    pub call_type: Option<String>,
     /// The logger's clock, which stands in for an end time the call did not log.
     pub now: Option<Moment>,
 }
@@ -160,6 +162,8 @@ pub struct HostFacts {
     pub settings: Settings,
     /// The deployment labels as the logging payload spells them.
     pub deployment_labels: Map<String, Value>,
+    /// The `call_type` label.
+    pub call_type: Option<String>,
     /// The logger's clock.
     pub now: Option<Moment>,
 }
@@ -199,6 +203,7 @@ impl AttemptFacts {
             is_cache_hit: call.and_then(|call| call.cache_hit),
             settings: host.settings,
             deployment_labels: host.deployment_labels,
+            call_type: host.call_type,
             now: host.now,
         };
         Ok(Some((outcome, facts)))

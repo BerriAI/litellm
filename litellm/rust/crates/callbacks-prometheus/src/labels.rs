@@ -195,7 +195,7 @@ impl<'de> Deserialize<'de> for LabelValues {
 }
 
 /// The fields of `UserAPIKeyLabelValues`.
-const ENUM_FIELDS: [&str; 37] = [
+const ENUM_FIELDS: [&str; 38] = [
     "end_user",
     "user",
     "user_email",
@@ -213,6 +213,7 @@ const ENUM_FIELDS: [&str; 37] = [
     "model_id",
     "api_base",
     "api_provider",
+    "call_type",
     "exception_status",
     "exception_class",
     "rate_limit_category",

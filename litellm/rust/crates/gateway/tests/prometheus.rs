@@ -241,6 +241,7 @@ async fn a_served_call_is_labelled_as_the_logging_payload_logs_it() {
         "litellm_model_name=\"claude-unlisted-9\"".to_owned(),
         format!("api_base=\"{}/v1/messages\"", upstream.uri()),
         "model_id=\"claude-1\"".to_owned(),
+        "call_type=\"anthropic_messages\"".to_owned(),
     ] {
         assert!(deployment[0].contains(&label), "{label} in {text}");
     }
@@ -313,6 +314,7 @@ async fn a_failed_call_is_counted_as_a_failed_llm_call() {
         "exception_status=\"400\"",
         "model_id=\"claude-1\"",
         "requested_model=\"claude\"",
+        "call_type=\"anthropic_messages\"",
     ] {
         assert!(deployment[0].contains(label), "{label} in {text}");
     }
@@ -331,6 +333,7 @@ async fn a_failed_call_is_counted_as_a_failed_llm_call() {
         "exception_status=\"400\"",
         "route=\"/v1/messages\"",
         "requested_model=\"claude\"",
+        "call_type=\"anthropic_messages\"",
     ] {
         assert!(proxy[0].contains(label), "{label} in {text}");
     }
