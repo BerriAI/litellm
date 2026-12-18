@@ -12986,6 +12986,36 @@ def test_openai_stream_relays_every_packed_choices_own_token_ids_and_logprobs(
     ] == logprobs, emitted
 
 
+def test_openai_stream_treats_the_text_free_logprobs_of_every_packed_choice_alike(logging_obj: Logging) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None, "logprobs": _packed_logprobs("r1")},
+                    {"index": 0, "delta": {}, "finish_reason": None, "logprobs": _packed_logprobs("r0")},
+                ]
+            ),
+            *(_openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}]) for index in (0, 1)),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    entry_counts: Final = {
+        index: sum(
+            len((choice.model_dump().get("logprobs") or {}).get("content", []))
+            for choice in choices
+            if choice.index == index
+        )
+        for index in (0, 1)
+    }
+    assert entry_counts[0] == entry_counts[1], emitted
+
+
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
     logging_obj: Logging,
 ) -> None:

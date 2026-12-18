@@ -309,17 +309,15 @@ def _non_null_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({field: value for field, value in fields.items() if value is not None})
 
 
-def _carries_choice_fields(choice: object) -> bool:
-    return attribute_or_none(choice, "logprobs") is not None or any(
-        attribute_or_none(choice, field) is not None for field in STREAM_CHUNK_CHOICE_FIELDS
-    )
+def _carries_chunk_choice_fields(choice: object) -> bool:
+    return any(attribute_or_none(choice, field) is not None for field in STREAM_CHUNK_CHOICE_FIELDS)
 
 
-def _later_choice_indices_carrying_fields(upstream_chunk: object) -> frozenset[int]:
+def _later_choice_indices_carrying_chunk_fields(upstream_chunk: object) -> frozenset[int]:
     return frozenset(
         index
         for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
-        if isinstance(index := attribute_or_none(choice, "index"), int) and _carries_choice_fields(choice)
+        if isinstance(index := attribute_or_none(choice, "index"), int) and _carries_chunk_choice_fields(choice)
     )
 
 
@@ -2678,7 +2676,7 @@ class CustomStreamWrapper:
         emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
         model_response.choices.extend(
             _sibling_choice_from_upstream(upstream_chunk, index)
-            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_fields(upstream_chunk)})
+            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
             if index not in emitted_indices
         )
         for choice in model_response.choices:
@@ -2694,7 +2692,7 @@ class CustomStreamWrapper:
         }
         sibling_choices: Final = [
             _sibling_choice_from_upstream(upstream_chunk, index)
-            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_fields(upstream_chunk)})
+            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
         ]
         for choice in sibling_choices:
             if choice.index in sibling_finish_reasons:
