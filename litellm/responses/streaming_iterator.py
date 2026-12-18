@@ -2020,7 +2020,7 @@ def _build_content_part_done_event(
     elif part_type == "reasoning_text":
         part = openai_types.ContentPartDonePartReasoningText(
             type="reasoning_text",
-            reasoning=str(part_payload.get("reasoning") or ""),
+            text=str(part_payload.get("text") or ""),
         )
     else:
         return None

@@ -66,6 +66,7 @@ from litellm.constants import (
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
+    MAX_MODEL_NAME_HEADER_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
@@ -130,6 +131,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -2644,6 +2646,7 @@ def _override_openai_response_model(
     log_context: str,
     return_raw_model_name: bool = False,
     litellm_model_prefix: str | None = None,
+    routed_model: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2660,8 +2663,10 @@ def _override_openai_response_model(
     including dict responses with no `model` key.
 
     Exceptions:
-    1. If a fallback occurred (indicated by x-litellm-attempted-fallbacks header),
-       we preserve the actual model that was used (the fallback model).
+    1. If a fallback to another model group occurred (x-litellm-attempted-fallbacks > 0 and
+       x-litellm-model-group is neither the requested model nor routed_model, the group a
+       proxy alias mapped it to), we preserve the actual model that was used (the fallback
+       model). An order fallback stays in the requested group.
     2. If the request was to an Azure Model Router, we preserve the actual model
        that was used (e.g., gpt-5-nano-2025-08-07) instead of the router model.
     3. If this was a fastest_response batch completion, use the winning model's
@@ -2677,7 +2682,12 @@ def _override_openai_response_model(
         # Check if a fallback occurred - if so, preserve the actual model used
         fallback_headers: Final = hidden_params.get("additional_headers", {}) or {}
         attempted_fallbacks: Final = fallback_headers.get("x-litellm-attempted-fallbacks", None)
-        if attempted_fallbacks is not None and attempted_fallbacks > 0:
+        serving_model_group: Final = fallback_headers.get("x-litellm-model-group")
+        if (
+            attempted_fallbacks is not None
+            and attempted_fallbacks > 0
+            and serving_model_group not in (requested_model, routed_model or requested_model)
+        ):
             verbose_proxy_logger.debug(
                 "%s: fallback detected (attempted_fallbacks=%d), preserving actual model used instead of overriding to requested model.",
                 log_context,
@@ -2688,15 +2698,14 @@ def _override_openai_response_model(
         # For fastest_response batch completions, use the winning model's group
         # name rather than the comma-separated list the client sent.
         if hidden_params.get("fastest_response_batch_completion"):
-            winning_model: Final = fallback_headers.get("x-litellm-model-group")
-            if winning_model:
+            if serving_model_group:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected, using winning model group=%r instead of requested=%r.",
                     log_context,
-                    winning_model,
+                    serving_model_group,
                     requested_model,
                 )
-                requested_model = winning_model
+                requested_model = serving_model_group
             else:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected but no model group header found, preserving actual model from response.",
@@ -2713,6 +2722,11 @@ def _override_openai_response_model(
         return response_obj
 
     return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _routed_model(data: Mapping[str, object]) -> str | None:
+    model: Final = data.get("model")
+    return model if isinstance(model, str) else None
 
 
 def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
@@ -2868,17 +2882,25 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
-def _anthropic_messages_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
-    if not isinstance(response, dict) or logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
-        return {}
-    recorded: Final = logging_obj.model_call_details.get("response_headers")
-    if not isinstance(recorded, Mapping):
-        return {}
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
     return {
         name: sendable
-        for name, value in process_response_headers(_RESPONSE_HEADERS.validate_python(recorded)).items()
+        for name, value in provider_headers.items()
         if (sendable := _sendable_header_value(str(value))) is not None
     }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    recorded: Final = logging_obj.model_call_details.get("response_headers")
+    return _sendable_provider_headers(
+        process_response_headers(_RESPONSE_HEADERS.validate_python(recorded))
+        if isinstance(recorded, Mapping)
+        else fireworks_provider_headers(logging_obj.bridged_model_response)
+    )
 
 
 def _get_cost_breakdown_from_logging_obj(
@@ -4437,8 +4459,8 @@ class ProxyBaseLLMRequestProcessing:
         for key in ("litellm_metadata", "metadata"):
             metadata = litellm_params.get(key, {}) or {}
             deployment = metadata.get("deployment")
-            if deployment:
-                return deployment
+            if isinstance(deployment, str) and deployment:
+                return deployment if len(deployment) <= MAX_MODEL_NAME_HEADER_LENGTH else None
         return None
 
     @staticmethod
@@ -4725,11 +4747,11 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat or image stream's first chunk before create_response watches
-                        # for a disconnect (#51393).
-                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
-                            "cancel_on_disconnect", False
-                        ):
+                        # The router reads a chat, image, or generateContent stream's first chunk before
+                        # create_response watches for a disconnect (#51393).
+                        if (
+                            streams and route_type in ("acompletion", "aimage_edit", "agenerate_content_stream")
+                        ) or general_settings.get("cancel_on_disconnect", False):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -5095,9 +5117,10 @@ class ProxyBaseLLMRequestProcessing:
                     if general_settings.get("return_raw_model_name") is True
                     else None
                 ),
+                routed_model=_routed_model(self.data),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             )
 
-        fastapi_response.headers.update(_anthropic_messages_provider_headers(response, logging_obj))
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,
