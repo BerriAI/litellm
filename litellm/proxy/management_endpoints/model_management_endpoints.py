@@ -14,7 +14,7 @@ import asyncio
 import datetime
 import itertools
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -227,7 +227,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime
+from litellm.utils import ModelInfoLookupMiss, get_utc_datetime, lookup_catalog_model_info
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1502,12 +1502,29 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
+def _catalog_cost_map_entry(model: str) -> Mapping[str, object]:
+    provider, _, _ = model.partition("/")
+    found: Final[Iterator[Mapping[str, object]]] = (
+        entry
+        for entry in (
+            lookup_catalog_model_info(model, None),
+            lookup_catalog_model_info(model.rsplit("/", 1)[-1], provider),
+        )
+        if not isinstance(entry, ModelInfoLookupMiss)
+    )
+    empty: Final[Mapping[str, object]] = MappingProxyType({})
+    return next(found, empty)
+
+
 def _cost_map_entry(
-    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
+    db_model: Deployment,
+    incoming_model_info: Mapping[str, object],
+    listed_row: _ListedRow = _NO_LISTED_ROW,
+    entry_for: Callable[[str], Mapping[str, object]] = model_info_cost_map_entry,
 ) -> Mapping[str, object]:
     base_model: Final = incoming_model_info.get("base_model")
     lookup: Final = base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
-    return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+    return MappingProxyType({}) if lookup is None else entry_for(lookup)
 
 
 def _discovered_limits(
@@ -3548,7 +3565,7 @@ async def add_new_model(
                 **_prices_typed_on_model_info(
                     new_model_info,
                     (
-                        _cost_map_entry(model_params, new_model_info),
+                        _cost_map_entry(model_params, new_model_info, entry_for=_catalog_cost_map_entry),
                         _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
                     ),
                     model_params.litellm_params.model_dump(exclude_none=True),
