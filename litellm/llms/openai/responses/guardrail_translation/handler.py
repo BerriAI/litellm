@@ -1094,10 +1094,6 @@ def _has_writable_field(part: object, field: str) -> bool:
     return isinstance(part, dict) or hasattr(part, field)
 
 
-def _with_part_replaced(parts: Sequence[object], index: int, replacement: str) -> Sequence[object]:
-    return [replacement if position == index else part for position, part in enumerate(parts)]
-
-
 def _tool_output_part_text(part: object) -> str | None:
     if not isinstance(part, dict):
         return None
@@ -1192,6 +1188,11 @@ def _assignable(item: object) -> _SupportsSetItem:
     if isinstance(item, _SupportsSetItem):
         return item
     raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
+
+
+@runtime_checkable
+class _SupportsIndexSetItem(Protocol):
+    def __setitem__(self, index: int, value: object, /) -> None: ...
 
 
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
@@ -1720,8 +1721,10 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if rewritten is not None:
                     _assignable(item)[field] = rewritten
 
-            elif content_parts is not None and isinstance(content_parts[content_idx_optional], str):
-                _assignable(item)[field] = _with_part_replaced(content_parts, content_idx_optional, guardrail_response)
+            elif isinstance(content_parts, _SupportsIndexSetItem) and isinstance(
+                content_parts[content_idx_optional], str
+            ):
+                content_parts[content_idx_optional] = guardrail_response
 
             elif content_parts is not None:
                 # Replace specific text item in list content

@@ -8,6 +8,7 @@ with guardrail transformations.
 import asyncio
 import copy
 import json
+import time
 import uuid
 from collections.abc import Callable
 from itertools import chain
@@ -474,6 +475,27 @@ class TestOpenAIResponsesHandlerInputProcessing:
                 ],
             },
         ]
+
+    @pytest.mark.asyncio
+    async def test_bare_string_content_parts_cost_about_what_text_parts_cost(self) -> None:
+        part_count: Final = 8_000
+
+        async def rewrite_cost(make_part: Callable[[int], object]) -> float:
+            data: Final = {
+                "input": [{"role": "user", "content": [make_part(index) for index in range(part_count)]}],
+                "model": "claude-sonnet-5-5",
+            }
+            started: Final = time.perf_counter()
+            await OpenAIResponsesHandler().process_input_messages(data, RecordingMaskingGuardrail(guardrail_name="test"))
+            return time.perf_counter() - started
+
+        async def cheapest_cost(make_part: Callable[[int], object]) -> float:
+            return min([await rewrite_cost(make_part) for _ in range(3)])
+
+        string_cost: Final = await cheapest_cost(lambda index: f"part {index}")
+        text_part_cost: Final = await cheapest_cost(lambda index: {"type": "input_text", "text": f"part {index}"})
+
+        assert string_cost < 5 * text_part_cost, f"string parts {string_cost:.3f}s, text parts {text_part_cost:.3f}s"
 
     @pytest.mark.asyncio
     async def test_process_input_with_empty_content(self):
