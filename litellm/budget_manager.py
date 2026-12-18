@@ -23,6 +23,7 @@ from litellm.constants import (
     HOURS_IN_A_DAY,
 )
 from litellm.litellm_core_utils.core_helpers import subscript
+from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import ModelResponse
 
 _BUDGET_SERVER_REPLY: Final = TypeAdapter(object)
@@ -104,9 +105,8 @@ class BudgetManager:
         self._save_data_thread()  # [Non-Blocking] Update persistent storage without blocking execution
         return self.user_dict[user]
 
-    def projected_cost(self, model: str, messages: list, user: str):
-        text: Final = "".join(message["content"] for message in messages)
-        prompt_tokens: Final = litellm.token_counter(model=model, text=text)
+    def projected_cost(self, model: str, messages: list[AllMessageValues], user: str):
+        prompt_tokens: Final = litellm.token_counter(model=model, messages=messages, use_default_image_token_count=True)
         prompt_cost, _ = litellm.cost_per_token(model=model, prompt_tokens=prompt_tokens, completion_tokens=0)
         current_cost: Final = self.user_dict[user].get("current_cost", 0)
         projected_cost: Final = prompt_cost + current_cost
