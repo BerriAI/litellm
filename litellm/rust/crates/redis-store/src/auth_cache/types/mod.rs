@@ -19,7 +19,7 @@ pub(super) use self::record::decode;
 pub use self::{
     app::AppDefinitionEntry,
     bag::{Bag, Dict, Ints, Lists},
-    budget::{BudgetEntry, BudgetFullEntry},
+    budget::{BudgetEntry, BudgetFullEntry, EndUserBudgetEntry},
     budget_limit::BudgetLimitEntry,
     end_user::{EndUserEntry, ModelRegion, RestrictedEndUsers},
     key::KeyEntry,

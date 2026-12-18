@@ -135,6 +135,7 @@ pub struct SpendLog {
     budgets: Arc<Budgets>,
     /// The rows a cold spend counter is seeded from.
     rows: Arc<Rows>,
+    pub(crate) repository: SpendLogRepository,
 }
 
 impl SpendLog {
@@ -151,10 +152,8 @@ impl SpendLog {
         asked: SpendSettings,
     ) -> Self {
         let settings = settings(environment);
-        let store = PgLedgerStore::new(
-            SpendLogRepository::new(database.clone()),
-            settings.transaction_timeout,
-        );
+        let repository = SpendLogRepository::new(database.clone());
+        let store = PgLedgerStore::new(repository.clone(), settings.transaction_timeout);
         let delivery = Delivery::serving(
             asked,
             redis.transaction_buffer.clone().map(|client| {
@@ -196,6 +195,7 @@ impl SpendLog {
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
             rows,
+            repository,
         }
     }
 

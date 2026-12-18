@@ -1,35 +1,36 @@
-import contextlib
 import asyncio
+import contextlib
 import json
 import os
-import uuid
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
 
 import psycopg
-from psycopg import sql
 import pytest
-import litellm
+from psycopg import sql
 
+import litellm
 from litellm.accounting.application import apply_deliveries
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
 from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsMetadataFields
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db import fleet_budget_spend
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
-from litellm.proxy.utils import PrismaClient
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
+from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository
 from litellm.repositories.database import Database
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -514,6 +515,7 @@ async def _assert_legacy_database_parity(
                     await SpendLogsRepository(client).insert_with_deliveries(stored_rows)
             elif path == "ledger" and export_url is not None:
                 import httpx
+
                 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
                 from litellm.proxy.utils import ProxyUpdateSpend
 
@@ -660,7 +662,7 @@ def _prime_reset(url: str, reset_kind: str) -> None:
 
 
 async def _apply_reset(reset_kind: str, client: PrismaClient) -> None:
-    from litellm.proxy._types import ResetSpendRequest, UserAPIKeyAuth, LitellmUserRoles
+    from litellm.proxy._types import LitellmUserRoles, ResetSpendRequest, UserAPIKeyAuth
     from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
     from litellm.proxy.management_endpoints.key_management_endpoints import reset_key_spend_fn
     from litellm.proxy.management_endpoints.team_endpoints import reset_team_member_spend_fn
@@ -701,7 +703,6 @@ async def test_baseline_correction_order_preserves_frozen_request_savings(
 
 
 async def _publish_savings_correction(client: PrismaClient, row) -> None:
-    from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
     from litellm.proxy.db.baseline_accounting import (
         BaselinePublication,
         DailyBaselineAttribution,
@@ -709,6 +710,7 @@ async def _publish_savings_correction(client: PrismaClient, row) -> None:
         _Change,
         _publish,
     )
+    from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
 
     metadata_before = (
         await client.writer_db.query_raw(
@@ -796,7 +798,8 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
     entity_type: str,
 ):
     from datetime import timedelta
-    from litellm.proxy.db.budget_window_spend_writer import spend_logs_seed_totals, commit_window_spend_updates
+
+    from litellm.proxy.db.budget_window_spend_writer import commit_window_spend_updates, spend_logs_seed_totals
 
     monkeypatch.setenv("DATABASE_URL", parity_database)
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
@@ -945,6 +948,7 @@ async def test_worker_exposes_invalid_accounting_as_delayed_then_parked_work(
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ):
     from prometheus_client import REGISTRY
+
     from litellm.accounting.worker import flush_accounting_deliveries
 
     monkeypatch.setenv("DATABASE_URL", parity_database)
@@ -995,6 +999,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ):
     from prometheus_client import REGISTRY
+
     from litellm.accounting.worker import flush_accounting_deliveries
     from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -1291,6 +1296,22 @@ async def _ledger_client(parity_database: str, monkeypatch: pytest.MonkeyPatch):
         yield client
     finally:
         await client.db.disconnect()
+
+
+async def test_key_reset_records_fleet_cutoff_after_replication_starts(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token: Final = "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683"
+    monkeypatch.setattr(fleet_budget_spend, "monotonic", lambda: 10.0)
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        assert await proxy_server.read_replica_budget_spend(client, f"spend:key:{token}") == 0.0
+        with psycopg.connect(parity_database, autocommit=True) as connection:
+            connection.execute(
+                'INSERT INTO "LiteLLM_SpendLogReplication" (id, region, request_id_hmac_pads) VALUES (1, %s, %s)',
+                ("eu", bytes(128)),
+            )
+            await _apply_reset("key", client)
+            assert connection.execute('SELECT api_key FROM "LiteLLM_FleetKeyBudgetReset"').fetchall() == [(token,)]
 
 
 async def _record_call(
