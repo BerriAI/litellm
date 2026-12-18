@@ -49,17 +49,22 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
-def _valid_sampling_rate(value: str | float | None, source: str) -> float | None:
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
+def _resolve_sampling_rate(constructor_value: float | None, env_value: str | None) -> float:
+    is_env_set: Final = env_value is not None and bool(env_value.strip())
+    if constructor_value is None and not is_env_set:
+        return 1.0
+    value: Final = constructor_value if constructor_value is not None else env_value
     try:
-        rate: Final = float(value)
+        rate: Final = float(value)  # pyright: ignore[reportArgumentType]  # narrowed to non-None above
         if 0.0 <= rate <= 1.0:
             return rate
     except ValueError:
         pass
-    verbose_logger.warning("Ignoring invalid %s=%r, it must be a number from 0 to 1", source, value)
-    return None
+    source: Final = "langsmith_sampling_rate" if constructor_value is not None else "LANGSMITH_SAMPLING_RATE"
+    verbose_logger.warning(
+        "Ignoring invalid %s=%r, it must be a number from 0 to 1. Tracing every request", source, value
+    )
+    return 1.0
 
 
 class LangsmithLogger(CustomBatchLogger):
@@ -88,14 +93,8 @@ class LangsmithLogger(CustomBatchLogger):
             langsmith_base_url=langsmith_base_url,
             langsmith_tenant_id=langsmith_tenant_id,
         )
-        constructor_sampling_rate: Final = _valid_sampling_rate(langsmith_sampling_rate, "langsmith_sampling_rate")
-        env_sampling_rate: Final = _valid_sampling_rate(os.getenv("LANGSMITH_SAMPLING_RATE"), "LANGSMITH_SAMPLING_RATE")
-        self.sampling_rate: float = (
-            constructor_sampling_rate
-            if constructor_sampling_rate is not None
-            else env_sampling_rate
-            if env_sampling_rate is not None
-            else 1.0
+        self.sampling_rate: float = _resolve_sampling_rate(
+            langsmith_sampling_rate, os.getenv("LANGSMITH_SAMPLING_RATE")
         )
         self.langsmith_default_run_name = os.getenv("LANGSMITH_DEFAULT_RUN_NAME", "LLMRun")
         self.async_httpx_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
