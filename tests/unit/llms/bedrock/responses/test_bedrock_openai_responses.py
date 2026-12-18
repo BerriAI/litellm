@@ -846,3 +846,54 @@ def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_ro
         )
     omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
     assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+
+
+def _pinned_responses_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/us.moonshotai.kimi-k3.1",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                },
+                "model_info": {"mode": "responses", "supported_endpoints": ["/v1/responses"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize("token_limit_param", ["max_tokens", "max_completion_tokens"])
+def test_chat_sampling_params_reach_a_pinned_responses_deployment_of_a_converse_model(
+    bedrock_responses_route: respx.Route, token_limit_param: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        top_p=0.5,
+        service_tier="flex",
+        parallel_tool_calls=False,
+        **{token_limit_param: 64},
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    sent: Final = {
+        key: request.get(key) for key in ("max_output_tokens", "top_p", "service_tier", "parallel_tool_calls")
+    }
+    assert sent == {"max_output_tokens": 64, "top_p": 0.5, "service_tier": "flex", "parallel_tool_calls": False}
+
+
+def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        additional_drop_params=["top_p"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "top_p" in request) == (64, False)

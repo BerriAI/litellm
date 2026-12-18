@@ -5747,12 +5747,38 @@ def _bridge_params_without_dropped_reasoning_fields(
     return {**optional_params, "extra_body": dict(kept)}
 
 
+_CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "max_tokens": "maxTokens",
+        "max_completion_tokens": "maxTokens",
+        "top_p": "topP",
+        "service_tier": "serviceTier",
+        "parallel_tool_calls": "_parallel_tool_use_config",
+    }
+)
+
+
+def _bridge_params_with_chat_names_for_converse_fields(
+    mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    chat_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    return {
+        **mapped_params,
+        **{
+            chat_param: chat_params[chat_param]
+            for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
+            if converse_field in mapped_params and chat_params.get(chat_param) is not None
+        },
+    }
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
     tool_choice: str | Mapping[str, object] | None,
+    chat_params: Mapping[str, object],
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -5763,6 +5789,11 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+        _bridge_params_with_chat_names_for_converse_fields(mapped_params, chat_params)
+        if custom_llm_provider == "bedrock"
+        else mapped_params
+    )
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
@@ -6999,6 +7030,7 @@ def completion(
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
+                chat_params=optional_param_args,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
