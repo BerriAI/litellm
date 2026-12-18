@@ -287,13 +287,13 @@ _REFUND_CRITERIA: Final = {"true": "Asks for money back", "false": "No refund as
         ),
         (
             {"ask": "Does the customer ask for a refund?"},
-            {"criteria": _REFUND_CRITERIA, "ask": "Does the customer ask for a refund?"},
+            '{"ask":"Does the customer ask for a refund?"}\ntrue: Asks for money back; false: No refund ask',
         ),
     ),
     ids=("text_instructions", "json_instructions"),
 )
 def test_bivia_noul_sends_the_callers_instructions_with_its_criteria(
-    instructions: str | dict[str, str], sent: str | dict[str, object]
+    instructions: str | dict[str, str], sent: str
 ) -> None:
     request: Final = DecisionsIRRequest(
         input=DecisionsIRState(state="Please refund my order."),

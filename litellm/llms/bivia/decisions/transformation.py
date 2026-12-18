@@ -58,14 +58,12 @@ def _is_blank(value: object) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _with_criteria(instructions: object, criteria: Mapping[str, object]) -> object:
+def _with_criteria(instructions: object, criteria: Mapping[str, object]) -> str:
     folded: Final = "; ".join(f"{key}: {value}" for key, value in criteria.items())
     if _is_blank(instructions):
         return folded
-    structured: Final = _as_mapping(instructions)
-    if structured is not None:
-        return {"criteria": criteria, **structured}
-    return f"{instructions}\n{folded}"
+    text: Final = instructions if isinstance(instructions, str) else json.dumps(instructions, separators=(",", ":"))
+    return f"{text}\n{folded}"
 
 
 def _noul_question(question: Mapping[str, object]) -> Mapping[str, object]:
