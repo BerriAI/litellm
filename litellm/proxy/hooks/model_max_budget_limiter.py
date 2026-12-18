@@ -103,8 +103,8 @@ ModelAccessGroups: TypeAlias = Callable[[str, str | None], Collection[str]]
 
 _PROVIDER_PREFIXES: Final = tuple(f"{provider.value}/" for provider in LlmProviders)
 
-_CONTEXT_WINDOW_TAIL: Final = re.compile(r"\[?(\w+)\]$")
-_THROUGHPUT_TAIL: Final = re.compile(r"(\d+)k$")
+_CONTEXT_WINDOW_PART: Final = re.compile(r"\[([\w*]+)|([\w*]+)\]")
+_THROUGHPUT_PART: Final = re.compile(r":([\d*]+)[k*]|([\d*]+)k$")
 
 _BUDGET_START_TIME_KEY_PREFIXES: Final = MappingProxyType(
     {
@@ -552,14 +552,14 @@ def _bedrock_profiles(model: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple((profile_id, candidates) for profile_id, candidates in resolved if candidates)
 
 
-def _bedrock_suffixes(names: Iterable[str]) -> tuple[str, ...]:
+def _bedrock_suffixes(names: Sequence[str]) -> tuple[str, ...]:
     """Concrete suffixes to try on each Bedrock profile id, since a `*` in their place matches names no request sends.
 
-    Each context window or throughput suffix that `names` end in is one, and `[1m]` and `:1k` stand in for the rest.
+    Each context window or throughput suffix written anywhere in `names` is one, with its `*`s dropped so the glob it
+    came from still matches it, and `[1m]` and `:1k` stand in for the rest.
     """
-    tails: Final = tuple(name.rpartition(_GLOB_WILDCARD)[2] for name in names)
-    context_windows: Final = ("1m", *_first_groups(_CONTEXT_WINDOW_TAIL, tails))
-    throughputs: Final = ("1", *_first_groups(_THROUGHPUT_TAIL, tails))
+    context_windows: Final = ("1m", *_suffix_parts(_CONTEXT_WINDOW_PART, names))
+    throughputs: Final = ("1", *_suffix_parts(_THROUGHPUT_PART, names))
     return (
         "",
         *dict.fromkeys(f"[{context_window}]" for context_window in context_windows),
@@ -567,8 +567,9 @@ def _bedrock_suffixes(names: Iterable[str]) -> tuple[str, ...]:
     )
 
 
-def _first_groups(pattern: re.Pattern[str], texts: Iterable[str]) -> Iterator[str]:
-    return (match.group(1) for text in texts if (match := pattern.search(text)) is not None)
+def _suffix_parts(pattern: re.Pattern[str], names: Iterable[str]) -> Iterator[str]:
+    matches: Final = itertools.chain.from_iterable(pattern.finditer(name) for name in names)
+    return (part for match in matches if (part := "".join(match.groups(default="")).replace(_GLOB_WILDCARD, "")))
 
 
 def _bedrock_suffixes_taken_by(model: str, suffixes: Sequence[str]) -> tuple[str, ...]:

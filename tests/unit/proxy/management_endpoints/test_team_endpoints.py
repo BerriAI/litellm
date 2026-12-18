@@ -18711,8 +18711,18 @@ def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_
         ("in.*haiku-5-5", "in.*haiku-5-5[1m]"),
         ("in.*haiku-4-5*v1:0", "in.*haiku-4-5*v1:0:*k"),
         ("*haiku-5-5[*]", "in.anthropic.claude-haiku-5-5"),
+        ("global.*[200k]*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5[2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1:0:5*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
     ],
-    ids=["context_pattern_under_profile_pattern", "throughput_pattern_under_profile_pattern", "profile_id_under_context_pattern"],
+    ids=[
+        "context_pattern_under_profile_pattern",
+        "throughput_pattern_under_profile_pattern",
+        "profile_id_under_context_pattern",
+        "model_id_under_a_context_window_followed_by_a_star",
+        "family_name_under_a_partial_context_window",
+        "model_id_under_a_partial_throughput",
+    ],
 )
 def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedrock_wildcard_route(
     cap: str, added_entry: str
