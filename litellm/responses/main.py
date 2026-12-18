@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
     str_param,
+    without,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
@@ -76,6 +77,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.bedrock.common_utils import BedrockError, is_bedrock_service_tier_rejection
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
@@ -1805,6 +1807,46 @@ def _responses_try_dispatch_emulated_file_search(
     )
 
 
+_ResponsesAnswer: TypeAlias = "ResponsesAPIResponse | BaseResponsesAPIStreamingIterator | Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]"
+
+
+def _answered_without_a_rejected_bedrock_service_tier(
+    attempt: Callable[[dict[str, object]], _ResponsesAnswer],  # mutable-ok: the handler's params
+    request_params: dict[str, object],  # mutable-ok: the handler's params
+    logging: LiteLLMLoggingObj,
+    *,
+    model: str,
+    drops_rejected_tier: bool,
+) -> _ResponsesAnswer:
+    tier: Final = request_params.get("service_tier")
+    if not isinstance(tier, str) or not drops_rejected_tier:
+        return attempt(request_params)
+
+    def retry() -> _ResponsesAnswer:
+        verbose_logger.warning("Bedrock rejected service_tier=%r for %s. Retrying without it.", tier, model)
+        logging.record_dropped_service_tier()
+        return attempt(without(request_params, "service_tier"))
+
+    async def awaited(
+        initial: Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator],
+    ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
+        try:
+            return await initial
+        except BedrockError as error:
+            if not is_bedrock_service_tier_rejection(error, tier):
+                raise
+        retried: Final = retry()
+        return await retried if isinstance(retried, Coroutine) else retried
+
+    try:
+        initial: Final = attempt(request_params)
+    except BedrockError as error:
+        if not is_bedrock_service_tier_rejection(error, tier):
+            raise
+        return retry()
+    return awaited(initial) if isinstance(initial, Coroutine) else initial
+
+
 @client
 def responses(
     input: str | ResponseInputParam,
@@ -2197,22 +2239,32 @@ def responses(
             else float(litellm_params.stream_timeout),
         )
         litellm_logging_obj.record_applied_timeout(applied_timeout)
-        response = base_llm_http_handler.response_api_handler(
+
+        def attempt(request_params: dict[str, object]) -> _ResponsesAnswer:  # mutable-ok: the handler's params
+            return base_llm_http_handler.response_api_handler(
+                model=model,
+                input=input,
+                responses_api_provider_config=responses_api_provider_config,
+                response_api_optional_request_params=request_params,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params,
+                logging_obj=litellm_logging_obj,
+                extra_headers=effective_extra_headers,
+                extra_body=checked_extra_body,
+                timeout=applied_timeout,
+                _is_async=_is_async,
+                client=http_client_of(kwargs.get("client")),
+                fake_stream=fake_stream,
+                litellm_metadata=_metadata_dict_of(kwargs.get("litellm_metadata", {})),
+                shared_session=shared_session_of(kwargs.get("shared_session")),
+            )
+
+        response = _answered_without_a_rejected_bedrock_service_tier(
+            attempt,
+            responses_api_request_params,
+            litellm_logging_obj,
             model=model,
-            input=input,
-            responses_api_provider_config=responses_api_provider_config,
-            response_api_optional_request_params=responses_api_request_params,
-            custom_llm_provider=custom_llm_provider,
-            litellm_params=litellm_params,
-            logging_obj=litellm_logging_obj,
-            extra_headers=effective_extra_headers,
-            extra_body=checked_extra_body,
-            timeout=applied_timeout,
-            _is_async=_is_async,
-            client=http_client_of(kwargs.get("client")),
-            fake_stream=fake_stream,
-            litellm_metadata=_metadata_dict_of(kwargs.get("litellm_metadata", {})),
-            shared_session=shared_session_of(kwargs.get("shared_session")),
+            drops_rejected_tier=custom_llm_provider == "bedrock" and drops_unsupported_params(request_drop_params),
         )
 
         # Update the responses_api_response_id with the model_id

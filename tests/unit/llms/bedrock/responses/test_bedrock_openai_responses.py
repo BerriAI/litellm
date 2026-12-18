@@ -16,9 +16,11 @@ import respx
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
+from typing_extensions import override
 
 import litellm
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
@@ -1005,3 +1007,56 @@ def test_a_rejected_service_tier_fails_a_pinned_responses_call_that_does_not_dro
             model="pinned", messages=[{"role": "user", "content": "Look up blue."}], service_tier="flex"
         )
     assert route.call_count == 1
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final[list[str]] = []
+
+    @override
+    def log_failure_event(self, kwargs: dict, response_obj: object, start_time: object, end_time: object) -> None:
+        self.failures.append(str(kwargs.get("exception")))
+
+
+def test_a_call_recovered_by_dropping_the_rejected_service_tier_reports_no_failure(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _bedrock_responses_route_rejecting_service_tier(respx_mock)
+    _pinned_responses_router().completion(
+        model="pinned", messages=[{"role": "user", "content": "Look up blue."}], service_tier="flex", drop_params=True
+    )
+    assert recorder.failures == []
+
+
+def test_a_retry_without_the_service_tier_that_also_fails_reports_the_retry_error(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").mock(
+        side_effect=lambda request: httpx.Response(
+            400,
+            json=_TIER_REJECTION
+            if "service_tier" in json.loads(request.content)
+            else {"error": {"message": "the retry failed"}},
+        )
+    )
+    with pytest.raises(litellm.BadRequestError):
+        _pinned_responses_router().completion(
+            model="pinned",
+            messages=[{"role": "user", "content": "Look up blue."}],
+            service_tier="flex",
+            drop_params=True,
+        )
+    assert ["the retry failed" in failure for failure in recorder.failures] == [True]
+
+
+def test_drop_params_retries_a_responses_call_without_the_service_tier_bedrock_rejects(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = _bedrock_responses_route_rejecting_service_tier(respx_mock)
+    _pinned_responses_router().responses(model="pinned", input="Look up blue.", service_tier="flex", drop_params=True)
+    assert ["service_tier" in json.loads(call.request.content) for call in route.calls] == [True, False]
