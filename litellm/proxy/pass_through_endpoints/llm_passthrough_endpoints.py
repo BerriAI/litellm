@@ -688,12 +688,18 @@ def _proxied_gemini_upload_url(
     )
 
 
+def _request_base_url_with_forwarded_https(request: Request) -> str:
+    forwarded_scheme: Final = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    base_url: Final = httpx.URL(str(request.base_url))
+    return str(base_url.copy_with(scheme="https") if forwarded_scheme == "https" else base_url)
+
+
 def _with_gemini_upload_urls_through_proxy(
     response: object, request: Request, upstream_base: httpx.URL, caller_key: str | None
 ) -> object:
     if not isinstance(response, Response) or _GEMINI_UPLOAD_URL_HEADERS.isdisjoint(response.headers.keys()):
         return response
-    proxy_base: Final = httpx.URL(get_custom_url(str(request.base_url), route="gemini"))
+    proxy_base: Final = httpx.URL(get_custom_url(_request_base_url_with_forwarded_https(request), route="gemini"))
     headers: Final = {
         name: (
             _proxied_gemini_upload_url(value, upstream_base, proxy_base, caller_key)
