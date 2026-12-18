@@ -5045,12 +5045,15 @@ class MCPServerManager:
         server: MCPServer,
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
+        *,
+        publish_routes: bool = True,
     ) -> ListToolsResult | None:
         if isinstance(server, BuiltinArtifactsServer):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
-            self._register_tool_spellings(tools, server, register_bare_names=False)
+            if publish_routes:
+                self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
@@ -5074,13 +5077,16 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
+        defer_routes: bool = False,
         use_tool_list_cache: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
+        local_page: Final = await self._local_tools_page(
+            server, user_api_key_auth, params, publish_routes=not defer_routes
+        )
         if local_page is not None:
             return local_page
 
@@ -5232,6 +5238,7 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                defer_routes=defer_routes,
             )
             self.record_listed_tools(
                 server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
@@ -6618,6 +6625,7 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        defer_routes: bool = False,
     ) -> list[MCPTool]:
         """
         Create prefixed tools and update tool mapping.
@@ -6630,10 +6638,14 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
-        if defer_bare_names and listing_updates is not None:
-            listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if listing_updates is not None and (register_bare_names or defer_routes):
+            listing_updates.callback(
+                self._register_tool_spellings, tools, server, register_bare_names=register_bare_names
+            )
+        if not defer_routes:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and listing_updates is None
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools

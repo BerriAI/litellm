@@ -1429,6 +1429,7 @@ async def _get_tools_from_mcp_servers(
     params: PaginatedRequestParams | None = None,
     protocol_version: str | None = None,
     *,
+    catalog_read: CatalogRead | None = None,
     record_listing: bool = False,
     request_trace_id: str | None = None,
     enforce_rate_limits: bool = True,
@@ -1560,6 +1561,7 @@ async def _get_tools_from_mcp_servers(
             client_ip=client_ip,
             mcp_proxy_mode=mcp_proxy_mode,
             protocol_version=protocol_version,
+            catalog_read=catalog_read,
         )
 
         async def _fetch_and_filter_server_tools(server: MCPServer) -> tuple[Sequence[MCPTool], ServerOutcome]:
@@ -1903,6 +1905,7 @@ async def _list_mcp_tools(
     params: PaginatedRequestParams | None = None,
     protocol_version: str | None = None,
     *,
+    catalog_read: CatalogRead | None = None,
     record_listing: bool = False,
     use_tool_list_cache: bool = True,
 ) -> AggregateToolListing:
@@ -1938,6 +1941,7 @@ async def _list_mcp_tools(
             client_ip=client_ip,
             mcp_proxy_mode=mcp_proxy_mode,
             record_listing=record_listing,
+            catalog_read=catalog_read,
             params=params,
             protocol_version=protocol_version,
             use_tool_list_cache=use_tool_list_cache,
