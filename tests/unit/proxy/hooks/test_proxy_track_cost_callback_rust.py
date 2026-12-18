@@ -37,6 +37,8 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
+from litellm.types.utils import StandardLoggingGuardrailInformation
+from litellm.types.utils import StandardLoggingGuardrailInformation
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -255,7 +257,9 @@ def _recovered_stream_failure() -> Mapping[str, object]:
 
 def _guardrail_only_failure(cost_in_spend: bool) -> Mapping[str, object]:
     entry: Final = proxy_recorded(
-        {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+        StandardLoggingGuardrailInformation(
+            guardrail_name="priced", guardrail_cost=0.3, guardrail_cost_in_spend=cost_in_spend
+        )
     )
     return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
 

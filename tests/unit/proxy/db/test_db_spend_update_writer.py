@@ -6708,8 +6708,6 @@ def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organizati
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
 
     assert request_uses_spend_logs_ledger(settings, charged) is ledger
-
-
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),

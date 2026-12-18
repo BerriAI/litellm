@@ -2209,8 +2209,6 @@ _BULK_ALL_USERS_SCALAR_COLUMNS: Final[frozenset[str]] = frozenset(
         "rpm_limit",
         "budget_duration",
         "budget_reset_at",
-        "rollover_max_budget",
-        "rollover_credit",
     }
 )
 _BULK_ALL_USERS_STRING_ARRAY_COLUMNS: Final[frozenset[str]] = frozenset(
@@ -2425,10 +2423,10 @@ async def bulk_user_update(
                     if "budget_limits" in non_default_values
                     else MappingProxyType({})
                 )
-                if bulk_update_data:
+                if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data=bulk_update_data,
+                        data={key: bulk_update_data[key] for key in shared_values},
                     )
                 if role_defaults:
                     _ = await update_many_in(

@@ -12874,8 +12874,6 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
-
-
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -14935,8 +14933,9 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = _adapter_request(
-        b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}'
+    request: Final = _request_with_body(
+        "application/json",
+        b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}',
     )
 
     with pytest.raises(ProxyException):
@@ -15034,7 +15033,7 @@ async def test_chat_completion_pass_through_endpoint_rejects_a_body_that_is_not_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = _adapter_request(b'["not", "an", "object"]')
+    request: Final = _request_with_body("application/json", b'["not", "an", "object"]')
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(

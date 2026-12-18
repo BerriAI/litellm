@@ -502,7 +502,7 @@ async def test_oauth2_token_cache_blocks_ssrf_token_url_without_http_post():
     )
     mock_client = AsyncMock()
     with patch(
-        "litellm.proxy._experimental.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        "litellm.proxy.mcp_server.oauth2_token_cache.get_async_httpx_client",
         return_value=mock_client,
     ):
         with pytest.raises(SSRFError):
@@ -526,10 +526,11 @@ async def test_oauth2_token_cache_disables_redirects_on_token_post():
     mock_client.post.return_value = mock_resp
 
     with patch(
-        "litellm.proxy._experimental.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        "litellm.proxy.mcp_server.oauth2_token_cache.get_async_httpx_client",
         return_value=mock_client,
     ):
         token = await cache.async_get_token(server)
 
     assert token == "tok-123"
     assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+

@@ -2350,9 +2350,6 @@ async def test_organization_member_delete_of_a_non_member_returns_the_same_resul
     assert removed is None
     assert prisma.writer_db.litellm_organizationmembership.rows == set()
     assert prisma.writer_db.litellm_usertable.rows["global-admin"]["user_role"] == "proxy_admin"
-
-
-@pytest.mark.asyncio
 async def test_new_organization_writes_tool_permissions_as_one_json_string() -> None:
     """mcp_tool_permissions is keyed by server ids, which aren't GraphQL names, so it goes in as JSON text."""
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, NewOrganizationRequest

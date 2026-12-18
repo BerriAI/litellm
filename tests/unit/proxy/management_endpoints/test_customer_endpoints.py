@@ -1587,7 +1587,7 @@ async def test_new_customer_with_null_model_max_budget_leaves_it_out_of_the_budg
 def test_customer_new_keeps_a_shared_budget(mock_prisma_client, mock_user_api_key_auth):
     mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
     response = client.post(
-        "/customer/new", json={"user_id": "c1", "budget_id": "shared"}, headers={"Authorization": "Bearer <API_KEY>"}
+        "/customer/new", json={"user_id": "c1", "budget_id": "shared"}, headers={"Authorization": "Bearer k"}
     )
     assert response.status_code == 200, response.text
     assert mock_prisma_client.db.litellm_endusertable.create.await_args.kwargs["data"]["budget_id"] == "shared"

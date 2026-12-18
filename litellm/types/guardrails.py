@@ -1300,7 +1300,6 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
     )
 
     num_retries: GuardrailNumRetries = None
-
     full_request_metadata: bool | None = Field(
         default=None,
         description=(

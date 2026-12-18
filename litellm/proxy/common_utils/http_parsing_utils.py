@@ -1,8 +1,9 @@
 import json
 import re
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
 
@@ -35,6 +36,7 @@ from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
 _STARLETTE_FORM_MEDIA_TYPES: Final = frozenset(media_type.encode() for media_type in _FORM_CONTENT_TYPES)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 # Binary bodies (e.g. OTLP trace exports on POST /v1/traces) are not JSON: arbitrary bytes used to
 # hit the JSON surrogate-repair path and fail auth with a 400. JSON under these types still parses.
 _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobuf", "application/protobuf"})
@@ -144,7 +146,7 @@ RequestBodyKind: TypeAlias = Literal["binary", "form", "json"]
 def request_body_kind(content_type: str) -> RequestBodyKind:
     """How the proxy parses a request body with this ``Content-Type``: binary bodies as bytes, forms with
     ``request.form()``, and anything else, a missing type included, as JSON."""
-    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
+    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES or _is_unparsed_form_label(content_type):
         return "binary"
     return "form" if is_form_content_type(content_type) else "json"
 
@@ -239,6 +241,38 @@ def coerce_numeric_form_fields(
     }
 
 
+_DIGIT: Final = 1
+_MINUS: Final = 2
+_BEFORE_A_VALUE: Final = 3
+_NUMBER_MASK: Final = bytes(
+    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
+    for byte in range(256)
+)
+_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
+_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
+
+
+def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
+    """``meteorjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
+    mask: Final = body.translate(_NUMBER_MASK)
+    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
+        return False
+    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
+
+
+def _decode_json_object(body: bytes) -> Mapping[str, object]:
+    """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
+    if not _may_hold_an_integer_orjson_rounds(body):
+        return decoded
+    try:
+        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
+    except (ValueError, RecursionError):
+        return decoded
+
+
 @dataclass(frozen=True, slots=True)
 class _ParsedJsonObject:
     value: Mapping[str, object]
@@ -257,7 +291,7 @@ class _UnencodableJsonObject:
 def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject:
     """Read the bytes the way Starlette's ``request.json()`` does."""
     try:
-        parsed: Final = _JSON_REQUEST_BODY.validate_python(json.loads(body))
+        parsed: Final = _JSON_OBJECT.validate_python(json.loads(body))
     except (ValueError, RecursionError):
         return _NotJsonObject()
     try:
@@ -267,7 +301,7 @@ def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _Unenc
     return _ParsedJsonObject(parsed)
 
 
-_JSON_WHITESPACE_BYTES: Final = b" \t\r\n"
+_WITHOUT_JSON_WHITESPACE: Final = str.maketrans("", "", " \t\r\n")
 
 
 def _json_wire_layout(body: bytes) -> tuple[int, str]:
@@ -284,23 +318,17 @@ def _json_wire_layout(body: bytes) -> tuple[int, str]:
     return 0, json.detect_encoding(body[:4])
 
 
-def _first_non_whitespace_char(chunk: bytes, encoding: str) -> str | None:
-    if encoding == "utf-8":
-        stripped_bytes: Final = chunk.lstrip(_JSON_WHITESPACE_BYTES)
-        return chr(stripped_bytes[0]) if stripped_bytes else None
-    stripped_text: Final = chunk.decode(encoding, errors="replace").lstrip(" \t\r\n")
-    return stripped_text[0] if stripped_text else None
+def _non_whitespace_chars(body: bytes) -> Iterator[str]:
+    bom_len, encoding = _json_wire_layout(body)
+    chunk_size: Final = 4096
+    for offset in range(bom_len, len(body), chunk_size):
+        text: Final = body[offset : offset + chunk_size].decode(encoding, errors="replace")
+        yield from text.translate(_WITHOUT_JSON_WHITESPACE)
 
 
 def _starts_like_json_object(body: bytes) -> bool:
-    bom_len, encoding = _json_wire_layout(body)
-    chunk_size: Final = 4096
-    non_empty: Final = (
-        first
-        for offset in range(bom_len, len(body), chunk_size)
-        if (first := _first_non_whitespace_char(body[offset : offset + chunk_size], encoding)) is not None
-    )
-    return next(non_empty, None) == "{"
+    """True iff ``json.loads`` could accept the body as an object: whitespace, ``{``, whitespace, then ``"`` or ``}``."""
+    return "".join(islice(_non_whitespace_chars(body), 2)) in ('{"', "{}")
 
 
 def _over_repair_limit(body: bytes) -> bool:
@@ -343,47 +371,15 @@ def _is_utf8(body: bytes) -> bool:
     return True
 
 
-_DIGIT: Final = 1
-_MINUS: Final = 2
-_BEFORE_A_VALUE: Final = 3
-_NUMBER_MASK: Final = bytes(
-    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
-    for byte in range(256)
-)
-_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
-_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
-_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
-
-
-def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
-    """``meteorjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
-    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
-    mask: Final = body.translate(_NUMBER_MASK)
-    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
-        return False
-    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
-
-
-def _decode_json_object(body: bytes) -> Mapping[str, object]:
-    """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
-    decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
-    if not _may_hold_an_integer_orjson_rounds(body):
-        return decoded
-    try:
-        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
-    except (ValueError, RecursionError):
-        return decoded
-
-
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_decode_json_object(body))
-    except meteorjson.JSONDecodeError as error:
-        if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, error))
     except ValidationError:
         pass
+    except meteorjson.JSONDecodeError as e:
+        if parses_request_body_like_route():
+            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
     return {}
 
 
@@ -520,7 +516,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
         content_type: Final = _request_content_type(request)
 
         kind: Final = request_body_kind(content_type)
-        if kind == "binary" or _is_unparsed_form_label(content_type):
+        if kind == "binary":
             binary_body: Final = await _receive_body(request)
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
@@ -554,9 +550,8 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                             param="request_body",
                             code=status.HTTP_400_BAD_REQUEST,
                         )
-
                     if not _is_utf8(body) and parses_request_body_like_route():
-                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
 
@@ -654,8 +649,7 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
 async def read_raw_json_body(request: Request | None) -> bytes | None:
     if request is None or _safe_get_request_parsed_body(request=request) is None:
         return None
-    content_type: Final = _request_content_type(request)
-    if is_form_content_type(content_type) and not _is_unparsed_form_label(content_type):
+    if request_body_kind(_request_content_type(request)) == "form":
         return None
     try:
         return await request.body()

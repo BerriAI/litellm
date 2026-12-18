@@ -707,7 +707,7 @@ def get_logging_payload(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
     return cast(  # cast-ok: the conformed copy has the payload's keys
-        SpendLogsPayload, conform_spend_log_columns(payload)
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
     )
 
 

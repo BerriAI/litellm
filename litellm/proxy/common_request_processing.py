@@ -78,7 +78,6 @@ from litellm.cost.shared.guardrail_cost import (
     is_str_keyed_dict,
     object_items,
     object_mapping,
-    proxy_recorded_entries,
 )
 from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
@@ -124,6 +123,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -404,7 +404,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     customer_request_auth,
     get_metadata_variable_name,
     global_then_key_alias_target,
-    is_custom_guardrail_billing_prepared,
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
@@ -473,25 +472,6 @@ def _guardrail_entries_for_headers(
         )
     )
     return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
-
-
-def _failed_finalization_guardrail_cost(
-    data: Mapping[str, object],
-    metadata_bucket: object,
-    logging_obj: LiteLLMLoggingObj,
-    general_settings: Mapping[str, object],
-) -> float:
-    include_custom: Final = general_settings.get("bill_all_guardrail_entries_on_failure") is True and (
-        is_custom_guardrail_billing_prepared(data)
-    )
-    params: Final = object_mapping(logging_obj.model_call_details.get("litellm_params")) or {}
-    billed: tuple[object, ...] = ()
-    for bucket in (metadata_bucket, params.get("metadata"), params.get("litellm_metadata")):
-        raw = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
-        entries = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
-        # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
-        billed += tuple(entry for entry in entries if entry not in billed)
-    return guardrail_information_cost(billed)
 
 
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
@@ -2686,6 +2666,22 @@ def _anthropic_messages_cache_key_header(response_cache_key: object, logging_obj
     return logging_obj.get_preset_cache_key() or response_cache_key
 
 
+def _sendable_provider_headers(provider_headers: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        name: sendable
+        for name, value in provider_headers.items()
+        if (sendable := _sendable_header_value(str(value))) is not None
+    }
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, str]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type not in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return _sendable_provider_headers(logging_obj.bridged_provider_headers or {})
+    return _sendable_provider_headers(fireworks_provider_headers(logging_obj.bridged_model_response))
+
+
 def _get_cost_breakdown_from_logging_obj(
     litellm_logging_obj: LiteLLMLoggingObj | None,
     response_cost: float | str | None = None,
@@ -4784,15 +4780,11 @@ class ProxyBaseLLMRequestProcessing:
             _exception_raised = True
             if logging_obj.prepared_cost is not None:
                 with anyio.CancelScope(shield=True):
-                    failure_data: Final = cast("dict[str, object]", self.data)  # cast-ok: untyped request body
                     await finalize_proxy_response_cost(
                         logging_obj,
                         response,
-                        _failed_finalization_guardrail_cost(
-                            failure_data,
-                            get_or_create_metadata_bucket(failure_data)[1],
-                            logging_obj,
-                            general_settings,
+                        guardrail_information_cost(
+                            _guardrail_entries_for_headers(get_or_create_metadata_bucket(self.data)[1], logging_obj)
                         ),
                     )
                     if isinstance(exc, asyncio.CancelledError) and not _total_timeout_expired():
@@ -4874,6 +4866,7 @@ class ProxyBaseLLMRequestProcessing:
                 ),
             )
 
+        fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
         fastapi_response.headers.update(
             ProxyBaseLLMRequestProcessing.get_custom_headers(
                 user_api_key_dict=user_api_key_dict,

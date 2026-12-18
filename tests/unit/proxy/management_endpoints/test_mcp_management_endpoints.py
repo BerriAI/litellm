@@ -39,12 +39,12 @@ from litellm.proxy._types import (
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
-from litellm.repositories import rust_database
 from litellm.proxy.management_endpoints import (
     mcp_management_endpoints as mgmt_endpoints,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.utils import ProxyLogging
+from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
@@ -8121,6 +8121,110 @@ async def test_edit_mcp_server_snapshot_failure_skips_purge_but_edit_succeeds():
 
     assert result.server_id == server_id
     mock_purge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_mcp_server_credential_rotation_does_not_overwrite_mcp_info():
+    """Rotating non-URL credentials without sending mcp_info must not add mcp_info to
+    fields_set, otherwise a stale pre-lock snapshot overwrites concurrent metadata edits."""
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+
+    server_id = str(uuid.uuid4())
+    old = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    old.mcp_info = {"server_name": "stale-title", "logo_url": "https://old.example/logo.png"}
+    updated = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    updated.mcp_info = {"server_name": "concurrent-title", "logo_url": "https://new.example/logo.png"}
+    mock_update = AsyncMock(return_value=updated)
+
+    with (
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.MCP_AVAILABLE", True),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
+            AsyncMock(return_value=old),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.update_mcp_server",
+            mock_update,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.validate_and_normalize_mcp_server_payload",
+            autospec=True,
+        ),
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager") as mock_manager,
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.purge_user_oauth_credentials_for_server",
+            AsyncMock(return_value=0),
+        ),
+    ):
+        mock_manager.update_server = AsyncMock()
+        mock_manager.reload_servers_from_database = AsyncMock()
+        payload = UpdateMCPServerRequest(
+            server_id=server_id,
+            credentials={"client_secret": "rotated-secret-placeholder"},
+        )
+        user_auth = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        await edit_mcp_server(payload=payload, user_api_key_dict=user_auth)
+
+    mock_update.assert_awaited_once()
+    passed_fields_set = mock_update.await_args.kwargs["fields_set"]
+    assert "mcp_info" not in passed_fields_set, f"unexpected mcp_info write on credential rotation: {passed_fields_set}"
+    assert "credentials" in passed_fields_set
+
+
+@pytest.mark.asyncio
+async def test_edit_mcp_server_explicit_oauth_url_defers_marker_to_locked_update():
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+    from litellm.proxy.mcp_server.oauth_utils import ADMIN_CONFIGURED_OAUTH_URLS_KEY
+
+    server_id = str(uuid.uuid4())
+    old = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    old.token_url = "https://idp.internal/token"
+    old.mcp_info = {ADMIN_CONFIGURED_OAUTH_URLS_KEY: {"token_url": "https://idp.internal/token"}}
+    updated = generate_mock_mcp_server_db_record(server_id=server_id, url="https://mcp.example/mcp")
+    mock_update = AsyncMock(return_value=updated)
+
+    with (
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.MCP_AVAILABLE", True),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
+            AsyncMock(return_value=old),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.update_mcp_server",
+            mock_update,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.validate_and_normalize_mcp_server_payload",
+            autospec=True,
+        ),
+        patch("litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager") as mock_manager,
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.purge_user_oauth_credentials_for_server",
+            AsyncMock(return_value=0),
+        ),
+    ):
+        mock_manager.update_server = AsyncMock()
+        mock_manager.reload_servers_from_database = AsyncMock()
+        payload = UpdateMCPServerRequest(
+            server_id=server_id,
+            token_url="https://idp.internal/token",
+        )
+        user_auth = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        await edit_mcp_server(payload=payload, user_api_key_dict=user_auth)
+
+    mock_update.assert_awaited_once()
+    passed_fields_set = mock_update.await_args.kwargs["fields_set"]
+    assert passed_fields_set == {"server_id", "token_url"}
+    assert mock_update.await_args.kwargs["stamp_oauth_urls"] is True
+    assert payload.mcp_info is None
 
 
 def test_bundled_openapi_registry_parses_and_entries_are_well_formed():

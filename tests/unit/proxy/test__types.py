@@ -769,8 +769,6 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
     assert parsed.require_key_mcp_access_defined is True
     with pytest.raises(ValidationError):
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
-
-
 def test_config_update_keeps_the_request_parser_setting() -> None:
     from litellm.proxy._types import ConfigGeneralSettings
 

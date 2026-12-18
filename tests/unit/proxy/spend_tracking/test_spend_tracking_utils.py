@@ -17,6 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
+import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
@@ -9699,7 +9700,7 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
         "model": 123,
         "metadata": {"agent_actor_chain": "forged-actor", "caller_key": "kept"},
     }
-    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions", ())
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions")
     params: Final = failure_request["litellm_params"]
     assert isinstance(params, dict)
     logged_metadata: Final = params["metadata"]
@@ -9710,8 +9711,6 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
     held: Final = request_data["metadata"]
     assert isinstance(held, dict)
     assert held.get("agent_actor_chain") == expected
-
-
 _FIELD_TEST_STARTED: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 _FIELD_TEST_FINISHED: Final = datetime.datetime(2026, 1, 2, 3, 4, 6, tzinfo=timezone.utc)
 
@@ -9758,7 +9757,6 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
 
 @patch("litellm.proxy.proxy_server.master_key", None)
 @patch("litellm.proxy.proxy_server.general_settings", {})
-@pytest.mark.usefixtures("spend_log_writer")
 def test_a_list_agent_id_beside_a_string_metadata_agent_id_is_written_as_null() -> None:
     kwargs: Final = {**_kwargs_carrying_field("metadata", "agent_id", "a1"), "agent_id": _LIST_OF_DICTS}
 

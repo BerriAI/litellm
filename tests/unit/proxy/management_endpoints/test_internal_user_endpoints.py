@@ -3339,7 +3339,6 @@ async def test_bulk_all_users_update_serializes_model_max_budget_and_allows_vali
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
     saved_user: Final = LiteLLM_UserTable(user_id="user-bulk-valid")
-    mocker.patch("litellm.proxy.proxy_server.premium_user", True)
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
@@ -3355,6 +3354,10 @@ async def test_bulk_all_users_update_serializes_model_max_budget_and_allows_vali
     mocker.patch(  # test-quality-ok: observe the Redis publication boundary
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new_callable=mocker.AsyncMock,
+    )
+    mocker.patch(  # test-quality-ok: 1.114 gates model_max_budget on the enterprise license
+        "litellm.proxy.proxy_server.premium_user",
+        True,
     )
 
     response: Final = await bulk_user_update(
