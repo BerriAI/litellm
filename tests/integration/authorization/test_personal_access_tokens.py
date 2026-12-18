@@ -350,8 +350,8 @@ def test_an_expired_token_is_refused_as_expired(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         owner: Final = scenario.user(user_role="internal_user")
         key: Final = scenario.key(user_id=owner)
-        past_the_last_date: Final = _create(gateway, key, duration="5000000d")
-        assert past_the_last_date.status_code == 422, past_the_last_date.text
+        unrepresentable: Final = tuple(_create(gateway, key, duration=span) for span in ("5000000d", "99999999999mo"))
+        assert [response.status_code for response in unrepresentable] == [422, 422], unrepresentable[1].text
         token: Final = _mint(gateway, scenario, key, duration="1s")
         refusal: Final = _error(_refused(gateway, token.secret))
         assert refusal.message.startswith("Authentication Error - Expired personal access token. Expiry time "), refusal

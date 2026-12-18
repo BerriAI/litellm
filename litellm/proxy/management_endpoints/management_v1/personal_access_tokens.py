@@ -62,13 +62,13 @@ class PersonalAccessTokenCreate(BaseModel):
     def _duration_is_a_positive_span_with_an_expiry(cls, duration: str | None) -> str | None:
         if duration is None:
             return None
-        seconds: Final = duration_in_seconds(duration)
-        if seconds <= 0:
-            raise ValueError("duration must be longer than zero")
         try:
+            seconds: Final = duration_in_seconds(duration)
             _ = datetime.now(timezone.utc) + timedelta(days=1, seconds=seconds)
         except OverflowError as error:
             raise ValueError("duration is too long") from error
+        if seconds <= 0:
+            raise ValueError("duration must be longer than zero")
         return duration
 
 

@@ -130,6 +130,7 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "0s"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "-1"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "5000000d"},
+        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "99999999999mo"},
         {"name": "laptop", "scopes": ALL_SCOPES, "user_id": "bob"},
     ],
     ids=[
@@ -144,6 +145,7 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         "zero_duration",
         "never_expires_sentinel",
         "duration_past_the_last_representable_date",
+        "months_past_the_largest_year_the_clock_can_hold",
         "another_users_id",
     ],
 )
