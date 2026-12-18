@@ -28,7 +28,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail 
 )
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import SupportedGuardrailIntegrations
-from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
+from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs, TranscriptionResponse
 
 # str.mro() + generator gi_code + code.replace(co_names=...) + __setattr__
 # to swap a function's bytecode and read http_get's real builtins dict.
@@ -957,7 +957,7 @@ def _chat_stream() -> list[litellm.ModelResponseStream]:
             "llms.openai.transcriptions",
             "OpenAIAudioTranscriptionHandler",
             "response",
-            lambda: SimpleNamespace(text="forecast"),
+            lambda: TranscriptionResponse(text="forecast"),
         ),
         ("llms.cohere.rerank", "CohereRerankHandler", "request", {"query": "forecast", "documents": ["weather"]}),
         (
