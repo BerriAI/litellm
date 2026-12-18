@@ -166,6 +166,7 @@ class Dropped:
 
 @dataclass(frozen=True, slots=True)
 class Refused:
+    model: Model
     reason: str
 
 
@@ -545,7 +546,9 @@ def _observe(rig: Rig, cell: Cell, found: Baseline, way: int, value: JsonValue) 
             return Broken(reason=_ELSEWHERE.format(hosts=", ".join(sorted(elsewhere))))
         if sent.failure is None:
             return Broken(reason=SILENT)
-        return Refused(reason=sent.failure.reason) if sent.failure.refusal else Broken(reason=sent.failure.reason)
+        if sent.failure.refusal:
+            return Refused(model=found.model, reason=sent.failure.reason)
+        return Broken(reason=sent.failure.reason)
     reference: Final = _reference(rig, cell.group, cell.drop_params, cell.attribute, way)
     if reference is None:
         return Forwarded()
@@ -634,20 +637,22 @@ def _dropped(cell: Cell) -> Gap | None:
     )
 
 
-def _refused(cell: Cell, reason: str) -> Gap | None:
+def _refused(cell: Cell, model: Model, reason: str) -> Gap | None:
     attribute: Final = cell.attribute
-    if attribute in _PROMPT_CONTENT or _bridge_session_state(cell):
+    if _bridge_session_state(cell) or (attribute in _PROMPT_CONTENT and not model.takes_system_prompt):
         return None
     where: Final = f"{cell.group.provider} on {cell.group.endpoint.value}"
-    if cell.drop_params:
+    if cell.drop_params and attribute not in _PROMPT_CONTENT:
         return Gap(
             GapKind.REFUSED_WITH_DROP,
             f"With drop_params on, LiteLLM refused {attribute} for {where} instead of dropping it: {reason}",
         )
     if attribute in cell.group.supported:
+        setting: Final = "on" if cell.drop_params else "off"
         return Gap(
             GapKind.LISTED_REFUSED,
-            f"{_claim(cell)}, but with drop_params off no sample value of {attribute} reaches the provider: {reason}",
+            f"{_claim(cell)}, but with drop_params {setting} no sample value of {attribute} reaches the provider: "
+            f"{reason}",
         )
     return None
 
@@ -659,8 +664,8 @@ def gap(cell: Cell, outcome: Outcome) -> Gap | None:
             return None
         case Dropped():
             return _dropped(cell)
-        case Refused(reason=reason):
-            return _refused(cell, reason)
+        case Refused(model=model, reason=reason):
+            return _refused(cell, model, reason)
         case Broken(reason=reason):
             return Gap(
                 GapKind.BROKEN,

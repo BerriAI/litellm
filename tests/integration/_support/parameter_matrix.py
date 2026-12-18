@@ -106,10 +106,15 @@ class _Listing(BaseModel):
     mode: str | None = None
     litellm_provider: str | None = None
     supported_output_modalities: tuple[str, ...] | None = None
+    supports_system_messages: bool | None = None
 
     @property
     def audio_only(self) -> bool:
         return self.supported_output_modalities == ("audio",)
+
+    @property
+    def takes_system_prompt(self) -> bool:
+        return self.supports_system_messages is not False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +123,7 @@ class Model:
     name: str
     provider: str
     audio_only: bool = False
+    takes_system_prompt: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +177,13 @@ def _listed_route(key: str, listing: _Listing) -> Model | None:
     provider: Final = listing.litellm_provider
     if provider is None or provider not in _PROVIDERS:
         return None
-    return Model(key=key, name=key.removeprefix(f"{provider}/"), provider=provider, audio_only=listing.audio_only)
+    return Model(
+        key=key,
+        name=key.removeprefix(f"{provider}/"),
+        provider=provider,
+        audio_only=listing.audio_only,
+        takes_system_prompt=listing.takes_system_prompt,
+    )
 
 
 def _route(key: str, listing: _Listing) -> Model | None:
@@ -179,7 +191,13 @@ def _route(key: str, listing: _Listing) -> Model | None:
         name, provider = resolve_model_and_provider_for_metadata(key)
     except litellm.BadRequestError:
         return _listed_route(key, listing)
-    return Model(key=key, name=name, provider=provider, audio_only=listing.audio_only)
+    return Model(
+        key=key,
+        name=name,
+        provider=provider,
+        audio_only=listing.audio_only,
+        takes_system_prompt=listing.takes_system_prompt,
+    )
 
 
 @lru_cache(maxsize=1)
