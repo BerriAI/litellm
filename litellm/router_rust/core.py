@@ -6268,7 +6268,7 @@ class _Driver:
         response was served as and the routers' decisions."""
         last: Final = self._last_response
         sync_stream: Final = self._plan.sync and hasattr(last, "__next__")
-        if sync_stream and not response_has_hidden_params(last):
+        if sync_stream and hasattr(last, "__dict__") and not response_has_hidden_params(last):
             set_hidden_params(last, {})
         response: Final = last if sync_stream else prepare_response_for_header_attachment(last)
         if response is None:
