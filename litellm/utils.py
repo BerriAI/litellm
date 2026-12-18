@@ -2933,6 +2933,8 @@ def client(original_function):
                     return original_function(*args, **{**fallback_kwargs, "model": fallback_model})
             elif call_type == CallTypes.responses.value:
                 num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                if isinstance(num_retries, Exception):
+                    raise num_retries
 
                 is_responses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
                 if (
@@ -2949,7 +2951,7 @@ def client(original_function):
                     ):
                         kwargs["num_retries"] = num_retries
                         if importlib.util.find_spec("tenacity") is not None:
-                            return litellm.responses_with_retries(*args, **kwargs)
+                            return litellm.responses_with_retries(*args, **_with_retry_policy_spent(kwargs))
                         verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()

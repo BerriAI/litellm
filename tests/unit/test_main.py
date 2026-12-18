@@ -15530,6 +15530,13 @@ async def _completion_with_retries_kwargs(sync_mode: bool, upstream: _RetryUpstr
     return await litellm.acompletion(**request)
 
 
+async def _responses_with_retries_kwargs(sync_mode: bool, upstream: _RetryUpstream, **kwargs: object) -> object:
+    request: Final = {"model": upstream.model, "input": "hi", "api_base": upstream.api_base, "api_key": "test-key", **kwargs}
+    if sync_mode:
+        return litellm.responses(**request)
+    return await litellm.aresponses(**request)
+
+
 def _provider_error(status_code: int, headers: Mapping[str, str] | None = None) -> httpx.Response:
     return httpx.Response(status_code, json={"error": {"message": "upstream says no", "type": "x"}}, headers=headers)
 
@@ -16083,24 +16090,47 @@ async def test_a_wrapper_rebound_onto_the_public_completion_runs_once_for_a_retr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("num_retries", [None, 2], ids=["policy-only", "policy-and-num-retries"])
-async def test_aresponses_bridged_to_chat_applies_its_retry_policy_only_on_the_first_attempt(
-    retry_upstream: respx.MockRouter, num_retries: int | None
+async def test_responses_bridged_to_chat_applies_its_retry_policy_only_on_the_first_attempt(
+    retry_upstream: respx.MockRouter, num_retries: int | None, sync_mode: bool
 ):
     route: Final = retry_upstream.post(_ANTHROPIC.url).mock(return_value=_provider_error(401))
     retry_kwargs: Final = {} if num_retries is None else {"num_retries": num_retries}
 
-    with patch("asyncio.sleep", new_callable=AsyncMock), pytest.raises(litellm.AuthenticationError):
-        await litellm.aresponses(
-            model=_ANTHROPIC.model,
-            input="hi",
-            api_base=_ANTHROPIC.api_base,
-            api_key="test-key",
-            retry_policy=RetryPolicy(AuthenticationErrorRetries=2),
-            **retry_kwargs,
+    with (
+        patch("time.sleep"),
+        patch("asyncio.sleep", new_callable=AsyncMock),
+        pytest.raises(litellm.AuthenticationError),
+    ):
+        await _responses_with_retries_kwargs(
+            sync_mode, _ANTHROPIC, retry_policy=RetryPolicy(AuthenticationErrorRetries=2), **retry_kwargs
         )
 
     assert route.call_count == 5
+
+
+@pytest.mark.parametrize(
+    ("retry_policy", "policy_error"),
+    [("not-a-policy", AttributeError), ({"AuthenticationErrorRetries": "bad"}, ValidationError)],
+    ids=["str", "bad-count"],
+)
+def test_sync_responses_with_a_malformed_retry_policy_raises_its_parse_error(
+    retry_upstream: respx.MockRouter, retry_policy: object, policy_error: type[Exception]
+):
+    route: Final = retry_upstream.post(_RESPONSES_BRIDGE.url).mock(return_value=_provider_error(401))
+
+    with patch("time.sleep"), pytest.raises(policy_error):
+        litellm.responses(
+            model="openai/test-model",
+            input="hi",
+            api_base=_RESPONSES_BRIDGE.api_base,
+            api_key="test-key",
+            num_retries=1,
+            retry_policy=retry_policy,
+        )
+
+    assert route.call_count == 1
 
 
 @pytest.mark.asyncio
