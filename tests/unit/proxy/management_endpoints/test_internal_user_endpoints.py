@@ -2456,9 +2456,9 @@ async def test_get_users_user_id_partial_match(mocker):
     assert captured_where_conditions["user_id"]["in"] == ["user1", "user2", "user3"]
 
 
-def test_get_users_search_matches_user_id_or_email(mocker):
+def test_get_users_search_matches_user_id_email_or_alias(mocker):
     """
-    `search` ORs a case-insensitive contains match over user_id and user_email on both the rows
+    `search` ORs a case-insensitive contains match over user_id, user_email, and user_alias on both the rows
     query and the count, while the legacy `user_email` param keeps filtering only user_email.
     """
     from litellm.proxy._types import UserAPIKeyAuth
@@ -2504,6 +2504,7 @@ def test_get_users_search_matches_user_id_or_email(mocker):
         expected_or = (
             {"user_id": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
             {"user_email": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
+            {"user_alias": {"contains": "A6F5C02B-0163", "mode": "insensitive"}},
         )
         assert find_many_wheres == [{"OR": expected_or}]
         assert count_wheres == [{"OR": expected_or}]

@@ -95,7 +95,6 @@ from litellm.litellm_core_utils.ptu_pricing import (
     ptu_config_error,
     ptu_identity_error,
     ptu_terms,
-    zeroed_ptu_pricing,
 )
 from litellm.litellm_core_utils.ptu_shares import ptu_capacity_warning
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -103,11 +102,13 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
+    warn_on_ignored_nested_model_info,
     warn_on_provider_credential_mismatch,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -121,7 +122,10 @@ from litellm.router_rust.surface.model_info import HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
-from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
+from litellm.router_utils.deployment_numbers import (
+    refuse_unservable_numbers,
+    refuse_wide_numbers,
+)
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
 from litellm.types.router import (
@@ -153,6 +157,7 @@ from litellm.utils import (
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
+    deployment_row_registered_alone,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -366,8 +371,6 @@ def _inherited_service_tier_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
     """The service-tier rates a custom-priced entry inherits (``_inherit_builtin_service_tier_pricing``)."""
-    if ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled():
-        return {}
     if all(model_info.get(field) is None for field in ("input_cost_per_token", "output_cost_per_token")):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -655,6 +658,21 @@ def _catalog_backend_keys(
     )
 
 
+def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
+    """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
+    is not billed. ``register_model`` only adds to the row it finds.
+
+    An id that names a catalog row shares the catalog's row, which keeps its fields."""
+    rows: Final = model_cost_table.published()
+    row: Final = rows.get(model_id)
+    if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
+        return
+    alone: Final = deployment_row_registered_alone(model_id, registered)
+    model_cost_table.write(
+        rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
+    )
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -673,6 +691,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
+        row_before: Final = model_cost_table.published().get(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -680,6 +699,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
+        if row_before is not None and model_cost_table.published().get(model_id) is not row_before:
+            _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
@@ -1508,20 +1529,17 @@ class HostRegistry(HostModelInfo):
         )
         if capacity_warning is not None:
             verbose_router_logger.warning(capacity_warning)
-        zeroed_pricing: Final = zeroed_ptu_pricing(model_info, litellm_params) if config_sourced else None
-        merged_params: Final[Mapping[str, object]] = (
-            litellm_params if zeroed_pricing is None else MappingProxyType({**litellm_params, **zeroed_pricing})
-        )
-        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**merged_params))
+        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**litellm_params))
         declared_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(litellm_params)
         warn_on_provider_credential_mismatch(model_name=model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(model_name=model_name, model_info=model_info)
         deployment: Final = without_model_capability_flags(
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
-        refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
+        self._refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
         register_deployment_pricing(self._host, deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
@@ -1540,6 +1558,23 @@ class HostRegistry(HostModelInfo):
                 ) from exc
         return deployment
 
+    def _refuse_unservable_numbers(self, stored: Mapping[str, object]) -> None:
+        """``refuse_unservable_numbers``, except that a router that ignores invalid deployments keeps
+        one with a negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` as it is stored, so it
+        answers as it did before, and simple-shuffle counts that value as 0."""
+        refuse_unservable_numbers(stored, routing_metrics=not self.ignore_invalid_deployments)
+        for params in (stored, as_str_mapping(stored.get("litellm_params")) or {}):
+            for metric in invalid_routing_metrics(params):
+                if isinstance(params[metric], str):
+                    continue
+                verbose_router_logger.warning(
+                    "Deployment %r has %s=%r, and the router only balances load with finite values of 0 or more. "
+                    "simple-shuffle counts it as 0. Set it to 0 or more, or remove it.",
+                    stored.get("model_name"),
+                    metric,
+                    params[metric],
+                )
+
     def _validate_added_deployment(self, build: _Build) -> Mapping[str, object]:
         """``add_deployment`` up to ``_add_deployment``: an id the registry holds is skipped."""
         deployment: Final = build.deployment
@@ -1554,6 +1589,7 @@ class HostRegistry(HostModelInfo):
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
@@ -1561,7 +1597,7 @@ class HostRegistry(HostModelInfo):
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
-        refuse_unservable_numbers(build.stored)
+        self._refuse_unservable_numbers(build.stored)
         return {"entry": build.stored}
 
     def _build_provider(self, build: _Build) -> str | None:
