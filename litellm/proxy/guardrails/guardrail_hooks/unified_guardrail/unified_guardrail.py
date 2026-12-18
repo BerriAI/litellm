@@ -289,7 +289,7 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
         "error": {
             "code": -32000 if exc.status_code < 500 else -32603,
             "message": message,
-            "data": _a2a_jsonrpc_error_data(detail),
+            "data": _a2a_jsonrpc_error_data(detail, message),
         },
     }
 
@@ -302,11 +302,14 @@ def _plain_error_detail(detail: object) -> Mapping[str, object] | None:
     return dict(mapping) if nested_error is None else {**mapping, "error": dict(nested_error)}
 
 
-def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None) -> Mapping[str, object]:
+def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None, message: str) -> Mapping[str, object]:
     if detail is None:
         return {}
     top_level: Final = {key: value for key, value in detail.items() if key not in ("error", "message")}
-    nested_error: Final = as_str_mapping(detail.get("error")) or {}
+    error: Final = detail.get("error")
+    if isinstance(error, str) and error != message:
+        return {**top_level, "error": error}
+    nested_error: Final = as_str_mapping(error) or {}
     nested_fields: Final = {key: value for key, value in nested_error.items() if key != "message"}
     return {**top_level, "error": nested_fields} if nested_fields else top_level
 

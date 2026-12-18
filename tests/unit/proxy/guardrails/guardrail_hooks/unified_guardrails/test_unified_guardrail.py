@@ -1272,7 +1272,8 @@ class TestStreamingTransform:
         assert len(emitted) == 1
         payload = emitted[0]
         assert isinstance(payload, dict)
-        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["message"] == "boom"
+        assert payload["error"]["data"] == {"error": "stream_transform_underflow"}
         assert payload["id"] == "req-1"
 
     @pytest.mark.asyncio

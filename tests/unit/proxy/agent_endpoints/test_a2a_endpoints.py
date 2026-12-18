@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.a2a_protocol.providers.bedrock_agentcore import handler as _agentcore_handler  # noqa: F401  # binds the real get_async_httpx_client before tests here patch it
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
@@ -1433,7 +1434,12 @@ async def _frames_after_a_mid_reply_block(
             if "kumquat" in response:
                 raise HTTPException(status_code=400, detail=detail)
 
-    guardrail: Final = _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call")
+    return await _resubscribe_frames(
+        _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call"), event_result
+    )
+
+
+async def _resubscribe_frames(guardrail: CustomLogger, event_result: Callable[[str], object]) -> list[Mapping[str, object]]:
     agent_events: Final = tuple(
         {"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)} for text in ("I love kum", "quat", " pizza")
     )
@@ -1478,6 +1484,35 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
         "id": "req-1",
         "error": {"code": -32000, "message": "Keyword banned. Keyword=kumquat", "data": {}},
     }
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_error_chunk_holding_a_datetime_reaches_a_resubscribed_client():
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import a2a_jsonrpc_error_chunk
+
+    blocked_at: Final = datetime(2026, 12, 17, 21, 0, 0)
+    refusal: Final = HTTPException(
+        status_code=400, detail={"error": {"message": "Keyword banned", "blocked_at": blocked_at}}
+    )
+
+    class _ErrorChunkEmitter(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+                yield a2a_jsonrpc_error_chunk(refusal, "req-1")
+                return
+
+    served: Final = await _resubscribe_frames(
+        _ErrorChunkEmitter(guardrail_name="error-chunk", default_on=True, event_hook="post_call"), _v03_message_result
+    )
+
+    assert len(served) == 2
+    error: Final = served[1]["error"]
+    assert error["message"] == "Keyword banned"
+    assert datetime.fromisoformat(error["data"]["error"]["blocked_at"]) == blocked_at
 
 
 @pytest.mark.asyncio

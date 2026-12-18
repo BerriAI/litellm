@@ -552,9 +552,6 @@ async def _forward_jsonrpc_sse(
         served_version=served_version,
     )
 
-    def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
-
     def _serialize_error(proxy_exc: object) -> str:
         return (
             "data: "
@@ -584,14 +581,14 @@ async def _forward_jsonrpc_sse(
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
             proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=_serialize_chunk,
+            serialize_chunk=_sse_event,
             serialize_error=_serialize_error,
         )
     else:
 
         async def _passthrough() -> AsyncGenerator[str, None]:
             async for chunk in event_source:
-                yield _serialize_chunk(chunk)
+                yield _sse_event(chunk)
 
         generator = _passthrough()
 
