@@ -848,6 +848,7 @@ def _family_deployment(gateway: Gateway, scenario: Scenario, api_base: str, memb
                 api_base=api_base,
                 api_key=_MANTLE_KEY,
                 aws_region_name="us-east-1",
+                model_info={"supports_native_structured_output": False},
             )
         case "claude_platform_unmapped":
             return scenario.model(

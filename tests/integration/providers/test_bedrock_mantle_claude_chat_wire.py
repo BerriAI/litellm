@@ -522,7 +522,12 @@ def test_chat_json_schema_response_format_is_sent_as_a_forced_tool_and_returned_
     )
     reply: Final = _tool_reply(marker, _JSON_TOOL_BACKEND, "json_tool_call")
     with wire_server(_bearer_peer(expected, reply)) as wire, gateway.scenario() as scenario:
-        model: Final = scenario.model(model=f"bedrock_mantle/{_JSON_TOOL_BACKEND}", api_base=wire.url, api_key=_API_KEY)
+        model: Final = scenario.model(
+            model=f"bedrock_mantle/{_JSON_TOOL_BACKEND}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            model_info={"supports_native_structured_output": False},
+        )
         _assert_city_json_content(_json_schema_chat(gateway, model, marker))
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
 
