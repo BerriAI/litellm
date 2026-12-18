@@ -284,10 +284,12 @@ def is_response_without_output(result: object) -> bool:
 
 
 def _is_other_endpoints_entry(call_type: str, cached_result: object) -> bool:
-    if call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
-        return False
     cached: Final = as_str_mapping(cached_result)
-    return cached is not None and CACHED_STREAM_EVENTS_KEY not in cached and cached.get("type") != "message"
+    if cached is None:
+        return False
+    is_messages_entry: Final = CACHED_STREAM_EVENTS_KEY in cached or cached.get("type") == "message"
+    reads_messages: Final = call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
+    return is_messages_entry != reads_messages
 
 
 def _text_choice_carries_output(choice: TextChoices) -> bool:
@@ -752,6 +754,9 @@ class LLMCachingHandler:
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            if _is_other_endpoints_entry(original_function.__name__, cached_result):
+                verbose_logger.debug("LiteLLM Cache: cached entry belongs to another endpoint, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):

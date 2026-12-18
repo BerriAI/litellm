@@ -581,7 +581,6 @@ async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_mess
     assert cached["content"] == fresh["content"]
 
 
-
 @pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
 @pytest.mark.asyncio
 async def test_bridged_model_keeps_its_own_response_cache_when_messages_calls_are_not_cached(
@@ -608,6 +607,7 @@ async def test_bridged_model_keeps_its_own_response_cache_when_messages_calls_ar
     assert upstream.call_count == 1
     assert (fresh["type"], cached["type"]) == ("message", "message")
     assert cached["content"] == fresh["content"]
+
 
 async def _cache_a_responses_api_entry(cache_key: str) -> None:
     await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
@@ -650,4 +650,55 @@ async def test_another_endpoints_entry_under_the_caller_cache_key_is_a_messages_
 
     assert response["type"] == "message"
     assert response["content"][0]["text"] == "ALPHA"
+    assert upstream.call_count == 2
+
+
+async def _responses_call(cache_key: str) -> object:
+    return await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
+
+
+async def _chat_call(cache_key: str) -> object:
+    return await litellm.acompletion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+async def _sync_chat_call(cache_key: str) -> object:
+    return litellm.completion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+@pytest.mark.parametrize(
+    "call_other_endpoint, model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_responses_call, _OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses"),
+        pytest.param(_chat_call, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
+        pytest.param(_sync_chat_call, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="sync-chat"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_other_endpoints(
+    local_cache,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    call_other_endpoint: Callable[[str], Awaitable[object]],
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    await _bridged_messages_call(model_params, caller_cache_key)
+
+    response: Final = await call_other_endpoint(caller_cache_key)
+
+    assert getattr(response, "object", None) == upstream_body["object"]
     assert upstream.call_count == 2
