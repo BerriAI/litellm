@@ -26,6 +26,12 @@ def test_a_null_written_in_a_config_object_reads_unset_over_the_flat_field_the_d
     assert with_row_configs(row, rule_filled={"supports_reasoning": True})["supports_reasoning"] is None
 
 
+def test_a_null_written_for_a_key_the_row_has_no_flat_field_for_leaves_the_key_out() -> None:
+    row: Final = {"anthropic_chat_model_config": {"supports_reasoning": None}}
+
+    assert "supports_reasoning" not in with_row_configs(row, rule_filled={"supports_reasoning": True})
+
+
 def test_a_key_the_object_leaves_out_reads_the_flat_field_before_the_default() -> None:
     row: Final = {"supports_pdf_input": False, "anthropic_chat_model_config": {}}
 

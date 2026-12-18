@@ -194,9 +194,7 @@ def with_row_configs(
 ) -> Mapping[str, object]:
     """A row's flat fields as `get_model_info` reads them, with its config objects, their defaults and the rules applied."""
     values: Final = row_config_values(row)
-    return {
-        **(rule_filled or {}),
-        **values.defaults,
-        **row,
-        **{name: value for name, value in values.written.items() if name not in registered},
-    }
+    written: Final = {name: value for name, value in values.written.items() if name not in registered}
+    left_unset: Final = {name for name, value in written.items() if value is None and name not in row}
+    read: Final = {**(rule_filled or {}), **values.defaults, **row, **written}
+    return {name: value for name, value in read.items() if name not in left_unset}
