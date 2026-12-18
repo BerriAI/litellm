@@ -149,6 +149,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_opaque_pass_through_request,
+    parses_request_body_like_route,
     read_request_body,
     request_sent_body,
     safe_get_request_headers,
@@ -257,6 +258,16 @@ def _request_body_fields(parsed: object) -> Mapping[str, object]:
     return fields
 
 
+async def _read_adapter_body(request: Request) -> Mapping[str, object]:
+    if parses_request_body_like_route():
+        return JSON_OBJECT.validate_python(await read_request_body(request))
+    body_str: Final = (await request.body()).decode()
+    try:
+        return _request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str)))
+    except (ValueError, SyntaxError, TypeError):
+        return _request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str)))
+
+
 class _RegisteredPassThroughRoute(TypedDict):
     endpoint_id: ReadOnly[str]
     path: ReadOnly[str | None]
@@ -334,7 +345,7 @@ async def chat_completion_pass_through_endpoint(
     request: Request,
     adapter_id: str,
     user_api_key_dict: UserAPIKeyAuth,
-):
+) -> object:
     from litellm.proxy.proxy_server import (
         add_litellm_data_to_request,
         general_settings,
@@ -352,12 +363,7 @@ async def chat_completion_pass_through_endpoint(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        body: Final = await request.body()
-        body_str: Final = body.decode()
-        try:
-            data = {**_request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str))), **data}
-        except Exception:
-            data = {**_request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str))), **data}
+        data = {**await _read_adapter_body(request), **data}
 
         data["adapter_id"] = adapter_id
 

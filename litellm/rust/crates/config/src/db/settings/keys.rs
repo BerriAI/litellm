@@ -121,6 +121,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "missing_session_id",
     "model_list_healthy_only",
     "otel",
+    "parse_request_body_like_route",
     "pass_through_endpoints",
     "pass_through_request_timeout",
     "password_policy_min_length",
