@@ -14,11 +14,10 @@ objects, and raw SSE stream frames are scanned for detection without rewriting.
 
 import json
 import re
-from bisect import bisect_right
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from itertools import chain, count, filterfalse, groupby, pairwise
+from itertools import chain, filterfalse, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, TypeAlias
 
@@ -51,12 +50,9 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _OBJECT_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
 _SYSTEM_INSTRUCTION_KEYS: Final = ("systemInstruction", "system_instruction")
 _MAX_ALIGNED_ITEM_PAIRS: Final = 250_000
-_RESYNC_ANCHOR_LENGTH: Final = 8
-_RESYNC_WINDOW: Final = 4096
 _JSON_SCALAR: Final = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 _JSON_STRING_ESCAPE: Final = re.compile(r'\\(["\\]|[bfnrt]|u[0-9a-fA-F]{4})')
 _CONTROL_CHARACTER_ESCAPES: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
-_QUOTE_OR_BACKSLASH_ESCAPE: Final = re.compile(r'\\["\\]')
 _PARTIAL_ARG_VALUE_FIELDS: Final = (
     ("stringValue", "string_value"),
     ("numberValue", "number_value"),
@@ -561,117 +557,11 @@ def _texts_payload(
     return list(texts)
 
 
-def _nearest_shared_anchor(before: str, before_index: int, after: str, after_index: int) -> tuple[int, int] | None:
-    nearest: tuple[int, int] | None = None  # rebind-ok: the nearest anchor found so far
-    for skipped_before in range(min(_RESYNC_WINDOW, len(before) - _RESYNC_ANCHOR_LENGTH - before_index + 1)):
-        if nearest is not None and skipped_before >= sum(nearest):
-            break
-        found = after.find(
-            before[before_index + skipped_before : before_index + skipped_before + _RESYNC_ANCHOR_LENGTH],
-            after_index,
-            after_index
-            + _RESYNC_ANCHOR_LENGTH
-            + (_RESYNC_WINDOW if nearest is None else sum(nearest) - skipped_before - 1),
-        )
-        if found >= 0:
-            nearest = (skipped_before, found - after_index)
-    return nearest
-
-
-def _unchanged_runs(before: str, after: str) -> Iterator[tuple[int, int, int]]:
-    """Yield `(before index, after index, length)` for the text a rewrite left in place, in one pass.
-
-    After a rewritten span the two texts are lined up again at the nearest
-    `_RESYNC_ANCHOR_LENGTH` characters they share within `_RESYNC_WINDOW`, and
-    the short stretch skipped to get there is diffed character by character.
-    """
-    padding: Final = "\0" * _RESYNC_ANCHOR_LENGTH
-    padded_before: Final = before + padding
-    padded_after: Final = after + padding
-    before_index = 0  # rebind-ok: cursor into `before`
-    after_index = 0  # rebind-ok: cursor into `after`
-    while before_index < len(before) and after_index < len(after):
-        length = next(
-            offset
-            for offset in count()
-            if before_index + offset >= len(before)
-            or after_index + offset >= len(after)
-            or before[before_index + offset] != after[after_index + offset]
-        )
-        if length:
-            yield before_index, after_index, length
-            before_index += length
-            after_index += length
-            continue
-        skips = _nearest_shared_anchor(padded_before, before_index, padded_after, after_index)
-        if skips is None:
-            return
-        skipped_before, skipped_after = skips
-        yield from (
-            (before_index + block.a, after_index + block.b, block.size)
-            for block in SequenceMatcher(
-                None,
-                before[before_index : before_index + skipped_before],
-                after[after_index : after_index + skipped_after],
-                autojunk=False,
-            ).get_matching_blocks()
-            if block.size
-        )
-        before_index += skipped_before
-        after_index += skipped_after
-
-
-def _with_split_escapes_repaired(scan_text: str, guardrailed: str) -> str | None:
-    """Undo a rewrite that kept only one character of a `\\"` or `\\\\` in `scan_text`.
-
-    A mask that took the backslash leaves a bare character that ends or corrupts
-    the JSON string, so the backslash goes back in front of it. A mask that took
-    the escaped character leaves a backslash escaping whatever follows, so that
-    backslash is dropped.
-    """
-    runs: Final = tuple(_unchanged_runs(scan_text, guardrailed))
-    run_starts: Final = [before_index for before_index, _, _ in runs]
-
-    def kept_at(index: int) -> int | None:
-        run: Final = bisect_right(run_starts, index) - 1
-        if run < 0:
-            return None
-        before_index, after_index, length = runs[run]
-        return after_index + index - before_index if index < before_index + length else None
-
-    halves: Final = [
-        (kept_at(escape.start()), kept_at(escape.start() + 1))
-        for escape in _QUOTE_OR_BACKSLASH_ESCAPE.finditer(scan_text)
-    ]
-    missing_backslash_before: Final = {
-        escaped for backslash, escaped in halves if backslash is None and escaped is not None
-    }
-    dangling_backslash_at: Final = {
-        backslash for backslash, escaped in halves if backslash is not None and escaped is None
-    }
-    if not missing_backslash_before and not dangling_backslash_at:
-        return None
-    return "".join(
-        "" if index in dangling_backslash_at else f"\\{character}" if index in missing_backslash_before else character
-        for index, character in enumerate(guardrailed)
-    )
-
-
-def _decoded_json(slot_text: str, text: str) -> object:
-    try:
-        return _DECODED_JSON.validate_python(json.loads(text, strict=False))
-    except json.JSONDecodeError:
-        repaired: Final = _with_split_escapes_repaired(slot_text, text)
-        if repaired is None:
-            raise
-        return _DECODED_JSON.validate_python(json.loads(repaired, strict=False))
-
-
 def _written_value(slot: _TextSlot, text: str, guardrail_name: str | None) -> object:
     if slot.json_value is None:
         return text
     try:
-        decoded: Final = _decoded_json(slot.text, text)
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(text, strict=False))
     except json.JSONDecodeError:
         raise unappliable_request_rewrite(guardrail_name) from None
     value: Final = _with_original_numbers(slot.json_value, decoded, depth=0)

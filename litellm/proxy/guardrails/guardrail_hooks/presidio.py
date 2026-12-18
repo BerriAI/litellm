@@ -344,6 +344,7 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
+_JSON_WHITESPACE: Final = "\ufeff \t\r\n"
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -380,6 +381,10 @@ class _PiiProcessor:
         values: Final = await self.parts(tuple(_TextPart(token.value, token.before, token.is_key) for token in tokens))
         return _with_json_values(text, tokens, values)
 
+    async def text_or_json_container(self, text: str) -> str:
+        """A JSON object or array processed as `json` does, and any other text, a lone JSON string or scalar too, whole."""
+        return await (self.json if text.lstrip(_JSON_WHITESPACE).startswith(("{", "[")) else self.text)(text)
+
 
 @dataclass(frozen=True, slots=True)
 class _JsonToken:
@@ -404,7 +409,7 @@ def _is_json_or_cut_json(text: str, tokens: Sequence[_JsonToken]) -> bool:
     """Whether the tokens hold all the text's content, with only JSON punctuation around them."""
     if not all(token.is_string or _is_json_scalar_or_cut_scalar(token.raw) for token in tokens):
         return False
-    content: Final = text.strip("\ufeff \t\r\n")
+    content: Final = text.strip(_JSON_WHITESPACE)
     return content.startswith(("{", "[")) or (len(tokens) == 1 and content in (tokens[0].raw, f'"{tokens[0].raw}"'))
 
 
@@ -2413,7 +2418,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
+        scanned: Final[GenericGuardrailAPIInputs] = {
+            **inputs,
+            "texts": [await masker.text_or_json_container(text) for text in texts],
+        }
         tool_calls: Final = inputs.get("tool_calls")
         masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
         if not masks_tool_calls or not tool_calls:

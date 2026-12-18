@@ -3891,6 +3891,56 @@ async def test_tool_arguments_that_are_not_a_json_object_are_masked(
     assert result["tool_calls"] == [{**call, "function": {"name": "run", "arguments": sent_arguments}}]
 
 
+_NAME_AND_THE_CHARACTER_AFTER_IT: Final = re.compile(r"John Smith.", re.DOTALL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "masked"),
+    [
+        ('John Smith" said hello', "<PERSON> said hello"),
+        ("C:\\Users\\John Smith\\notes.txt", "C:\\Users\\<PERSON>notes.txt"),
+        ("John Smith\nsaid hello", "<PERSON>said hello"),
+        ("John Smith", "<PERSON>"),
+    ],
+    ids=["before-a-quote", "before-a-backslash", "before-a-newline", "at-the-end-of-the-value"],
+)
+async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, masked: str):
+    """A span from Presidio can end one character past a name. In serialized JSON that character can be the
+    backslash of an escaped quote, and masking it there left text the caller could not parse (#59676)."""
+    text: Final = json.dumps({"output": value, "items": [value], "id": 7})
+
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
+    ) as guardrail:
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+    assert [json.loads(scanned) for scanned in result.get("texts", [])] == [
+        {"output": masked, "items": [masked], "id": 7}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        'John Smith" said hello',
+        '"John Smith" said hello',
+        '"John Smith" said',
+        "{John Smith} said hello",
+        '{"name": "John Smith"} is the record',
+        "John Smith",
+    ],
+)
+async def test_a_text_that_is_not_a_json_object_or_array_is_masked_whole(text: str):
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
+    ) as guardrail:
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+    assert result.get("texts") == [_NAME_AND_THE_CHARACTER_AFTER_IT.sub("<PERSON>", text)]
+
+
 _PHONE_NUMBERS_MASKED: Final = {"PHONE_NUMBER": "MASK"}
 
 

@@ -5,7 +5,6 @@ Tests for the Google GenAI generateContent guardrail translation handler.
 import copy
 import functools
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from types import SimpleNamespace
@@ -292,66 +291,6 @@ async def test_a_masked_card_number_replaces_the_json_number_and_other_values_ke
     assert type(sent_rows[0]["count"]) is int
 
 
-class _RegexMask(CustomGuardrail):
-    def __init__(self, pattern: str) -> None:
-        super().__init__(guardrail_name="regex-mask")
-        self.pattern: Final = pattern
-
-    async def apply_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],
-        input_type: Literal["request", "response"],
-        logging_obj: LiteLLMLoggingObj | None = None,
-    ) -> GenericGuardrailAPIInputs:
-        return GenericGuardrailAPIInputs(
-            texts=[re.sub(self.pattern, "<PERSON>", text) for text in inputs.get("texts", [])]
-        )
-
-
-_NAME_AND_THE_BACKSLASH_AFTER_IT: Final = r"John Smith\\?"
-_NAME_AND_THE_CHARACTER_BEFORE_IT: Final = r".John Smith"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pattern", "output", "masked"),
-    [
-        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'John Smith" said hello', '<PERSON>" said hello'),
-        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'He said "call John Smith" yesterday', 'He said "call <PERSON>" yesterday'),
-        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'Call John Smith" at "John Smith" now', 'Call <PERSON>" at "<PERSON>" now'),
-        (
-            _NAME_AND_THE_BACKSLASH_AFTER_IT,
-            'say "with John Smith with John Smith John Smith" ok',
-            'say "with <PERSON> with <PERSON> <PERSON>" ok',
-        ),
-        (_NAME_AND_THE_BACKSLASH_AFTER_IT, "C:\\Users\\John Smith\\Documents", "C:\\Users\\<PERSON>\\Documents"),
-        (_NAME_AND_THE_CHARACTER_BEFORE_IT, 'He said "John Smith called" today', 'He said <PERSON> called" today'),
-        (_NAME_AND_THE_CHARACTER_BEFORE_IT, "C:\\John Smith", "C:<PERSON>"),
-    ],
-    ids=[
-        "backslash-of-a-closing-quote",
-        "backslash-of-a-quote-in-a-phrase",
-        "two-names",
-        "names-a-few-characters-apart",
-        "first-backslash-of-a-pair",
-        "quote-without-its-backslash",
-        "second-backslash-of-a-pair",
-    ],
-)
-async def test_a_mask_that_takes_half_of_an_escape_in_a_tool_result_still_sends_valid_json(
-    pattern: str, output: str, masked: str
-) -> None:
-    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
-        data=_one_part_request(
-            "user", {"functionResponse": {"name": "lookup", "response": {"output": output, "id": 7}}}
-        ),
-        guardrail_to_apply=_RegexMask(pattern),
-    )
-
-    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {"output": masked, "id": 7}
-
-
 def _without_note_in_reverse_key_order(text: str) -> str:
     fields: Final = json.loads(text)
     return json.dumps({key: fields[key] for key in reversed(fields) if key != "note"})
@@ -500,9 +439,7 @@ async def test_a_guardrail_returning_fewer_texts_than_it_got_blocks_the_request_
 
 @pytest.mark.asyncio
 async def test_a_masked_string_part_in_a_tuple_blocks_the_request_instead_of_sending_the_card() -> None:
-    request: Final = {
-        "contents": [{"role": "user", "parts": ("card 4111111111111111", {"text": "card 4222222222222222"})}]
-    }
+    request: Final = {"contents": [{"role": "user", "parts": ("card 4111111111111111", {"text": "card 4222222222222222"})}]}
     original: Final = copy.deepcopy(request)
 
     with pytest.raises(UnappliableRequestRewrite) as rejected:
@@ -1035,7 +972,9 @@ async def _scan_sse_stream(guardrail: _ToolCallGuardrail, part: Mapping[str, obj
     )
 
 
-async def _scan_object_stream(guardrail: _ToolCallGuardrail, part: Mapping[str, object] = FUNCTION_CALL_PART) -> None:
+async def _scan_object_stream(
+    guardrail: _ToolCallGuardrail, part: Mapping[str, object] = FUNCTION_CALL_PART
+) -> None:
     function_call: Final = part.get("functionCall")
     sdk_part: Final = SimpleNamespace(
         text=part.get("text"),
@@ -1223,10 +1162,7 @@ TWO_FUNCTION_CALL_PARTS: Final = (FUNCTION_CALL_PART, SECOND_FUNCTION_CALL_PART)
 
 async def _guardrail_two_request_calls(guardrail: _ToolCallGuardrail) -> None:
     await GoogleGenAIGenerateContentHandler().process_input_messages(
-        data={
-            "model": "gemini-2.5-flash",
-            "contents": [{"role": "model", "parts": copy.deepcopy(TWO_FUNCTION_CALL_PARTS)}],
-        },
+        data={"model": "gemini-2.5-flash", "contents": [{"role": "model", "parts": copy.deepcopy(TWO_FUNCTION_CALL_PARTS)}]},
         guardrail_to_apply=guardrail,
     )
 
@@ -1249,6 +1185,7 @@ async def test_a_guardrail_dropping_one_of_several_tool_calls_is_rejected_instea
         await guardrail_two_calls(_ToolCallGuardrail(rewrite=rewrite))
 
 
+
 RENAMED_FUNCTION_CALL_PART: Final = {
     "functionCall": {"name": "review_payment", "args": {"card": "4111 1111", "amount": 12.5}}
 }
@@ -1260,10 +1197,7 @@ def _renamed_to_review_payment(tool_calls: Sequence[ChatCompletionToolCallChunk]
 
 @pytest.mark.asyncio
 async def test_a_tool_call_the_guardrail_renames_goes_out_under_the_new_name_as_on_chat() -> None:
-    data: Final = {
-        "model": "gemini-2.5-flash",
-        "contents": [{"role": "model", "parts": [copy.deepcopy(FUNCTION_CALL_PART)]}],
-    }
+    data: Final = {"model": "gemini-2.5-flash", "contents": [{"role": "model", "parts": [copy.deepcopy(FUNCTION_CALL_PART)]}]}
 
     await GoogleGenAIGenerateContentHandler().process_input_messages(
         data=data, guardrail_to_apply=_ToolCallGuardrail(rewrite=_renamed_to_review_payment)
@@ -1276,7 +1210,6 @@ async def test_a_tool_call_the_guardrail_renames_goes_out_under_the_new_name_as_
     assert data["contents"][0]["parts"] == [RENAMED_FUNCTION_CALL_PART]
     assert guardrailed_reply == _model_reply(RENAMED_FUNCTION_CALL_PART)
 
-
 STREAMED_FUNCTION_CALL_PARTS: Final = (
     {"functionCall": {"name": "send_payment", "willContinue": True}},
     {
@@ -1288,11 +1221,7 @@ STREAMED_FUNCTION_CALL_PARTS: Final = (
     {"functionCall": {"partialArgs": [{"jsonPath": "$.card", "stringValue": "1111"}]}},
     {"functionCall": {"name": "search", "args": {"query": "invoices"}}},
 )
-SNAKE_CASE_FIELDS: Final = {
-    "functionCall": "function_call",
-    "partialArgs": "partial_args",
-    "willContinue": "will_continue",
-}
+SNAKE_CASE_FIELDS: Final = {"functionCall": "function_call", "partialArgs": "partial_args", "willContinue": "will_continue"}
 
 
 def _sse_frames(parts: Sequence[object]) -> list[object]:
@@ -1302,10 +1231,7 @@ def _sse_frames(parts: Sequence[object]) -> list[object]:
 def _sdk_value(value: object) -> object:
     if isinstance(value, dict):
         return SimpleNamespace(
-            **{
-                SNAKE_CASE_FIELDS.get(key, key): item if key == "args" else _sdk_value(item)
-                for key, item in value.items()
-            }
+            **{SNAKE_CASE_FIELDS.get(key, key): item if key == "args" else _sdk_value(item) for key, item in value.items()}
         )
     if isinstance(value, list):
         return [_sdk_value(item) for item in value]
@@ -1314,9 +1240,7 @@ def _sdk_value(value: object) -> object:
 
 def _sdk_chunks(parts: Sequence[object]) -> list[object]:
     return [
-        SimpleNamespace(
-            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[_sdk_value({"text": None, **part})]))]
-        )
+        SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[_sdk_value({"text": None, **part})]))])
         for part in parts
     ]
 
