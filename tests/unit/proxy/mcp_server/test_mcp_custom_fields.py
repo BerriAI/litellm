@@ -127,6 +127,7 @@ class TestMCPCustomFields:
 
         listed_servers = await manager.get_all_mcp_servers_unfiltered()
         assert [listed.description for listed in listed_servers] == ["Updated description"]
+        assert [listed.mcp_info["description"] for listed in listed_servers] == [unset_description]
 
     async def test_empty_mcp_info_handled_gracefully(self, config_only_mcp_manager_factory):
         """Test that empty or missing mcp_info is handled gracefully."""
@@ -218,8 +219,9 @@ class TestMCPCustomFields:
             }
         )
 
-        descriptions = [server.mcp_info.get("description") for server in manager.config_mcp_servers.values()]
-        assert descriptions == ["Config level description"]
+        listed_servers = await manager.get_all_mcp_servers_unfiltered()
+        assert [listed.description for listed in listed_servers] == ["Config level description"]
+        assert [listed.mcp_info["description"] for listed in listed_servers] == [unset_description]
 
     async def test_mcp_info_description_takes_precedence(self, config_only_mcp_manager_factory):
         """Test that description in mcp_info takes precedence over config level."""
