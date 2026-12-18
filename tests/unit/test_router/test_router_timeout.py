@@ -5,6 +5,7 @@ import contextvars
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -1881,6 +1882,136 @@ async def test_stream_ttft_chat_without_fallback_raises_provider_timeout(
     with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
         await _drain_ttft_chat_stream(router)
     assert stream_clock() - started == pytest.approx(0.1, abs=0.02)
+
+
+class _SyncTTFTByteStream(httpx.SyncByteStream):
+    """A sync provider stream whose frames come ``delay`` seconds of real time apart."""
+
+    def __init__(self, frames: tuple[tuple[float, bytes], ...]) -> None:
+        self.frames: Final = frames
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        for delay, frame in self.frames:
+            if self.closed.wait(delay):
+                return
+            yield frame
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+_SYNC_TTFT_SECONDS: Final = 0.5
+_SYNC_TTFT_STALL: Final = 5 * _SYNC_TTFT_SECONDS
+_SYNC_TTFT_FALLBACK: Final = _ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"
+
+
+def _sync_ttft_text(router: Router, *, enabled: bool = True) -> str:
+    stream: Final = router.completion(
+        model="primary",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        **({"stream_ttft_timeout": _SYNC_TTFT_SECONDS} if enabled else {}),
+    )
+    return "".join(chunk.choices[0].delta.content or "" for chunk in stream)
+
+
+@pytest.mark.parametrize("prefix", ("role", "keepalive", "held-headers"))
+def test_sync_stream_ttft_stall_closes_the_stream_and_falls_back(
+    prefix: str, respx_mock: respx.MockRouter, ttft_httpx_transport: None
+) -> None:
+    primary: Final = _SyncTTFTByteStream(
+        (
+            *(
+                ((0.0, _ttft_chat_chunk({"role": "assistant"})),)
+                if prefix == "role"
+                else ((0.1, b": keepalive\n\n"),) * 25
+                if prefix == "keepalive"
+                else ()
+            ),
+            (_SYNC_TTFT_STALL, _ttft_chat_chunk({"content": "primary"}, "stop")),
+            (0.0, b"data: [DONE]\n\n"),
+        )
+    )
+
+    primary_requested: Final = threading.Event()
+
+    def stalls(_request: httpx.Request) -> httpx.Response:
+        primary_requested.set()
+        if prefix == "held-headers":
+            time.sleep(_SYNC_TTFT_STALL)
+        return httpx.Response(200, stream=primary)
+
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[stalls, httpx.Response(200, content=_SYNC_TTFT_FALLBACK)]
+    )
+    router: Final = _ttft_router()
+    started: Final = time.monotonic()
+    assert _sync_ttft_text(router) == "fallback"
+    assert time.monotonic() - started < _SYNC_TTFT_STALL - _SYNC_TTFT_SECONDS
+    assert primary_requested.is_set()
+    assert router.health().failures_this_minute("ttft-primary") == 1
+    assert prefix == "held-headers" or primary.closed.is_set()
+
+
+@pytest.mark.parametrize("enabled, output_first", ((True, True), (False, False)), ids=("output", "disabled"))
+def test_sync_stream_ttft_allows_an_output_pause_and_a_disabled_deadline(
+    enabled: bool, output_first: bool, respx_mock: respx.MockRouter, ttft_httpx_transport: None
+) -> None:
+    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").respond(
+        200,
+        stream=_SyncTTFTByteStream(
+            (
+                (0.0, _ttft_chat_chunk({"content": "first"} if output_first else {"role": "assistant"})),
+                (2 * _SYNC_TTFT_SECONDS, _ttft_chat_chunk({"content": "last"}, "stop")),
+                (0.0, b"data: [DONE]\n\n"),
+            )
+        ),
+    )
+    assert _sync_ttft_text(_ttft_router(enabled=enabled), enabled=enabled) == ("firstlast" if output_first else "last")
+    assert route.call_count == 1
+
+
+def test_sync_stream_ttft_without_fallback_raises_its_timeout(
+    respx_mock: respx.MockRouter, ttft_httpx_transport: None
+) -> None:
+    primary: Final = _SyncTTFTByteStream(
+        ((0.0, _ttft_chat_chunk({"role": "assistant"})), (_SYNC_TTFT_STALL, _ttft_chat_chunk({"content": "late"}, "stop")))
+    )
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").respond(200, stream=primary)
+    started: Final = time.monotonic()
+    with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as caught:
+        _ = _sync_ttft_text(_ttft_router(fallback=False))
+    assert time.monotonic() - started < _SYNC_TTFT_STALL - _SYNC_TTFT_SECONDS
+    assert is_stream_ttft_expiry(caught.value)
+    assert primary.closed.is_set()
+
+
+def test_sync_stream_ttft_keeps_its_deadline_after_more_silent_chat_chunks_than_it_holds(
+    respx_mock: respx.MockRouter, ttft_httpx_transport: None
+) -> None:
+    hidden_reasoning: Final = (
+        0.0,
+        _ttft_chat_chunk({"reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAAAB-hidden"}]}),
+    )
+    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=_SyncTTFTByteStream(
+                    (
+                        (0.0, _ttft_chat_chunk({"role": "assistant"})),
+                        *((hidden_reasoning,) * (MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS + 50)),
+                        (_SYNC_TTFT_STALL, _ttft_chat_chunk({"content": "primary"}, "stop")),
+                        (0.0, b"data: [DONE]\n\n"),
+                    )
+                ),
+            ),
+            httpx.Response(200, content=_SYNC_TTFT_FALLBACK),
+        ]
+    )
+    assert _sync_ttft_text(_ttft_router()) == "fallback"
+    assert route.call_count == 2
 
 
 def _ttft_anthropic_frame(kind: str, **fields: object) -> bytes:

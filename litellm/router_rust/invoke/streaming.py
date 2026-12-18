@@ -27,10 +27,12 @@ which is why they live in the host. Ported from the Python router's ``_acompleti
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import itertools
 import json
 import math
+import threading
 import time
 import traceback
 import weakref
@@ -48,6 +50,8 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_for_futures
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
@@ -443,6 +447,63 @@ async def _until_first_output(
             return
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Ended:
+    pass
+
+
+def _discard_late(late: "Future[_ItemT]", discard: Callable[[_ItemT], None]) -> None:
+    if late.exception() is None:
+        discard(late.result())
+
+
+def _answered_before_sync(
+    call: Callable[[], _ItemT], deadline: "FirstOutputDeadline", discard: Callable[[_ItemT], None]
+) -> "_ItemT | FirstOutputMissed":
+    """``answered_before`` for a blocking call, which nothing can cancel: it runs on a daemon thread the
+    caller stops waiting for once ``deadline`` passes, and an answer that comes after that goes to
+    ``discard``."""
+    future: Final[Future[_ItemT]] = Future()
+    context: Final = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            answer: Final = context.run(call)
+        except BaseException as error:  # noqa: BLE001  # re-raised in the caller by future.result()
+            future.set_exception(error)
+            return
+        future.set_result(answer)
+
+    threading.Thread(target=run, name="litellm-stream-ttft", daemon=True).start()
+    _ = wait_for_futures((future,), timeout=max(deadline.at - time.monotonic(), 0.0))
+    if future.done():
+        return future.result()
+    future.add_done_callback(lambda late: _discard_late(late, discard))
+    return FirstOutputMissed(deadline)
+
+
+def _until_first_output_sync(
+    items: Iterator[_ItemT],
+    deadline: "FirstOutputDeadline",
+    has_output: Callable[[_ItemT], bool],
+    expired: Callable[[], MidStreamFallbackError],
+) -> Generator[_ItemT, None, None]:
+    def read() -> "_ItemT | _Ended":
+        return next(items, _Ended())
+
+    while True:
+        match _answered_before_sync(read, deadline, lambda _late: None):
+            case FirstOutputMissed():
+                raise expired()
+            case _Ended():
+                return
+            case item:
+                yield item
+                if has_output(item):
+                    yield from items
+                    return
+
+
 async def _areported(
     attempt: StreamAttempt,
     items: AsyncIterable[_ItemT],
@@ -664,7 +725,29 @@ def _read_first_chunk(stream: CustomStreamWrapper) -> _FirstChunk[Iterator[objec
         raise _mid_stream_retry_trigger(e) from e
 
 
+def _read_until(rest: Iterator[object], is_first: Callable[[object], bool]) -> _FirstChunk[Iterator[object]]:
+    held: tuple[object, ...] = ()  # rebind-ok: the chunks before the first one, in order
+    for chunk in rest:
+        if is_first(chunk) or len(held) + 1 >= MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS:
+            return _FirstChunk(chunk=chunk, rest=rest, held=held)
+        held = (*held, chunk)
+    return _FirstChunk(chunk=None, rest=rest, held=held)
+
+
+def _read_first_output_chunk(
+    stream: CustomStreamWrapper, deadline: "FirstOutputDeadline", expired: Callable[[], MidStreamFallbackError]
+) -> _FirstChunk[Iterator[object]]:
+    """``_aread_first_chunk`` under a first-output deadline, for a sync stream."""
+    try:
+        return _read_until(
+            _until_first_output_sync(iter(stream), deadline, _chat_chunk_is_output, expired), _chat_chunk_is_output
+        )
+    except MidStreamFallbackError as e:
+        raise _mid_stream_retry_trigger(e) from e
+
+
 def _chunks_with_first(model_response: Iterable[object], taken: _FirstChunk[Iterator[object]]) -> Iterator[object]:
+    yield from taken.held
     if taken.chunk is None:
         return
     yield taken.chunk
@@ -3001,19 +3084,47 @@ def _streams_model_output(op: str, request: Mapping[str, object], kwargs: Mappin
         return False
     if op == "aresponses":
         return bool(request.get("stream")) and request.get("background") is not True
-    return op in ("acompletion", "aanthropic_messages", "anthropic_messages")
+    return op in ("acompletion", "completion", "aanthropic_messages", "anthropic_messages")
+
+
+def _first_output_seconds(op: str, request: Mapping[str, object], kwargs: Mapping[str, object]) -> float | None:
+    from litellm.router_rust.invoke.shaping import stream_ttft_timeout
+
+    seconds: Final = stream_ttft_timeout(kwargs, {})
+    return seconds if seconds is not None and _streams_model_output(op, request, kwargs) else None
 
 
 def first_output_deadline(
     op: str, request: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> FirstOutputDeadline | None:
     """``stream_ttft_timeout`` counted from now, when a streamed attempt's provider call starts."""
-    from litellm.router_rust.invoke.shaping import stream_ttft_timeout
+    seconds: Final = _first_output_seconds(op, request, kwargs)
+    return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
 
-    seconds: Final = stream_ttft_timeout(kwargs, {})
-    if seconds is None or not _streams_model_output(op, request, kwargs):
-        return None
-    return FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
+
+def first_output_deadline_sync(
+    op: str, request: Mapping[str, object], kwargs: Mapping[str, object]
+) -> FirstOutputDeadline | None:
+    """``first_output_deadline`` on the monotonic clock, for a sync attempt that runs outside any event loop."""
+    seconds: Final = _first_output_seconds(op, request, kwargs)
+    return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=time.monotonic() + seconds)
+
+
+def answered_before_sync(
+    call: Callable[[], _ItemT], deadline: FirstOutputDeadline | None
+) -> "_ItemT | FirstOutputMissed":
+    """``answered_before`` for a sync provider call: a stream that answers after the deadline is closed."""
+    if deadline is None:
+        return call()
+    return _answered_before_sync(call, deadline, _close_late_answer)
+
+
+def _close_late_answer(response: object) -> None:
+    stream: Final = response.stream_iterator if isinstance(response, FileContentStreamingResult) else response
+    try:
+        close_if_supported(stream)
+    except Exception as error:  # noqa: BLE001  # closing a stream nobody reads is best-effort
+        verbose_router_logger.debug("Error closing a stream that answered after its deadline: %s", error)
 
 
 async def answered_before(
@@ -3028,7 +3139,9 @@ async def answered_before(
     return FirstOutputMissed(deadline)
 
 
-def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_stream: object) -> MidStreamFallbackError:
+def _first_output_expired(
+    attempt: StreamAttempt, seconds: float | None, cut_stream: object, *, sync: bool = False
+) -> MidStreamFallbackError:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
     model: Final = str(attempt.kwargs.get("model", attempt.group))
@@ -3038,7 +3151,7 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_str
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
-    _log_first_output_miss(attempt, timeout, cut_stream)
+    _log_first_output_miss(attempt, timeout, cut_stream, sync=sync)
     return _stream_pre_content_error(timeout, model, provider)
 
 
@@ -3056,7 +3169,7 @@ def _cut_chat_stream(cut_stream: object) -> CustomStreamWrapper | None:
             return None
 
 
-def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_stream: object) -> None:
+def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_stream: object, *, sync: bool) -> None:
     """Run the failure callbacks for a missed deadline: the router abandons the provider call or stream
     before it fails, so nothing else logs this attempt's failure."""
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -3069,13 +3182,15 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
     logging_obj.clear_completion_start_time()
-    _ = _record_in_background(
-        logging_obj.dispatch_attempt_failure_handlers(timeout, "".join(traceback.format_exception_only(timeout)))
-    )
+    traceback_text: Final = "".join(traceback.format_exception_only(timeout))
+    if sync:
+        _record_now(lambda: logging_obj.failure_handler(timeout, traceback_text))
+        return
+    _ = _record_in_background(logging_obj.dispatch_attempt_failure_handlers(timeout, traceback_text))
 
 
-def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
-    return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds, None))
+def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed, *, sync: bool = False) -> Exception:
+    return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds, None, sync=sync))
 
 
 async def open_attempt_stream(
@@ -3334,8 +3449,12 @@ class _LeasedSyncStream:
                 await run_sync(self.sync_stream_cleanup.close)
 
 
-def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object:
+def open_attempt_stream_sync(
+    attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None = None
+) -> object:
     if attempt.op == "completion" and isinstance(response, CustomStreamWrapper):
+        if first_output is not None:
+            return wrap_chat_stream_sync(attempt, response, _read_chat_before(attempt, response, first_output))
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
@@ -3345,6 +3464,29 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         leased_iterator: Final = _hold_sync_stream_lease(attempt, response.stream_iterator)
         return _with_file_iterator(response, leased_iterator)
     return _hold_sync_stream_lease(attempt, response)
+
+
+def _read_chat_before(
+    attempt: StreamAttempt, stream: CustomStreamWrapper, deadline: FirstOutputDeadline
+) -> _FirstChunk[Iterator[object]]:
+    """The sync twin of ``_open_attempt_stream``'s ``read_with_cleanup``: the stream's fetch and its reads up
+    to the first output share the deadline, and a stream that misses it is closed before the attempt fails."""
+
+    def expired() -> MidStreamFallbackError:
+        return _first_output_expired(attempt, deadline.seconds, stream, sync=True)
+
+    def fetch() -> None:
+        _ = stream.fetch_sync_stream()  # pyright: ignore[reportUnknownVariableType]  # an untyped provider stream
+
+    try:
+        if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
+            fetched: Final = _answered_before_sync(fetch, deadline, lambda _late: stream.close())
+            if isinstance(fetched, FirstOutputMissed):
+                raise _mid_stream_retry_trigger(expired())
+        return _read_first_output_chunk(stream, deadline, expired)
+    except BaseException:
+        stream.close()
+        raise
 
 
 def _hold_sync_stream_lease(attempt: StreamAttempt, response: object) -> object:
@@ -3404,9 +3546,11 @@ __all__ = [
     "FirstOutputMissed",
     "StreamAttempt",
     "answered_before",
+    "answered_before_sync",
     "close_unclaimed_attempt_stream",
     "close_unclaimed_attempt_stream_sync",
     "first_output_deadline",
+    "first_output_deadline_sync",
     "first_output_expiry",
     "hold_sync_text_stream_lease",
     "open_attempt_stream",

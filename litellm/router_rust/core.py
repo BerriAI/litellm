@@ -152,11 +152,13 @@ from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
     StreamAttempt,
     answered_before,
+    answered_before_sync,
     close_unclaimed_attempt_stream,
     close_unclaimed_attempt_stream_sync,
     continuation_flag,
     continuation_routing,
     first_output_deadline,
+    first_output_deadline_sync,
     first_output_expiry,
     is_cached_stream_response,
     open_attempt_stream,
@@ -6150,7 +6152,11 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            first_output: Final = first_output_deadline_sync(self._op, self._request, call.kwargs)
+            invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            answered: Final[object] = answered_before_sync(lambda: invoke(**bounded), first_output)
+            if isinstance(answered, FirstOutputMissed):
+                raise first_output_expiry(self._stream_attempt(step, call.kwargs), answered, sync=True)
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):
@@ -6164,7 +6170,7 @@ class _Driver:
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True
-            response: Final = open_attempt_stream_sync(stream, answered)
+            response: Final = open_attempt_stream_sync(stream, answered, first_output)
             self._track_pod_stream(response, stream)
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt

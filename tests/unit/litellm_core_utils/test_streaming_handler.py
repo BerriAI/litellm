@@ -1326,6 +1326,54 @@ def test_sync_streaming_rate_limit_triggers_midstream_fallback(logging_obj: Logg
     assert excinfo.value.generated_content == ""
 
 
+class _FailureRecordingLogging(Logging):
+    def failure_handler(self, exception: Exception, *_args: object, **_kwargs: object) -> None:
+        self.recorded_failure: Exception = exception  # pyright: ignore[reportUninitializedInstanceVariable]  # set by the stream's failure
+
+
+class _BlockedUntilClosed:
+    """A provider stream whose pending read fails once its owner closes it, as a sync socket read does."""
+
+    def __init__(self) -> None:
+        self.reading: Final = threading.Event()
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> "_BlockedUntilClosed":
+        return self
+
+    def __next__(self) -> bytes:
+        self.reading.set()
+        _ = self.closed.wait(5)
+        raise httpx.ReadError("the stream was closed under the read")
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def test_sync_stream_closed_during_a_pending_read_ends_without_logging_a_failure() -> None:
+    logging_obj: Final = _FailureRecordingLogging(
+        model="ttft-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="closed-during-read",
+        function_id="closed-during-read",
+    )
+    upstream: Final = _BlockedUntilClosed()
+    response: Final = CustomStreamWrapper(
+        completion_stream=upstream, model="ttft-model", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    outcome: Final[queue.Queue[object]] = queue.Queue()
+    reader: Final = threading.Thread(target=lambda: outcome.put(next(response, "ended")))
+    reader.start()
+    assert upstream.reading.wait(5)
+    response.close()
+    reader.join(5)
+    assert outcome.get_nowait() == "ended"
+    assert getattr(logging_obj, "recorded_failure", None) is None
+
+
 @pytest.mark.asyncio
 async def test_bridged_stream_mid_stream_fallback_error_is_rebuilt_around_the_provider_error(logging_obj: Logging):
     """A MidStreamFallbackError raised by an inner stream (the chat-to-Responses bridge consumes a

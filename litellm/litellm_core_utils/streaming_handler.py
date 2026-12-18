@@ -3116,6 +3116,8 @@ class CustomStreamWrapper:
                 # __del__ guard instead.
                 return processed_chunk
         except Exception as e:
+            if self._closed:
+                raise StopIteration from e
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
             self._record_partial_usage_for_failure()
