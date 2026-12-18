@@ -278,6 +278,7 @@ from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult
     from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
@@ -2139,12 +2140,13 @@ def _create_sampling_callback(
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
     operation_context: OperationContext | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ):
     if not MCP_SAMPLING_AVAILABLE:
         return None
     from litellm.proxy.mcp_server.legacy_callbacks import create_sampling_callback
 
-    return create_sampling_callback(user_api_key_auth, raw_headers, client_ip, operation_context)
+    return create_sampling_callback(user_api_key_auth, raw_headers, client_ip, operation_context, slot_lender)
 
 
 def _create_elicitation_callback(timeout: float | None = None):
@@ -4970,6 +4972,7 @@ class MCPServerManager:
         client_ip: str | None = None,
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
+        slot_lender: "RequestRateLimiterStash | None" = None,
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
@@ -4992,7 +4995,8 @@ class MCPServerManager:
                         _caller=user_api_key_auth,
                         raw_headers=raw_headers,
                         client_ip=client_ip,
-                    )
+                    ),
+                    slot_lender=slot_lender,
                 )
                 if resolved_server.allow_sampling
                 else None
@@ -7378,6 +7382,8 @@ class MCPServerManager:
                 if spec is not None:
                     await self._cred_provider.invalidate_credentials(to_subject(user_api_key_auth, subject_token), spec)
                 self._drop_upstream_session(persistent_session)
+            from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
             retry_client: Final = await self.create_mcp_client(
                 server=mcp_server,
                 mcp_auth_header=server_auth_header,
@@ -7387,6 +7393,7 @@ class MCPServerManager:
                 user_api_key_auth=user_api_key_auth,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
+                slot_lender=get_request_stash(),
             )
             retry_persistent_session: Final = await self._upstream_session_for(retry_client, mcp_server, raw_headers)
             async with self._outbound_limit(mcp_server, retry_persistent_session):
@@ -7540,6 +7547,8 @@ class MCPServerManager:
 
         stdio_env: Final = self.build_stdio_env(mcp_server, raw_headers)
 
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
         client: Final = await self.create_mcp_client(
             server=mcp_server,
             mcp_auth_header=server_auth_header,
@@ -7549,6 +7558,7 @@ class MCPServerManager:
             user_api_key_auth=user_api_key_auth,
             raw_headers=raw_headers,
             client_ip=client_ip,
+            slot_lender=get_request_stash(),
         )
         if mcp_server.transport not in (MCPTransport.http, MCPTransport.sse):
             scope_response: Final = get_scope_response()
