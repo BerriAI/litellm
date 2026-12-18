@@ -208,13 +208,32 @@ class CorveilLogger(CustomLogger):
             if conversation.last_seen < cutoff and conversation.retry_at <= now
         )
         for conversation_id in due:
-            conversation = self.conversations.pop(conversation_id)
-            self.buffered_bytes -= conversation.size
-            retry = await self._send(conversation_id, conversation, settings)
-            if retry is not None and self.conversations.setdefault(conversation_id, retry) is retry:
-                self.buffered_bytes += retry.size
+            sent = self.conversations[conversation_id]
+            retry = await self._send(conversation_id, sent, settings)
+            self._settle(conversation_id, sent, retry)
         if self._warned_full and self._has_room(settings):
             self._warned_full = False
+
+    def _settle(self, conversation_id: str, sent: Conversation, retry: Conversation | None) -> None:
+        """
+        Keep or drop a conversation once its upload is answered.
+
+        The conversation stays buffered while it uploads, so a request for the same session that arrives meanwhile
+        joins it instead of starting a conversation of its own. A conversation that grew that way is kept with
+        everything it holds: retried on the schedule of the failed upload, or sent again once it goes quiet.
+        """
+        current: Final = self.conversations.get(conversation_id)
+        if current is None:
+            return
+        if current is not sent:
+            if retry is not None:
+                self.conversations[conversation_id] = replace(current, attempts=retry.attempts, retry_at=retry.retry_at)
+            return
+        if retry is not None:
+            self.conversations[conversation_id] = retry
+            return
+        del self.conversations[conversation_id]
+        self.buffered_bytes -= sent.size
 
     def _has_room(self, settings: CorveilSettings) -> bool:
         return (

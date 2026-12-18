@@ -673,6 +673,103 @@ def test_a_transport_failure_is_retried_later() -> None:
     assert kept.retry_at > clock.now
 
 
+THIRD_QUESTION: Final = "Add that the dashboards move to the new cluster on Monday."
+
+
+class HeldCorveil:
+    """A Corveil that holds every upload open until the test lets it answer, then answers with one status."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.released = asyncio.Event()
+        self.uploads = 0
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        self.uploads += 1
+        await self.released.wait()
+        return httpx.Response(self.status, json={"id": "artifact"})
+
+    def logger(self, clock: Clock) -> CorveilLogger:
+        return CorveilLogger(
+            settings=_settings(),
+            http_client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.handle))),
+            shutdown_client=lambda: httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(self.status))),
+            clock=clock,
+        )
+
+
+def _third_request(replays_history: bool) -> list[dict[str, str]]:
+    third: Final = {"role": "user", "content": THIRD_QUESTION}
+    if not replays_history:
+        return [third]
+    return [
+        {"role": "user", "content": QUESTIONS[0]},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": QUESTIONS[1]},
+        {"role": "assistant", "content": "answer 2"},
+        third,
+    ]
+
+
+async def _a_request_arrives_during_the_upload(
+    logger: CorveilLogger, corveil: HeldCorveil, clock: Clock, conversation_id: str, replays_history: bool
+) -> None:
+    """Flush a quiet conversation, and record one more request for its session while the upload is in flight."""
+    clock.now = SECOND_ANSWERED
+    _two_turns(logger, conversation_id)
+    clock.now = SECOND_ANSWERED + 61
+    flush: Final = asyncio.create_task(logger.flush_idle())
+    for _ in range(500):
+        if corveil.uploads:
+            break
+        await asyncio.sleep(0.01)
+    assert corveil.uploads == 1
+    third: Final = _payload(conversation_id, _third_request(replays_history), "answer 3", clock.now, clock.now + 2)
+    logger.record(third, NAMED)
+    corveil.released.set()
+    await flush
+
+
+@pytest.mark.parametrize("replays_history", [True, False])
+def test_a_request_that_arrives_during_a_failed_upload_is_retried_with_the_earlier_turns(
+    replays_history: bool,
+) -> None:
+    corveil: Final = HeldCorveil(503)
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = corveil.logger(clock)
+
+    asyncio.run(_a_request_arrives_during_the_upload(logger, corveil, clock, "conv-busy", replays_history))
+
+    kept: Final = logger.conversations[_id("conv-busy")]
+    assert [message["content"] for message in kept.messages if message["role"] == "user"] == [
+        *QUESTIONS,
+        THIRD_QUESTION,
+    ]
+    assert kept.calls == 3
+    assert kept.total_tokens == 3 * 28
+    assert kept.attempts == 1
+    assert kept.retry_at > clock.now
+    assert logger.buffered_bytes == kept.size
+
+
+def test_a_request_that_arrives_during_a_successful_upload_is_sent_with_the_next_upload() -> None:
+    corveil: Final = HeldCorveil(201)
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = corveil.logger(clock)
+
+    async def run() -> int:
+        await _a_request_arrives_during_the_upload(logger, corveil, clock, "conv-busy", replays_history=True)
+        calls: Final = logger.conversations[_id("conv-busy")].calls
+        clock.now += 61
+        await logger.flush_idle()
+        return calls
+
+    assert asyncio.run(run()) == 3
+    assert corveil.uploads == 2
+    assert logger.conversations == {}
+    assert logger.buffered_bytes == 0
+
+
 def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
     """The admin ui writes CORVEIL_API_KEY into the proxy's environment, possibly after the logger was built."""
     monkeypatch.delenv("CORVEIL_API_KEY", raising=False)
