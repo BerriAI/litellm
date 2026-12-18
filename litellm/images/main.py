@@ -3,7 +3,7 @@ import contextvars
 import importlib
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Final, Literal, cast, get_type_hints, overload
+from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints, overload
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -85,6 +85,17 @@ _OPTIONAL_STRING_DICT_ADAPTER: Final = TypeAdapter[dict[str, str] | None](dict[s
 _OBJECT_DICT_ADAPTER: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _MAX_RETRIES: Final = TypeAdapter(int)
 _ASYNC_IMAGE_HANDLER_PROVIDERS: Final = frozenset({LlmProviders.REPLICATE.value, LlmProviders.VOLCENGINE.value})
+
+
+_UNSET_IMAGE_GENERATION_TIMEOUT: Final = 600.0
+_TimeoutT = TypeVar("_TimeoutT")
+_UnsetT = TypeVar("_UnsetT")
+
+
+def _seconds_or(timeout: _TimeoutT | str, unset: _UnsetT) -> _TimeoutT | float | _UnsetT:
+    if isinstance(timeout, str):
+        return float(timeout) if timeout.strip() else unset
+    return timeout
 
 
 def _sdk_max_retries(max_retries: object, is_router_call: bool) -> int:
@@ -326,6 +337,7 @@ def image_generation(
     try:
         args: Final = locals()
         requested_api_base: Final = api_base
+        timeout_limit: Final = _seconds_or(timeout, _UNSET_IMAGE_GENERATION_TIMEOUT)
         aimg_generation: Final = kwargs.get("aimg_generation", False)
         litellm_call_id: Final = kwargs.get("litellm_call_id", None)
         logger_fn: Final = kwargs.get("logger_fn", None)
@@ -417,7 +429,7 @@ def image_generation(
             user=user,
             optional_params=optional_params,
             litellm_params={
-                "timeout": timeout,
+                "timeout": timeout_limit,
                 "azure": False,
                 "litellm_call_id": litellm_call_id,
                 "logger_fn": logger_fn,
@@ -510,7 +522,7 @@ def image_generation(
             model_response = azure_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
-                timeout=timeout,
+                timeout=timeout_limit,
                 api_key=api_key,
                 api_base=api_base,
                 azure_ad_token=azure_ad_token,
@@ -576,7 +588,7 @@ def image_generation(
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=litellm_params_dict,
                 logging_obj=litellm_logging_obj,
-                timeout=timeout,
+                timeout=timeout_limit,
                 client=_image_http_handler(supplied_openai_client, call_kwargs.get("client")),
                 _is_async=aimg_generation is True and custom_llm_provider in _ASYNC_IMAGE_HANDLER_PROVIDERS,
                 max_retries=(
@@ -596,7 +608,7 @@ def image_generation(
                 optional_params=optional_params,
                 litellm_params=litellm_params_dict,
                 logging_obj=litellm_logging_obj,
-                timeout=timeout,
+                timeout=timeout_limit,
                 extra_headers=require_attributes(extra_headers, dict[str, str], "keys") if extra_headers else None,
                 client=http_client_of(client),
                 aimg_generation=bool(aimg_generation),
@@ -632,7 +644,7 @@ def image_generation(
             model_response = azure_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
-                timeout=timeout,
+                timeout=timeout_limit,
                 api_key=api_key,
                 api_base=api_base,
                 azure_ad_token=None,
@@ -671,7 +683,7 @@ def image_generation(
             return openai_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
-                timeout=timeout,
+                timeout=timeout_limit,
                 api_key=api_key or dynamic_api_key,
                 api_base=api_base,
                 logging_obj=litellm_logging_obj,
@@ -701,7 +713,7 @@ def image_generation(
             model_response = bedrock_image_generation.image_generation(
                 model=model,
                 prompt=prompt,
-                timeout=timeout,
+                timeout=timeout_limit,
                 logging_obj=litellm_logging_obj,
                 optional_params=optional_params,
                 model_response=model_response,
@@ -732,7 +744,7 @@ def image_generation(
                     model_response=model_response,
                     optional_params=optional_params,
                     logging_obj=litellm_logging_obj,
-                    timeout=timeout,
+                    timeout=timeout_limit,
                     client=async_custom_client,
                 )
             else:
@@ -749,7 +761,7 @@ def image_generation(
                     model_response=model_response,
                     optional_params=optional_params,
                     logging_obj=litellm_logging_obj,
-                    timeout=timeout,
+                    timeout=timeout_limit,
                     client=custom_client,
                 )
         elif custom_llm_provider == LlmProviders.KYMA.value:
@@ -995,6 +1007,7 @@ def image_edit(
     """
     local_vars: Final = locals()
     try:
+        timeout_limit: Final = _seconds_or(timeout, None)
         openai_params: Final = [
             "user",
             "request_timeout",
@@ -1075,7 +1088,7 @@ def image_edit(
                     api_base=str_param(kwargs, "api_base"),
                     optional_params=custom_optional_params,
                     logging_obj=litellm_logging_obj,
-                    timeout=timeout,
+                    timeout=timeout_limit,
                     client=async_custom_client if isinstance(async_custom_client, AsyncHTTPHandler) else None,
                 )
             else:
@@ -1090,7 +1103,7 @@ def image_edit(
                     api_base=str_param(kwargs, "api_base"),
                     optional_params=custom_optional_params,
                     logging_obj=litellm_logging_obj,
-                    timeout=timeout,
+                    timeout=timeout_limit,
                     client=custom_client if isinstance(custom_client, HTTPHandler) else None,
                 )
 
@@ -1204,7 +1217,7 @@ def image_edit(
                 model=model,
                 image=images,
                 prompt=prompt,
-                timeout=timeout,
+                timeout=timeout_limit,
                 logging_obj=litellm_logging_obj,
                 optional_params=image_edit_request_params,
                 model_response=ImageResponse(),
@@ -1227,7 +1240,7 @@ def image_edit(
                 logging_obj=litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=extra_body,
-                timeout=timeout or DEFAULT_REQUEST_TIMEOUT,
+                timeout=timeout_limit or DEFAULT_REQUEST_TIMEOUT,
                 _is_async=_is_async,
                 client=http_client_of(kwargs.get("client")),
             )
@@ -1243,7 +1256,7 @@ def image_edit(
                 image_edit_optional_request_params=image_edit_request_params,
                 litellm_params=litellm_params,
                 logging_obj=litellm_logging_obj,
-                timeout=timeout or DEFAULT_REQUEST_TIMEOUT,
+                timeout=timeout_limit or DEFAULT_REQUEST_TIMEOUT,
                 extra_headers=extra_headers,
                 client=http_client_of(kwargs.get("client")),
                 aimage_edit=_is_async,
@@ -1276,7 +1289,7 @@ def image_edit(
             logging_obj=litellm_logging_obj,
             extra_headers=extra_headers,
             extra_body=extra_body,
-            timeout=timeout or DEFAULT_REQUEST_TIMEOUT,
+            timeout=timeout_limit or DEFAULT_REQUEST_TIMEOUT,
             _is_async=_is_async,
             client=http_client_of(kwargs.get("client")),
         )
