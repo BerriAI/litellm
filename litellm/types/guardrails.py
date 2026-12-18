@@ -1540,6 +1540,7 @@ class Guardrail(TypedDict, total=False):
     policy_template: str | None
     created_at: datetime | None
     updated_at: datetime | None
+    team_id: ReadOnly[object]
 
 
 class guardrailConfig(TypedDict):

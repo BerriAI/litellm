@@ -29,6 +29,7 @@ class _RawExecutor(Protocol):
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
-async def apply_rollup_lock_timeout(transaction: _RawExecutor) -> None:
+async def apply_rollup_lock_timeout(transaction: _RawExecutor, timeout_ms: int | None = None) -> None:
     """Bound the row-lock waits of the open ``transaction`` for the rest of its life."""
-    _ = await transaction.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+    setting: Final = rollup_lock_timeout_setting() if timeout_ms is None else f"{timeout_ms}ms"
+    _ = await transaction.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, setting)

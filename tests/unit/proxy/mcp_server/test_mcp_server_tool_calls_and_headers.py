@@ -6013,7 +6013,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team", "server"])
+@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team", "server", "team-policy", "key-policy"])
 async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     monkeypatch: pytest.MonkeyPatch, selection: str
 ) -> None:
@@ -6022,6 +6022,7 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     from litellm.proxy import proxy_server
     from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
     from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
+    from litellm.proxy.policy_engine import policy_registry
     from litellm.proxy.utils import ProxyLogging
     from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
@@ -6033,9 +6034,15 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     )
     monkeypatch.setattr(litellm, "callbacks", [] if selection == "unguarded" else [guardrail])
     monkeypatch.setattr(proxy_server, "premium_user", True)
-    caller: Final = UserAPIKeyAuth(
-        team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {}
-    )
+    registry: Final = policy_registry.PolicyRegistry()
+    registry.load_policies({"catalog-policy": {"guardrails": {"add": ["team-catalog"]}}})
+    monkeypatch.setattr(policy_registry, "_policy_registry", registry)
+    team_metadata: Final = {
+        "team": {"guardrails": ["team-catalog"]},
+        "team-policy": {"policies": ["catalog-policy"]},
+    }.get(selection, {})
+    key_metadata: Final = {"key-policy": {"policies": ["catalog-policy"]}}.get(selection, {})
+    caller: Final = UserAPIKeyAuth(team_id="team", team_metadata=team_metadata, metadata=key_metadata)
     logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     hook: Final = AsyncMock(wraps=logging.pre_call_hook)
     monkeypatch.setattr(logging, "pre_call_hook", hook)
@@ -6049,7 +6056,7 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
 
     result: Final = await scan_tool_descriptions(tools, server, logging, caller, None)
 
-    selected: Final = selection in ("team", "server")
+    selected: Final = selection in ("team", "server", "team-policy", "key-policy")
     assert result.served == (() if selected else tuple(tools))
     assert tuple(tool.name for tool in result.blocked) == (("add",) if selected else ())
     assert hook.await_count == int(selected)
