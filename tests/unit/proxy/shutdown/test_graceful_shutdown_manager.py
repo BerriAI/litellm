@@ -284,6 +284,15 @@ def test_remaining_budget_before_shutdown(monkeypatch: pytest.MonkeyPatch) -> No
     assert GracefulShutdownManager.remaining(-1, clock=lambda: 100.0) == 0.0
 
 
+@pytest.mark.parametrize("elapsed, expected", [(4, 25), (28.5, 0.5), (29.5, 0), (31, 0)])
+def test_a_read_on_gets_the_shutdown_window_minus_the_time_to_bill(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float, expected: float
+) -> None:
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
+    assert GracefulShutdownManager.read_on_seconds_left(clock=lambda: 100.0 + elapsed) == expected
+
+
 @pytest.mark.parametrize("prestop", [False, True])
 def test_sigterm_stamps_before_chaining_and_restores_server_handler(
     monkeypatch: pytest.MonkeyPatch, prestop: bool

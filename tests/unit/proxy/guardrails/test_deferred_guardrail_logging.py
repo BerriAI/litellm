@@ -731,13 +731,24 @@ _PLAIN_CHAT_STREAM_ENDINGS: Final[Mapping[str, tuple[tuple[str, ...], int, tuple
         "left_mid_stream": (("success",), 0, ()),
     }
 )
+_READ_ON_CHAT_STREAM_ENDINGS: Final = MappingProxyType(
+    {**_PLAIN_CHAT_STREAM_ENDINGS, "left_mid_stream": (("success",), 1, ())}
+)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", tuple(_PLAIN_CHAT_STREAM_ENDINGS))
-@pytest.mark.parametrize("model", ["gpt-4o-mini", _BRIDGED_TO_RESPONSES], ids=["plain_chat", "bridged_to_responses"])
+@pytest.mark.parametrize(
+    ("model", "endings"),
+    [("gpt-4o-mini", _PLAIN_CHAT_STREAM_ENDINGS), (_BRIDGED_TO_RESPONSES, _READ_ON_CHAT_STREAM_ENDINGS)],
+    ids=["plain_chat", "bridged_to_responses"],
+)
 async def test_a_guarded_chat_stream_bridged_to_the_responses_api_logs_and_runs_hooks_like_a_plain_chat_stream(
-    model: str, ending: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    model: str,
+    endings: Mapping[str, tuple[tuple[str, ...], int, tuple[str, ...]]],
+    ending: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stream: Final = await _stream_guarded_chat(model, ending, _REPORTED_USAGE, respx_mock, monkeypatch)
 
@@ -746,12 +757,13 @@ async def test_a_guarded_chat_stream_bridged_to_the_responses_api_logs_and_runs_
         stream.audited,
         stream.failures,
         stream.logging_worker_errors,
-    ) == (*_PLAIN_CHAT_STREAM_ENDINGS[ending], ())
+    ) == (*endings[ending], ())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ending", ["full_read", "left_at_finish", "blocked_with_guardrail_exception", "blocked_with_custom_code_block"]
+    "ending",
+    ["full_read", "left_at_finish", "left_mid_stream", "blocked_with_guardrail_exception", "blocked_with_custom_code_block"],
 )
 @pytest.mark.parametrize(
     ("usage", "billed"),

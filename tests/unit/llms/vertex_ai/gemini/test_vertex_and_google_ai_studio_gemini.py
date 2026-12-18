@@ -14,6 +14,7 @@ import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import chain, pairwise
 from pathlib import Path
 from types import MappingProxyType
@@ -61,6 +62,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.main import vertex_chat_completion
 from litellm.types.llms.base import CachedTokensDetails
+from litellm.types.llms.openai import ResponseIncompleteEvent
 from litellm.types.llms.vertex_ai import GeminiFinishReason, RequestBody, UsageMetadata
 from litellm.types.utils import ChoiceLogprobs, ModelInfo, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import CustomStreamWrapper
@@ -9305,6 +9307,103 @@ def test_ai_studio_service_tier_header_outranks_traffic_type(
     )
 
     assert getattr(response, "service_tier", None) == served_tier
+
+
+def _gemini_4_stream_frame(text: str, usage_metadata: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}],
+        "usageMetadata": dict(usage_metadata),
+        "modelVersion": "gemini-4-neon",
+        "responseId": "gemini-4-stream",
+    }
+
+
+def _parsed_gemini_stream_chunk(chunk: dict[str, object]) -> ModelResponseStream:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
+
+    logging_obj: Final = Logging(
+        model="gemini-4-neon",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(timezone.utc),
+        litellm_call_id="gemini-4-stream",
+        function_id="gemini-4-stream",
+    )
+    logging_obj.update_environment_variables(
+        model="gemini-4-neon", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "gemini"}
+    )
+    return ModelResponseIterator(streaming_response=[], sync_stream=True, logging_obj=logging_obj).chunk_parser(chunk)
+
+
+def test_gemini_stream_chunk_without_token_counts_reports_no_usage_but_keeps_its_traffic_type():
+    uncounted: Final = _parsed_gemini_stream_chunk(_gemini_4_stream_frame("For forty-", {"trafficType": "ON_DEMAND"}))
+    counted: Final = _parsed_gemini_stream_chunk(
+        _gemini_4_stream_frame(
+            "two years",
+            {"promptTokenCount": 12, "candidatesTokenCount": 3, "totalTokenCount": 15, "trafficType": "ON_DEMAND"},
+        )
+    )
+
+    assert getattr(uncounted, "usage", None) is None
+    assert uncounted._hidden_params["provider_specific_fields"]["traffic_type"] == "ON_DEMAND"
+    assert getattr(uncounted, "service_tier", None) == getattr(counted, "service_tier", None) == "default"
+    assert (counted.usage.prompt_tokens, counted.usage.completion_tokens, counted.usage.total_tokens) == (12, 3, 15)
+
+
+class _GeminiStreamCutBeforeItsUsage(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for text in ("For forty-", "two years the lighthouse keeper"):
+            yield f"data: {json.dumps(_gemini_4_stream_frame(text, {'trafficType': 'ON_DEMAND'}))}\r\n\r\n".encode()
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _partial_of_a_gemini_responses_stream_cut_after_its_first_delta(
+    respx_mock: respx.MockRouter,
+) -> ResponseIncompleteEvent | None:
+    respx_mock.post(url__regex=r".*gemini-4-neon:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            200, stream=_GeminiStreamCutBeforeItsUsage(), headers={"content-type": "text/event-stream"}
+        )
+    )
+    stream: Final = await litellm.aresponses(
+        model="gemini/gemini-4-neon",
+        input="Tell me a story about a lighthouse keeper.",
+        stream=True,
+        api_key="test-api-key",
+    )
+    try:
+        _ = [event async for event in _events_through_the_first_text_delta(stream)]
+        return stream.partial_response_on_disconnect()
+    finally:
+        await stream.aclose()
+
+
+async def _events_through_the_first_text_delta(stream: AsyncIterator[object]) -> AsyncIterator[object]:
+    async for event in stream:
+        yield event
+        if getattr(event, "type", None) == "response.output_text.delta":
+            return
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.asyncio
+async def test_cut_gemini_responses_stream_bills_its_streamed_tokens_when_the_chunks_carry_no_counts(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted: Final = await _partial_of_a_gemini_responses_stream_cut_after_its_first_delta(respx_mock)
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    uncounted: Final = await _partial_of_a_gemini_responses_stream_cut_after_its_first_delta(respx_mock)
+
+    assert counted is not None and counted.response.usage is not None
+    assert counted.response.usage.input_tokens > 0
+    assert counted.response.usage.output_tokens > 0
+    assert uncounted is not None and uncounted.response.output
 
 
 def test_vertex_ai_usage_metadata_with_video_tokens_in_prompt():
