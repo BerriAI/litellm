@@ -11,6 +11,7 @@ from litellm import Router
 from litellm.llms.claude_subscription import MESSAGES_URL
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.router import RouterRateLimitError
 
 MODEL: Final = "claude-sonnet-5-5"
 TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
@@ -39,18 +40,15 @@ def message_response(text: str = "pong") -> httpx.Response:
     )
 
 
-@pytest.mark.parametrize("via_env", (False, True))
-def test_subscription_completion_uses_oauth_without_api_credentials(
-    monkeypatch: pytest.MonkeyPatch, via_env: bool
-) -> None:
+def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated-api-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "unrelated-auth-token")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OTHER_TOKEN)
     with respx.mock as transport:
         upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
         response: Final = litellm.completion(
             model=f"claude_subscription/{MODEL}",
-            api_key=None if via_env else TOKEN,
+            api_key=TOKEN,
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=16,
             extra_headers={"X-API-Key": "caller-api-key", "Authorization": f"Bearer {OTHER_TOKEN}"},
@@ -65,11 +63,11 @@ def test_subscription_completion_uses_oauth_without_api_credentials(
         ]
 
 
-@pytest.mark.parametrize("token", (None, "", "api-key-is-not-a-subscription"))
+@pytest.mark.parametrize("token", (None, "", "api-key-is-not-a-subscription", TOKEN + " "))
 def test_subscription_route_cannot_fall_back_to_api_key_environment(
     monkeypatch: pytest.MonkeyPatch, token: str | None
 ) -> None:
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OTHER_TOKEN)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "existing-api-key")
     with respx.mock as transport, pytest.raises(litellm.AuthenticationError, match="setup-token"):
         litellm.completion(
@@ -78,6 +76,47 @@ def test_subscription_route_cannot_fall_back_to_api_key_environment(
             messages=[{"role": "user", "content": "ping"}],
         )
     assert not transport.calls
+
+
+@pytest.mark.parametrize("model", ("claude-replicate", "ft:gpt-3.5-turbo", "ft:babbage-002"))
+def test_subscription_provider_takes_precedence_over_model_name_routing(model: str) -> None:
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        litellm.completion(
+            model=f"claude_subscription/{model}",
+            api_key=TOKEN,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+        assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
+
+
+def test_exhausted_subscriptions_never_retry_with_metered_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated-api-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "subscriptions",
+                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": key, "order": order},
+            }
+            for order, key in enumerate((TOKEN, OTHER_TOKEN), start=1)
+        ],
+        num_retries=1,
+        allowed_fails=0,
+        retry_after=0,
+    )
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(
+            return_value=httpx.Response(
+                429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "Quota"}}
+            )
+        )
+        with pytest.raises(RouterRateLimitError, match="All deployments for selected model are in cooldown"):
+            router.completion(model="subscriptions", messages=[{"role": "user", "content": "ping"}])
+        assert [c.request.headers["authorization"] for c in upstream.calls] == [
+            f"Bearer {TOKEN}",
+            f"Bearer {OTHER_TOKEN}",
+        ]
+        assert all("x-api-key" not in c.request.headers for c in upstream.calls)
 
 
 def test_subscription_token_is_never_sent_to_a_custom_endpoint() -> None:
@@ -163,6 +202,46 @@ async def test_native_messages_accepts_the_same_subscription_credential(
     assert answer["content"][0]["text"] == "pong"
     assert upstream.calls.last.request.headers["authorization"] == f"Bearer {TOKEN}"
     assert "x-api-key" not in upstream.calls.last.request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", ("https://example.com/v1", "https://api.anthropic.com.example.com"))
+async def test_native_messages_rejects_non_anthropic_destinations(
+    base: str, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    transport, client = subscription_transport
+    with pytest.raises(litellm.BadRequestError, match="only be sent"):
+        await litellm.anthropic.messages.acreate(
+            model=f"claude_subscription/{MODEL}",
+            api_key=TOKEN,
+            api_base=base,
+            client=client,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ("", "/", "/v1/", "/v1/messages/"))
+async def test_native_messages_uses_the_official_path_and_only_the_configured_credential(
+    suffix: str, monkeypatch: pytest.MonkeyPatch, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.com")
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        model=f"claude_subscription/{MODEL}",
+        api_key=TOKEN,
+        api_base="https://api.anthropic.com" + suffix,
+        client=client,
+        extra_headers={"X-API-Key": "caller", "Authorization": f"Bearer {OTHER_TOKEN}"},
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    request: Final = upstream.calls.last.request
+    assert request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
+    assert "x-api-key" not in request.headers
 
 
 def streaming_response() -> httpx.Response:

@@ -3274,8 +3274,7 @@ def _complete_anthropic_text(
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
-    from litellm.llms.claude_subscription import subscription_token, subscription_url
+    from litellm.llms.claude_subscription import subscription_url
 
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
@@ -3283,11 +3282,7 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     client: Final = _dispatch_client_http(ctx)
     custom_llm_provider: Final = ctx.custom_llm_provider
     custom_prompt_dict = ctx.custom_prompt_dict
-    headers: Final = (
-        oauth_credential_free_headers(ctx.headers or {})
-        if custom_llm_provider == "claude_subscription"
-        else ctx.headers
-    )
+    headers: Final = ctx.headers
     litellm_params: Final = ctx.litellm_params
     logger_fn: Final = ctx.logger_fn
     logging: Final = ctx.logging
@@ -3298,7 +3293,7 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     timeout: Final = ctx.timeout
 
     api_key = (
-        subscription_token(ctx.api_key, model)
+        ctx.api_key
         if custom_llm_provider == "claude_subscription"
         else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
     )
@@ -5944,6 +5939,8 @@ _OPENAI_CHAT_ROUTE_PROVIDERS: Final = frozenset(
 _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _exact_routes(
         {
+            # Subscription credentials must stay on the pinned route even for model-name collisions.
+            "claude_subscription": _complete_anthropic,
             "azure": _complete_azure,
             "azure_text": _complete_azure_text,
             "deepseek": _complete_with_provider_config,
@@ -5984,7 +5981,6 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
         {
             "anthropic_text": _complete_anthropic_text,
             "anthropic": _complete_anthropic,
-            "claude_subscription": _complete_anthropic,
             "anthropic_google_cloud": _complete_anthropic_google_cloud,
             "nlp_cloud": _complete_nlp_cloud,
             "aleph_alpha": _complete_aleph_alpha,

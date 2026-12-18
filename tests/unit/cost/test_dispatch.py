@@ -3876,7 +3876,7 @@ def _cost_on_a_deployment_of_a_catalog_model(
                     completion_tokens=200,
                     total_tokens=1200,
                     server_tool_use=ServerToolUse(web_search_requests=2),
-                )
+                ),
             ),
             id="another-providers-catalog-row-and-a-web-search-fee-of-its-own",
         ),
@@ -17173,3 +17173,30 @@ def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> Non
         prompt_tokens=1000,
         completion_tokens=100,
     ) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("signals", "api_rates", "expected"),
+    (
+        ({"status": "allowed"}, False, (0.0, 0.0)),
+        ({"status": "allowed", "overage-status": "allowed"}, False, (0.0, 0.0)),
+        ({"overage-in-use": "true"}, False, (0.002, 0.001)),
+        ({"status": "rejected", "overage-status": "allowed_warning"}, False, (0.002, 0.001)),
+        ({"status": "allowed"}, True, (0.002, 0.001)),
+    ),
+)
+def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
+    signals: Mapping[str, str], api_rates: bool, expected: tuple[float, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    response: Final = litellm.ModelResponse(model="claude-sonnet-5-5")
+    response._hidden_params["additional_headers"] = {
+        f"llm_provider-anthropic-ratelimit-unified-{key}": value for key, value in signals.items()
+    }
+    assert cost_per_token(
+        model="claude_subscription/claude-sonnet-5-5",
+        custom_llm_provider="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        response=response,
+    ) == pytest.approx(expected)
