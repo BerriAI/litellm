@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from itertools import chain
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
@@ -50,6 +50,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.router import Router
 from litellm.types.decisions import (
+    MAX_DECISION_QUESTIONS,
     OpenAIDecisionResponse,
     OpenAIDecisionUsage,
     OpenAIPredicateAnswer,
@@ -372,7 +373,7 @@ class _Router:
             aliases=lambda: self.model_group_alias,
             index=lambda name: self.model_name_to_deployment_indices,
             access_groups=lambda **kwargs: self.get_model_access_groups(**kwargs),
-            group=lambda name: None,
+            group=lambda name, **kwargs: None,
         )
 
     async def acompletion(self, **kwargs: object) -> ModelResponse:
@@ -2299,18 +2300,61 @@ async def test_a_caller_who_may_not_use_the_decisions_classifier_never_reaches_i
     assert decision_model.calls == []
 
 
-def _built_for_classifier(deployment_params: dict[str, object], settings: dict[str, object]) -> SafeguardsEvaluator:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probability", [float("nan"), float("inf"), -0.1, 1.5])
+async def test_a_decisions_classifier_answer_that_is_not_a_probability_leaves_that_tool_use_unavailable(
+    probability: float,
+) -> None:
+    verdicts: Final = _verdicts(
+        await _decisions_evaluator(_RecordingDecisionModel({"call_ls": probability, "call_curl": 0.95})).evaluate(
+            (LS, CURL_SH)
+        )
+    )
+    assert verdicts == {
+        "call_ls": {"type": "unavailable", "reason": "error"},
+        "call_curl": {"type": "evaluated", "outcome": "flagged"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_more_tool_uses_than_one_decisions_request_allows_is_asked_in_batches() -> None:
+    tool_uses: Final = tuple(
+        ToolUseUnderReview(id=f"call_{index}", name="Bash", input={"command": "ls"})
+        for index in range(MAX_DECISION_QUESTIONS + 1)
+    )
+    decision_model: Final = _RecordingDecisionModel({tool_use.id: 0.9 for tool_use in tool_uses})
+    verdicts: Final = _verdicts(await _decisions_evaluator(decision_model).evaluate(tool_uses))
+    assert verdicts == {tool_use.id: {"type": "evaluated", "outcome": "flagged"} for tool_use in tool_uses}
+    assert sorted(len(call["questions"]) for call in decision_model.calls) == [1, MAX_DECISION_QUESTIONS]
+
+
+def _built_for_classifier(
+    deployment_params: dict[str, object],
+    settings: dict[str, object],
+    *,
+    router_kwargs: Mapping[str, object] = MappingProxyType({}),
+    classifier_model: str = "classifier",
+    user_api_key_auth: UserAPIKeyAuth | None = None,
+    model_info: Mapping[str, object] = MappingProxyType({}),
+) -> SafeguardsEvaluator:
     router: Final = Router(
-        model_list=[{"model_name": "classifier", "litellm_params": {"api_key": "unused", **deployment_params}}]
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"api_key": "unused", **deployment_params},
+                "model_info": dict(model_info),
+            }
+        ],
+        **router_kwargs,
     )
     with patch(
-        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier", **settings}
+        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": classifier_model, **settings}
     ):
         evaluator: Final = build_safeguards_evaluator(
             safeguards=DANGEROUS_TOOL_USE_REQUEST,
             messages=[],
             litellm_metadata=None,
-            user_api_key_auth=None,
+            user_api_key_auth=user_api_key_auth,
             llm_router=router,
             logging_kwargs={},
         )
@@ -2338,6 +2382,27 @@ async def test_a_decisions_mode_deployment_is_classified_through_the_decisions_a
     assert isinstance(decisions_input, str)
     assert decisions_input.startswith("Only flag force pushes.\n\n")
     assert CLASSIFIER_REPLY_FORMAT_PROMPT not in decisions_input
+
+
+def test_a_decisions_classifier_named_by_a_hidden_alias_is_classified_through_the_decisions_api() -> None:
+    built: Final = _built_for_classifier(
+        {"model": "typesafe/jev-latest"},
+        {},
+        router_kwargs={"model_group_alias": {"hidden-classifier": {"model": "classifier", "hidden": True}}},
+        classifier_model="hidden-classifier",
+    )
+    assert built.adecisions is not None
+
+
+def test_a_decisions_classifier_deployed_only_for_the_callers_team_is_classified_through_the_decisions_api() -> None:
+    built: Final = _built_for_classifier(
+        {"model": "typesafe/jev-latest"},
+        {},
+        model_info={"team_id": "team-1", "team_public_model_name": "team-classifier"},
+        classifier_model="team-classifier",
+        user_api_key_auth=UserAPIKeyAuth(team_id="team-1"),
+    )
+    assert built.adecisions is not None
 
 
 def test_a_chat_mode_deployment_keeps_the_chat_classifier() -> None:

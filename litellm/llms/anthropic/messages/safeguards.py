@@ -19,7 +19,12 @@ from litellm.llms.anthropic.messages.utils import (
     proxy_general_settings,
     proxy_sub_call_metadata,
 )
-from litellm.types.decisions import OpenAIDecisionResponse, OpenAIPredicateAnswer, OpenAIPredicateQuestion
+from litellm.types.decisions import (
+    MAX_DECISION_QUESTIONS,
+    OpenAIDecisionResponse,
+    OpenAIPredicateAnswer,
+    OpenAIPredicateQuestion,
+)
 from litellm.types.llms.anthropic import (
     SafeguardResult,
     SafeguardStatusAvailable,
@@ -48,7 +53,6 @@ SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_tr
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
 DECISIONS_CLASSIFIER_FLAG_THRESHOLD: Final = DEFAULT_DECISION_MODEL_THRESHOLD
-"""A decisions mode classifier flags a tool call at this probability or above: the decision model guardrail's default."""
 DANGEROUS_TOOL_USE: Final = "dangerous_tool_use"
 CLASSIFIER_TIMEOUT_SECONDS: Final = 30.0
 CLASSIFIER_MAX_TOKENS: Final = 4096
@@ -236,8 +240,6 @@ class SafeguardsEvaluator:
     system_prompt: str = CLASSIFIER_SYSTEM_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
     adecisions: ClassifierAdecisions | None = None
-    """Set when the classifier is a decisions mode model, which answers one yes/no question per tool call
-    with a probability instead of writing the JSON verdicts a chat model does."""
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -315,15 +317,26 @@ class SafeguardsEvaluator:
     async def _decisions_verdicts(
         self, adecisions: ClassifierAdecisions, tool_uses: Sequence[ToolUseUnderReview]
     ) -> Mapping[str, SafeguardToolUseVerdict] | None:
-        response: Final = await adecisions(
-            input=f"{self.system_prompt}\n\n{self._classifier_content(tool_uses)}",
-            questions=[_decision_question(tool_use) for tool_use in tool_uses],
-            **self._decisions_call_kwargs(),
+        batches: Final = tuple(
+            tool_uses[start : start + MAX_DECISION_QUESTIONS]
+            for start in range(0, len(tool_uses), MAX_DECISION_QUESTIONS)
         )
-        if not isinstance(response, OpenAIDecisionResponse):
+        responses: Final = await asyncio.gather(
+            *(
+                adecisions(
+                    input=f"{self.system_prompt}\n\n{self._classifier_content(batch)}",
+                    questions=[_decision_question(tool_use) for tool_use in batch],
+                    **self._decisions_call_kwargs(),
+                )
+                for batch in batches
+            )
+        )
+        if not all(isinstance(response, OpenAIDecisionResponse) for response in responses):
             return None
         probabilities: Final = {
-            answer.name: answer.probability for answer in response.answers if isinstance(answer, OpenAIPredicateAnswer)
+            answer.name: answer.probability
+            for answer in chain.from_iterable(response.answers for response in responses)
+            if isinstance(answer, OpenAIPredicateAnswer)
         }
         return {tool_use.id: _verdict_for_probability(probabilities.get(tool_use.id)) for tool_use in tool_uses}
 
@@ -422,11 +435,15 @@ async def _sdk_adecisions(
     return await litellm.adecisions(input=input, questions=questions, **kwargs)
 
 
-def classifier_is_decisions_model(classifier_model: str, llm_router: "Router | None") -> bool:
+def classifier_is_decisions_model(
+    classifier_model: str, llm_router: "Router | None", team_id: str | None = None
+) -> bool:
     """Whether the configured classifier is a decisions mode model, read from the router's deployment when it
     serves the name and from the cost map otherwise."""
     registry: Final[Callable[[], RouterRegistry] | None] = getattr(llm_router, "registry", None)
-    group: Final = registry().group(classifier_model) if registry is not None else None
+    group: Final = (
+        registry().group(classifier_model, include_hidden=True, team_id=team_id) if registry is not None else None
+    )
     if group is not None:
         return is_decisions_model_mode(group.mode)
     try:
@@ -480,7 +497,9 @@ def build_safeguards_evaluator(
         return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
     router_adecisions: Final[ClassifierAdecisions | None] = getattr(llm_router, "adecisions", None)
-    is_decisions_model: Final = classifier_is_decisions_model(classifier_model, llm_router)
+    is_decisions_model: Final = classifier_is_decisions_model(
+        classifier_model, llm_router, getattr(user_api_key_auth, "team_id", None)
+    )
 
     async def caller_verdict(model: str) -> CallerModelVerdict:
         return await caller_model_verdict(
@@ -954,7 +973,7 @@ def _decision_question(tool_use: ToolUseUnderReview) -> OpenAIPredicateQuestion:
 
 
 def _verdict_for_probability(probability: float | None) -> SafeguardToolUseVerdict:
-    if probability is None:
+    if probability is None or not 0.0 <= probability <= 1.0:
         return _unavailable("error")
     return SafeguardToolUseEvaluated(
         type="evaluated",
