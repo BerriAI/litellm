@@ -189,7 +189,9 @@ def test_a_utf8_keywords_file_is_enforced_when_the_locale_encoding_is_not_utf8(t
     keyword_file: Final = tmp_path / "keywords.txt"
     keyword_file.write_text("敏感词\n", encoding="utf-8")
     script: Final = (
-        "import sys, litellm\n"
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "import litellm\n"
         "from fastapi import HTTPException\n"
         "from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords\n"
         "litellm.banned_keywords_list = sys.argv[1]\n"
@@ -200,7 +202,7 @@ def test_a_utf8_keywords_file_is_enforced_when_the_locale_encoding_is_not_utf8(t
     )
 
     result: Final = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8=0", "-c", script, str(keyword_file)],
+        [sys.executable, "-I", "-X", "utf8=0", "-c", script, str(keyword_file), str(Path(litellm.__file__).parents[1])],
         env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
         text=True,
@@ -222,14 +224,27 @@ def test_a_byte_order_mark_in_the_keywords_file_is_not_part_of_the_first_keyword
     assert blocked.value.detail == {"error": "Keyword banned. Keyword=badword"}
 
 
+@pytest.mark.parametrize("keyword", ["敏感词", "洗钱"], ids=["not valid utf-8", "also valid utf-8"])
 def test_a_keywords_file_in_the_locale_encoding_is_still_enforced(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keyword: str
 ) -> None:
     keyword_file: Final = tmp_path / "keywords.txt"
-    keyword_file.write_text("敏感词\n", encoding="cp936")
+    keyword_file.write_text(f"{keyword}\n", encoding="cp936")
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp936")
     monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
 
     with pytest.raises(HTTPException) as blocked:
-        ENTERPRISE_BannedKeywords().test_violation("这里有敏感词")
-    assert blocked.value.detail == {"error": "Keyword banned. Keyword=敏感词"}
+        ENTERPRISE_BannedKeywords().test_violation(f"这里有{keyword}")
+    assert blocked.value.detail == {"error": f"Keyword banned. Keyword={keyword}"}
+
+
+def test_a_keywords_file_that_no_encoding_can_read_fails_with_the_encodings_tried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    keyword_file: Final = tmp_path / "keywords.txt"
+    keyword_file.write_bytes(b"\xff\xff\n")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp936")
+    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
+
+    with pytest.raises(Exception, match="not valid UTF-8 or cp936"):
+        ENTERPRISE_BannedKeywords()

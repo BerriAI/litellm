@@ -8,7 +8,7 @@
 
 
 import locale
-from typing import Literal
+from typing import Final, Literal
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -22,13 +22,26 @@ from litellm._logging import verbose_proxy_logger
 from fastapi import HTTPException
 
 
-def _read_keyword_file(path: str) -> str:
+def _read_as(path: str, encoding: str) -> str | None:
     try:
-        with open(path, encoding="utf-8-sig") as file:
+        with open(path, encoding=encoding) as file:
             return file.read()
     except UnicodeDecodeError:
-        with open(path, encoding=locale.getpreferredencoding(False)) as file:
-            return file.read()
+        return None
+
+
+def _read_keyword_file(path: str) -> list[str]:
+    """
+    The file has no declared encoding, and some byte sequences are valid in both UTF-8 and a legacy
+    code page, so every reading that decodes is enforced rather than guessing one and dropping the other.
+    """
+    locale_encoding: Final = locale.getpreferredencoding(False)
+    readings: Final = [
+        text for encoding in ("utf-8-sig", locale_encoding) if (text := _read_as(path, encoding)) is not None
+    ]
+    if not readings:
+        raise ValueError(f"the file is not valid UTF-8 or {locale_encoding}")
+    return list(dict.fromkeys(line for text in readings for line in text.split("\n")))
 
 
 class ENTERPRISE_BannedKeywords(CustomLogger):
@@ -47,7 +60,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
         if isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
-                self.banned_keywords_list = _read_keyword_file(banned_keywords_list).split("\n")
+                self.banned_keywords_list = _read_keyword_file(banned_keywords_list)
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
