@@ -1,4 +1,4 @@
-"""LIT-11869: the function_call, custom_tool_call and tool_search_call items already in a /v1/responses
+"""LIT-11869: the function_call, custom_tool_call, tool_search_call and mcp_call items already in a /v1/responses
 ``input`` reach every request guardrail, as an earlier assistant tool call on /v1/chat/completions does.
 
 One two-worker proxy carries every guardrail below. The provider, Presidio, PANW and Bedrock are wire
@@ -45,6 +45,7 @@ FILTER_OBSERVE: Final = "history-filter-observe"
 FILTER_DURING: Final = "history-filter-during"
 PANW_LATEST: Final = "history-panw-latest-role"
 BEDROCK_TOOL_TEXT: Final = "history-bedrock-tool-text"
+BEDROCK_LATEST: Final = "history-bedrock-latest-role"
 CODE_REDACTS: Final = "history-code-redacts"
 CODE_DROPS: Final = "history-code-drops"
 CODE_RESHAPES: Final = "history-code-reshapes"
@@ -264,16 +265,22 @@ def _config(directory: Path, provider: Wire, analyzer: Wire, anonymizer: Wire, p
             profile_name="synthetic-profile",
             experimental_use_latest_role_message_only=True,
         ),
-        _guardrail(
-            BEDROCK_TOOL_TEXT,
-            guardrail="bedrock",
-            guardrailIdentifier=BEDROCK_ID,
-            guardrailVersion="DRAFT",
-            scan_tool_calls_as_text=True,
-            aws_region_name="us-east-1",
-            aws_access_key_id="synthetic-guardrail-access-key",
-            aws_secret_access_key="synthetic-guardrail-secret",
-            aws_bedrock_runtime_endpoint=bedrock.url,
+        *(
+            _guardrail(
+                name,
+                guardrail="bedrock",
+                guardrailIdentifier=BEDROCK_ID,
+                guardrailVersion="DRAFT",
+                aws_region_name="us-east-1",
+                aws_access_key_id="synthetic-guardrail-access-key",
+                aws_secret_access_key="synthetic-guardrail-secret",
+                aws_bedrock_runtime_endpoint=bedrock.url,
+                **{setting: True},
+            )
+            for name, setting in (
+                (BEDROCK_TOOL_TEXT, "scan_tool_calls_as_text"),
+                (BEDROCK_LATEST, "experimental_use_latest_role_message_only"),
+            )
         ),
         _guardrail(CODE_REDACTS, guardrail="custom_code", custom_code=_REDACTS),
         _guardrail(CODE_DROPS, guardrail="custom_code", custom_code=_DROPS),
@@ -373,6 +380,18 @@ def _tool_search(call_id: str, arguments: JsonValue) -> dict[str, JsonValue]:
     }
 
 
+def _mcp_call(arguments: str, output: str = "done") -> dict[str, JsonValue]:
+    return {
+        "type": "mcp_call",
+        "id": "mcp_1",
+        "server_label": "docs",
+        "name": "lookup",
+        "arguments": arguments,
+        "output": output,
+        "error": None,
+    }
+
+
 def _one_body(rig: Rig, marker: str) -> dict[str, JsonValue]:
     bodies: Final = [body for body in rig.sent() if marker in json.dumps(body)]
     assert len(bodies) == 1, bodies
@@ -394,6 +413,7 @@ def _pii_history(marker: str) -> list[JsonValue]:
         _custom_output("ctc_1"),
         _tool_search("ts_1", {"query": f"contacts for {EMAIL}"}),
         _tool_search("ts_2", f"find {EMAIL}"),
+        _mcp_call(json.dumps({"person": EMAIL}), f"{EMAIL} answers on {PHONE}"),
         _user(f"{marker} who did you send it to?"),
     ]
 
@@ -415,6 +435,9 @@ def test_presidio_masks_every_earlier_tool_call_kind_before_the_provider_sees_it
         ("ts_1", {"query": "contacts for <EMAIL_ADDRESS>"}),
         ("ts_2", "find <EMAIL_ADDRESS>"),
     ]
+    assert _items(sent, "mcp_call") == [
+        _mcp_call(json.dumps({"person": "<EMAIL_ADDRESS>"}), "<EMAIL_ADDRESS> answers on <PHONE_NUMBER>")
+    ]
     items: Final = sent["input"]
     assert isinstance(items, list)
     assert [object_value(item).get("type") or object_value(item).get("role") for item in items] == [
@@ -425,6 +448,7 @@ def test_presidio_masks_every_earlier_tool_call_kind_before_the_provider_sees_it
         "custom_tool_call_output",
         "tool_search_call",
         "tool_search_call",
+        "mcp_call",
         "user",
     ]
 
@@ -550,7 +574,9 @@ FRUIT_CALLS: Final[Mapping[str, JsonValue]] = {
     "function_call": _function_call("call_1", json.dumps({"note": f"buy {FRUIT}"})),
     "custom_tool_call": _custom_call("ctc_1", f"echo {FRUIT}"),
     "tool_search_call": _tool_search("ts_1", {"query": f"{FRUIT} shops"}),
+    "mcp_call": _mcp_call(json.dumps({"note": f"buy {FRUIT}"})),
 }
+FRUIT_IN_MCP_RESULT: Final = _mcp_call("{}", f"{FRUIT} in stock")
 
 
 def test_content_filter_blocks_an_input_that_holds_only_an_earlier_tool_call(rig: Rig) -> None:
@@ -560,10 +586,10 @@ def test_content_filter_blocks_an_input_that_holds_only_an_earlier_tool_call(rig
     assert status == 400, text
 
 
-@pytest.mark.parametrize("kind", list(FRUIT_CALLS))
-def test_content_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig, kind: str) -> None:
+@pytest.mark.parametrize("item", [*FRUIT_CALLS.values(), FRUIT_IN_MCP_RESULT], ids=[*FRUIT_CALLS, "mcp_call result"])
+def test_content_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig, item: JsonValue) -> None:
     marker: Final = uuid.uuid4().hex
-    status, text = _blocked_then_control(rig, FILTER_BLOCK, [_user("go"), FRUIT_CALLS[kind], _user(marker)], marker)
+    status, text = _blocked_then_control(rig, FILTER_BLOCK, [_user("go"), item, _user(marker)], marker)
     assert status == 400, text
     assert FRUIT in text, text
 
@@ -579,11 +605,16 @@ def test_content_filter_mask_rewrites_earlier_tool_calls_in_their_own_type(rig: 
     ]
     assert [item["input"] for item in _items(sent, "custom_tool_call")] == ["echo [KEYWORD_REDACTED]"]
     assert [item["arguments"] for item in _items(sent, "tool_search_call")] == [{"query": "[KEYWORD_REDACTED] shops"}]
+    assert _items(sent, "mcp_call") == [_mcp_call(json.dumps({"note": "buy [KEYWORD_REDACTED]"}))]
 
 
-def test_a_during_call_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig) -> None:
-    items: Final = [_user("go"), FRUIT_CALLS["function_call"], _output("call_1"), _user("and now?")]
-    status, text = rig.responses(FILTER_DURING, items)
+@pytest.mark.parametrize(
+    "earlier",
+    [[FRUIT_CALLS["function_call"], _output("call_1")], [FRUIT_IN_MCP_RESULT]],
+    ids=["function_call", "mcp_call result"],
+)
+def test_a_during_call_filter_blocks_a_word_inside_an_earlier_tool_call(rig: Rig, earlier: list[JsonValue]) -> None:
+    status, text = rig.responses(FILTER_DURING, [_user("go"), *earlier, _user("and now?")])
     assert status == 400, text
 
 
@@ -607,30 +638,36 @@ def test_two_guardrails_both_rewrite_the_same_earlier_tool_call(rig: Rig) -> Non
 def test_a_tool_results_only_guardrail_still_leaves_earlier_tool_calls_alone(rig: Rig) -> None:
     marker: Final = uuid.uuid4().hex
     status, text = rig.responses(
-        FILTER_RESULTS_ONLY, [_user("go"), FRUIT_CALLS["function_call"], _output("call_1"), _user(marker)]
+        FILTER_RESULTS_ONLY,
+        [_user("go"), FRUIT_CALLS["function_call"], _output("call_1"), FRUIT_CALLS["mcp_call"], _user(marker)],
     )
     assert status == 200, text
     sent: Final = _one_body(rig, marker)
     assert [item["arguments"] for item in _items(sent, "function_call")] == [json.dumps({"note": f"buy {FRUIT}"})]
-    blocked: Final = rig.responses(
-        FILTER_RESULTS_ONLY,
-        [_user("go"), _function_call("call_1", "{}"), _output("call_1", f"{FRUIT} in stock"), _user("x")],
-    )
-    assert blocked[0] == 400, blocked[1]
+    assert _items(sent, "mcp_call") == [FRUIT_CALLS["mcp_call"]]
+    for flagged in (
+        [_function_call("call_1", "{}"), _output("call_1", f"{FRUIT} in stock")],
+        [FRUIT_IN_MCP_RESULT],
+    ):
+        blocked = rig.responses(FILTER_RESULTS_ONLY, [_user("go"), *flagged, _user("x")])
+        assert blocked[0] == 400, blocked[1]
 
 
 def _panw_prompts(rig: Rig) -> list[str]:
     return [str(json.loads(request.body)["contents"][0].get("prompt")) for request in rig.panw.drain()]
 
 
-def test_panw_latest_role_only_also_scans_earlier_tool_calls(rig: Rig) -> None:
+@pytest.mark.parametrize("kind", ["function_call", "mcp_call"])
+def test_panw_latest_role_only_also_scans_earlier_tool_calls(rig: Rig, kind: str) -> None:
     marker: Final = uuid.uuid4().hex
     arguments: Final = json.dumps({"city": "Paris"})
     latest: Final = f"{marker} and the weather?"
-    status, text = rig.responses(
-        PANW_LATEST,
-        [_user("first turn"), _function_call("call_1", arguments, "lookup"), _output("call_1"), _user(latest)],
+    earlier: Final = (
+        [_mcp_call(arguments)]
+        if kind == "mcp_call"
+        else [_function_call("call_1", arguments, "lookup"), _output("call_1")]
     )
+    status, text = rig.responses(PANW_LATEST, [_user("first turn"), *earlier, _user(latest)])
     assert status == 200, text
     assert _panw_prompts(rig) == [latest, f"lookup\n{arguments}"]
     assert len([body for body in rig.sent() if marker in json.dumps(body)]) == 1
@@ -647,7 +684,7 @@ def test_panw_latest_role_only_blocks_a_flagged_earlier_tool_call(rig: Rig) -> N
     assert status == 400, text
 
 
-@pytest.mark.parametrize("kind", ["function_call", "tool_search_call"])
+@pytest.mark.parametrize("kind", ["function_call", "tool_search_call", "mcp_call"])
 def test_bedrock_tool_text_scan_blocks_a_flagged_earlier_tool_call(rig: Rig, kind: str) -> None:
     marker: Final = uuid.uuid4().hex
     status, text = _blocked_then_control(
@@ -661,8 +698,9 @@ def test_bedrock_tool_text_scan_blocks_a_flagged_earlier_tool_call(rig: Rig, kin
     [
         (_function_call("call_1", json.dumps({"to": STREET})), json.dumps({"to": "{ADDRESS}"})),
         (_tool_search("ts_1", {"query": f"near {STREET}"}), {"query": "near {ADDRESS}"}),
+        (_mcp_call(json.dumps({"to": STREET})), json.dumps({"to": "{ADDRESS}"})),
     ],
-    ids=["function_call", "tool_search_call"],
+    ids=["function_call", "tool_search_call", "mcp_call"],
 )
 def test_bedrock_tool_text_mask_is_written_back_to_an_earlier_tool_call(
     rig: Rig, item: dict[str, JsonValue], masked: JsonValue
@@ -671,6 +709,14 @@ def test_bedrock_tool_text_mask_is_written_back_to_an_earlier_tool_call(
     status, text = rig.responses(BEDROCK_TOOL_TEXT, [_user("go"), item, _user(marker)])
     assert status == 200, text
     assert [sent["arguments"] for sent in _items(_one_body(rig, marker), str(item["type"]))] == [masked]
+
+
+def test_bedrock_latest_role_only_still_masks_the_latest_message_after_an_earlier_mcp_call(rig: Rig) -> None:
+    marker: Final = uuid.uuid4().hex
+    earlier: Final = _mcp_call("{}", "three results")
+    status, text = rig.responses(BEDROCK_LATEST, [_user("first turn"), earlier, _user(f"{marker} near {STREET}")])
+    assert status == 200, text
+    assert _one_body(rig, marker)["input"] == [_user("first turn"), earlier, _user(f"{marker} near {{ADDRESS}}")]
 
 
 def test_a_custom_code_rewrite_of_earlier_tool_calls_reaches_the_provider(rig: Rig) -> None:
@@ -802,7 +848,25 @@ MALFORMED: Final[Mapping[str, JsonValue]] = {
     "tool-search-null": _tool_search("ts_1", None),
     "tool-search-list": _tool_search("ts_1", [EMAIL]),
     "tool-search-int": _tool_search("ts_1", 42),
+    "mcp-arguments-int": {**_mcp_call("{}"), "arguments": 7},
+    "mcp-arguments-dict": {**_mcp_call("{}"), "arguments": {"to": EMAIL}},
+    "mcp-arguments-null": {**_mcp_call("{}"), "arguments": None},
+    "mcp-arguments-missing": {key: value for key, value in _mcp_call("{}").items() if key != "arguments"},
+    "mcp-arguments-5kb": _mcp_call(json.dumps({"pad": "x" * 5000, "to": EMAIL})),
+    "mcp-output-null": {**_mcp_call(json.dumps({"to": EMAIL})), "output": None},
+    "mcp-output-list": {**_mcp_call("{}"), "output": [{"type": "output_text", "text": "done"}]},
+    "mcp-output-dict": {**_mcp_call("{}"), "output": {"status": "done"}},
+    "mcp-output-int": {**_mcp_call("{}"), "output": 3},
+    "mcp-id-missing": {key: value for key, value in _mcp_call(json.dumps({"to": EMAIL})).items() if key != "id"},
+    "mcp-failed-call": {
+        **_mcp_call(json.dumps({"to": EMAIL})),
+        "output": None,
+        "error": {"type": "mcp_tool_execution_error", "content": [{"type": "text", "text": "Repository not found."}]},
+    },
 }
+MASKED_WHEN_MALFORMED: Final = frozenset(
+    {"name-missing", "arguments-5kb", "mcp-arguments-5kb", "mcp-output-null", "mcp-id-missing", "mcp-failed-call"}
+)
 
 
 @pytest.mark.parametrize("case", list(MALFORMED))
@@ -813,7 +877,7 @@ def test_a_malformed_earlier_tool_call_still_reaches_the_provider(rig: Rig, case
     sent: Final = _one_body(rig, marker)
     items: Final = sent["input"]
     assert isinstance(items, list) and len(items) == 4, sent
-    if case in {"name-missing", "arguments-5kb"}:
+    if case in MASKED_WHEN_MALFORMED:
         assert EMAIL not in json.dumps(sent), sent
 
 
@@ -828,13 +892,18 @@ def _guardrail_entries(rig: Rig, response_id: str, name: str) -> list[dict[str, 
     return [entry for entry in (object_value(item) for item in recorded) if entry.get("guardrail_name") == name]
 
 
-def test_a_logging_only_filter_records_a_word_inside_an_earlier_tool_call(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    ("item", "field"),
+    [(FRUIT_CALLS["function_call"], "arguments"), (FRUIT_IN_MCP_RESULT, "output")],
+    ids=["function_call", "mcp_call result"],
+)
+def test_a_logging_only_filter_records_a_word_inside_an_earlier_tool_call(
+    rig: Rig, item: dict[str, JsonValue], field: str
+) -> None:
     marker: Final = uuid.uuid4().hex
-    status, text = rig.responses(FILTER_OBSERVE, [_user("go"), FRUIT_CALLS["function_call"], _user(marker)])
+    status, text = rig.responses(FILTER_OBSERVE, [_user("go"), item, _user(marker)])
     assert status == 200, text
-    assert [json.loads(str(item["arguments"])) for item in _items(_one_body(rig, marker), "function_call")] == [
-        {"note": f"buy {FRUIT}"}
-    ]
+    assert [sent[field] for sent in _items(_one_body(rig, marker), str(item["type"]))] == [item[field]]
     entries: Final = _guardrail_entries(rig, str(json.loads(text)["id"]), FILTER_OBSERVE)
     flagged: Final = [entry for entry in entries if entry.get("guardrail_status") == "guardrail_flagged"]
     assert [entry.get("detection_method") for entry in flagged] == ["keyword"], entries
@@ -848,7 +917,13 @@ def _burst_request(rig: Rig, index: int, marker: str) -> tuple[str, Mapping[str,
             "model": RESPONSES_MODEL,
             "guardrails": [PRESIDIO],
             "stream": shape == 1,
-            "input": [_user("go"), _function_call("call_1", json.dumps({"to": EMAIL})), _output("call_1"), _user(tag)],
+            "input": [
+                _user("go"),
+                _function_call("call_1", json.dumps({"to": EMAIL})),
+                _output("call_1"),
+                _mcp_call(json.dumps({"to": EMAIL}), f"{EMAIL} replied"),
+                _user(tag),
+            ],
         }
     if shape == 2:
         return "/v1/chat/completions", {
