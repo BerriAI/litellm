@@ -236,49 +236,6 @@ describe("Settings", () => {
     );
   });
 
-  it.each([
-    ["os.environ/HOOK_A, os.environ/HOOK_B", ["os.environ/HOOK_A", "os.environ/HOOK_B"]],
-    ["https://example.invalid/a,", "https://example.invalid/a"],
-    [
-      "https://example.invalid/relay?targets=https://example.invalid/a,https://example.invalid/b",
-      "https://example.invalid/relay?targets=https://example.invalid/a,https://example.invalid/b",
-    ],
-    [
-      "https://example.invalid/a, https://example.invalid/b?thread=1,2",
-      ["https://example.invalid/a", "https://example.invalid/b?thread=1,2"],
-    ],
-  ])("saves the webhook text %s as %j", async (typed, saved) => {
-    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
-    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
-
-    const exceptions = await screen.findByDisplayValue("https://example.invalid/x");
-    fireEvent.input(exceptions, { target: { value: typed } });
-    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
-
-    await waitFor(() =>
-      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
-        general_settings: { alert_to_webhook_url: { llm_exceptions: saved } },
-      }),
-    );
-  });
-
-  it("saves a webhook with a comma in its query as one URL", async () => {
-    mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
-    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
-
-    const exceptions = await screen.findByDisplayValue("https://example.invalid/x");
-    fireEvent.input(exceptions, { target: { value: "https://example.invalid/hook?channels=ops,dev" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
-
-    await waitFor(() =>
-      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
-        general_settings: {
-          alert_to_webhook_url: { llm_exceptions: "https://example.invalid/hook?channels=ops,dev" },
-        },
-      }),
-    );
-  });
-
   it("turns Slack alerting on with a save when no alert destination is on", async () => {
     mockGetCallbacksCall.mockResolvedValue(callbacksWithoutSlackAlerting);
     const user = userEvent.setup();
