@@ -16443,6 +16443,8 @@
       "trendControls": "用量趋势控件",
       "topVirtualKeys": "热门虚拟密钥",
       "topUsersBySpend": "费用最高的用户",
+      "requestCount_one": "{{count, number}} 次请求",
+      "requestCount_other": "{{count, number}} 次请求",
       "otherSeries": "其他",
       "weekOf": "{{date}} 当周"
     },
@@ -16963,6 +16965,13 @@
       "loadMore": "加载更多",
       "panelTitle": "用户活动",
       "noUser": "（无用户）"
+    },
+    "topTeams": {
+      "title": "费用最高的团队",
+      "viewAll": "查看所有团队",
+      "loading": "正在加载团队用量",
+      "failed": "无法加载团队用量。",
+      "empty": "此时间范围内暂无团队用量"
     },
     "topUsers": {
       "failed": "无法加载热门用户。",

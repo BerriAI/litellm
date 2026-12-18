@@ -2232,5 +2232,19 @@ describe("UsagePage", () => {
 
       expect(await screen.findByRole("button", { name: "Copy Share Link" })).toBeInTheDocument();
     });
+
+    it("opens team usage from the Overview without losing the selected dates", async () => {
+      const { lastQuery } = renderAt("?range=30d");
+      fireEvent.click(await screen.findByRole("button", { name: "View all teams" }));
+      await waitFor(() => expect(lastQuery()).toBe("?range=30d&view=team"));
+      expect(screen.getByTestId("entity-usage")).toHaveAttribute("data-entity-type", "team");
+    });
+
+    it("does not fetch deployment-wide team spend for a user-filtered Overview", async () => {
+      renderAt("?user=user-001");
+      await waitFor(() => expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled());
+      expect(screen.queryByRole("button", { name: "View all teams" })).not.toBeInTheDocument();
+      expect(mockDailyActivityAggregatedCall).not.toHaveBeenCalledWith("team", expect.anything());
+    });
   });
 });

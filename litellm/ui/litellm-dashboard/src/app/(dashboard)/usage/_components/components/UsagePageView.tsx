@@ -117,6 +117,7 @@ import { resolveClientUsageScope } from "../hooks/clientUsageScope";
 import { useUsagePanelContext } from "../hooks/useUsagePanelContext";
 import ClientUsageSelect from "./ClientUsageSelect";
 import SpendByProvider from "./EntityUsage/SpendByProvider";
+import TopTeams from "./overview/TopTeams";
 import SubscriptionCosts from "./SubscriptionCost/SubscriptionCosts";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
 import { Panel, Segmented } from "./overview/Primitives";
@@ -636,9 +637,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                               : "text-foreground/60 after:opacity-0 dark:text-muted-foreground",
                           )}
                         >
-                          <span>
-                            {activeOverflowTab ? activeOverflowTab.label : t("usage.pageView.tabs.more")}
-                          </span>
+                          <span>{activeOverflowTab ? activeOverflowTab.label : t("usage.pageView.tabs.more")}</span>
                           {activeOverflowTab?.beta && (
                             <>
                               {" "}
@@ -751,13 +750,27 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       }
                       topKeys={
                         <TopKeyView
+                          compact
                           topKeys={topKeys}
                           teams={null}
                           topKeysLimit={topKeysLimit}
                           setTopKeysLimit={setTopKeysLimit}
                         />
                       }
-                      topUsers={<TopUsersView fetchUserPage={fetchUserPage} />}
+                      topUsers={<TopUsersView compact fetchUserPage={fetchUserPage} />}
+                      topTeams={
+                        showTopAgents && tagDailyRequest ? (
+                          <TopTeams
+                            request={tagDailyRequest}
+                            onOpen={(teamId) =>
+                              void setUrlParams({
+                                ...usageViewPatch("team"),
+                                ...entitySelectionPatch("team", teamId ? [teamId] : []),
+                              })
+                            }
+                          />
+                        ) : null
+                      }
                       gatewayByEndpoint={
                         gatewayActivity && gatewayActivity.by_route.length > 0 ? (
                           <Panel
@@ -787,6 +800,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       topAgents={
                         showTopAgents ? (
                           <TopAgents
+                            compact
                             rows={tagSummary}
                             daily={tagDaily}
                             loading={tagSummaryLoading || tagDailyLoading}

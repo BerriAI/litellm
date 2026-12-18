@@ -43,6 +43,7 @@ interface UsageBreakdownChartProps {
   onMetricChange?: (metric: UsageMetric) => void;
   action?: ReactNode;
   chartClassName?: string;
+  showLeaderboard?: boolean;
 }
 
 export default function UsageBreakdownChart({
@@ -55,6 +56,7 @@ export default function UsageBreakdownChart({
   onMetricChange,
   action,
   chartClassName,
+  showLeaderboard = true,
 }: UsageBreakdownChartProps) {
   const { t, i18n } = useTranslation();
   const [localMetric, setLocalMetric] = useState<UsageMetric>("spend");
@@ -125,24 +127,26 @@ export default function UsageBreakdownChart({
           />
         )}
       </div>
-      <div className={cn("border-t pt-3 pb-2", PANEL_INSET_X)}>
-        <h4 className="text-sm leading-5 font-medium text-foreground">{t("usage.breakdownChart.topModels")}</h4>
-        {loading ? (
-          <div role="status" aria-label={t("usage.breakdownChart.loadingTopModels")}>
-            <ChartSkeleton className="my-2 h-20" />
-          </div>
-        ) : (
-          <Leaderboard
-            ranking={ranking}
-            series={dailySeries}
-            metric={state.metric}
-            dimension={state.dimension}
-            colorByKey={modelColors}
-            columns={compact ? 1 : 2}
-            limit={10}
-          />
-        )}
-      </div>
+      {showLeaderboard && (
+        <div className={cn("border-t pt-3 pb-2", PANEL_INSET_X)}>
+          <h4 className="text-sm leading-5 font-medium text-foreground">{t("usage.breakdownChart.topModels")}</h4>
+          {loading ? (
+            <div role="status" aria-label={t("usage.breakdownChart.loadingTopModels")}>
+              <ChartSkeleton className="my-2 h-20" />
+            </div>
+          ) : (
+            <Leaderboard
+              ranking={ranking}
+              series={dailySeries}
+              metric={state.metric}
+              dimension={state.dimension}
+              colorByKey={modelColors}
+              columns={compact ? 1 : 2}
+              limit={10}
+            />
+          )}
+        </div>
+      )}
     </Panel>
   );
 }

@@ -16842,6 +16842,8 @@
       "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
+      "requestCount_one": "{{count, number}} request",
+      "requestCount_other": "{{count, number}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },
@@ -17362,6 +17364,13 @@
       "loadMore": "Load more",
       "panelTitle": "User activity",
       "noUser": "(no user)"
+    },
+    "topTeams": {
+      "title": "Top Teams by Spend",
+      "viewAll": "View all teams",
+      "loading": "Loading top teams",
+      "failed": "Couldn't load team usage.",
+      "empty": "No team usage in this range"
     },
     "topUsers": {
       "failed": "Could not load top users.",

@@ -12,6 +12,10 @@ import { dailyTotals, type OverviewTotals, type UsageMetric } from "./overviewDa
 import { PANEL_INSET_X, Sparkline, Stat } from "./Primitives";
 
 const BRAND = "#2b3fd6";
+const CONTAINER_CLASSES = {
+  cards: "group",
+  strip: "group overflow-hidden rounded-xl border bg-card",
+} as const;
 const ONE_DECIMAL = { minimumFractionDigits: 1, maximumFractionDigits: 1 } as const;
 const FOUR_DECIMALS = { minimumFractionDigits: 4, maximumFractionDigits: 4 } as const;
 const MILLISECONDS = { style: "unit", unit: "millisecond", unitDisplay: "narrow", maximumFractionDigits: 0 } as const;
@@ -44,6 +48,7 @@ export default function UsageStatStrip({
   onOpenErrors,
 }: UsageStatStripProps) {
   const { t, i18n } = useTranslation();
+  const layout = onMetricChange ? "cards" : "strip";
   const daily = useMemo(() => dailyTotals(results, i18n.language), [results, i18n.language]);
   const budgetHint = budget
     ? t("usage.statStrip.budgetHint", { budget: t("format.usd", { val: budget }) })
@@ -62,8 +67,8 @@ export default function UsageStatStrip({
       children
     );
   return (
-    <div className="overflow-hidden rounded-xl border bg-card">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x">
+    <div data-layout={layout} className={CONTAINER_CLASSES[layout]}>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x group-data-[layout=cards]:gap-4 group-data-[layout=cards]:divide-x-0">
         <StatCell
           label={t("usage.statStrip.spend")}
           selected={onMetricChange ? metric === "spend" : undefined}
@@ -312,7 +317,7 @@ function StatCell({
       role="group"
       aria-label={label}
       className={cn(
-        "flex min-w-0 flex-col justify-between gap-2 border-b py-3 last:border-b-0 lg:border-b-0",
+        "flex min-w-0 flex-col justify-between gap-2 border-b bg-card py-3 last:border-b-0 lg:border-b-0 group-data-[layout=cards]:rounded-xl group-data-[layout=cards]:border group-data-[layout=cards]:py-5",
         PANEL_INSET_X,
         selected === true && "bg-primary/5 shadow-[inset_0_2px_0_var(--primary)]",
       )}
