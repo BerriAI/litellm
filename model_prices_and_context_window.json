@@ -57773,6 +57773,7 @@
         "supports_tool_choice": true
     },
     "us-gov.xai.grok-4.6": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2.64e-06,
         "input_cost_per_token_flex": 1.32e-06,
@@ -68929,6 +68930,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html"
     },
     "us.openai.gpt-5.6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 5.5e-06,
         "input_cost_per_token_above_272k_tokens": 1.1e-05,
@@ -68967,6 +68969,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 5e-06,
         "input_cost_per_token_above_272k_tokens": 1e-05,
@@ -69005,6 +69008,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 4.4e-06,
@@ -69041,6 +69045,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 4e-06,
@@ -69112,6 +69117,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
     },
     "us.openai.gpt-daybreak-blue-6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-06,
@@ -69148,6 +69154,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-06,
@@ -69219,6 +69226,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.1e-07,
@@ -69255,6 +69263,7 @@
         ]
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_converse_reasoning_effort_block": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-07,
@@ -69291,6 +69300,7 @@
         ]
     },
     "us.openai.gpt-5.6-cyber": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.375e-05,
         "cache_creation_input_token_cost": 1.71875e-05,
@@ -69324,6 +69334,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.6-cyber": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.25e-05,
         "cache_creation_input_token_cost": 1.5625e-05,
@@ -69357,6 +69368,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-5.6-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-06,
         "input_cost_per_token_above_272k_tokens": 4.4e-06,
@@ -69395,6 +69407,7 @@
         "supports_web_search": true
     },
     "us-gov.openai.gpt-5.6-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.7e-06,
         "input_cost_per_token_above_272k_tokens": 5.4e-06,
@@ -69433,6 +69446,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.6-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -69471,6 +69485,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-5.6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-07,
         "input_cost_per_token_above_272k_tokens": 4.4e-07,
@@ -69509,6 +69524,7 @@
         "supports_web_search": true
     },
     "us-gov.openai.gpt-5.6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.7e-07,
         "input_cost_per_token_above_272k_tokens": 5.4e-07,
@@ -69547,6 +69563,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-5.4": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2.75e-06,
         "input_cost_per_token_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 2.75e-07,
@@ -69580,6 +69597,7 @@
         "supports_web_search": true
     },
     "us-gov.openai.gpt-5.4": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 3.375e-06,
         "cache_read_input_token_cost": 3.375e-07,
         "output_cost_per_token": 2.025e-05,
@@ -69610,6 +69628,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.4": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_above_272k_tokens": 5e-06,
         "cache_read_input_token_cost": 2.5e-07,
@@ -69643,6 +69662,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-5.5": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 5.5e-06,
         "input_cost_per_token_above_272k_tokens": 1.1e-05,
         "cache_read_input_token_cost": 5.5e-07,
@@ -69676,6 +69696,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.5": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 5e-06,
         "input_cost_per_token_above_272k_tokens": 1e-05,
         "cache_read_input_token_cost": 5e-07,
@@ -69709,6 +69730,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-5.6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-07,
         "input_cost_per_token_above_272k_tokens": 4e-07,
@@ -69881,6 +69903,7 @@
         "alias_of": "bedrock_mantle/openai.gpt-6-luna"
     },
     "us.openai.gpt-6-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.1e-05,
         "input_cost_per_token_above_272k_tokens": 2.2e-05,
@@ -69929,6 +69952,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-06,
         "input_cost_per_token_above_272k_tokens": 4.4e-06,
@@ -69969,6 +69993,7 @@
         "supports_web_search": true
     },
     "us.openai.gpt-6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.1e-07,
         "input_cost_per_token_above_272k_tokens": 2.2e-07,
@@ -70009,6 +70034,7 @@
         "supports_web_search": true
     },
     "global.openai.gpt-6-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-05,
         "input_cost_per_token_above_272k_tokens": 2e-05,
@@ -70060,6 +70086,7 @@
         "alias_of": "global.openai.gpt-6.3-astra"
     },
     "openai.gpt-6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -70094,6 +70121,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "global.openai.gpt-6-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -70134,6 +70162,7 @@
         "supports_web_search": true
     },
     "openai.gpt-6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_above_272k_tokens": 2e-07,
         "cache_creation_input_token_cost": 1.25e-07,
@@ -70168,6 +70197,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "global.openai.gpt-6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_above_272k_tokens": 2e-07,
@@ -70545,6 +70575,7 @@
         "alias_of": "bedrock_mantle/anthropic.claude-sonnet-5-5"
     },
     "us.xai.grok-4.6": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2.2e-06,
         "output_cost_per_token": 6.6e-06,
@@ -70575,6 +70606,7 @@
         "supports_vision": true
     },
     "global.xai.grok-4.6": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 6e-06,
@@ -85670,6 +85702,7 @@
         "supports_vision": true
     },
     "moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
@@ -85702,6 +85735,7 @@
         "supports_vision": true
     },
     "global.moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_flex": 1.875e-06,
@@ -85737,6 +85771,7 @@
         "alias_of": "global.moonshotai.kimi-k3"
     },
     "us.moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
@@ -89700,6 +89735,7 @@
         "supports_vision": false
     },
     "global.xai.grok-4.7": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
         "supports_bedrock_runtime_chat_completions_tools_with_reasoning": true,
@@ -89729,6 +89765,7 @@
         "alias_of": "global.xai.grok-4.7"
     },
     "us.xai.grok-4.7": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
         "supports_bedrock_runtime_chat_completions_tools_with_reasoning": true,
@@ -89755,6 +89792,7 @@
         "supports_vision": true
     },
     "us-gov.xai.grok-4.7": {
+        "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
         "supports_bedrock_runtime_chat_completions_tools_with_reasoning": true,
@@ -89906,6 +89944,7 @@
         "alias_of": "gpt-6.2-sol"
     },
     "global.openai.gpt-6.1-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 3e-05,
@@ -90008,6 +90047,7 @@
         "alias_of": "bedrock_mantle/openai.gpt-6.2-sol"
     },
     "us.openai.gpt-6.1-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 3.3e-05,
@@ -90421,6 +90461,7 @@
         "alias_of": "azure_ai/grok-4.7"
     },
     "in.moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_flex": 2.0625e-06,
         "cache_creation_input_token_cost_priority": 7.21875e-06,
@@ -93633,6 +93674,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6.1-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.25e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-06,
         "cache_read_input_token_cost": 5e-08,
@@ -93676,6 +93718,7 @@
         "alias_of": "global.openai.gpt-6.1-terra"
     },
     "us.openai.gpt-6.1-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.375e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.75e-06,
         "cache_read_input_token_cost": 5.5e-08,
@@ -100251,6 +100294,7 @@
         "supports_vision": true
     },
     "bedrock/us-gov-east-1/moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 4.95e-06,
         "cache_creation_input_token_cost_flex": 2.475e-06,
         "cache_creation_input_token_cost_priority": 8.6625e-06,
@@ -100285,6 +100329,7 @@
         "token_count_tokenizer": "kimi_k3"
     },
     "bedrock/us-gov-west-1/moonshotai.kimi-k3": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 4.95e-06,
         "cache_creation_input_token_cost_flex": 2.475e-06,
         "cache_creation_input_token_cost_priority": 8.6625e-06,
@@ -100560,6 +100605,7 @@
         "token_count_framing": 100.0
     },
     "moonshotai.kimi-k3.1": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,
@@ -100599,6 +100645,7 @@
         "supports_vision": true
     },
     "us.moonshotai.kimi-k3.1": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,
@@ -100638,6 +100685,7 @@
         "supports_vision": true
     },
     "global.moonshotai.kimi-k3.1": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 5e-06,
         "cache_creation_input_token_cost_flex": 2.5e-06,
         "cache_creation_input_token_cost_priority": 8.75e-06,
@@ -100677,6 +100725,7 @@
         "supports_vision": true
     },
     "in.moonshotai.kimi-k3.1": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
         "cache_creation_input_token_cost_priority": 9.625e-06,
@@ -117150,6 +117199,7 @@
         ]
     },
     "global.openai.gpt-6.2-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 6e-05,
@@ -117211,6 +117261,7 @@
         ]
     },
     "global.openai.gpt-6.2-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "cache_read_input_token_cost": 1e-07,
@@ -117250,6 +117301,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "us.openai.gpt-6.2-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 6.6e-05,
@@ -117311,6 +117363,7 @@
         ]
     },
     "us.openai.gpt-6.2-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 1.1e-07,
@@ -117350,6 +117403,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "openai.gpt-6.2-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 6e-05,
@@ -117406,6 +117460,7 @@
         ]
     },
     "openai.gpt-6.2-sol": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "cache_read_input_token_cost": 1e-07,
@@ -125751,6 +125806,7 @@
         "supports_tool_schema_defs": true
     },
     "in.openai.gpt-5.6-luna": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-07,
         "cache_read_input_token_cost": 2.2e-08,
@@ -125789,6 +125845,7 @@
         "use_openai_responses_path": true
     },
     "in.openai.gpt-5.6-terra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 2.2e-07,
@@ -135139,6 +135196,7 @@
         "source": "https://lyceum.technology/models/"
     },
     "us-gov.openai.gpt-5.6-cyber": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.109375e-05,
         "cache_read_input_token_cost": 1.6875e-06,
         "input_cost_per_token": 1.6875e-05,
@@ -135567,6 +135625,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "us.openai.gpt-6-cyber": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-05,
         "cache_read_input_token_cost": 2.2e-06,
@@ -135603,6 +135662,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6-cyber": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-05,
         "cache_read_input_token_cost": 2e-06,
@@ -138140,6 +138200,7 @@
         "supports_vision": true
     },
     "global.openai.gpt-6.3-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "cache_read_input_token_cost": 4e-07,
@@ -138179,6 +138240,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "us.openai.gpt-6.3-astra": {
+        "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
         "cache_read_input_token_cost": 4.4e-07,
