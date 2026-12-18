@@ -10,6 +10,7 @@ import copy
 import json
 import uuid
 from collections.abc import Callable, Mapping
+from functools import reduce
 from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -274,6 +275,29 @@ class ObjectArgumentsMaskingGuardrail(CustomGuardrail):
         return {**inputs, "tool_calls": tool_calls}
 
 
+class EchoObjectArgumentsGuardrail(CustomGuardrail):
+    def __init__(self, nesting: int = 0, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.nesting = nesting
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        def answer(arguments: object) -> object:
+            parsed = arguments if isinstance(arguments, dict) else json.loads(arguments)
+            return reduce(lambda inner, _: {"a": inner}, range(self.nesting), parsed)
+
+        tool_calls = [
+            {**tool_call, "function": {**tool_call["function"], "arguments": answer(tool_call["function"]["arguments"])}}
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
 class DroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -389,7 +413,7 @@ async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_
         "input": [
             {"type": "message", "role": "user", "content": "pay the invoice"},
             {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"plain"}'},
-            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note":"persimmon"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note":"persimmon","shop":"café"}'},
             {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
         ],
     }
@@ -399,9 +423,34 @@ async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_
     assert [item.get("arguments") for item in data["input"]] == [
         None,
         '{"note":"plain"}',
-        '{"note": "[MASKED]"}',
+        '{"note": "[MASKED]", "shop": "café"}',
         {"query": "[MASKED]"},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "nesting"),
+    [({"note": "plain"}, 0), ('{"note":"plain"}', 0), ('{"note":"plain"}', 20000)],
+    ids=["object-sent-back-unchanged", "text-sent-back-as-an-equal-object", "object-too-deep-to-write"],
+)
+async def test_history_tool_call_object_answer_that_changes_nothing_or_cannot_be_written_leaves_the_call_as_sent(
+    arguments: object, nesting: int
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": arguments},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    await OpenAIResponsesHandler().process_input_messages(
+        data, EchoObjectArgumentsGuardrail(nesting=nesting, guardrail_name="echo")
+    )
+
+    assert data["input"] == original["input"]
 
 
 @pytest.mark.asyncio

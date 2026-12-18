@@ -587,17 +587,17 @@ def _is_tool_call_input_item(item: object) -> bool:
 
 
 def _returned_arguments_text(returned: object, sent: object) -> object:
-    """A guardrail's tool-call arguments answer, with an object written as JSON text, or as the sent text when equal to it."""
+    """A guardrail's tool-call arguments answer, with an object written as JSON text, or the sent value when equal to it."""
     returned_object: Final = as_str_mapping(returned)
     if returned_object is None:
         return returned
-    if isinstance(sent, str) and loads_json_object(sent) == returned_object:
-        return sent
+    sent_object: Final = loads_json_object(sent) if isinstance(sent, str) else as_str_mapping(sent)
     try:
-        text: Final = json.dumps(returned_object)
-    except (TypeError, ValueError):
+        unchanged: Final = returned_object == sent_object
+        text: Final = "" if unchanged else json.dumps(returned_object, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
         return returned
-    return text
+    return sent if unchanged else text
 
 
 def _write_back_history_tool_calls(
