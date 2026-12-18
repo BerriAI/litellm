@@ -34,12 +34,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
-from litellm.types.llms.cohere import CohereV2ChatResponse
+from litellm.types.llms.cohere import CohereV2ChatResponse, CohereV2ChatResponseMessageToolCall
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAnnotation,
     ChatCompletionAnnotationURLCitation,
-    ChatCompletionToolCallChunk,
 )
 from litellm.types.utils import ModelResponse, Usage
 
@@ -791,13 +790,9 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         cohere_tools_response: Final = cohere_v2_chat_response["message"].get("tool_calls", [])
         if cohere_tools_response is not None and cohere_tools_response != []:
             # convert cohere_tools_response to OpenAI response format
-            tool_calls: Final[list[ChatCompletionToolCallChunk]] = []
-            for index, tool in enumerate(cohere_tools_response):
-                tool_call: ChatCompletionToolCallChunk = {
-                    **tool,
-                    "index": index,
-                }
-                tool_calls.append(tool_call)
+            tool_calls: Final[list[CohereV2ChatResponseMessageToolCall]] = [
+                tool.copy() for tool in cohere_tools_response
+            ]
             _message: Final = litellm.Message(
                 tool_calls=tool_calls,
                 content=None,
