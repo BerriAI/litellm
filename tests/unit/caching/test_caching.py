@@ -3136,10 +3136,14 @@ def test_caches_built_from_one_callers_list_do_not_share_it(call_types: tuple[Ca
     assert callers_list == list(call_types)
 
 
-def test_a_call_type_given_as_one_string_is_cached_as_that_call_type() -> None:
-    assert Cache(type=LiteLLMCacheType.LOCAL, supported_call_types="acompletion").supported_call_types == [
-        "acompletion"
-    ]
+def test_one_call_type_given_as_a_string_still_caches_its_sync_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_kwargs: Final[dict[str, object]] = {"supported_call_types": "acompletion"}
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, **cache_kwargs))
+
+    completion(**_COMPLETION_REQUEST, mock_response="first")
+    second: Final = completion(**_COMPLETION_REQUEST, mock_response="second")
+
+    assert _completion_text(second) == "first"
 
 
 class _FloatConversionFails:
