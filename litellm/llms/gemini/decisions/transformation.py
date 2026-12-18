@@ -41,7 +41,7 @@ class _GeminiUsage(BaseModel):
     total_output_tokens: int = Field(default=0, ge=0)
 
 
-class _GeminiAnswers(BaseModel):
+class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
     answers: Mapping[str, object]
     usage: _GeminiUsage | None = None
@@ -54,8 +54,8 @@ class _GeminiBlockedPrompt(BaseModel):
     usage: _GeminiUsage | None = None
 
 
-_GEMINI_RESPONSE: Final[TypeAdapter[_GeminiAnswers | _GeminiBlockedPrompt]] = TypeAdapter(
-    _GeminiAnswers | _GeminiBlockedPrompt
+_GOOGLE_ROUTE_RESPONSE: Final[TypeAdapter[_GeminiResponse | _GeminiBlockedPrompt]] = TypeAdapter(
+    _GeminiResponse | _GeminiBlockedPrompt
 )
 
 
@@ -136,8 +136,7 @@ def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[Mapping[str, ob
 def _input_parts(input_: DecisionsIRState | DecisionsIRMessages) -> tuple[Mapping[str, object], ...]:
     match input_:
         case DecisionsIRState():
-            text: Final = decisions_text(input_.state)
-            return (({"type": "text", "text": text},) if text else ()) + tuple(
+            return ({"type": "text", "text": decisions_text(input_.state)},) + tuple(
                 _media(image, "image") for image in input_.images
             )
         case DecisionsIRMessages():
@@ -152,6 +151,7 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
     api_base_env = ("GEMINI_API_BASE",)
     supports_images = True
     inlines_remote_images = True
+    takes_google_requests = True
     max_images = 16
     max_total_image_bytes = 20 * 1024 * 1024
 
@@ -194,6 +194,8 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
+        if request.google_request is not None:
+            return {**request.google_request, "model": model}
         if any(isinstance(question, DecisionsIRBoxQuestion) for question in request.questions):
             return UnsupportedDecisionsRequest("Gemini Decisions does not support box questions")
         parts: Final = (
@@ -211,7 +213,11 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         }
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
-        response: Final = _GEMINI_RESPONSE.validate_python(payload)
+        response: Final = (
+            _GeminiResponse.model_validate(payload)
+            if request.google_request is None
+            else _GOOGLE_ROUTE_RESPONSE.validate_python(payload)
+        )
         usage: Final = response.usage
         return parse_systemone_response(
             {

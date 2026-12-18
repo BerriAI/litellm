@@ -11,9 +11,15 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 
-import litellm
+from litellm.decisions.google_format import (
+    GOOGLE_REQUEST_KEY,
+    GoogleDecisionsRequest,
+    GoogleDecisionsResponse,
+    InvalidGoogleDecisionsRequest,
+    google_response,
+    systemone_request,
+)
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
 from litellm.proxy._types import ProxyException
@@ -34,13 +40,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     read_request_body,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
-from litellm.proxy.decisions_endpoints.google_format import (
-    GoogleDecisionsRequest,
-    GoogleDecisionsResponse,
-    InvalidGoogleDecisionsRequest,
-    google_response,
-    systemone_request,
-)
 from litellm.types.decisions import (
     DecisionsFormRequest,
     DecisionsRequest,
@@ -200,7 +199,7 @@ def _fields_checked_before_routing(data: Mapping[str, object], route_type: _Rout
     )
 
 
-_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy"})
+_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy", GOOGLE_REQUEST_KEY})
 _FALLBACK_FIELDS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
 
 
@@ -628,20 +627,16 @@ async def google_decisions(
     Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
     by pointing its `base_url` at the proxy.
 
-    `input` is a string or a list of `text`, `image`, `audio` and `video` blocks. Text blocks are joined in order
-    and the media go after them. Question types are `noul`, `choice` and `score`. `model` is any decision model in
-    the proxy model list, and decision models of other providers take this format too, LiteLLM translates the request
-    and the answers. A `document` block or a block field such as `resolution` is refused with a 400 unless the request
-    or the proxy sets `drop_params` or `best_effort`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
+    `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+    other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+    translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+    video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+    `drop_params` or `best_effort`. Streaming is not supported.
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """
     data: Final = _without_deployment_only_fields(await _json_request_data(request, user_api_key_dict, "asystemone"))
-    translated: Final = systemone_request(
-        data,
-        drops_params=litellm.drop_params is True
-        or normalize_drop_params(data.get("drop_params"), best_effort=data.get("best_effort")) is True,
-    )
+    translated: Final = systemone_request(data)
     if isinstance(translated, InvalidGoogleDecisionsRequest):
         raise await _invalid_request(
             raw_data=data, error=translated.error, user_api_key_dict=user_api_key_dict, route_type="asystemone"

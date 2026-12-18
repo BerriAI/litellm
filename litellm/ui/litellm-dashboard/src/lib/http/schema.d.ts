@@ -26081,11 +26081,11 @@ export interface paths {
          * @description Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
          *     by pointing its `base_url` at the proxy.
          *
-         *     `input` is a string or a list of `text`, `image`, `audio` and `video` blocks. Text blocks are joined in order
-         *     and the media go after them. Question types are `noul`, `choice` and `score`. `model` is any decision model in
-         *     the proxy model list, and decision models of other providers take this format too, LiteLLM translates the request
-         *     and the answers. A `document` block or a block field such as `resolution` is refused with a 400 unless the request
-         *     or the proxy sets `drop_params` or `best_effort`, and an audio or video block needs `data`, not a `uri`. Streaming is not supported.
+         *     `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+         *     other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+         *     translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+         *     video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+         *     `drop_params` or `best_effort`. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -98038,7 +98038,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Input
-                     * @description Text, or text, image, audio and video blocks. Text blocks are joined in order
+                     * @description Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, other providers get the text blocks joined in order
                      */
                     input: string | (({
                         /** Text */
@@ -98065,7 +98065,7 @@ export interface operations {
                         type: "image" | "audio" | "video" | "document";
                         /**
                          * Uri
-                         * @description An http(s) URL for images. Audio and video need data
+                         * @description A URL. Other providers than Gemini take it for images only
                          */
                         uri?: string | null;
                     } & {
@@ -98095,7 +98095,7 @@ export interface operations {
                         type: "image" | "audio" | "video" | "document";
                         /**
                          * Uri
-                         * @description An http(s) URL for images. Audio and video need data
+                         * @description A URL. Other providers than Gemini take it for images only
                          */
                         uri?: string | null;
                     } & {

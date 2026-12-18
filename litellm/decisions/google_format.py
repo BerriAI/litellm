@@ -28,7 +28,7 @@ class GoogleDecisionsText(LiteLLMPydanticObjectBase):
 class GoogleDecisionsMedia(LiteLLMPydanticObjectBase):
     type: Literal["image", "audio", "video", "document"]
     data: Annotated[str | None, Field(description="Base64-encoded bytes")] = None
-    uri: Annotated[str | None, Field(description="An http(s) URL for images. Audio and video need data")] = None
+    uri: Annotated[str | None, Field(description="A URL. Other providers than Gemini take it for images only")] = None
     mime_type: str | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
@@ -77,7 +77,12 @@ GoogleDecisionsQuestion: TypeAlias = Annotated[
 class GoogleDecisionsRequestBody(LiteLLMPydanticObjectBase):
     input: Annotated[
         str | GoogleDecisionsBlock | tuple[GoogleDecisionsBlock, ...],
-        Field(description="Text, or text, image, audio and video blocks. Text blocks are joined in order"),
+        Field(
+            description=(
+                "Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, "
+                "other providers get the text blocks joined in order"
+            )
+        ),
     ]
     questions: Annotated[
         Mapping[str, GoogleDecisionsQuestion],
@@ -111,9 +116,18 @@ class InvalidGoogleDecisionsRequest:
     error: ValidationError | str
 
 
+@dataclass(frozen=True, slots=True)
+class GoogleDecisionsCarry:
+    body: Mapping[str, JsonValue]
+    systemone_fields: Mapping[str, JsonValue]
+    unsupported: tuple[str, ...]
+
+
+GOOGLE_REQUEST_KEY: Final = "litellm_google_decisions_request"
 _REQUEST_ADAPTER: Final[TypeAdapter[GoogleDecisionsRequestBody]] = TypeAdapter(GoogleDecisionsRequestBody)
 _JSON_OBJECT: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _GOOGLE_FIELDS: Final = frozenset({"input", "questions"})
+_NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "images", "assets", "audio", "videos", GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
 
 
@@ -141,8 +155,16 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
             assert_never(instructions)
 
 
+def _missing_field(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
+    if not isinstance(block, GoogleDecisionsMedia) or block.type == "document":
+        return None
+    if block.data is None:
+        return None if block.type == "image" and block.uri is not None else f"{block.type} block without `data`"
+    return None if block.mime_type is not None else f"{block.type} block without `mime_type`"
+
+
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
-    return not isinstance(block, GoogleDecisionsMedia) or block.type not in ("audio", "video") or block.data is not None
+    return _missing_field(block) is None
 
 
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
@@ -163,7 +185,7 @@ def _unsupported(body: GoogleDecisionsRequestBody) -> tuple[str, ...]:
         dict.fromkeys(
             (
                 *(("document input",) if any(block.type == "document" for block in blocks) else ()),
-                *(f"{block.type} block without `data`" for block in blocks if not _carried(block)),
+                *(missing for missing in map(_missing_field, blocks) if missing is not None),
                 *chain.from_iterable(_extra_fields(f"{block.type} block", block) for block in blocks),
                 *chain.from_iterable(_extra_fields("text block", block) for block in instruction_blocks),
                 *chain.from_iterable(_extra_fields("question", question) for question in body.questions.values()),
@@ -229,28 +251,41 @@ def _media_field(
     return {field: entries} if entries else {}
 
 
-def systemone_request(
-    data: Mapping[str, JsonValue], *, drops_params: bool
-) -> Mapping[str, JsonValue] | InvalidGoogleDecisionsRequest:
-    try:
-        body: Final = _REQUEST_ADAPTER.validate_python({key: data[key] for key in _GOOGLE_FIELDS if key in data})
-    except ValidationError as error:
-        return InvalidGoogleDecisionsRequest(error)
-    unsupported: Final = _unsupported(body)
-    if unsupported and not drops_params:
-        return InvalidGoogleDecisionsRequest(
-            f"the proxy cannot send {', '.join(unsupported)} to a decision model. "
-            + "Remove them, or set drop_params to drop them"
-        )
+def _systemone_fields(body: GoogleDecisionsRequestBody) -> Mapping[str, JsonValue]:
     blocks: Final = _blocks(body)
     return {
-        **{key: value for key, value in data.items() if key not in _GOOGLE_FIELDS},
         "state": _STATE_SEPARATOR.join(block.text for block in blocks if isinstance(block, GoogleDecisionsText)),
         "questions": {name: dict(_systemone_question(question)) for name, question in body.questions.items()},
         **_media_field("images", "image", blocks),
         **_media_field("audio", "audio", blocks),
         **_media_field("videos", "video", blocks),
     }
+
+
+def _google_fields(data: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {key: data[key] for key in _GOOGLE_FIELDS if key in data}
+
+
+def systemone_request(data: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | InvalidGoogleDecisionsRequest:
+    google: Final = _google_fields(data)
+    try:
+        body: Final = _REQUEST_ADAPTER.validate_python(google)
+    except ValidationError as error:
+        return InvalidGoogleDecisionsRequest(error)
+    return {
+        **{key: value for key, value in data.items() if key not in _NOT_FORWARDED_FIELDS},
+        **_systemone_fields(body),
+        GOOGLE_REQUEST_KEY: dict(google),
+    }
+
+
+def google_carry(value: object) -> GoogleDecisionsCarry | None:
+    try:
+        google: Final = _google_fields(_JSON_OBJECT.validate_python(value))
+        body: Final = _REQUEST_ADAPTER.validate_python(google)
+    except ValidationError:
+        return None
+    return GoogleDecisionsCarry(body=google, systemone_fields=_systemone_fields(body), unsupported=_unsupported(body))
 
 
 def _derived_confidence(answer: DecisionAnswer) -> float | None:

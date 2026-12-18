@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
@@ -119,20 +120,23 @@ def test_inline_images_audio_and_video_become_typed_blocks() -> None:
     }
 
 
-def test_an_empty_state_sends_only_the_media_blocks_since_gemini_rejects_an_empty_text_block() -> None:
-    request: Final = systemone_request_to_ir(
-        DecisionsRequestBody.model_validate(
-            {
-                "state": "",
-                "images": ["data:image/png;base64,YQ=="],
-                "questions": {"red": {"type": "noul", "instructions": "Is the image red?"}},
-            }
-        )
-    )
+_GOOGLE_REQUEST: Final[Mapping[str, object]] = {
+    "input": [
+        {"type": "text", "text": "Is this the receipt for the mug?"},
+        {"type": "image", "data": "YQ==", "mime_type": "image/png", "resolution": "high"},
+        {"type": "text", "text": "Or this one?"},
+        {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+    ],
+    "questions": {"receipt": {"type": "noul", "instructions": "Is one of them the receipt?"}},
+}
+
+
+def test_a_google_request_goes_to_gemini_as_sent_with_the_upstream_model(request_ir: DecisionsIRRequest) -> None:
+    request: Final = replace(request_ir, google_request=_GOOGLE_REQUEST)
+
     assert GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini") == {
+        **_GOOGLE_REQUEST,
         "model": "gemini-decision-2",
-        "input": ({"type": "image", "data": "YQ==", "mime_type": "image/png"},),
-        "questions": {"red": {"type": "noul", "instructions": "Is the image red?"}},
     }
 
 
@@ -254,21 +258,21 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     assert ir_to_systemone_response(response, request_ir).answers == {}
 
 
-def test_a_blocked_prompt_returns_its_prompt_feedback_and_bills_its_input(request_ir: DecisionsIRRequest) -> None:
-    prompt_feedback: Final = {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"}
+_BLOCKED_PROMPT: Final[Mapping[str, object]] = {
+    "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+    "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+}
+
+
+def test_a_blocked_google_request_returns_its_prompt_feedback_and_bills_its_input(
+    request_ir: DecisionsIRRequest,
+) -> None:
+    google_request_ir: Final = replace(request_ir, google_request=_GOOGLE_REQUEST)
     response: Final = GeminiDecisionsConfig().transform_decisions_response(
-        "gemini-decision-2",
-        "gemini",
-        httpx.Response(
-            200,
-            json={
-                "prompt_feedback": prompt_feedback,
-                "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
-            },
-        ),
-        request_ir,
+        "gemini-decision-2", "gemini", httpx.Response(200, json=_BLOCKED_PROMPT), google_request_ir
     )
-    systemone: Final = ir_to_systemone_response(response, request_ir).model_dump(exclude_none=True)
+    systemone: Final = ir_to_systemone_response(response, google_request_ir).model_dump(exclude_none=True)
+    prompt_feedback: Final = _BLOCKED_PROMPT["prompt_feedback"]
     assert (systemone["answers"], systemone["prompt_feedback"]) == ({}, prompt_feedback)
     assert response.usage is not None
     assert (response.usage.input_tokens, response.usage.output_tokens) == (40, 0)
@@ -282,6 +286,7 @@ def test_a_blocked_prompt_returns_its_prompt_feedback_and_bills_its_input(reques
         {},
         {"usage": {"total_input_tokens": 40}},
         {"prompt_feedback": None, "usage": {"total_input_tokens": 40}},
+        _BLOCKED_PROMPT,
         {"answers": {"damaged": {"type": "noul", "noul": "not a probability"}}},
         {"answers": {"action": {"type": "choice", "choice": "replace", "probabilities": {"replace": 1.0}}}},
     ],

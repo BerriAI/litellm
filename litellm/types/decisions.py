@@ -664,6 +664,7 @@ class DecisionsIRRequest:
     audio: tuple[DecisionsAudio, ...] = ()
     videos: tuple[DecisionsVideo, ...] = ()
     drop_params: bool = False
+    google_request: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
