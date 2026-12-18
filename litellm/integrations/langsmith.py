@@ -49,8 +49,8 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
-def _parse_sampling_rate(value: str | None) -> float | None:
-    if value is None or not value.strip():
+def _valid_sampling_rate(value: str | float | None, source: str) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
         return None
     try:
         rate: Final = float(value)
@@ -58,7 +58,7 @@ def _parse_sampling_rate(value: str | None) -> float | None:
             return rate
     except ValueError:
         pass
-    verbose_logger.warning("Ignoring invalid LANGSMITH_SAMPLING_RATE=%r, tracing every request", value)
+    verbose_logger.warning("Ignoring invalid %s=%r, it must be a number from 0 to 1", source, value)
     return None
 
 
@@ -88,10 +88,11 @@ class LangsmithLogger(CustomBatchLogger):
             langsmith_base_url=langsmith_base_url,
             langsmith_tenant_id=langsmith_tenant_id,
         )
-        env_sampling_rate: Final = _parse_sampling_rate(os.getenv("LANGSMITH_SAMPLING_RATE"))
+        constructor_sampling_rate: Final = _valid_sampling_rate(langsmith_sampling_rate, "langsmith_sampling_rate")
+        env_sampling_rate: Final = _valid_sampling_rate(os.getenv("LANGSMITH_SAMPLING_RATE"), "LANGSMITH_SAMPLING_RATE")
         self.sampling_rate: float = (
-            langsmith_sampling_rate
-            if langsmith_sampling_rate is not None
+            constructor_sampling_rate
+            if constructor_sampling_rate is not None
             else env_sampling_rate
             if env_sampling_rate is not None
             else 1.0
