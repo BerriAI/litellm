@@ -742,10 +742,9 @@ def _chat_tool_call_arguments(body: Mapping[str, JsonValue]) -> list[JsonValue]:
     ("endpoint", "guardrail"),
     [
         ("/v1/responses", CODE_DROPS),
-        ("/v1/responses", CODE_RESHAPES),
         ("/v1/chat/completions", CODE_DROPS),
     ],
-    ids=["responses-fewer-calls", "responses-non-string-arguments", "chat-fewer-calls"],
+    ids=["responses-fewer-calls", "chat-fewer-calls"],
 )
 def test_a_tool_call_answer_that_cannot_be_written_back_is_ignored(rig: Rig, endpoint: str, guardrail: str) -> None:
     marker: Final = uuid.uuid4().hex
@@ -781,6 +780,18 @@ def test_a_tool_call_answer_that_cannot_be_written_back_is_ignored(rig: Rig, end
         else _chat_tool_call_arguments(sent)
     )
     assert calls == [arguments], sent
+
+
+def test_a_tool_call_answer_with_object_arguments_reaches_the_provider_as_json_text(rig: Rig) -> None:
+    marker: Final = uuid.uuid4().hex
+    status, text = rig.responses(
+        CODE_RESHAPES,
+        [_user("go"), _function_call("call_1", json.dumps({"note": "keep me"})), _output("call_1"), _user(marker)],
+    )
+    assert status == 200, text
+    assert [item["arguments"] for item in _items(_one_body(rig, marker), "function_call")] == [
+        json.dumps({"redacted": True})
+    ]
 
 
 def test_a_tool_search_answer_that_cannot_be_written_back_fails_only_the_tool_text_guardrail(rig: Rig) -> None:
