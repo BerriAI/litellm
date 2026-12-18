@@ -1415,25 +1415,45 @@ async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("attachment", "team_metadata", "signed"),
+    ("attachment", "team_metadata", "request_tags", "signed"),
     [
-        pytest.param({"policy": "sign-mcp", "scope": "*"}, None, True, id="policy-attached-globally"),
-        pytest.param({"policy": "sign-mcp", "teams": ["docs-team"]}, None, True, id="policy-attached-to-the-team"),
+        pytest.param({"policy": "sign-mcp", "scope": "*"}, None, None, True, id="policy-attached-globally"),
         pytest.param(
-            {"policy": "sign-mcp", "teams": ["another-team"]}, None, False, id="policy-attached-to-another-team"
+            {"policy": "sign-mcp", "teams": ["docs-team"]}, None, None, True, id="policy-attached-to-the-team"
         ),
         pytest.param(
-            {"policy": "sign-mcp", "tags": ["signed"]}, {"tags": ["signed"]}, True, id="policy-attached-to-a-team-tag"
+            {"policy": "sign-mcp", "teams": ["another-team"]}, None, None, False, id="policy-attached-to-another-team"
         ),
-        pytest.param({"policy": "sign-mcp", "tags": ["signed"]}, None, False, id="policy-attached-to-an-absent-tag"),
-        pytest.param({"policy": "sign-mcp", "models": ["MCP: *"]}, None, True, id="policy-attached-to-mcp-models"),
-        pytest.param({"policy": "sign-mcp", "models": ["gpt-*"]}, None, False, id="policy-attached-to-llm-models"),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]},
+            {"tags": ["signed"]},
+            None,
+            True,
+            id="policy-attached-to-a-team-tag",
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]}, None, None, False, id="policy-attached-to-an-absent-tag"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "tags": ["signed"]},
+            None,
+            "other, signed",
+            True,
+            id="policy-attached-to-a-request-header-tag",
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "models": ["MCP: *"]}, None, None, True, id="policy-attached-to-mcp-models"
+        ),
+        pytest.param(
+            {"policy": "sign-mcp", "models": ["gpt-*"]}, None, None, False, id="policy-attached-to-llm-models"
+        ),
     ],
 )
 async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attached_policy(
     monkeypatch: pytest.MonkeyPatch,
     attachment: dict[str, object],
     team_metadata: dict[str, object] | None,
+    request_tags: str | None,
     signed: bool,
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -1452,6 +1472,7 @@ async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attach
             user_api_key_dict=UserAPIKeyAuth(
                 api_key="hashed-key", user_id="alice", team_alias="docs-team", team_metadata=team_metadata
             ),
+            raw_headers={"X-LiteLLM-Tags": request_tags} if request_tags else None,
             for_list_tools=True,
         )
     finally:

@@ -8727,22 +8727,34 @@ class TestMCPServerManager:
         assert listed is not None and listed.description == "listed catalog"
 
     @pytest.mark.parametrize(
-        ("default_on", "server_guardrails", "granting_team_metadata", "policy_team", "signed"),
+        ("default_on", "server_guardrails", "granting_team_metadata", "policy_team", "earlier_team_grants", "signed"),
         [
-            pytest.param(False, None, None, None, False, id="off-by-default-and-unattached"),
-            pytest.param(False, ("mcp-jwt-signer",), None, None, True, id="attached-to-mcp-server"),
-            pytest.param(True, None, None, None, True, id="on-by-default"),
-            pytest.param(False, None, {"guardrails": ["mcp-jwt-signer"]}, None, True, id="attached-to-granting-team"),
+            pytest.param(False, None, None, None, False, False, id="off-by-default-and-unattached"),
+            pytest.param(False, ("mcp-jwt-signer",), None, None, False, True, id="attached-to-mcp-server"),
+            pytest.param(True, None, None, None, False, True, id="on-by-default"),
+            pytest.param(
+                False, None, {"guardrails": ["mcp-jwt-signer"]}, None, False, True, id="attached-to-granting-team"
+            ),
             pytest.param(
                 True,
                 None,
                 {"opted_out_global_guardrails": ["mcp-jwt-signer"]},
                 None,
                 False,
+                False,
                 id="granting-team-opted-out",
             ),
-            pytest.param(False, None, {}, "docs-team", True, id="policy-attached-to-granting-team"),
-            pytest.param(False, None, {}, "another-team", False, id="policy-attached-to-another-team"),
+            pytest.param(
+                False,
+                None,
+                {"guardrails": ["mcp-jwt-signer"]},
+                None,
+                True,
+                True,
+                id="attached-to-the-later-of-two-granting-teams",
+            ),
+            pytest.param(False, None, {}, "docs-team", False, True, id="policy-attached-to-granting-team"),
+            pytest.param(False, None, {}, "another-team", False, False, id="policy-attached-to-another-team"),
         ],
     )
     @pytest.mark.asyncio
@@ -8753,6 +8765,7 @@ class TestMCPServerManager:
         server_guardrails: tuple[str, ...] | None,
         granting_team_metadata: dict[str, object] | None,
         policy_team: str | None,
+        earlier_team_grants: bool,
         signed: bool,
     ) -> None:
         import litellm
@@ -8787,6 +8800,26 @@ class TestMCPServerManager:
                     object_permission_id="perm-team-a", mcp_servers=[server.server_id]
                 ),
             )
+            teams: Final = {
+                granting.team_id: granting
+                for granting in (
+                    *(
+                        (
+                            LiteLLM_TeamTable(
+                                team_id="team-0",
+                                team_alias="unattached-team",
+                                object_permission_id="perm-team-0",
+                                object_permission=LiteLLM_ObjectPermissionTable(
+                                    object_permission_id="perm-team-0", mcp_servers=[server.server_id]
+                                ),
+                            ),
+                        )
+                        if earlier_team_grants
+                        else ()
+                    ),
+                    team,
+                )
+            }
             user_api_key_cache: Final = MagicMock()
             user_api_key_cache.async_get_cache = AsyncMock(return_value=None)
             user_api_key_cache.async_set_cache = AsyncMock()
@@ -8798,9 +8831,11 @@ class TestMCPServerManager:
             monkeypatch.setattr(
                 auth_checks,
                 "get_user_object",
-                AsyncMock(return_value=LiteLLM_UserTable(user_id="alice", teams=[team.team_id])),
+                AsyncMock(return_value=LiteLLM_UserTable(user_id="alice", teams=list(teams))),
             )
-            monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(return_value=team))
+            monkeypatch.setattr(
+                auth_checks, "get_team_object", AsyncMock(side_effect=lambda **lookup: teams[lookup["team_id"]])
+            )
             monkeypatch.setattr(auth_checks, "get_team_membership", AsyncMock(return_value=None))
             monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", AsyncMock(return_value=True))
             monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)

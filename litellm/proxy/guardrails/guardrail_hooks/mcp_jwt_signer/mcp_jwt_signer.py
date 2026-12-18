@@ -963,7 +963,15 @@ async def inject_mcp_jwt_headers_for_upstream(
             ),
             "user_api_key_team_metadata": user_api_key_dict.team_metadata,
             "user_api_key_team_id": user_api_key_dict.team_id,
-            "tags": list(LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)),
+            "tags": [
+                *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
+                *(
+                    LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
+                        None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
+                    )
+                    or ()
+                ),
+            ],
         },
     }
     with contextlib.suppress(HTTPException):
@@ -1017,3 +1025,25 @@ async def inject_mcp_jwt_headers_for_upstream(
     if isinstance(result, dict) and result.get("extra_headers"):
         merged.update(result["extra_headers"])
     return merged
+
+
+async def inject_mcp_jwt_headers_for_listing(
+    listing_auths: Sequence[UserAPIKeyAuth],
+    extra_headers: Mapping[str, str] | None = None,
+    raw_headers: Mapping[str, str] | None = None,
+    *,
+    server_guardrails: Sequence[str] = (),
+) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
+    """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
+    unsigned: Final = dict(extra_headers or {})
+    for listing_auth in listing_auths:
+        signed = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=listing_auth,
+            extra_headers=unsigned,
+            raw_headers=dict(raw_headers) if raw_headers is not None else None,
+            for_list_tools=True,
+            server_guardrails=server_guardrails,
+        )
+        if signed != unsigned:
+            return signed
+    return unsigned
