@@ -291,16 +291,13 @@ def get_image_dimensions(
                 body: Final = response.read()
                 if len(body) <= max_bytes:
                     img_data = body
-        except Exception:
-            pass
+        except Exception as error:
+            raise ValueError(f"Could not fetch the image URL to read its dimensions: {error}") from error
+        if img_data is None:
+            raise ValueError(f"Image URL is larger than the {MAX_IMAGE_URL_DOWNLOAD_SIZE_MB} MB download limit")
     else:
         _header, separator, payload = data.partition(",")
         img_data = base64.b64decode(payload if separator else data)
-    if img_data is None:
-        verbose_logger.debug(
-            "Could not read image data, counting tokens for a %sx%s image", DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
-        )
-        return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
 
     return _image_dimensions_from_bytes(img_data)
 

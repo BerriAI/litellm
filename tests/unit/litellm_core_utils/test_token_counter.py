@@ -1404,13 +1404,14 @@ def test_get_image_dimensions_reads_base64_without_data_url_prefix() -> None:
     assert get_image_dimensions(data=_png_base64(100, 200)) == (100, 200)
 
 
-def test_get_image_dimensions_uses_default_size_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_image_dimensions_raises_a_clear_error_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     def _refuse(client: object, url: str, **kwargs: object) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
     monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _refuse)
 
-    assert get_image_dimensions(data="http://127.0.0.1:9/x.png") == (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)
+    with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        get_image_dimensions(data="http://127.0.0.1:9/x.png")
 
 
 @pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
