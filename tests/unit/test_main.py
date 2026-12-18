@@ -2986,6 +2986,33 @@ def test_responses_bridge_preserves_reasoning_effort_with_drop_params(
     assert request_body["reasoning"] == {"effort": "high"}
 
 
+@pytest.mark.parametrize(
+    ("api_base", "env_base"),
+    [
+        ("https://gateway.example.com", "https://api.perplexity.ai"),
+        (None, "https://gateway.example.com"),
+    ],
+)
+def test_perplexity_namespaced_model_uses_chat_on_custom_gateway(
+    api_base: str | None, env_base: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setenv("PERPLEXITY_API_BASE", env_base)
+    model: Final = "vendor/model-missing-from-cost-map"
+    chat: Final = respx_mock.post("https://gateway.example.com/chat/completions").mock(
+        return_value=_mocked_openai_chat_response(model)
+    )
+
+    response: Final = litellm.completion(
+        model=f"perplexity/{model}",
+        messages=[{"role": "user", "content": "ping"}],
+        api_key="<API_KEY>",
+        api_base=api_base,
+    )
+
+    assert response.choices[0].message.content == "Hello from mocked response!"
+    assert json.loads(chat.calls[0].request.content)["model"] == model
+
+
 @pytest.mark.parametrize("agent_api_model", ["perplexity/sonar", "vendor/model-missing-from-cost-map"])
 def test_perplexity_agent_api_model_completes_on_responses_endpoint(
     agent_api_model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
