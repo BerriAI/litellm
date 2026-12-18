@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
 import pytest
+from pydantic import BaseModel
 import tiktoken
 from PIL import Image
 from tokenizers import Tokenizer
@@ -4086,6 +4087,30 @@ def test_original_detail_image_follows_the_model_patch_budget() -> None:
     assert token_counter_new(model="gpt-5.5", messages=oversized) == at_budget
     assert token_counter_new(model="gpt-5.6-sol", messages=oversized) > at_budget
     assert token_counter_new(model="azure/gpt-6-luna", messages=oversized) > at_budget
+
+
+def test_original_detail_image_past_the_inline_decode_bound_is_still_sized_from_its_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.litellm_core_utils.token_counter as token_counter_module
+
+    within_bound: Final = token_counter_new(model="gpt-5.5", messages=_original_detail_message(3200, 3200))
+    monkeypatch.setattr(token_counter_module, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 0.00001)
+
+    assert token_counter_new(model="gpt-5.5", messages=_original_detail_message(3200, 3200)) == within_bound
+
+
+def test_original_detail_image_is_found_in_a_pydantic_message_followed_by_others() -> None:
+    import litellm.litellm_core_utils.token_counter as token_counter_module
+
+    class _Turn(BaseModel):
+        role: str
+        content: object
+
+    image_turn: Final = _Turn(role="user", content=_original_detail_message(512, 512)[0]["content"])
+    text_turns: Final = [_Turn(role="user", content="hi") for _ in range(20)]
+
+    assert token_counter_module.contains_original_detail_image([image_turn, *text_turns])
 
 
 def test_original_detail_does_not_fetch_remote_images() -> None:

@@ -716,7 +716,7 @@ def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int
     policies: Final = tuple(policy for policy in map(original_detail_image_policy, models) if policy is not None)
     if not policies:
         return None
-    dimensions: Final = _auto_image_dimensions(data)
+    dimensions: Final = _inline_image_dimensions(data)
     if dimensions is None:
         return None
     return max(
@@ -2606,7 +2606,7 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
 def contains_original_detail_image(*values: object) -> bool:
     """True when any of a request's messages, Responses input, or system blocks carry a ``detail: original`` image."""
     pending: Final[list[object]] = list(values)  # mutable-ok: explicit stack, deep nesting cannot overflow
-    seen: Final[set[int]] = set()  # mutable-ok: ids of walked containers, a cycle terminates
+    seen: Final[dict[int, object]] = {}  # mutable-ok: walked containers by id, held so an id is never reused
     while pending:
         value = pending.pop()
         normalized: object = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
@@ -2614,7 +2614,7 @@ def contains_original_detail_image(*values: object) -> bool:
         identity = id(normalized)
         if identity in seen or (mapping is None and not isinstance(normalized, (list, tuple))):
             continue
-        seen.add(identity)
+        seen[identity] = normalized
         if mapping is None:
             pending.extend(cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
         elif mapping.get("detail") == "original" and ("url" in mapping or "image_url" in mapping):
