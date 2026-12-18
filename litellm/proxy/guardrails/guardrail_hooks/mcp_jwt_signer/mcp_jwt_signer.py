@@ -71,6 +71,7 @@ your own RSA keypair. If unset, an RSA-2048 keypair is auto-generated at startup
 import base64
 import contextlib
 import hashlib
+import itertools
 import os
 import re
 import time
@@ -928,14 +929,25 @@ class MCPJWTSigner(CustomGuardrail):
         return hook_data
 
 
-def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
-    """The caller's key, team, and project tags, or none when a stored ``tags`` value is not a list."""
+_TAG_SOURCES: Final = ("metadata", "team_metadata", "project_metadata")
+
+
+def _tags_from(user_api_key_dict: UserAPIKeyAuth, source: str) -> tuple[str, ...]:
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     try:
-        return LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
+        return LiteLLMProxyRequestSetup.get_inherited_tags(
+            user_api_key_dict.model_copy(update={other: {} for other in _TAG_SOURCES if other != source})
+        )
     except TypeError:
         return ()
+
+
+def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
+    """The caller's key, team, and project tags, skipping any of the three whose stored ``tags`` is not a list."""
+    return tuple(
+        dict.fromkeys(itertools.chain.from_iterable(_tags_from(user_api_key_dict, source) for source in _TAG_SOURCES))
+    )
 
 
 async def inject_mcp_jwt_headers_for_upstream(
