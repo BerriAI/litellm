@@ -264,7 +264,7 @@ def test_model_info_rejects_offset_aware_access_window_times():
 
 @pytest.mark.parametrize("params_class", [GenericLiteLLMParams, LiteLLM_Params])
 def test_a_numeric_workspace_id_is_kept_as_a_string(params_class: type[GenericLiteLLMParams]):
-    params = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
+    params: Final = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
 
     assert params.workspace_id == "123"
     assert params.model_dump(exclude_none=True)["workspace_id"] == "123"
