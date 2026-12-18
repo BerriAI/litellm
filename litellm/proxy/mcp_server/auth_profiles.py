@@ -58,9 +58,9 @@ def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
             return () if profile.authentication_token else ("authentication_token",)
         case ClientCredentialsAuthProfile():
             fields: Final = (
-                ("client_id", profile.client_id),
-                ("client_secret", profile.client_secret),
-                ("token_url", profile.token_url),
+                ("client_id", profile.client_id and profile.client_id.get_secret_value().strip()),
+                ("client_secret", profile.client_secret and profile.client_secret.get_secret_value().strip()),
+                ("token_url", (profile.token_url or "").strip()),
             )
             return tuple(name for name, value in fields if not value)
         case _:  # pragma: no cover - exhaustiveness guard, unreachable while the union holds

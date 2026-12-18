@@ -1991,6 +1991,11 @@ async def _listing_through_the_gateway(
             ),
         ),
     )
+    if team_toolsets:
+        await cache.async_set_cache(
+            key=AuthObject.object_permission("op-team"),
+            value={"object_permission_id": "op-team", "mcp_toolsets": sorted(team_toolsets), "mcp_auth_profiles": None},
+        )
     if agent_permission is not None and user_api_key_auth.agent_id is not None:
         await cache.async_set_cache(
             key=AuthObject.agent_object_permission(user_api_key_auth.agent_id),
