@@ -2663,6 +2663,46 @@ def test_bedrock_capability_model_reads_base_model_only_for_arns_that_name_no_mo
     assert bedrock_capability_model(model, base_model) == expected
 
 
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id"
+_PROVISIONED_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:provisioned-model/abc123"
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "native"),
+    [
+        (f"invoke/anthropic/{_PROFILE_ARN}", None, True),
+        (f"invoke/anthropic/{_PROVISIONED_ARN}", None, True),
+        (f"invoke/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", True),
+        (f"invoke/{_PROVISIONED_ARN}", "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        (f"invoke/us-east-1/anthropic/{_PROFILE_ARN}", None, True),
+        ("invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0", None, True),
+        (f"invoke/{_PROFILE_ARN}", None, False),
+        (f"invoke/{_PROFILE_ARN}", "meta.llama3-70b-instruct-v1:0", False),
+        (f"invoke/meta/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+        (_PROFILE_ARN, "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+        (f"converse/{_PROFILE_ARN}", "us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+    ],
+    ids=[
+        "anthropic-profile-arn",
+        "anthropic-provisioned-arn",
+        "profile-arn-with-claude-base-model",
+        "provisioned-arn-with-routed-claude-base-model",
+        "region-path-anthropic-profile-arn",
+        "claude-model-id",
+        "profile-arn-without-base-model",
+        "profile-arn-with-non-claude-base-model",
+        "non-anthropic-provider-before-the-arn",
+        "profile-arn-without-the-invoke-route",
+        "converse-route",
+    ],
+)
+def test_invoke_arns_of_claude_take_the_native_messages_config(model: str, base_model: str | None, native: bool):
+    config: Final = BedrockModelInfo.get_bedrock_provider_config_for_messages_api(model, base_model)
+
+    assert isinstance(config, litellm.AmazonAnthropicClaudeMessagesConfig) is native
+    assert (config is None) is not native
+
+
 _FORMAT_REJECTION: Final = (
     "The model returned the following errors: output_config.format: Extra inputs are not permitted"
 )

@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
+from urllib.parse import quote
 
 import pytest
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ProfileNotFound
@@ -19,6 +20,7 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
@@ -358,6 +360,93 @@ async def test_bedrock_invoke_sends_the_url_and_body_python_sends(
     expected: Final = _invoke_wire(f"url/{request.node.callspec.id}")
     assert rust_sent.path == expected["path"]
     assert rust_sent.body == expected["body"]
+    assert_served_natively(server)
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+_UNKNOWN_OPERATION: Final = "com.amazon.coral.service#UnknownOperationException"
+
+
+async def _answer(server: RecordingServer, stream: bool, **kwargs: object) -> None:
+    response: Final = await _rust(server, stream=stream, **kwargs)
+    if stream:
+        await _drain(response)
+
+
+def _declaring(model: str, base_model: str, where: str) -> dict[str, object]:
+    declared: Final = {"base_model": base_model}
+    return {"model": model, **(declared if where == "litellm_params" else {"model_info": declared})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_model", "fields"),
+    (
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {
+                "max_tokens": 32000,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                        ],
+                    }
+                ],
+                "context_management": {
+                    "edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]
+                },
+            },
+            id="thinking-and-cache-ttl",
+        ),
+        pytest.param("us.anthropic.claude-opus-4-5-20251101-v1:0", {"output_config": {"effort": "low"}}, id="effort"),
+    ),
+)
+@pytest.mark.parametrize(
+    ("model", "where"),
+    (
+        pytest.param(f"bedrock/invoke/{_PROFILE_ARN}", "litellm_params", id="base-model"),
+        pytest.param(f"bedrock/invoke/{_PROFILE_ARN}", "model_info", id="model-info-base-model"),
+        pytest.param(f"bedrock/invoke/anthropic/{_PROFILE_ARN}", "litellm_params", id="anthropic-spec"),
+    ),
+)
+@pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
+async def test_bedrock_invoke_arn_of_a_claude_base_model_sends_what_the_model_id_form_sends(
+    server: RecordingServer, base_model: str, fields: Mapping[str, object], model: str, where: str, stream: bool
+) -> None:
+    server.default_response = ResponseSpec(
+        body=b"".join(_aws_frame(event) for event in _EVENTS) if stream else MESSAGES_RESPONSE
+    )
+
+    await _answer(server, stream, model=f"bedrock/invoke/{base_model}", model_id=_PROFILE_ARN, **fields)
+    await _answer(server, stream, **_declaring(model, base_model, where), **fields)
+
+    [by_model_id, by_arn] = server.requests
+    action: Final = "invoke-with-response-stream" if stream else "invoke"
+    assert by_arn.path == f"/model/{quote(_PROFILE_ARN, safe='')}/{action}"
+    assert (by_arn.path, by_arn.body) == (by_model_id.path, by_model_id.body)
+    assert_served_natively(server, count=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "raised"),
+    ((False, litellm.BadGatewayError), (True, BedrockError)),
+    ids=("invoke", "stream"),
+)
+async def test_bedrock_invoke_answering_200_with_a_service_error_raises_a_502_naming_it(
+    server: RecordingServer, stream: bool, raised: type[Exception]
+) -> None:
+    server.default_response = ResponseSpec(body={"Output": {"__type": _UNKNOWN_OPERATION}, "Version": "1.0"})
+
+    with pytest.raises(raised) as rust_raised:
+        await _answer(server, stream)
+
+    assert getattr(rust_raised.value, "status_code", None) == 502
+    assert f"Bedrock answered HTTP 200 with the error {_UNKNOWN_OPERATION}, which usually means" in str(
+        rust_raised.value
+    )
     assert_served_natively(server)
 
 

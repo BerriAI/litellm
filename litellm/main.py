@@ -177,6 +177,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.inference_profile_pricing import application_profile_pricing
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -4668,6 +4669,14 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
+    profile_pricing: Final = (
+        application_profile_pricing(model, optional_params, litellm_params, api_key, client)
+        if bedrock_route in ("invoke", "converse") and not logging.has_configured_pricing()
+        else None
+    )
+    if profile_pricing is not None and not acompletion:
+        profile_pricing.price(logging)
+
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
@@ -4820,6 +4829,8 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             logging_obj=logging,
         )
 
+    if profile_pricing is not None and isinstance(response, Coroutine):
+        return profile_pricing.price_before(logging, response)
     return response
 
 

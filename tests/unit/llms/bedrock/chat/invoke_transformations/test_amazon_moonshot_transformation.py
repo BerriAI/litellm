@@ -95,9 +95,7 @@ def test_transform_request_leaves_the_caller_aws_params_in_place_for_signing():
 
 class TestBedrockMoonshotInvoke:
     @staticmethod
-    def _make_moonshot_response(content: str = "Hi!") -> Mock:
-        """Build a Mock httpx.Response that AmazonMoonshotConfig.transform_response
-        (which delegates to MoonshotChatConfig → OpenAI) can parse."""
+    def _make_moonshot_response(content: str = "Hi!") -> httpx.Response:
         body = {
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -116,12 +114,7 @@ class TestBedrockMoonshotInvoke:
                 "total_tokens": 15,
             },
         }
-        mock_resp = Mock()
-        mock_resp.status_code = 200
-        mock_resp.headers = {"Content-Type": "application/json"}
-        mock_resp.text = json.dumps(body)
-        mock_resp.json = lambda: body
-        return mock_resp
+        return httpx.Response(200, json=body)
 
     def _invoke_with_mocked_post(
         self,

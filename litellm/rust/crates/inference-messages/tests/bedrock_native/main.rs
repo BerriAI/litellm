@@ -279,6 +279,56 @@ async fn bedrock_invoke_routes_by_the_region_path_and_signs_caller_headers_as_py
     );
 }
 
+const UNKNOWN_OPERATION: &str = "com.amazon.coral.service#UnknownOperationException";
+
+async fn failure(call: MessagesCall) -> Error {
+    match run(call).await {
+        Err(error) => error,
+        Ok(MessagesCallResponse::Stream { chunks, .. }) => chunks
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("the stream fails"),
+        Ok(MessagesCallResponse::Complete(_)) => panic!("expected the call to fail"),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn bedrock_invoke_answering_200_with_a_service_error_fails_as_a_502_naming_it(
+    call: MessagesCall,
+    #[values(false, true)] stream: bool,
+) {
+    let upstream = upstream([json_response(
+        json!({"Output": {"__type": UNKNOWN_OPERATION}, "Version": "1.0"}),
+    )])
+    .await;
+    let model = "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+    let error = failure(MessagesCall {
+        api_base: Some(upstream.uri()),
+        litellm_params: litellm_router_types::LitellmParams {
+            aws: litellm_auth::AwsParams {
+                aws_access_key_id: Some("test-access".into()),
+                aws_secret_access_key: Some("test-secret".into()),
+                aws_region_name: Some("us-east-1".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..with_fields(call, json!({"model": model, "stream": stream}))
+    })
+    .await;
+    assert_eq!(
+        error.upstream_response(),
+        Some((
+            502,
+            format!(
+                "Bedrock answered HTTP 200 with the error {UNKNOWN_OPERATION}, which usually means the model id in the model string does not name a Bedrock model or profile this route can call."
+            )
+            .as_str()
+        ))
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn bedrock_invoke_signs_an_empty_api_key_without_reading_the_env_bearer(call: MessagesCall) {

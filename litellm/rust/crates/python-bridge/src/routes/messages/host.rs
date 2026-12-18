@@ -20,6 +20,7 @@ use litellm_llms::{
     },
     base_llm::messages::context::MessagesModelCapabilities,
     bedrock::chat::invoke_handler::BedrockStreamRaise,
+    bedrock::common_utils::bedrock_capability_model,
     bedrock::messages::claude_platform::transformation::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
@@ -774,10 +775,23 @@ impl MessagesPythonHost {
             .map(|value| python_timeout_seconds(py, value.unbind()))
             .transpose()?
             .flatten();
+        let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
+        let requested_base_model: Option<String> = argument("base_model")?
+            .and_then(|value| value.extract().ok())
+            .filter(|base_model: &String| !base_model.is_empty());
+        let base_model = match requested_base_model {
+            None if bedrock => super::model_catalog::declared_base_model(argument("model_info")?),
+            requested => requested,
+        };
         let filters_beta: bool = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("filters_beta_headers")?
-            .call1((&model, custom_llm_provider.as_deref(), api_base.as_deref()))?
+            .call1((
+                &model,
+                custom_llm_provider.as_deref(),
+                api_base.as_deref(),
+                base_model.as_deref(),
+            ))?
             .extract()?;
         install_loaded_beta_headers_config(py)?;
         let settled_headers = SettledHeaders {
@@ -800,9 +814,6 @@ impl MessagesPythonHost {
             Some(AZURE_AI_PROVIDER) => Some(azure_module_settings(|name| module_global(py, name))?),
             _ => None,
         };
-        let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
-        let base_model: Option<String> =
-            argument("base_model")?.and_then(|value| value.extract().ok());
         let capabilities = match &mantle {
             Some(_) => super::model_catalog::route_capabilities(
                 py,
@@ -811,7 +822,11 @@ impl MessagesPythonHost {
                 argument("model_info")?,
             )?,
             None if bedrock => {
-                let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
+                let requested = self.capabilities(
+                    py,
+                    bedrock_capability_model(&model, base_model.as_deref()),
+                    custom_llm_provider.as_deref(),
+                )?;
                 MessagesModelCapabilities {
                     bedrock: with_invoke_flags(
                         super::model_catalog::bedrock_capabilities(

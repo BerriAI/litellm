@@ -280,7 +280,7 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
     return str(provider), native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
+        model, provider, request.get("model_info"), optional_str(request.get("api_base")), request.get("base_model")
     )
 
 
@@ -948,7 +948,7 @@ def _provider_call(request: Mapping[str, object]) -> _ProviderCall | None:
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
     config: Final = native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
+        model, provider, request.get("model_info"), optional_str(request.get("api_base")), request.get("base_model")
     )
     if config is None:
         return None
@@ -1236,6 +1236,7 @@ def _config_error(
         request_provider,
         request.get("model_info"),
         api_base if isinstance(api_base, str) else None,
+        request.get("base_model"),
     )
     if config is None:
         return AnthropicError(status_code=status, message=text, headers=httpx.Headers(headers))
@@ -1483,10 +1484,12 @@ def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
 
 
-def filters_beta_headers(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
+def filters_beta_headers(
+    model: str, custom_llm_provider: str | None, api_base: str | None, base_model: str | None
+) -> bool:
     """Whether the call's provider config filters the caller's `anthropic-beta` before Python's client encodes it."""
     config: Final = native_messages_config(
-        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base
+        model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base, base_model
     )
     return config is not None and config.should_filter_anthropic_beta_headers()
 
@@ -2210,6 +2213,7 @@ def map_transport_failure(error: Exception, request: Mapping[str, object], reque
         request_provider,
         request.get("model_info"),
         api_base if isinstance(api_base, str) else None,
+        request.get("base_model"),
     )
     try:
         handler.base_llm_http_handler._handle_error(e=error, provider_config=config)  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # the handler's own error mapping, which always raises
@@ -2299,7 +2303,9 @@ def _agentic_call(
 ) -> _AgenticCall:
     logger: Final = _logger(request)
     api_base: Final = optional_str(request.get("api_base"))
-    config: Final = native_messages_config(model, custom_llm_provider, request.get("model_info"), api_base)
+    config: Final = native_messages_config(
+        model, custom_llm_provider, request.get("model_info"), api_base, request.get("base_model")
+    )
     if logger is None or config is None:
         raise ValueError("an agentic Messages call needs its logger and provider config")
     kwargs: Final = {

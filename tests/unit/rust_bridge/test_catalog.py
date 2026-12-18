@@ -201,6 +201,41 @@ def test_only_claude_on_vertex_ai_messages_is_served_by_rust(model: str, target:
     assert catalog.decision(context) is expected
 
 
+_BEDROCK_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id"
+_CLAUDE_BASE_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "base_model", "target"),
+    (
+        (f"bedrock/invoke/anthropic/{_BEDROCK_PROFILE_ARN}", None, None, Target.MESSAGES),
+        (f"bedrock/invoke/{_BEDROCK_PROFILE_ARN}", None, _CLAUDE_BASE_MODEL, Target.MESSAGES),
+        (f"bedrock/invoke/{_BEDROCK_PROFILE_ARN}", {"base_model": _CLAUDE_BASE_MODEL}, None, Target.MESSAGES),
+        (f"bedrock/invoke/{_BEDROCK_PROFILE_ARN}", None, None, Target.CHAT_COMPLETIONS),
+        (f"bedrock/invoke/{_BEDROCK_PROFILE_ARN}", None, "meta.llama3-70b-instruct-v1:0", Target.CHAT_COMPLETIONS),
+        (f"bedrock/converse/{_BEDROCK_PROFILE_ARN}", None, _CLAUDE_BASE_MODEL, Target.CHAT_COMPLETIONS),
+    ),
+    ids=(
+        "anthropic-before-the-arn",
+        "claude-base-model",
+        "claude-base-model-in-model-info",
+        "no-base-model",
+        "non-claude-base-model",
+        "converse-route",
+    ),
+)
+def test_bedrock_invoke_arns_of_claude_are_served_by_rust_messages(
+    model: str, model_info: dict[str, object] | None, base_model: str | None, target: Target
+) -> None:
+    from litellm.messages.dispatch import messages_target
+
+    resolved_target: Final = messages_target(model, None, model_info, None, base_model=base_model)
+    context: Final = RouteContext(Route.MESSAGES, provider="bedrock", model=model, target=resolved_target)
+
+    assert resolved_target is target
+    assert catalog.decision(context) is (Decision.RUST_REQUIRED if target is Target.MESSAGES else Decision.PYTHON)
+
+
 @pytest.mark.parametrize(
     ("provider", "target", "expected"),
     (

@@ -11403,14 +11403,18 @@ class ProviderConfigManager:
     def get_provider_anthropic_messages_config(
         model: str,
         provider: LlmProviders,
+        base_model: str | None = None,
     ) -> BaseAnthropicMessagesConfig | None:
-        return ProviderConfigManager._get_provider_anthropic_messages_config_cached(model=model, provider=provider)
+        return ProviderConfigManager._get_provider_anthropic_messages_config_cached(
+            model=model, provider=provider, base_model=base_model
+        )
 
     @staticmethod
     @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
     def _get_provider_anthropic_messages_config_cached(
         model: str,
         provider: LlmProviders,
+        base_model: str | None = None,
     ) -> BaseAnthropicMessagesConfig | None:
         if provider == LlmProviders.BIGMODEL:
             from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
@@ -11431,7 +11435,7 @@ class ProviderConfigManager:
         elif litellm.LlmProviders.BEDROCK == provider:
             from litellm.llms.bedrock.common_utils import BedrockModelInfo
 
-            return BedrockModelInfo.get_bedrock_provider_config_for_messages_api(model)
+            return BedrockModelInfo.get_bedrock_provider_config_for_messages_api(model, base_model)
         elif litellm.LlmProviders.BEDROCK_MANTLE == provider:
             if "claude" in model_lower:
                 from litellm.llms.bedrock_mantle.messages.transformation import (

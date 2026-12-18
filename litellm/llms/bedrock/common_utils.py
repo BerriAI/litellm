@@ -1365,6 +1365,22 @@ def bedrock_capability_model(model: str, base_model: object) -> str:
     return model
 
 
+def invoke_arn_runs_claude(model: str, base_model: object) -> bool:
+    routed: Final = model.removeprefix("bedrock/")
+    if not routed.startswith("invoke/"):
+        return False
+    model_id: Final = split_bedrock_region_path(routed)[1]
+    provider, _, arn = model_id.partition("/")
+    if arn.startswith("arn:"):
+        return provider == "anthropic" and bedrock_arn_names_no_model(arn)
+    return (
+        model_id.startswith("arn:")
+        and bedrock_arn_names_no_model(model_id)
+        and isinstance(base_model, str)
+        and "claude" in base_model.lower()
+    )
+
+
 def _invoke_arn_routed_by_base_model(model: str, model_id: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
@@ -2764,6 +2780,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(
         model: str,
+        base_model: str | None = None,
     ) -> BaseAnthropicMessagesConfig | None:
         """
         Get the bedrock provider config for the given model.
@@ -2798,7 +2815,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         # This goes through litellm.AmazonAnthropicClaude3MessagesConfig()
         # Since bedrock Invoke supports Native Anthropic Messages API
         #########################################################
-        if "claude" in model:
+        if "claude" in model or invoke_arn_runs_claude(model, base_model):
             return litellm.AmazonAnthropicClaudeMessagesConfig()
 
         #########################################################

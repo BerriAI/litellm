@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+from litellm.llms.anthropic.messages.utils import request_base_model
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
@@ -108,8 +109,9 @@ def _route_target(
     api_base: str | None,
     compacting: bool,
     stop_sequences: Sequence[str] | None = None,
+    base_model: object = None,
 ) -> Target:
-    if provider_messages_config(model, provider, api_base) is not None:
+    if provider_messages_config(model, provider, api_base, request_base_model(base_model, model_info)) is not None:
         return Target.MESSAGES
     if main._deployment_passes_through_anthropic_messages(model_info):  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
         return Target.MESSAGES_PASSTHROUGH
@@ -134,6 +136,7 @@ def _target(request: NativeCall, model: str, provider: str | None) -> Target:
         request.resolved.get("model_info"),
         api_base if isinstance(api_base, str) else None,
         compacting=request.resolved.get("compaction") is not None,
+        base_model=request.resolved.get("base_model"),
     )
 
 
@@ -143,10 +146,18 @@ def messages_target(
     model_info: object,
     api_base: str | None,
     stop_sequences: Sequence[str] | None = None,
+    base_model: object = None,
 ) -> Target:
     resolved_model, resolved_provider = _resolved_model(model, custom_llm_provider)
     return _route_target(
-        model, resolved_model, resolved_provider, model_info, api_base, compacting=False, stop_sequences=stop_sequences
+        model,
+        resolved_model,
+        resolved_provider,
+        model_info,
+        api_base,
+        compacting=False,
+        stop_sequences=stop_sequences,
+        base_model=base_model,
     )
 
 

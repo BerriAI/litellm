@@ -1107,7 +1107,7 @@ mod tests {
         #[case] provider: litellm_core_utils::get_llm_provider_logic::LlmProviders,
         #[case] refused: bool,
     ) {
-        let provider = crate::common_utils::messages_provider(provider, "claude-sonnet-4-5")
+        let provider = crate::common_utils::messages_provider(provider, "claude-sonnet-4-5", None)
             .expect("provider");
         assert_eq!(
             super::unsendable_url(provider, "https://api.example.com/v1\t/messages").is_some(),
@@ -1288,7 +1288,7 @@ mod tests {
         #[case] model: &str,
         #[case] expected: Option<Value>,
     ) {
-        let config = messages_provider(provider, model).unwrap().config();
+        let config = messages_provider(provider, model, None).unwrap().config();
         let envelope =
             r#"{"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}"#;
         let Ok(MessagesBody::Unchecked(body)) = decode_response(config, model, envelope) else {
