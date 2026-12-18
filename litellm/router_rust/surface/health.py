@@ -26,6 +26,12 @@ if TYPE_CHECKING:
     from litellm.types.router import Deployment
 
 
+def raised_status(error: object) -> object:
+    """The error's ``status_code``, else its response's: an ``httpx.HTTPStatusError`` from a pass-through
+    route carries the provider's status on the response alone. An error with neither reads as ``""``."""
+    return getattr(error, "status_code", getattr(getattr(error, "response", None), "status_code", ""))
+
+
 def _cast_status(exception_status: object) -> int | None:
     if isinstance(exception_status, int) and not isinstance(exception_status, bool):
         return exception_status
@@ -288,7 +294,7 @@ class RustHealthCallbacks:
             return False
         defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
         details: Final = {"litellm_params": sent}
-        status: Final[object] = getattr(exception, "status_code", "")
+        status: Final[object] = raised_status(exception)
         if is_caller_credential_failure(deployment, defaults, details, status):
             return True
         return is_caller_entra_credential_failure(deployment, defaults, details, status, exception)  # pyright: ignore[reportArgumentType]  # the status as raised
@@ -308,11 +314,12 @@ class RustHealthCallbacks:
             is_caller_timeout_408,
             is_failure_outside_selected_deployment,
             is_message_thread_not_found,
+            is_passthrough_route_not_found,
             is_response_lookup_not_found,
             is_video_lookup_not_found,
         )
 
-        status: Final[object] = getattr(exception, "status_code", "")
+        status: Final[object] = raised_status(exception)
         litellm_params: Final = as_str_mapping(logged.get("litellm_params")) or {}
         outside: Final = (
             is_failure_outside_selected_deployment(exception if isinstance(exception, BaseException) else None)
@@ -320,6 +327,7 @@ class RustHealthCallbacks:
             or is_video_lookup_not_found(exception, logged)
             or is_response_lookup_not_found(exception, logged)
             or is_message_thread_not_found(exception)
+            or is_passthrough_route_not_found(status, logged)
             or is_caller_timeout_408(
                 logged,
                 status,  # pyright: ignore[reportArgumentType]  # the status as raised
@@ -348,7 +356,7 @@ class RustHealthCallbacks:
             _REQUEST_SCOPED_STATUS_CODES,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
         )
 
-        exception_status: Final[object] = getattr(exception, "status_code", "")
+        exception_status: Final[object] = raised_status(exception)
         logging_obj: Final = kwargs.get("litellm_logging_obj")
         details: Final[Mapping[str, object]] = (
             logging_obj.model_call_details if isinstance(logging_obj, Logging) else {}
@@ -385,7 +393,7 @@ class RustHealthCallbacks:
                 _ = self.cooled_down(
                     self._drive_sync_steps(call),
                     getattr(exception, "failed_deployment_id", None),
-                    getattr(exception, "status_code", ""),
+                    raised_status(exception),
                     own_loop=own_loop,
                     configured=_fallback_cooldown(
                         self._deployment_of(getattr(exception, "failed_deployment_id", None))
@@ -423,7 +431,7 @@ class RustHealthCallbacks:
         )
 
         self._sync_allowed_fails()
-        exception_status: Final[object] = getattr(exception, "status_code", "")
+        exception_status: Final[object] = raised_status(exception)
         if (
             is_advisor_orchestration_failure(exception)
             or is_previous_response_rejected(exception)
@@ -472,7 +480,7 @@ class RustHealthCallbacks:
         return call is not None and self.cooled_down(
             self._drive_sync_steps(call),
             _logged_deployment_id(kwargs),
-            getattr(kwargs.get("exception"), "status_code", ""),
+            raised_status(kwargs.get("exception")),
             configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
             error=kwargs.get("exception"),
         )
@@ -525,7 +533,7 @@ class RustHealthCallbacks:
         exits: Final = self.failure_exits(exception, kwargs, deployment_id, sent)
         if exits["outside_deployment"] and not counts_request:
             return None
-        exception_status: Final[object] = getattr(exception, "status_code", "")
+        exception_status: Final[object] = raised_status(exception)
         described: Final[Mapping[str, object]] = (
             attempt_failure(exception) if isinstance(exception, BaseException) else {"ok": False, "kind": "APIError"}
         )
@@ -668,7 +676,7 @@ class RustHealthCallbacks:
             _ = call is not None and self.cooled_down(
                 await self._drive_cache_steps(call),
                 _logged_deployment_id(kwargs),
-                getattr(refusal, "status_code", ""),
+                raised_status(refusal),
                 configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
                 error=refusal,
             )

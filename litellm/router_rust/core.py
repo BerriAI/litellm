@@ -216,6 +216,7 @@ from litellm.router_rust.surface.health import (
     failure_status,
     first_cooldown,
     logged_call,
+    raised_status,
 )
 from litellm.router_rust.surface.health_routing import (
     HealthRouting,
@@ -643,14 +644,8 @@ def retry_after_seconds(error: BaseException) -> float | None:
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
 
 
-def _failure_status(error: BaseException) -> object:
-    """The error's ``status_code``, else its response's: an ``httpx.HTTPStatusError`` from a pass-through
-    route carries the provider's status on the response alone. An error with neither reads as ``""``."""
-    return getattr(error, "status_code", getattr(getattr(error, "response", None), "status_code", ""))
-
-
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = _failure_status(error)
+    status: Final = raised_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -5191,7 +5186,7 @@ class _Driver:
         with contextlib.suppress(RuntimeError):
             fire(
                 deployment_id,
-                getattr(self._last_error, "status_code", ""),
+                raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
             )
 

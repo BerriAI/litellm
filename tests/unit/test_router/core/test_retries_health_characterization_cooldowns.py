@@ -8,7 +8,6 @@ import time
 from datetime import datetime, timezone
 from typing import Final
 
-import httpx
 import pytest
 
 import litellm
@@ -24,9 +23,9 @@ from tests.unit.test_router.core.retries_health_helpers import (
     attempt,
     cooled_down,
     fresh,
-    http_response,
     not_found,
     permission_denied,
+    provider_status_error,
     service_unavailable,
     usage_since,
 )
@@ -45,13 +44,6 @@ def group(
     *ids: str, **params: object
 ) -> list[dict[str, object]]:  # kwargs-ok: litellm_params  # mutable-ok: a model_list
     return [deployment("g", deployment_id, **params) for deployment_id in ids]
-
-
-def provider_status_error(status: int) -> ErrorBuilder:
-    """What a pass-through route raises for the provider's error response: the status is on the response alone."""
-    return lambda: httpx.HTTPStatusError(
-        f"status {status}", request=http_response(status).request, response=http_response(status)
-    )
 
 
 def unhealthy(*ids: str, age: float = 0.0) -> dict[str, dict[str, object]]:  # mutable-ok: health states

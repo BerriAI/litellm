@@ -28,6 +28,7 @@ from tests.unit.test_router.core.retries_health_helpers import (
     fresh,
     not_found,
     previous_response_rejected,
+    provider_status_error,
     usage_since,
 )
 from tests.unit.test_router.core.scripted_host import (
@@ -92,9 +93,15 @@ async def settle() -> None:
     [
         (selection_failure, {}),
         (auth_error, {"token_exchange_endpoint": TOKEN_EXCHANGE}),
+        (provider_status_error(401), {"token_exchange_endpoint": TOKEN_EXCHANGE}),
         (previous_response_rejected, {}),
     ],
-    ids=["selection-failure", "caller-scoped-oauth", "provider-400-naming-the-previous-response"],
+    ids=[
+        "selection-failure",
+        "caller-scoped-oauth",
+        "caller-scoped-oauth-as-an-httpx-status-error",
+        "provider-400-naming-the-previous-response",
+    ],
 )
 @pytest.mark.asyncio
 async def test_an_attempt_failure_outside_the_deployment_is_neither_counted_nor_cooled(

@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
@@ -36,6 +37,7 @@ from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, fresh, provider_status_error
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
@@ -661,6 +663,19 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
         "/model/us.anthropic.claude/invoke",
         "bedrock",
     )
+
+
+@pytest.mark.parametrize(("status", "cools"), [(404, False), (429, True)], ids=["caller-picked-path", "rate-limit"])
+async def test_a_pass_through_404_is_the_callers_and_leaves_the_deployment_selectable(
+    make_core: MakeCore, host: EndpointHost, status: int, cools: bool
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(status)))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/does-not-exist")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert list(cooled_down(core, ["a", "b"])) == (host.deployments_called() if cools else [])
 
 
 @pytest.mark.parametrize(
