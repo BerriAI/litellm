@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
@@ -157,7 +158,7 @@ def _pinned(rig: Gateway) -> Generator[Gateway, None, None]:
     """A single keep-alive connection, so every request on it is served by the worker that accepted it."""
     limits: Final = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     with httpx.Client(base_url=rig.client.base_url, timeout=15, trust_env=False, limits=limits) as client:
-        yield Gateway(client, rig.key, rig.upstream_url)
+        yield replace(rig, client=client)
 
 
 def _connection(stack: ExitStack, rig: Gateway, wanted: Callable[[int], bool]) -> tuple[Gateway, int]:
