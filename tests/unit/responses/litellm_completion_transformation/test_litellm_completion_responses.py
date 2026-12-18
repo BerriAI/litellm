@@ -1522,7 +1522,6 @@ class TestFunctionCallTransformation:
                 "function": {"name": "shell", "arguments": {"command": "ls"}},
             },
             tool_call_id="call_456",
-            index=0,
         )
 
         assert json.loads(chunk["function"]["arguments"]) == {"command": "ls"}
@@ -1532,7 +1531,6 @@ class TestFunctionCallTransformation:
         chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
             tool_use_definition={"id": "call_789", "type": "function", "function": {"name": "shell"}},
             tool_call_id="call_789",
-            index=0,
         )
 
         assert chunk == {

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    strip_replayed_tool_call_response_only_fields,
     system_messages_first,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -554,25 +555,16 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     # fmt: on
 
-    def _strips_thinking_blocks(self) -> bool:
-        return True
-
-    def _should_preserve_thinking_blocks_for_endpoint(
-        self,
-        custom_llm_provider: str | None,
-        api_base: str | None,
-    ) -> bool:
-        return not self._strips_thinking_blocks() or self._should_preserve_cache_control_for_endpoint(
-            custom_llm_provider, api_base
-        )
-
     @staticmethod
-    def _without_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
-        if "thinking_blocks" not in message:
-            return message
-        return cast(  # cast-ok: same message dict without LiteLLM's Anthropic-only thinking_blocks field
-            AllMessageValues, {key: value for key, value in message.items() if key != "thinking_blocks"}
+    def _without_litellm_reply_fields(message: AllMessageValues) -> AllMessageValues:
+        without_thinking_blocks: Final = (
+            message
+            if "thinking_blocks" not in message
+            else cast(  # cast-ok: same message dict without LiteLLM's Anthropic-only thinking_blocks field
+                AllMessageValues, {key: value for key, value in message.items() if key != "thinking_blocks"}
+            )
         )
+        return strip_replayed_tool_call_response_only_fields(without_thinking_blocks)
 
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
@@ -621,19 +613,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         list[AllMessageValues]  # mutable-ok: mirrors override contract
         | Coroutine[object, object, list[AllMessageValues]]
     ):
-        if is_async:
-            async_transformed: Final = self._transform_messages(messages, model, is_async=True)
-            if not self._strips_thinking_blocks():
-                return async_transformed
-
-            async def _strip_async() -> list[AllMessageValues]:  # mutable-ok: mirrors transform_messages contract
-                return [self._without_thinking_blocks(message) for message in await async_transformed]
-
-            return _strip_async()
-        sync_transformed: Final = self._transform_messages(messages, model, is_async=False)
-        if not self._strips_thinking_blocks():
-            return sync_transformed
-        return [self._without_thinking_blocks(message) for message in sync_transformed]
+        return self._transform_messages(messages, model, is_async)
 
     def remove_cache_control_flag_from_messages_and_tools(
         self,
@@ -879,8 +859,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
         cleaned_messages: Final = (
             raw_transformed_messages
-            if self._should_preserve_thinking_blocks_for_endpoint(custom_llm_provider, api_base)
-            else [self._without_thinking_blocks(message) for message in raw_transformed_messages]
+            if self._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base)
+            else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
         )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,

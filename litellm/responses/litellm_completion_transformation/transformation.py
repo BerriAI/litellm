@@ -536,7 +536,7 @@ class _ResponsesToolCallItem(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-class _ReplayedToolCallChunk(ChatCompletionAssistantToolCall, total=False):
+class _ReplayedAssistantToolCall(ChatCompletionAssistantToolCall, total=False):
     cache_control: ReadOnly[ChatCompletionCachedContent]
     provider_specific_fields: ReadOnly[Mapping[str, object]]
 
@@ -2647,7 +2647,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _create_tool_call_chunk(
-        tool_use_definition: Mapping[object, object], tool_call_id: str, index: int = 0
+        tool_use_definition: Mapping[object, object], tool_call_id: str
     ) -> ChatCompletionAssistantToolCall:
         """Create a ChatCompletionAssistantToolCall from tool_use_definition."""
         function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "function")
@@ -2819,9 +2819,7 @@ class LiteLLMCompletionResponsesConfig:
 
                     if normalized_tool_use_definition:
                         tool_call_chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
-                            normalized_tool_use_definition,
-                            tool_call_id,
-                            len(tool_calls),
+                            normalized_tool_use_definition, tool_call_id
                         )
                         LiteLLMCompletionResponsesConfig._add_tool_call_to_assistant(prev_assistant, tool_call_chunk)
 
@@ -3203,7 +3201,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_call: Final = (
             ChatCompletionAssistantToolCall(id=tool_call_id, type="function", function=tool_call_function)
             if function_call_cache_control is None
-            else _ReplayedToolCallChunk(
+            else _ReplayedAssistantToolCall(
                 id=tool_call_id,
                 type="function",
                 function=tool_call_function,
@@ -3215,7 +3213,7 @@ class LiteLLMCompletionResponsesConfig:
             tool_call
             if provider_specific_fields is None
             else cast(  # cast-ok: the same tool call plus the provider_specific_fields the client sent back
-                _ReplayedToolCallChunk, {**tool_call, "provider_specific_fields": provider_specific_fields}
+                _ReplayedAssistantToolCall, {**tool_call, "provider_specific_fields": provider_specific_fields}
             )
         )
 

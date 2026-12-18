@@ -3035,12 +3035,14 @@ def _local_chat_completion() -> Response:
     )
 
 
-def _assistant_message_sent_for(respx_mock: respx.MockRouter, assistant_message: dict[str, object]) -> object:
+def _assistant_message_sent_for(
+    respx_mock: respx.MockRouter, assistant_message: dict[str, object], model: str = "openai/qwen3"
+) -> object:
     route: Final = respx_mock.post("http://llama.invalid/v1/chat/completions").mock(
         return_value=_local_chat_completion()
     )
     litellm.completion(
-        model="openai/qwen3",
+        model=model,
         api_base="http://llama.invalid/v1",
         api_key="none",
         messages=[_REPLAY_QUESTION, assistant_message, _REPLAY_FOLLOW_UP],
@@ -3100,7 +3102,7 @@ def test_a_reasoning_only_assistant_turn_reaches_the_server_with_empty_content(
         ),
     ],
 )
-def test_thinking_blocks_are_stripped_from_openai_chat_messages_while_preserving_reasoning_content(
+def test_litellm_reply_fields_are_stripped_from_openai_chat_messages_while_preserving_reasoning_content(
     respx_mock: respx.MockRouter,
     model: str,
     api_base: str | None,
@@ -3121,7 +3123,7 @@ def test_thinking_blocks_are_stripped_from_openai_chat_messages_while_preserving
                 "content": "",
                 "reasoning_content": _REPLAYED_REASONING,
                 "thinking_blocks": [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}],
-                "tool_calls": tool_calls,
+                "tool_calls": [{**tool_calls[0], "index": 2, "caller": {"type": "direct"}}],
             },
             _REPLAY_FOLLOW_UP,
         ],
@@ -3137,12 +3139,19 @@ def test_thinking_blocks_are_stripped_from_openai_chat_messages_while_preserving
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_openai_custom_api_base_preserves_signed_thinking_blocks_for_proxy_forwarding(
-    respx_mock: respx.MockRouter,
+@pytest.mark.parametrize("model", ["openai/qwen3", "litellm_proxy/claude-sonnet-4-6"])
+def test_custom_api_base_preserves_litellm_reply_fields_for_proxy_forwarding(
+    respx_mock: respx.MockRouter, model: str
 ) -> None:
     blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
     tool_calls: Final = [
-        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+            "index": 2,
+            "caller": {"type": "direct"},
+        }
     ]
     sent: Final = _assistant_message_sent_for(
         respx_mock,
@@ -3153,6 +3162,7 @@ def test_openai_custom_api_base_preserves_signed_thinking_blocks_for_proxy_forwa
             "thinking_blocks": blocks,
             "tool_calls": tool_calls,
         },
+        model,
     )
 
     assert sent == {
@@ -3162,25 +3172,6 @@ def test_openai_custom_api_base_preserves_signed_thinking_blocks_for_proxy_forwa
         "thinking_blocks": blocks,
         "tool_calls": tool_calls,
     }
-
-
-def test_litellm_proxy_preserves_thinking_blocks_for_downstream_proxy() -> None:
-    from typing import cast
-
-    from litellm.llms.litellm_proxy.chat.transformation import LiteLLMProxyChatConfig
-    from litellm.types.llms.openai import AllMessageValues
-
-    blocks: Final = [{"type": "thinking", "thinking": _REPLAYED_REASONING, "signature": "sig-one"}]
-    message: Final = cast(
-        AllMessageValues,
-        {"role": "assistant", "content": "Four", "thinking_blocks": blocks},
-    )
-    transformed: Final = LiteLLMProxyChatConfig().transform_messages(
-        [message],
-        model="claude-sonnet-4-6",
-    )
-
-    assert transformed == [{"role": "assistant", "content": "Four", "thinking_blocks": blocks}]
 
 
 @pytest.mark.respx(assert_all_called=True)

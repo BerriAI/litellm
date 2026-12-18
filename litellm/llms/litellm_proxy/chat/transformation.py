@@ -32,9 +32,6 @@ class _ProxyModelList(BaseModel):
 
 
 class LiteLLMProxyChatConfig(OpenAIGPTConfig):
-    def _strips_thinking_blocks(self) -> bool:
-        return False
-
     def get_supported_openai_params(self, model: str) -> list[str]:
         params_list: Final = super().get_supported_openai_params(model)
         params_list.extend(OPENAI_CHAT_COMPLETION_PARAMS)
