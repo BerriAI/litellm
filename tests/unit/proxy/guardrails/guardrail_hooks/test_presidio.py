@@ -3944,6 +3944,7 @@ async def test_an_original_restored_into_a_json_text_is_escaped_for_json():
         'John Smith" said hello',
         '"John Smith" said hello',
         '"John Smith" said',
+        '"C:\\Users\\John Smith\\x"',
         "{John Smith} said hello",
         '{"name": "John Smith"} is the record',
         "John Smith",

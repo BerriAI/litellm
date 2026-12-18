@@ -383,7 +383,7 @@ class _PiiProcessor:
 
     async def json_or_text(self, text: str) -> str:
         """A JSON object, array, or string processed as `json` does, and any other text, a lone number too, whole."""
-        return await (self.json if text.lstrip(_JSON_WHITESPACE).startswith(("{", "[", '"')) else self.text)(text)
+        return await (self.json if _is_json_container_or_string(text) else self.text)(text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +403,17 @@ class _JsonToken:
 
 def _is_json_scalar_or_cut_scalar(raw: str) -> bool:
     return _JSON_NUMBER.fullmatch(raw) is not None or any(literal.startswith(raw) for literal in _JSON_LITERALS)
+
+
+def _is_json_container_or_string(text: str) -> bool:
+    """Whether the text opens a JSON object or array, or is one whole JSON string a strict reader accepts."""
+    content: Final = text.strip(_JSON_WHITESPACE)
+    if not content.startswith('"'):
+        return content.startswith(("{", "["))
+    try:
+        return isinstance(json.loads(content), str)
+    except ValueError:
+        return False
 
 
 def _is_json_or_cut_json(text: str, tokens: Sequence[_JsonToken]) -> bool:
