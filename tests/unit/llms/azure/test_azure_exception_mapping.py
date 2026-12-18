@@ -636,6 +636,101 @@ def test_azure_content_policy_wins_over_context_length_code(monkeypatch: pytest.
     assert type(error) is ContentPolicyViolationError
 
 
+_PROMPT_FILTER_MESSAGE: Final = (
+    "The response was filtered due to the prompt triggering Azure OpenAI\u2019s content management policy. "
+    "Please modify your prompt and retry."
+)
+_PROMPT_FILTER_ERROR: Final = {
+    "message": _PROMPT_FILTER_MESSAGE,
+    "type": "invalid_request_error",
+    "param": "prompt",
+    "code": "content_filter",
+    "innererror": {"code": "ContentFiltered"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda: _azure_responses(is_async=False), id="responses"),
+        pytest.param(lambda: _azure_responses(is_async=True), id="async-responses"),
+        pytest.param(lambda: _azure_chat(stream=False), id="chat"),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(_PROMPT_FILTER_ERROR, id="responses-api-body"),
+        pytest.param({"message": "blocked", "code": "content_filter"}, id="top-level-code-only"),
+        pytest.param(
+            {"message": "blocked", "code": "invalid_request_error", "innererror": {"code": "ContentFiltered"}},
+            id="inner-code-only",
+        ),
+        pytest.param({"message": _PROMPT_FILTER_MESSAGE, "code": "invalid_request_error"}, id="message-only"),
+    ],
+)
+@respx.mock
+async def test_azure_prompt_filter_block_is_a_content_policy_violation(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[[], Awaitable[None]], error: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.post(url__startswith=_AZURE_API_BASE).mock(return_value=_azure_error_response(400, error))
+
+    with pytest.raises(BadRequestError) as exc_info:
+        await call()
+
+    assert type(exc_info.value) is ContentPolicyViolationError
+    assert exc_info.value.message.endswith(str(error["message"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param({"message": "malformed", "code": ["content_filter"]}, id="list-code"),
+        pytest.param({"message": "malformed", "code": {"value": "content_filter"}}, id="object-code"),
+        pytest.param({"message": "malformed", "code": "bad", "innererror": {"code": ["ContentFiltered"]}}, id="list-inner"),
+    ],
+)
+@respx.mock
+async def test_azure_error_with_a_non_string_code_stays_a_bad_request(
+    monkeypatch: pytest.MonkeyPatch, error: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.post(url__startswith=_AZURE_API_BASE).mock(return_value=_azure_error_response(400, error))
+
+    with pytest.raises(BadRequestError) as exc_info:
+        await _azure_responses(is_async=True)
+
+    assert type(exc_info.value) is BadRequestError
+    assert "malformed" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_azure_prompt_filter_block_triggers_content_policy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx.post(url__startswith=_AZURE_API_BASE).mock(
+        return_value=_azure_error_response(400, _PROMPT_FILTER_ERROR)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "filtered", "litellm_params": {"model": "azure/gpt-4o", **_AZURE_CALL_KWARGS}},
+            {"model_name": "unfiltered", "litellm_params": {"model": "gpt-4.1", "mock_response": "served by fallback"}},
+        ],
+        content_policy_fallbacks=[{"filtered": ["unfiltered"]}],
+        num_retries=0,
+    )
+
+    response: Final = await router.aresponses(  # pyright: ignore[reportUnknownMemberType]  # untyped **kwargs
+        model="filtered", input="hi"
+    )
+
+    assert isinstance(response, litellm.ResponsesAPIResponse)
+    assert len(route.calls) == 1
+
+
 _AZURE_REFUSAL_BODY: Final = '{"error":{"message":"azure refused","type":"upstream_refusal","code":"refused"}}'
 _AZURE_DEPLOYMENT_NOT_FOUND_BODY: Final = '{"error":{"code":"DeploymentNotFound","message":"no such deployment"}}'
 _AZURE_INTERNAL_ERROR_BODY: Final = '{"error":{"code":"InternalServerError","message":"Internal server error"}}'
@@ -757,8 +852,13 @@ async def test_azure_error_keeps_the_upstream_body_without_the_api_key(
     respx.post(url__regex=r"https://azure-upstream\.openai\.azure\.com/.*").mock(
         return_value=httpx.Response(status_code, content=body, headers={"content-type": "application/json"})
     )
+    expected_error: Final = (
+        litellm.PermissionDeniedError
+        if status_code == 403 and route in (_azure_atext_completion, _azure_atext_completion_stream)
+        else mapped_error
+    )
 
-    with pytest.raises(mapped_error) as raised:
+    with pytest.raises(expected_error) as raised:
         await route()
 
     error_response: Final = getattr(raised.value, "response")

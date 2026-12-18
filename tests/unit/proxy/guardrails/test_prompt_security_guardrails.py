@@ -299,6 +299,53 @@ async def test_modify_keeps_empty_text_parts_as_slots(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+async def test_modify_masks_a_speech_style_sent_as_its_own_text_part(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(guardrail_name="test-guard", event_hook="pre_call", default_on=True)
+    messages: list[AllMessageValues] = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Look up 123-45-6789",
+                    "speech_metadata": {"style": "Say 123-45-6789 slowly", "speaker": "Joe"},
+                }
+            ],
+        }
+    ]
+    inputs = {"texts": ["Say 123-45-6789 slowly", "Look up 123-45-6789"], "structured_messages": messages}
+
+    def redact_every_text_part(url: str, json: Mapping[str, list[Mapping[str, object]]], **_kwargs: object) -> Response:
+        return _modify_response(
+            [
+                {**message, "content": [{**part, "text": part["text"].replace("123-45-6789", "[REDACTED]")} for part in message["content"]]}
+                for message in json["messages"]
+            ]
+        )
+
+    with patch.object(guardrail.async_handler, "post", side_effect=redact_every_text_part):
+        result = await guardrail.apply_guardrail(
+            inputs=inputs, request_data={"messages": messages}, input_type="request"
+        )
+
+    assert result["structured_messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Look up [REDACTED]",
+                    "speech_metadata": {"style": "Say [REDACTED] slowly", "speaker": "Joe"},
+                }
+            ],
+        }
+    ]
+    assert result["texts"] == ["Say [REDACTED] slowly", "Look up [REDACTED]"]
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_allow_request(monkeypatch: pytest.MonkeyPatch):
     """Test that apply_guardrail allows safe prompts"""
     monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")

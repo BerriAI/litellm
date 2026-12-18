@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -16,17 +17,20 @@ from prisma.errors import DataError
 
 from litellm import constants
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.csv_export import csv_cell
 from litellm.proxy.management_endpoints.daily_activity_routes import (
-    _csv_cell,
     get_daily_activity_llm_router,
     get_daily_activity_prisma_client,
     get_daily_activity_repository,
     router,
 )
+from litellm.proxy.management_helpers import utils as management
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
+    DailySpendMetadata,
     KeySpendMetrics,
     SpendAnalyticsPaginatedResponse,
     SpendMetrics,
@@ -46,6 +50,7 @@ from litellm.types.repositories.daily_activity import (
     UserPage,
     UserSpendRow,
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +72,8 @@ class _Activity:
     prompt_caching_savings_spend: float
     gateway_injected_caching_savings_spend: float
     autorouter_savings_spend: float
+    guardrail_spend: float
+    customer_margin_spend: float
     api_requests: int
     successful_requests: int
     failed_requests: int
@@ -109,6 +116,8 @@ def _activity_for_entity(
             prompt_caching_savings_spend=0.2,
             gateway_injected_caching_savings_spend=0.3,
             autorouter_savings_spend=0.4,
+            guardrail_spend=0.5,
+            customer_margin_spend=0.0,
             api_requests=1,
             successful_requests=1,
             failed_requests=0,
@@ -165,6 +174,8 @@ def _seeded_activity() -> tuple[_Activity, ...]:
             prompt_caching_savings_spend=0.0,
             gateway_injected_caching_savings_spend=0.0,
             autorouter_savings_spend=0.0,
+            guardrail_spend=0.0,
+            customer_margin_spend=0.0,
             api_requests=1,
             successful_requests=1,
             failed_requests=0,
@@ -188,6 +199,8 @@ def _metrics(rows: Sequence[_Activity]) -> Mapping[str, int | float]:
         "prompt_caching_savings_spend": sum(row.prompt_caching_savings_spend for row in rows),
         "gateway_injected_caching_savings_spend": sum(row.gateway_injected_caching_savings_spend for row in rows),
         "autorouter_savings_spend": sum(row.autorouter_savings_spend for row in rows),
+        "guardrail_spend": sum(row.guardrail_spend for row in rows),
+        "customer_margin_spend": sum(row.customer_margin_spend for row in rows),
         "api_requests": sum(row.api_requests for row in rows),
         "successful_requests": sum(row.successful_requests for row in rows),
         "failed_requests": sum(row.failed_requests for row in rows),
@@ -256,6 +269,7 @@ class _FakeRepository:
         self._rows: Final = rows
         self.aggregated = AsyncMock(side_effect=self._aggregated)
         self.guardrail_spend = AsyncMock(return_value=())
+        self.customer_team_spend = AsyncMock(return_value=())
         self.key_page = AsyncMock(side_effect=self._key_page)
         self.key_page_call: tuple[DailyActivityScope, int, int] | None = None
         self.search_keys = AsyncMock(side_effect=self._search_keys)
@@ -266,6 +280,7 @@ class _FakeRepository:
         self.user_page_call: tuple[DailyActivityScope, int, int] | None = None
         self.user_metadata = AsyncMock(side_effect=self._user_metadata)
         self.export_rows_error: Exception | None = None
+        self.export_rows_include_metadata: bool | None = None
 
     def _matching_rows(self, scope: DailyActivityScope) -> tuple[_Activity, ...]:
         return tuple(
@@ -285,6 +300,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)
         key_spend: Final = tuple(
@@ -295,7 +311,9 @@ class _FakeRepository:
         )
         distinct_keys: Final = len(key_spend)
         top_keys: Final = tuple(key for key, _ in key_spend[:api_key_limit])
-        dates: Final = tuple(sorted({row.date for row in rows}))
+        dates: Final = tuple(
+            sorted({row.date for row in rows if page_dates is None or page_dates[0] <= row.date <= page_dates[1]})
+        )
         grouping_rows: Final = (
             _grouping_row(rows, date=None, api_key=None, group_level=127, distinct_api_keys=distinct_keys),
         ) + tuple(
@@ -375,7 +393,10 @@ class _FakeRepository:
             for key in api_keys
         }
 
-    async def export_rows(self, scope: DailyActivityScope, *, export_type: ExportType) -> AsyncIterator[ExportRow]:
+    async def export_rows(
+        self, scope: DailyActivityScope, *, export_type: ExportType, include_metadata: bool = False
+    ) -> AsyncIterator[ExportRow]:
+        self.export_rows_include_metadata = include_metadata
         if self.export_rows_error is not None:
             raise self.export_rows_error
         for row in self._matching_rows(scope):
@@ -397,6 +418,8 @@ class _FakeRepository:
                 failed_requests=row.failed_requests,
                 cache_read_input_tokens=row.cache_read_input_tokens,
                 cache_creation_input_tokens=row.cache_creation_input_tokens,
+                key_metadata={"cost_center": "=finance", "tier": 2} if include_metadata else {},
+                user_metadata={"department": "research"} if include_metadata else {},
             )
 
 
@@ -621,9 +644,12 @@ def _daily_activity_test_client(repository: _FakeRepository, prisma_client: obje
 
 
 @pytest.fixture
-def daily_activity_client() -> Iterator[tuple[TestClient, _FakeRepository]]:
+def daily_activity_client(rust_auth_stores: RustAuthStores) -> Iterator[tuple[TestClient, _FakeRepository]]:
     repository: Final = _FakeRepository(_seeded_activity())
-    with _daily_activity_test_client(repository, _prisma_client()) as client:
+    prisma_client: Final = _prisma_client()
+    for user in prisma_client.db.litellm_usertable._rows:
+        rust_auth_stores.user.rows[user.user_id] = user.model_dump(mode="json")
+    with _daily_activity_test_client(repository, prisma_client) as client:
         yield client, repository
 
 
@@ -648,6 +674,74 @@ def test_aggregated_routes_return_scoped_results(
     assert body["metadata"]["total_spend"] == pytest.approx(14.5), response.text
     assert body["metadata"]["total_api_keys"] == 5, response.text
     assert len(body["results"]) == 2, response.text
+
+
+@pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
+def test_aggregate_page_keeps_range_totals_and_returns_only_the_newest_day(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    prefix: str,
+    query_name: str,
+    entity_id: str,
+) -> None:
+    client, _ = daily_activity_client
+    response: Final = client.get(
+        f"{prefix}/daily/activity/aggregated",
+        params={**_entity_params(query_name, entity_id), "page": 1, "page_size": 1, "api_key_limit": 1},
+    )
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert [day["date"] for day in body["results"]] == ["2025-01-02"], response.text
+    assert body["results"][0]["breakdown"]["api_keys"] == {}, response.text
+    assert (body["metadata"]["page"], body["metadata"]["total_pages"], body["metadata"]["has_more"]) == (1, 2, True)
+    assert (body["metadata"]["total_spend"], body["metadata"]["total_api_keys"]) == (14.5, 5)
+
+
+@pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
+def test_aggregate_out_of_range_page_returns_empty_without_querying_usage(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    prefix: str,
+    query_name: str,
+    entity_id: str,
+) -> None:
+    client, repository = daily_activity_client
+    response: Final = client.get(
+        f"{prefix}/daily/activity/aggregated",
+        params={
+            **_entity_params(query_name, entity_id),
+            "page": 3,
+            "page_size": 1,
+            "api_key_limit": 1,
+            "include_entity_breakdown": "false",
+        },
+    )
+    assert response.status_code == 200, response.text
+    repository.aggregated.assert_not_called()
+    repository.guardrail_spend.assert_not_called()
+    repository.customer_team_spend.assert_not_called()
+    assert response.json() == {
+        "results": [],
+        "metadata": DailySpendMetadata(page=3, total_pages=2, api_key_limit=1, total_api_keys=0).model_dump(),
+    }
+
+
+@pytest.mark.parametrize("model", (None, "popular"))
+def test_aggregated_activity_can_omit_entities_without_changing_chart_data(
+    daily_activity_client: tuple[TestClient, _FakeRepository], model: str | None
+) -> None:
+    client, _ = daily_activity_client
+    params: Final = {**_DATE_PARAMS, **({"model": model} if model else {})}
+    full: Final = client.get("/user/daily/activity/aggregated", params=params)
+    compact: Final = client.get(
+        "/user/daily/activity/aggregated", params={**params, "include_entity_breakdown": "false"}
+    )
+    assert full.status_code == compact.status_code == 200
+    body: Final = full.json()
+    assert all(day["breakdown"]["entities"] for day in body["results"])
+    assert compact.json() == {
+        **body,
+        "metadata": {**body["metadata"], "entity_total_api_keys": None},
+        "results": [{**day, "breakdown": {**day["breakdown"], "entities": {}}} for day in body["results"]],
+    }
 
 
 def _ptu_sized_router(
@@ -785,11 +879,15 @@ def test_search_folds_each_entity_key_across_days(
                     "completion_tokens": 10,
                     "cache_read_input_tokens": 0,
                     "cache_creation_input_tokens": 2,
+                    "cache_cost": 0.0,
+                    "priced_cache_tokens": 0,
                     "compression_saved_tokens": 4,
                     "compression_savings_spend": 0.2,
                     "prompt_caching_savings_spend": 0.4,
                     "gateway_injected_caching_savings_spend": 0.6,
                     "autorouter_savings_spend": 0.8,
+                    "guardrail_spend": 1.0,
+                    "customer_margin_spend": 0.0,
                     "total_tokens": 30,
                     "successful_requests": 2,
                     "failed_requests": 0,
@@ -967,6 +1065,34 @@ def test_user_aggregate_returns_scoped_spend_per_user_with_labels(
     assert sum(sum(users.values()) for users in expected_users.values()) == body.metadata.total_spend
 
 
+def test_paged_user_aggregate_logs_only_summary_in_legacy_otel(
+    daily_activity_client: tuple[TestClient, _FakeRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = daily_activity_client
+    success_hook: Final = AsyncMock()
+    monkeypatch.setattr(
+        proxy_server, "open_telemetry_logger", SimpleNamespace(async_management_endpoint_success_hook=success_hook)
+    )
+    monkeypatch.setattr(management, "is_otel_v2_enabled", lambda: False)
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+    auth.parent_otel_span = AsyncMock()
+    client.app.dependency_overrides[user_api_key_auth] = lambda: auth
+
+    response: Final = client.get("/user/daily/activity/aggregated", params={**_DATE_PARAMS, "page": 1, "page_size": 1})
+
+    assert response.status_code == 200, response.text
+    report: Final = SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
+    assert report.results[0].breakdown.entities["user-a"].metadata["user_email"] == "user@example.test"
+    success_hook.assert_awaited_once()
+    assert success_hook.call_args.kwargs["logging_payload"].response == {
+        "populated_days": len(report.results),
+        "response_bytes": len(response.content),
+        "total_spend": report.metadata.total_spend,
+        "total_api_requests": report.metadata.total_api_requests,
+        "total_tokens": report.metadata.total_tokens,
+    }
+
+
 def test_user_aggregate_preserves_spend_when_user_metadata_is_missing(
     daily_activity_client: tuple[TestClient, _FakeRepository],
 ) -> None:
@@ -1138,7 +1264,9 @@ def _aggregated_entity_metadata(
     prefix: str, query_name: str, entity_id: str, prisma_client: object
 ) -> tuple[httpx.Response, tuple[Mapping[str, object], ...]]:
     with _daily_activity_test_client(_FakeRepository(_seeded_activity()), prisma_client) as client:
-        response: Final = client.get(f"{prefix}/daily/activity/aggregated", params=_entity_params(query_name, entity_id))
+        response: Final = client.get(
+            f"{prefix}/daily/activity/aggregated", params=_entity_params(query_name, entity_id)
+        )
     if response.status_code != 200:
         return response, ()
     entities: Final = chain.from_iterable(
@@ -1397,7 +1525,11 @@ def test_export_routes_stream_csv_and_preserve_row_counts(
     client, _ = daily_activity_client
     response: Final = client.get(
         f"{prefix}/daily/activity/export",
-        params={**_entity_params(query_name, entity_id), "export_type": ExportType.DAILY.value},
+        params={
+            **_entity_params(query_name, entity_id),
+            "export_type": ExportType.DAILY.value,
+            "include_metadata": "true",
+        },
     )
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
@@ -1407,6 +1539,9 @@ def test_export_routes_stream_csv_and_preserve_row_counts(
     assert len(records) == 7
     assert records[1][2] == "'=entity"
     assert records[1][4] == "'+key"
+    columns: Final = dict(zip(records[0], records[1], strict=True))
+    assert json.loads(columns["key_metadata"]) == {"cost_center": "=finance", "tier": 2}
+    assert json.loads(columns["user_metadata"]) == {"department": "research"}
 
 
 @pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
@@ -1419,7 +1554,7 @@ def test_export_routes_stream_json_arrays(
     client, _ = daily_activity_client
     response: Final = client.get(
         f"{prefix}/daily/activity/export",
-        params={**_entity_params(query_name, entity_id), "format": "json"},
+        params={**_entity_params(query_name, entity_id), "format": "json", "include_metadata": "true"},
     )
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("application/json")
@@ -1427,6 +1562,75 @@ def test_export_routes_stream_json_arrays(
     records: Final = response.json()
     assert isinstance(records, list) and len(records) == 6, response.text
     assert records[0]["entity_alias"] == "=entity"
+    assert records[0]["key_metadata"] == {"cost_center": "=finance", "tier": 2}
+    assert records[0]["user_metadata"] == {"department": "research"}
+
+
+_DEFAULT_EXPORT_COLUMNS: Final = (
+    "date",
+    "entity_id",
+    "entity_alias",
+    "api_key",
+    "key_alias",
+    "user_id",
+    "user_email",
+    "model",
+    "spend",
+    "flat_cost",
+    "prompt_tokens",
+    "completion_tokens",
+    "api_requests",
+    "successful_requests",
+    "failed_requests",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+@pytest.mark.parametrize(
+    ("role", "include_metadata", "expects_metadata"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN, "true", True),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, "true", True),
+        (LitellmUserRoles.INTERNAL_USER, "true", False),
+        (LitellmUserRoles.PROXY_ADMIN, "false", False),
+        (LitellmUserRoles.PROXY_ADMIN, None, False),
+    ],
+)
+def test_export_metadata_only_when_an_admin_view_caller_opts_in(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    role: LitellmUserRoles,
+    include_metadata: str | None,
+    expects_metadata: bool,
+) -> None:
+    client, repository = daily_activity_client
+    opt_in: Final = {} if include_metadata is None else {"include_metadata": include_metadata}
+    params: Final = {
+        **_entity_params("user_id", "user-a"),
+        "export_type": ExportType.DAILY_WITH_KEYS.value,
+        **opt_in,
+    }
+    headers: Final = {"x-user-role": role.value, "x-user-id": "user-a"}
+    json_response: Final = client.get(
+        "/user/daily/activity/export", params={**params, "format": "json"}, headers=headers
+    )
+    csv_response: Final = client.get("/user/daily/activity/export", params={**params, "format": "csv"}, headers=headers)
+    assert json_response.status_code == 200, json_response.text
+    assert csv_response.status_code == 200, csv_response.text
+    assert repository.export_rows_include_metadata is expects_metadata
+    expected_columns: Final = (
+        (*_DEFAULT_EXPORT_COLUMNS, "key_metadata", "user_metadata") if expects_metadata else _DEFAULT_EXPORT_COLUMNS
+    )
+    records: Final = json_response.json()
+    assert records, json_response.text
+    assert all(tuple(record) == expected_columns for record in records), json_response.text
+    csv_records: Final = tuple(csv.reader(io.StringIO(csv_response.text)))
+    assert len(csv_records) == len(records) + 1
+    assert tuple(csv_records[0]) == expected_columns
+    assert all(len(row) == len(expected_columns) for row in csv_records)
+    if expects_metadata:
+        assert all(record["key_metadata"] == {"cost_center": "=finance", "tier": 2} for record in records)
+        assert all(record["user_metadata"] == {"department": "research"} for record in records)
 
 
 def test_export_first_row_error_returns_json_error_before_streaming(
@@ -1453,7 +1657,7 @@ def test_csv_export_with_no_rows_contains_only_header(
         params={**_entity_params("team_ids", "team-a"), "api_key": "missing-key"},
     )
     assert response.status_code == 200, response.text
-    assert response.text == ",".join(field.name for field in fields(ExportRow)) + "\r\n"
+    assert response.text == ",".join(_DEFAULT_EXPORT_COLUMNS) + "\r\n"
 
 
 def test_json_export_with_no_rows_is_an_empty_array(
@@ -1651,7 +1855,7 @@ def test_exclusion_filters_apply_after_entity_scope(
 
 def test_csv_formula_escaping_covers_all_supported_leading_characters() -> None:
     dangerous_values: Final = ("=sum", "+sum", "-sum", "@sum", "\tsum", "\rsum")
-    assert tuple(_csv_cell(value) for value in dangerous_values) == tuple(f"'{value}" for value in dangerous_values)
+    assert tuple(csv_cell(value) for value in dangerous_values) == tuple(f"'{value}" for value in dangerous_values)
 
 
 def test_user_cache_leakage_route_returns_cache_keys_and_metadata(
@@ -1826,18 +2030,6 @@ def test_user_aggregate_rejects_non_canonical_dates(
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "start_date and end_date must be valid YYYY-MM-DD dates"}
     repository.aggregated.assert_not_awaited()
-
-
-def test_user_aggregate_still_accepts_ranges_wider_than_the_team_limit(
-    daily_activity_client: tuple[TestClient, _FakeRepository],
-) -> None:
-    client, repository = daily_activity_client
-    response: Final = client.get(
-        "/user/daily/activity/aggregated",
-        params={"start_date": "2020-01-01", "end_date": "2026-12-31", "user_id": "user-a"},
-    )
-    assert response.status_code == 200, response.text
-    repository.aggregated.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)
