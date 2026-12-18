@@ -2027,7 +2027,8 @@ describe("ModelInfoView", () => {
       const payload = await save(user);
 
       expect(payload.litellm_params.input_cost_per_token).toBeCloseTo(0.000009);
-      expect(payload.litellm_params.output_cost_per_token).toBe(0.000026);
+      expect(payload.model_info.output_cost_per_token).toBe(0.000026);
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
     });
 
     it("removes a custom price from the LiteLLM params when it is deleted from the Model Info box", async () => {

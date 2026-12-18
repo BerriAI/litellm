@@ -6,11 +6,10 @@ import {
   editedModelInfoBox,
   pricesDeletedFromModelInfoBox,
   pricesRemovedBySave,
-  pricesTypedInModelInfoBox,
   longContextTiers,
   newLongContextParams,
   withoutPricingOverrides,
-  withPriceEdits,
+  withoutRemovedPrices,
   type TouchedPricingField,
 } from "./customPricing";
 import { editableModelExtraParams } from "@/utils/modelEditParams";
@@ -221,14 +220,11 @@ describe("long context prices and the LiteLLM Params JSON", () => {
   });
 });
 
-describe("withPriceEdits", () => {
-  it("drops removed prices and adds typed ones without changing the params it was given", () => {
+describe("withoutRemovedPrices", () => {
+  it("drops removed prices without changing the params it was given", () => {
     const params = { model: "gpt-4o-mini", output_cost_per_token: 0.000026 };
 
-    expect(withPriceEdits(params, ["output_cost_per_token"], { input_cost_per_token: 0.000009 })).toEqual({
-      model: "gpt-4o-mini",
-      input_cost_per_token: 0.000009,
-    });
+    expect(withoutRemovedPrices(params, ["output_cost_per_token"])).toEqual({ model: "gpt-4o-mini" });
     expect(params).toEqual({ model: "gpt-4o-mini", output_cost_per_token: 0.000026 });
   });
 });
@@ -243,7 +239,7 @@ describe("editedModelInfoBox", () => {
   };
 
   it("drops the two keys that would make the proxy discard an edited price", () => {
-    expect(editedModelInfoBox(box, [])).toEqual({
+    expect(editedModelInfoBox(box, [], undefined)).toEqual({
       input_cost_per_token: 0.000009,
       output_cost_per_token: 0.000026,
       mode: "chat",
@@ -251,7 +247,15 @@ describe("editedModelInfoBox", () => {
   });
 
   it("does not send back a price the same save removes", () => {
-    expect(editedModelInfoBox(box, ["input_cost_per_token"])).toEqual({
+    expect(editedModelInfoBox(box, ["input_cost_per_token"], undefined)).toEqual({
+      output_cost_per_token: 0.000026,
+      mode: "chat",
+    });
+  });
+  it("does not send back a rate the operator left as /model/info showed it", () => {
+    const shown = { ...box, output_cost_per_token: 0.00001, output_cost_per_token_batches: 0.000005 };
+
+    expect(editedModelInfoBox({ ...box, output_cost_per_token_batches: 0.000005 }, [], shown)).toEqual({
       output_cost_per_token: 0.000026,
       mode: "chat",
     });
@@ -301,33 +305,5 @@ describe("pricesRemovedBySave", () => {
     expect(
       pricesRemovedBySave(stored, { mode: "chat" }, { set: {}, remove: ["input_cost_per_token_above_200k_tokens"] }),
     ).toEqual(["input_cost_per_token_above_200k_tokens", "output_cost_per_token"]);
-  });
-});
-
-describe("pricesTypedInModelInfoBox", () => {
-  const stored = {
-    litellm_params: {},
-    model_info: { input_cost_per_token: 0.0000025, output_cost_per_token: 0.00001 },
-  };
-  const noPatch = { set: {}, remove: [] };
-
-  it("picks up a price changed in the Model Info box and leaves the ones still showing the cost map value", () => {
-    const box = { input_cost_per_token: 0.0000025, output_cost_per_token: 0.000026, mode: "chat" };
-    expect(pricesTypedInModelInfoBox(stored, box, noPatch, [])).toEqual({ output_cost_per_token: 0.000026 });
-  });
-
-  it("lets a price set in the pricing boxes win over the same price typed in the Model Info box", () => {
-    const patch = { set: { output_cost_per_token: 0.00004 }, remove: [] };
-    expect(pricesTypedInModelInfoBox(stored, { output_cost_per_token: 0.000026 }, patch, [])).toEqual({});
-  });
-
-  it("does not bring back a price the same save removes", () => {
-    expect(
-      pricesTypedInModelInfoBox(stored, { output_cost_per_token: 0.000026 }, noPatch, ["output_cost_per_token"]),
-    ).toEqual({});
-  });
-
-  it("ignores a changed field that is not a price", () => {
-    expect(pricesTypedInModelInfoBox(stored, { max_tokens: 4096 }, noPatch, [])).toEqual({});
   });
 });

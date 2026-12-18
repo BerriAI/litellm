@@ -132,60 +132,48 @@ export const pricesRemovedBySave = (
   ]),
 ];
 
-/**
- * Prices the operator typed into the Model Info box: a price the boxes also cover whose value differs from the
- * one `/model/info` showed. They are saved on `litellm_params`, because the proxy stores no model_info price
- * from a save that also sets a price there.
- */
-export const pricesTypedInModelInfoBox = (
-  stored: PricedModel,
-  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
-  patch: PricingPatch,
-  removed: readonly string[],
-): Record<string, number> =>
-  Object.fromEntries(
-    Object.entries(modelInfoBox ?? {}).filter(
-      (entry): entry is [string, number] =>
-        isFormPricingParam(entry[0]) &&
-        typeof entry[1] === "number" &&
-        entry[1] !== stored.model_info?.[entry[0]] &&
-        !(entry[0] in patch.set) &&
-        !removed.includes(entry[0]),
-    ),
-  );
-
-export const modelInfoBoxPriceEdits = (
-  stored: PricedModel,
-  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
-  patch: PricingPatch,
-): { removedPrices: string[]; typedPrices: Record<string, number> } => {
-  const removedPrices = pricesRemovedBySave(stored, modelInfoBox, patch);
-  return { removedPrices, typedPrices: pricesTypedInModelInfoBox(stored, modelInfoBox, patch, removedPrices) };
-};
-
-export const withPriceEdits = (
+export const withoutRemovedPrices = (
   litellmParams: Readonly<Record<string, unknown>>,
   removedPrices: readonly string[],
-  typedPrices: Readonly<Record<string, number>>,
-): Record<string, unknown> => ({
-  ...Object.fromEntries(Object.entries(litellmParams).filter(([key]) => !removedPrices.includes(key))),
-  ...typedPrices,
-});
+): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(litellmParams).filter(([key]) => !removedPrices.includes(key)));
 
 const MODEL_INFO_RESPONSE_ONLY_KEYS: ReadonlySet<string> = new Set(["key", "pricing_overrides"]);
 
 /**
  * The proxy reads a model_info carrying `key` or `pricing_overrides` as a `/model/info` response sent back
  * and stores none of its prices. A Model Info box the operator edited is not that, so those two keys are
- * dropped, along with any price the same save removes.
+ * dropped, along with any price the same save removes or sets on litellm_params. A rate the operator left as `/model/info` showed
+ * it is dropped too: the proxy merges model_info, and a derived rate sent back would be stored as a custom price.
  */
 export const editedModelInfoBox = (
   modelInfo: Readonly<Record<string, unknown>>,
   removed: readonly string[],
+  shown: Readonly<Record<string, unknown>> | null | undefined,
 ): Record<string, unknown> =>
   Object.fromEntries(
-    Object.entries(modelInfo).filter(([key]) => !MODEL_INFO_RESPONSE_ONLY_KEYS.has(key) && !removed.includes(key)),
+    Object.entries(modelInfo).filter(
+      ([key, value]) =>
+        !MODEL_INFO_RESPONSE_ONLY_KEYS.has(key) &&
+        !removed.includes(key) &&
+        !(key.includes("cost") && JSON.stringify(value) === JSON.stringify(shown?.[key])),
+    ),
   );
+
+/** What a save does with the Model Info box: the prices it removes and the model_info it sends, if the box was edited. */
+export const modelInfoBoxSave = (
+  stored: PricedModel,
+  modelInfoBox: Readonly<Record<string, unknown>> | undefined,
+  patch: PricingPatch,
+): { removedPrices: string[]; modelInfo: Record<string, unknown> | undefined } => {
+  const removedPrices = pricesRemovedBySave(stored, modelInfoBox, patch);
+  return {
+    removedPrices,
+    modelInfo:
+      modelInfoBox &&
+      editedModelInfoBox(modelInfoBox, [...removedPrices, ...Object.keys(patch.set)], stored.model_info),
+  };
+};
 
 export const newLongContextParams = (
   extraParams: Params,

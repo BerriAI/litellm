@@ -21,9 +21,8 @@ import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
 import {
   buildPricingPatch,
-  editedModelInfoBox,
-  modelInfoBoxPriceEdits,
-  withPriceEdits,
+  modelInfoBoxSave,
+  withoutRemovedPrices,
   newLongContextParams,
   withoutPricingOverrides,
 } from "./model-edit/customPricing";
@@ -344,11 +343,10 @@ export default function ModelInfoView({
         toast.fromError(t("modelInfoView.toasts.invalidModelInfo"));
         return;
       }
-      const { removedPrices, typedPrices } = modelInfoBoxPriceEdits(pricingEdit.stored, modelInfoBox, pricingPatch);
-      const pricedLitellmParams = withPriceEdits(updatedLitellmParams, removedPrices, typedPrices);
-      const editedModelInfo = modelInfoBox ? editedModelInfoBox(modelInfoBox, removedPrices) : modelData?.model_info;
+      const { removedPrices, modelInfo } = modelInfoBoxSave(pricingEdit.stored, modelInfoBox, pricingPatch);
+      const pricedLitellmParams = withoutRemovedPrices(updatedLitellmParams, removedPrices);
       const formModelInfo: Record<string, unknown> = {
-        ...editedModelInfo,
+        ...(modelInfo ?? modelData?.model_info),
         ...(values.model_access_group && { access_groups: values.model_access_group }),
         ...(values.health_check_model !== undefined && { health_check_model: values.health_check_model }),
         ...(values.team_id && { team_id: values.team_id }),
@@ -390,7 +388,9 @@ export default function ModelInfoView({
           selectedCredentialName === null
             ? localLitellmParams
             : { ...localLitellmParams, litellm_credential_name: selectedCredentialName },
-        model_info: savedModelInfo ?? withoutPricingOverrides(updatedModelInfo, removedPrices),
+        model_info:
+          savedModelInfo ??
+          withoutPricingOverrides({ ...localModelData?.model_info, ...updatedModelInfo }, removedPrices),
       };
 
       setLocalModelData(updatedModelData);
