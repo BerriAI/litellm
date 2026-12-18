@@ -171,6 +171,7 @@ from ..common_utils import (
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
     tools_marked_for_a_tool_config_point,
+    validated_object_list,
     validated_object_mapping,
     without_stale_tool_search_results,
 )
@@ -220,6 +221,7 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -908,6 +910,90 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
+def _names_of_openai_tools_requesting_strict(tools: object) -> frozenset[str]:
+    def names(tool: object, nested: bool) -> Iterator[str]:
+        fields: Final = object_mapping(tool) or {}
+        if fields.get("type") == "namespace":
+            for nested_tool in validated_object_list(fields.get("tools")) or ():
+                yield from names(nested_tool, nested=True)
+            return
+        if "input_schema" in fields:
+            return
+        function: Final = object_mapping(fields.get("function")) or (fields if nested else {})
+        name: Final = function.get("name")
+        if function.get("strict") is True and isinstance(name, str):
+            yield name
+
+    return frozenset(chain.from_iterable(names(tool, nested=False) for tool in validated_object_list(tools) or ()))
+
+
+def _with_strict_input_schema(tool: Mapping[str, object]) -> Mapping[str, object] | None:
+    input_schema: Final = object_mapping(tool.get("input_schema"))
+    if input_schema is None:
+        return None
+    strict_schema: Final = AnthropicConfig.native_output_schema(defs_unpacked(input_schema))
+    if strict_schema is None:
+        return None
+    return {**tool, "input_schema": sanitize_input_schema_for_anthropic(strict_schema), "strict": True}
+
+
+def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]], strict_tool_count: int) -> bool:
+    return (
+        strict_tool_count <= STRICT_TOOLS_MAX_PER_REQUEST
+        and sum(map(schema_optional_property_count, strict_schemas)) <= NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS
+        and sum(map(schema_union_property_count, strict_schemas)) <= NATIVE_OUTPUT_MAX_UNION_PARAMETERS
+    )
+
+
+def _tools_with_strict_forwarded(
+    tools: Sequence[object], requested: frozenset[str], route_takes_strict: bool, output_format: object
+) -> Sequence[object]:
+    """
+    Put ``strict: true`` on the translated tools whose OpenAI form asked for it.
+
+    Claude compiles every strict tool and the native output schema into one grammar, and it rejects the whole
+    request when a schema cannot be compiled or the request holds too many strict tools, optional parameters, or
+    union parameters. A tool keeps ``strict`` only while the request stays acceptable, so a request that works
+    without ``strict`` never starts failing because of it.
+    """
+    fields_by_tool: Final = tuple(object_mapping(tool) or {} for tool in tools)
+    candidates: Final = {
+        str(fields["name"]): strict_tool
+        for fields in fields_by_tool
+        if route_takes_strict
+        and fields.get("type") == "custom"
+        and fields.get("name") in requested
+        and (strict_tool := _with_strict_input_schema(fields)) is not None
+    }
+    caller_strict_tools: Final = tuple(
+        fields for fields in fields_by_tool if fields.get("strict") is True and fields.get("name") not in candidates
+    )
+    strict_schemas: Final = tuple(
+        schema
+        for source in (*candidates.values(), *caller_strict_tools)
+        if (schema := object_mapping(source.get("input_schema"))) is not None
+    ) + tuple(
+        schema
+        for schema in (object_mapping((object_mapping(output_format) or {}).get("schema")),)
+        if schema is not None
+    )
+    within_limits: Final = _within_strict_request_limits(strict_schemas, len(candidates) + len(caller_strict_tools))
+    forwarded: Final = candidates if within_limits else {}
+    dropped: Final = sorted(requested - forwarded.keys())
+    if dropped:
+        litellm.verbose_logger.warning(
+            "litellm sent the tools %s without `strict`, so the provider does not enforce their schemas, because %s.",
+            dropped,
+            "this model on this route is not declared to take strict tools. Set "
+            "`supports_native_structured_output: true` in its model_info when the provider account accepts them"
+            if not route_takes_strict
+            else "the request holds more strict tools, optional parameters, or union parameters than Claude compiles"
+            if not within_limits
+            else "Claude cannot compile their schemas",
+        )
+    return [forwarded.get(str(fields.get("name")), tool) for fields, tool in zip(fields_by_tool, tools, strict=True)]
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -952,6 +1038,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return AnthropicConfig._supports_model_capability(
             model, "supports_native_structured_output", self._resolved_provider
         )
+
+    def forwards_strict_tools(self, model: str) -> bool:
+        return self._resolved_provider == "anthropic" and self.uses_native_structured_output(model)
 
     @classmethod
     def get_config(
@@ -2530,6 +2619,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self.update_optional_params_with_thinking_tokens(
             non_default_params=request_params, optional_params=optional_params
         )
+
+        strict_requested: Final = _names_of_openai_tools_requesting_strict(requested_params.get("tools"))
+        mapped_tools: Final = validated_object_list(mapped_params.get("tools"))
+        if strict_requested and mapped_tools is not None:
+            mapped_params["tools"] = _tools_with_strict_forwarded(
+                tools=mapped_tools,
+                requested=strict_requested,
+                route_takes_strict=self.forwards_strict_tools(model),
+                output_format=mapped_params.get("output_format"),
+            )
 
         return optional_params
 

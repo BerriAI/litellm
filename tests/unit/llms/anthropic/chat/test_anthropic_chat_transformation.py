@@ -11330,9 +11330,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
@@ -13323,3 +13321,217 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+_STRICT_TOOL_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"risk_level": {"type": "string", "enum": ["low", "medium", "high"]}, "score": {"type": "integer"}},
+    "required": ["risk_level", "score"],
+    "additionalProperties": False,
+}
+
+
+def _strict_openai_tool(name: str = "RiskAssessment", parameters: Mapping[str, object] | None = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "strict": True,
+            "parameters": copy.deepcopy(dict(_STRICT_TOOL_PARAMETERS if parameters is None else parameters)),
+        },
+    }
+
+
+def _object_with_optional_properties(count: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"field_{index}": {"type": "string"} for index in range(count)},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+def _mapped_tools(config: AnthropicConfig, model: str, request: Mapping[str, object]) -> list[dict]:
+    return config.map_openai_params(
+        non_default_params=dict(request), optional_params={}, model=model, drop_params=False
+    )["tools"]
+
+
+def _strict_drop_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(record.getMessage() for record in caplog.records if "without `strict`" in record.getMessage())
+
+
+def test_strict_on_an_openai_function_tool_reaches_anthropic_as_tool_level_strict(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [
+        {"name": "RiskAssessment", "type": "custom", "strict": True, "input_schema": _STRICT_TOOL_PARAMETERS}
+    ]
+    assert _strict_drop_warnings(caplog) == ()
+
+
+def test_strict_on_a_tool_inside_a_namespace_reaches_anthropic():
+    namespace: Final = {
+        "type": "namespace",
+        "name": "risk",
+        "tools": [
+            _strict_openai_tool("Wrapped"),
+            {"type": "function", "name": "Flat", "strict": True, "parameters": _STRICT_TOOL_PARAMETERS},
+        ],
+    }
+
+    tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [namespace]})
+
+    assert [(tool["name"], tool.get("strict")) for tool in tools] == [("Wrapped", True), ("Flat", True)]
+
+
+def test_strict_tool_keywords_claude_cannot_compile_move_into_the_description():
+    parameters: Final = copy.deepcopy(
+        {key: value for key, value in _STRICT_TOOL_PARAMETERS.items() if key != "additionalProperties"}
+    )
+    parameters["properties"]["score"] = {"type": "integer", "minimum": 0, "maximum": 10}
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    score: Final = tool["input_schema"]["properties"]["score"]
+    assert tool["strict"] is True
+    assert tool["input_schema"]["additionalProperties"] is False
+    assert score.keys() == {"type", "description"}
+    assert "0" in score["description"] and "10" in score["description"]
+
+
+@pytest.mark.parametrize("strict", [False, None])
+def test_a_tool_that_does_not_ask_for_strict_is_sent_without_it(strict: bool | None, caplog: pytest.LogCaptureFixture):
+    tool: Final = _strict_openai_tool()
+    tool["function"]["strict"] = strict
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [tool]})
+
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": _STRICT_TOOL_PARAMETERS}]
+    assert _strict_drop_warnings(caplog) == ()
+
+
+@pytest.mark.parametrize(
+    ("config", "model", "parameters"),
+    [
+        pytest.param(
+            AnthropicConfig,
+            "claude-opus-5",
+            {**_STRICT_TOOL_PARAMETERS, "additionalProperties": True},
+            id="open_object_schema",
+        ),
+        pytest.param(VertexAIAnthropicConfig, "claude-opus-5", _STRICT_TOOL_PARAMETERS, id="vertex_ai_not_opted_in"),
+        pytest.param(AzureAnthropicConfig, "claude-opus-5", _STRICT_TOOL_PARAMETERS, id="azure_ai"),
+        pytest.param(
+            AmazonAnthropicClaudeConfig,
+            "anthropic.claude-opus-4-5-20251101-v1:0",
+            _STRICT_TOOL_PARAMETERS,
+            id="bedrock_invoke",
+        ),
+    ],
+)
+def test_strict_that_cannot_be_enforced_is_dropped_with_a_warning_naming_the_tool(
+    config: type[AnthropicConfig],
+    model: str,
+    parameters: Mapping[str, object],
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(config(), model, {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    warnings: Final = _strict_drop_warnings(caplog)
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": parameters}]
+    assert len(warnings) == 1
+    assert "RiskAssessment" in warnings[0]
+
+
+def test_strict_is_dropped_with_a_warning_for_an_anthropic_model_declared_without_native_structured_output(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "claude-opus-5",
+        {**litellm.model_cost["claude-opus-5"], "supports_native_structured_output": False},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": _STRICT_TOOL_PARAMETERS}]
+    assert len(_strict_drop_warnings(caplog)) == 1
+
+
+def test_vertex_ai_forwards_strict_once_the_model_is_declared_to_take_native_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/claude-opus-5",
+        {**litellm.model_cost["vertex_ai/claude-opus-5"], "supports_native_structured_output": True},
+    )
+
+    tools: Final = _mapped_tools(VertexAIAnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [
+        {"name": "RiskAssessment", "type": "custom", "strict": True, "input_schema": _STRICT_TOOL_PARAMETERS}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("request_params", "strict_expected"),
+    [
+        pytest.param({"tools": [_strict_openai_tool(f"tool_{index}") for index in range(20)]}, True, id="20_tools"),
+        pytest.param({"tools": [_strict_openai_tool(f"tool_{index}") for index in range(21)]}, False, id="21_tools"),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(6)
+                ]
+            },
+            True,
+            id="24_optional_parameters_across_tools",
+        ),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(7)
+                ]
+            },
+            False,
+            id="28_optional_parameters_across_tools",
+        ),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(5)
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": _object_with_optional_properties(5)},
+                },
+            },
+            False,
+            id="25_optional_parameters_across_the_tools_and_the_output_schema",
+        ),
+    ],
+)
+def test_strict_is_forwarded_only_while_the_whole_request_stays_inside_the_strict_limits(
+    request_params: Mapping[str, object], strict_expected: bool, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", request_params)
+
+    assert [tool.get("strict") for tool in tools] == [True if strict_expected else None] * len(tools)
+    assert len(_strict_drop_warnings(caplog)) == (0 if strict_expected else 1)
+
+
+def test_a_tool_already_in_anthropic_format_keeps_the_strict_the_caller_set():
+    native_tool: Final = {"name": "Native", "strict": True, "input_schema": {"type": "object", "properties": {}}}
+    oversized: Final = _strict_openai_tool("Translated", _object_with_optional_properties(25))
+
+    tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [native_tool, oversized]})
+
+    assert tools[0] is native_tool
+    assert "strict" not in tools[1]
