@@ -19,9 +19,7 @@ use crate::{
 pub const ID_JAG_TYP: &str = "oauth-id-jag+jwt";
 const JWKS_FETCH_ATTEMPTS: u32 = 3;
 const JWKS_UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
-/// One fetch attempt: the gateway's request timeout, and the Python proxy's 5 s connect plus 5 s read. The refresh
-/// marker lives no longer, so a refresh whose later writes are lost keeps peers on the stale copy only while its
-/// fetch could still be running.
+/// One JWKS fetch attempt: the gateway's request timeout, and the Python proxy's 5 s connect plus 5 s read.
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
