@@ -20,6 +20,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.reasoning_effort_strength import DEFAULT_REASONING_EFFORT
 from litellm.litellm_core_utils.tool_fields import drop_policy
 
@@ -171,12 +172,18 @@ def without_dropped_reasoning_fields(
     rest: Final = {name: value for name, value in fields.items() if name != key}
     if not names.isdisjoint(dropped):
         return rest
-    kept: Final = {
-        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
-    }
-    if len(kept) == len(requested):
+    paths: Final = _drop_paths_below(names, dropped)
+    if not paths:
+        return fields
+    kept: Final = delete_nested_values(requested, paths)
+    if kept == requested:
         return fields
     return {**rest, key: kept} if kept else rest
+
+
+def _drop_paths_below(names: frozenset[str], dropped: frozenset[str]) -> tuple[str, ...]:
+    split: Final = (entry.partition(".") for entry in dropped)
+    return tuple(below for name, _, below in split if name in names and below)
 
 
 ReasoningSource: TypeAlias = Literal[

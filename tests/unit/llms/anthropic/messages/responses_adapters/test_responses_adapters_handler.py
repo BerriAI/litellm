@@ -2499,7 +2499,15 @@ async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "dropped", [["reasoning_effort"], ["reasoning"], ["reasoning_effort.experimental"], ["reasoning.experimental"]]
+    "dropped",
+    [
+        ["reasoning_effort"],
+        ["reasoning"],
+        ["reasoning_effort.experimental"],
+        ["reasoning.experimental"],
+        ["reasoning_effort.experimental.persistent"],
+        ["reasoning.experimental.persistent"],
+    ],
 )
 @pytest.mark.parametrize(
     "request_fields",
@@ -2537,7 +2545,8 @@ async def test_messages_sends_no_persistent_setup_when_the_client_drops_the_pers
     )
 
     sent_types: Final = [item.get("type") for item in cast(list[dict[str, object]], body["input"])]
-    assert "experimental" not in cast(Mapping[str, object], body.get("reasoning") or {})
+    sent_experimental: Final = cast(Mapping[str, object], body.get("reasoning") or {}).get("experimental") or {}
+    assert "persistent" not in cast(Mapping[str, object], sent_experimental)
     assert "tools" not in body
     assert PERSISTENT_REASONING_ITEM_TYPES.isdisjoint(sent_types)
 

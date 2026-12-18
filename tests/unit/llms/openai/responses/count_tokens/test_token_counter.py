@@ -1526,6 +1526,54 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
     caller_body: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    counted, generated = await _native_count_and_generation(configured, policy, caller_body)
+
+    assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
+        field: generated.get(field) for field in ("input", "tools", "reasoning")
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "policy", "caller_body"),
+    [
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING, "additional_drop_params": ["reasoning.experimental.persistent"]},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning.experimental.persistent"})),
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION, *PERSISTENT_TURN_RESPONSE["output"], {"role": "user", "content": "Again?"}],
+            },
+            id="persistent-history-dropped-below-the-experimental-field",
+        ),
+        pytest.param(
+            {"reasoning_effort": PERSISTENT_REASONING},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning_effort.experimental.persistent"})),
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION, *PERSISTENT_TURN_RESPONSE["output"], {"role": "user", "content": "Again?"}],
+                "additional_drop_params": ["reasoning_effort.experimental.persistent"],
+            },
+            id="persistent-history-dropped-below-the-experimental-field-by-the-request",
+        ),
+    ],
+)
+async def test_native_count_sends_no_persistent_setup_once_a_drop_path_turns_persistent_reasoning_off(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    policy: DropPolicy,
+    caller_body: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    counted, generated = await _native_count_and_generation(configured, policy, caller_body)
+
+    assert counted["input"] == generated["input"] == caller_body["input"]
+    assert "tools" not in counted and "tools" not in generated
+
+
+async def _native_count_and_generation(
+    configured: Mapping[str, object], policy: DropPolicy, caller_body: Mapping[str, object]
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=PERSISTENT_TURN_RESPONSE)
@@ -1540,13 +1588,8 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
             deployment={"litellm_params": deployed},
             request_model="astra",
         )
-    generated: Final = json.loads(generation.calls.last.request.content)
-    counted: Final = json.loads(route.calls.last.request.content)
-
     assert result is not None and (result.total_tokens, result.error) == (457, False)
-    assert {field: counted.get(field) for field in ("input", "tools", "reasoning")} == {
-        field: generated.get(field) for field in ("input", "tools", "reasoning")
-    }
+    return json.loads(route.calls.last.request.content), json.loads(generation.calls.last.request.content)
 
 
 @pytest.mark.asyncio

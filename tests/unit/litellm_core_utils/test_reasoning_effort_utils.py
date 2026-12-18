@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 from itertools import chain
 from typing import Final
 
+import pytest
+
 from litellm.litellm_core_utils.reasoning_effort_utils import with_persistent_reasoning_requirements
 
 _PERSISTENT: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
@@ -68,3 +70,31 @@ def test_a_turn_without_persistent_reasoning_sends_none_of_the_earlier_timing_it
     )
 
     assert sent["input"] == [user, reasoning, _answer("hi"), follow_up]
+
+
+@pytest.mark.parametrize(
+    ("field", "dropped"),
+    [
+        ("reasoning", "reasoning.experimental.persistent"),
+        ("reasoning_effort", "reasoning_effort.experimental.persistent"),
+        ("reasoning_effort", "reasoning.experimental.persistent"),
+    ],
+)
+def test_a_drop_path_below_the_experimental_field_turns_off_the_persistent_setup(field: str, dropped: str):
+    history: Final = _text_only_history("hello", 2)
+    request: Final = {"input": history["input"], field: _PERSISTENT, "additional_drop_params": [dropped]}
+
+    sent: Final = with_persistent_reasoning_requirements(request)
+
+    assert sent["input"] == history["input"]
+    assert "tools" not in sent
+
+
+def test_a_drop_path_beside_the_persistent_setting_keeps_the_persistent_setup():
+    history: Final = _text_only_history("hello", 2)
+    request: Final = {**history, "additional_drop_params": ["reasoning.experimental.mode"]}
+
+    sent: Final = with_persistent_reasoning_requirements(request)
+
+    assert sent["tools"] == [{"type": "clock"}]
+    assert [item.get("type") for item in sent["input"]][1:3] == list(_TIMING_TYPES)
