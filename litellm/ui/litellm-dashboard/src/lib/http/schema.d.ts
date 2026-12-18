@@ -100341,7 +100341,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100372,7 +100372,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100403,7 +100403,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                provider: string | null;
+                provider: string;
                 /** @description The ID of the batch to retrieve */
                 batch_id: string;
             };
@@ -100437,7 +100437,7 @@ export interface operations {
             header?: never;
             path: {
                 batch_id: string;
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100475,7 +100475,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100506,7 +100506,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100542,7 +100542,7 @@ export interface operations {
             header?: never;
             path: {
                 file_id: string;
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100574,7 +100574,7 @@ export interface operations {
             header?: never;
             path: {
                 file_id: string;
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };
@@ -100606,7 +100606,7 @@ export interface operations {
             header?: never;
             path: {
                 file_id: string;
-                provider: string | null;
+                provider: string;
             };
             cookie?: never;
         };

@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 import io
+import itertools
 
 # this file is to test litellm/proxy
 
@@ -12,19 +13,91 @@ from typing import Final
 
 import pytest
 from fastapi import Request
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 from starlette.datastructures import URL, Headers, QueryParams
+from starlette.routing import Match
 
 import litellm
-from litellm.proxy._types import LiteLLMRoutes
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy._types import (
+    PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS,
+    PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES,
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.proxy_server import app
+from litellm.types.utils import LlmProviders
 
 # Configure logging
 logging.basicConfig(
     level=logging.DEBUG,  # Set the desired logging level
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
+
+
+_PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES: Final = (
+    ("POST", "/v1/files"),
+    ("GET", "/v1/files"),
+    ("GET", "/v1/files/file-x"),
+    ("DELETE", "/v1/files/file-x"),
+    ("GET", "/v1/files/file-x/content"),
+    ("POST", "/v1/batches"),
+    ("GET", "/v1/batches"),
+    ("GET", "/v1/batches/batch-x"),
+    ("POST", "/v1/batches/batch-x/cancel"),
+)
+
+
+def _template_of_first_route_serving(method: str, path: str) -> str | None:
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    return next((str(route.path) for route in app.router.routes if route.matches(scope)[0] == Match.FULL), None)
+
+
+def test_every_known_providers_batch_and_file_paths_are_llm_routes_served_by_batch_and_file_handlers() -> None:
+    providers: Final = (*(provider.value for provider in LlmProviders), *JSONProviderRegistry.list_providers())
+    calls: Final = tuple(
+        (method, f"/{provider}{suffix}")
+        for provider, (method, suffix) in itertools.product(providers, _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
+    )
+    served_elsewhere: Final = tuple(
+        (method, path, template)
+        for method, path in calls
+        if (template := _template_of_first_route_serving(method, path)) not in PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES
+    )
+
+    assert all(RouteChecks.is_llm_api_route(route=path) for _, path in calls)
+    assert served_elsewhere == ()
+
+
+def _methods_the_app_serves_on(template: str) -> frozenset[str]:
+    return frozenset(
+        itertools.chain.from_iterable(
+            route.methods for route in app.router.routes if isinstance(route, APIRoute) and route.path == template
+        )
+    )
+
+
+def test_the_provider_prefixed_batch_and_file_methods_are_the_ones_their_handlers_serve() -> None:
+    assert {
+        template: _methods_the_app_serves_on(template) for template in PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS
+    } == dict(PROVIDER_PREFIXED_BATCH_AND_FILE_METHODS)
+
+
+@pytest.mark.parametrize(("method", "suffix"), _PROVIDER_BATCH_AND_FILE_CALL_SUFFIXES)
+def test_batch_and_file_calls_under_a_name_that_is_no_provider_answer_400(method: str, suffix: str) -> None:
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    try:
+        response: Final = TestClient(app).request(method, f"/not_a_provider{suffix}")
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth)
+
+    assert response.status_code == 400
+    assert "Unknown provider: not_a_provider" in response.text
 
 
 def test_routes_on_litellm_proxy():
@@ -64,7 +137,7 @@ def test_routes_on_litellm_proxy():
     print("\n\n")
     print("ALL OPENAI ROUTES:", LiteLLMRoutes.openai_routes.value)
 
-    for route in LiteLLMRoutes.openai_routes.value:
+    for route in (*LiteLLMRoutes.openai_routes.value, *PROVIDER_PREFIXED_BATCH_AND_FILE_ROUTES):
         # realtime routes - /realtime?model=gpt-4o
         if "realtime" in route:
             assert "/realtime" in _all_routes
@@ -79,7 +152,7 @@ def test_routes_on_litellm_proxy():
                 base_path in _all_routes
             ), f"Wildcard pattern {route} requires base path {base_path} to exist"
         else:
-            assert route in _all_routes
+            assert route.replace(":path", "") in _all_routes
 
 
 @pytest.mark.parametrize(
