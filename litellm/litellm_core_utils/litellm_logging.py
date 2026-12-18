@@ -701,7 +701,10 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
 
 
 def batch_pricing_model_info(
-    model_id: str | None, deployment_model: str | None, base_model: object = None
+    model_id: str | None,
+    deployment_model: str | None,
+    base_model: object = None,
+    custom_llm_provider: str | None = None,
 ) -> ModelInfo | None:
     """``deployment_pricing_model_info``, or the cost map row of the ``base_model`` a deployment with no price of its
     own names, so a batch bills the same model its other calls do. ``base_model`` is the one set in the deployment's
@@ -716,7 +719,11 @@ def batch_pricing_model_info(
     if priced_base_model is None:
         return None
     try:
-        provider: Final = litellm.get_llm_provider(model=deployment_model)[1] if deployment_model else None
+        provider: Final = (
+            litellm.get_llm_provider(model=deployment_model, custom_llm_provider=custom_llm_provider)[1]
+            if deployment_model
+            else custom_llm_provider
+        )
         return litellm.get_model_info(
             model=priced_base_model,
             custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
@@ -1972,6 +1979,7 @@ class Logging(LiteLLMLoggingBaseClass):
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
             base_model=get_base_model_from_metadata(self.model_call_details),
+            custom_llm_provider=_text(self.model_call_details.get("custom_llm_provider")),
         )
 
     def record_recovered_provider_errors(

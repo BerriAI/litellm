@@ -896,6 +896,7 @@ class CheckBatchCost:
             model_id=model_id,
             deployment_model=litellm_model_name,
             base_model=(deployment_info.litellm_params.model_extra or {}).get("base_model"),
+            custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
         )
         batch_file_provider: Final = cast(
             Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic"], llm_provider
@@ -1100,6 +1101,7 @@ class CheckBatchCost:
                     model_id=model_id,
                     deployment_model=litellm_model_name,
                     base_model=(deployment_info.litellm_params.model_extra or {}).get("base_model"),
+                    custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
                 ),
                 metadata=line_item_metadata(await self._creator_attribution.batch_metadata(job, batch_id)),
                 vertex_location=resolve_vertex_location_for_cost(

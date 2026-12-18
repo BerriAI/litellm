@@ -2636,6 +2636,14 @@ class TestGetRouterDeploymentModelInfo:
             assert priced is not None
             assert priced["input_cost_per_token"] == azure_rate
             assert batch_pricing_model_info(model_id=deployment_id, deployment_model="azure/acme-deployment") is None
+            unprefixed: Final = batch_pricing_model_info(
+                model_id=deployment_id,
+                deployment_model="acme-deployment",
+                base_model="acme-batch-shared",
+                custom_llm_provider="azure",
+            )
+            assert unprefixed is not None
+            assert unprefixed["input_cost_per_token"] == azure_rate
         finally:
             for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
                 litellm.model_cost.pop(key, None)
