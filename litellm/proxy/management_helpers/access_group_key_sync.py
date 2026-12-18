@@ -112,6 +112,15 @@ async def _write_membership(prisma_client: object, sql: str, access_group_ids: f
     )
 
 
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, group_ids: Sequence[str]) -> None:
+    if group_ids:
+        attached: Final = await tx.query_raw(_ATTACH_KEY_SQL, key_token, group_ids)
+        if len(attached) != len(group_ids):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=409, detail="Access group membership changed. Retry key creation.")
+
+
 async def sync_key_access_group_membership(
     prisma_client: object,
     key_token: str,
