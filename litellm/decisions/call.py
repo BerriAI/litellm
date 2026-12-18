@@ -296,6 +296,18 @@ class OpenAIDecisionRequestFields:
 RequestFields: TypeAlias = SystemOneRequestFields | OpenAIDecisionRequestFields
 
 
+def _dropped_request_image_positions(fields: RequestFields, drops_params: bool) -> frozenset[int]:
+    match fields:
+        case SystemOneRequestFields() if drops_params:
+            return frozenset(
+                position
+                for position, image in enumerate(_image_entries(fields.images), start=1)
+                if _valid_image(image) is None
+            )
+        case _:
+            return frozenset()
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class DecisionsCall:
     model: str
@@ -349,15 +361,23 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
 
 
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    dropped_image_positions: frozenset[int],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                dropped_image_positions=dropped_image_positions,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(
+                openai_request_to_ir(request), drop_params=drop_params, dropped_image_positions=dropped_image_positions
+            )
         case _:
             assert_never(request)
 
@@ -804,9 +824,12 @@ def prepare_call(
         headers: Final = decisions_outbound_headers(extra_headers, provider, kwargs)
         support: Final = _resolved_support(provider_config, canonical_model, provider, headers, kwargs, fields)
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
-        request: Final = _fields_without_unsupported_breakpoints(
+        sent_fields: Final = _fields_without_unsupported_breakpoints(
             _fields_without_unsupported_media(fields, support, kwargs), provider_config
-        ).validate(safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs))
+        )
+        request: Final = sent_fields.validate(
+            safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs)
+        )
     except ValidationError as error:
         raise litellm.BadRequestError(
             message=f"Invalid Decisions request: {error}",
@@ -836,7 +859,13 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )

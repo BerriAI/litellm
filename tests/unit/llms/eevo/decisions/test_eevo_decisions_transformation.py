@@ -365,6 +365,32 @@ async def test_with_drop_params_an_image_with_characters_outside_base64_is_dropp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "invalid_image", ("not-an-image-url", {"content_type": "image/png"}, None), ids=("string", "object", "null")
+)
+async def test_with_drop_params_an_invalid_systemone_image_leaves_its_name_unused(
+    invalid_image: object, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=(invalid_image, "data:image/png;base64,iVBO", "data:image/jpeg;base64,/9j/AA=="),
+        api_key="caller-key",
+        drop_params=True,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {
+        "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_3": dict(_PHOTO_ASSET),
+    }
+    assert body["state"] == f"{_STATE}\n\nlitellm_image_2\n\nlitellm_image_3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "dropped_image_url", ("data:image/gif;base64,R0lGODlh", "not-an-image-url"), ids=("gif", "malformed")
 )
 async def test_with_drop_params_a_dropped_message_image_leaves_its_name_unused(
