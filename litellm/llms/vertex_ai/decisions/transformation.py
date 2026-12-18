@@ -2,9 +2,10 @@ import functools
 import json
 import os
 from collections.abc import Mapping
-from typing import Final, Self
+from typing import Final
 
 from pydantic import JsonValue, TypeAdapter
+from typing_extensions import Self
 
 import litellm
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
