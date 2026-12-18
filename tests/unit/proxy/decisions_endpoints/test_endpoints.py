@@ -3468,9 +3468,9 @@ def test_a_guardrail_masks_the_google_request_before_it_is_translated_for_anothe
 
 class _StateRewriter(CustomLogger):
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
-    ) -> dict:
-        return {**data, "state": data["state"].upper()}
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "state": str(data["state"]).upper()}
 
 
 def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for_a_gemini_only_block(
@@ -3497,8 +3497,8 @@ def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for
 
 class _EmailForwarder(CustomLogger):
     async def async_pre_call_hook(
-        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
-    ) -> dict:
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
         return {**data, "state": f"{data['state']} Forwarded by billing@acme.example"}
 
 
