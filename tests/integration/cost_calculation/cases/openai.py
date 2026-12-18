@@ -7666,14 +7666,14 @@ _CC_CUSTOM_MODEL_RESPONSES_BODY: Final[dict[str, JsonValue]] = {
     },
 }
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -7694,14 +7694,14 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackin
     ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-stream",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-stream",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": True,
         "stream_options": {"include_usage": True},
     },
@@ -7715,8 +7715,8 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = Cost
     ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-messages",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-messages",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/messages",
@@ -7724,7 +7724,7 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = Co
     request={
         "model": "$MODEL",
         "max_tokens": 300,
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
     },
     response=JsonResponse(
         content_type="application/json",
@@ -7736,15 +7736,15 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = Co
     ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-responses",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-responses",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/responses",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "input": "openai-deployment-zero-pricing-ignores-upstream-cost-header",
+        "input": "openai-deployment-zero-pricing-bills-upstream-cost-header",
         "stream": False,
     },
     response=JsonResponse(
@@ -7757,14 +7757,14 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = C
     ),
 )
 
-OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.001, output_cost_per_token=0.002),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -13449,11 +13449,11 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_5_6_RESPONSES_SERVICE_TIER_FLEX,
     GPT_5_6_RESPONSES_SERVICE_TIER_PRIORITY,
     OPENAI_DEPLOYMENT_PRICING_OVERRIDE,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES,
-    OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES,
+    OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER,
     GPT_5_6_UPSTREAM_COST_HEADER_BILLS_HEADER_VALUE,
     GPT_5_6_UPSTREAM_400_ZERO_SPEND,
     GPT_5_6_UPSTREAM_401_ZERO_SPEND,
