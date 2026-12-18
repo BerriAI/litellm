@@ -14,8 +14,13 @@ longer signal it.
 
 ## [Unreleased]
 
+### Changed
+
+- **team, key**: `litellm_team` budget, limit, and model attributes (`tpm_limit`, `rpm_limit`, `max_budget`, `soft_budget`, `budget_duration`, `budget_limits`, `models`, `team_member_budget`, `team_member_budget_duration`, `team_member_rpm_limit`, `team_member_tpm_limit`, `team_member_key_duration`, `team_member_model_max_budget`, `model_rpm_limit`, and `model_tpm_limit`) now inspect raw Terraform configuration so explicit `0` values are sent on create and update, omitted attributes preserve UI-managed values with no perpetual diff, and `clear_fields` explicitly clears listed attributes on `/team/update` and in state. `litellm_key` now uses the same raw-configuration check for numeric limits (`max_budget`, `soft_budget`, `tpm_limit`, `rpm_limit`, and `max_parallel_requests`) so explicit `0` values are sent.
+
 ### Added
 
+- **mcp_server**: Support `allowed_tools` and AWS SigV4 credential attributes (`aws_region_name`, `aws_service_name`, `aws_role_name`, `aws_session_name`, `aws_access_key_id`, `aws_secret_access_key_wo`, and `aws_session_token_wo`, with `_wo_version` companions) on `litellm_mcp_server`. `allowed_tools` is read back from the proxy for drift tracking and clears when set to `[]`. Unchanged or omitted AWS credential fields and `allowed_tools` are omitted from `PUT /v1/mcp/server` so partial updates and provider upgrades preserve existing proxy state.
 - **jwt_key_mapping**: Optional `jwt_issuer` argument on `litellm_jwt_key_mapping`, which scopes a mapping to one issuer from `litellm_jwtauth.issuers` so the same claim value from another trusted issuer no longer resolves to its virtual key. It is sent on `/jwt/key/mapping/new` and `/jwt/key/mapping/update` and read back from `/jwt/key/mapping/info`, so an issuer changed outside Terraform shows up as drift. Changing or removing it is an in-place update. Unset keeps today's global mapping
 - **mcp_server**: Configure OAuth endpoints, flow selection, scopes, token exchange and ID-JAG settings from Terraform. Private keys and resource client secrets are write-only. Terraform tracks drift for configured fields that the proxy returns and preserves existing settings when they are omitted.
 

@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
@@ -447,7 +447,12 @@ class AnthropicAdapter:
         if not model:
             raise ValueError("Bad Request: model is required for Anthropic Messages Request")
         if not messages:
-            raise ValueError("Bad Request: messages is required for Anthropic Messages Request")
+            raise litellm.MalformedRequestFieldError(
+                message="messages: at least one message with content is required",
+                model=model if isinstance(model, str) else None,
+                llm_provider=custom_llm_provider,
+                body={"type": "invalid_request_error", "param": "messages"},
+            )
 
         #########################################################
         # Created Typed Request Body
@@ -535,7 +540,7 @@ class AnthropicAdapter:
         )
         # Return the SSE-wrapped version for proper event formatting.
         if is_async:
-            return AnthropicSSEStream(anthropic_wrapper)
+            return AnthropicSSEStream(anthropic_wrapper, fireworks_provider_headers_hidden_params(completion_stream))
         return anthropic_wrapper.anthropic_sse_wrapper()
 
 
@@ -1151,7 +1156,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 )
 
     @staticmethod
-    def _supports_prompt_cache_key(
+    def supports_prompt_cache_key(
         prompt_cache_key: str, model: str | None, custom_llm_provider: str | None, api_base: str | None
     ) -> bool:
         if not model or not custom_llm_provider:
@@ -1189,7 +1194,7 @@ class LiteLLMAnthropicMessagesAdapter:
         resolve the provider through a lookup that runs an OAuth device flow for two of them, and
         this runs inside a logging callback as well as on the request path.
 
-        Unlike ``_supports_prompt_cache_key`` this does not exclude a provider that proxies an
+        Unlike ``supports_prompt_cache_key`` this does not exclude a provider that proxies an
         unknown backend, because that provider declares this param and forwards it to a proxy
         that resolves the real target itself, where a derived cache key has no such guarantee.
         """
@@ -1214,7 +1219,7 @@ class LiteLLMAnthropicMessagesAdapter:
             if metadata and "user_id" in metadata:
                 new_kwargs["user"] = metadata["user_id"]
                 prompt_cache_key: Final = prompt_cache_key_from_user_id(metadata["user_id"])
-                if prompt_cache_key is not None and self._supports_prompt_cache_key(
+                if prompt_cache_key is not None and self.supports_prompt_cache_key(
                     prompt_cache_key, anthropic_message_request.get("model"), custom_llm_provider, api_base
                 ):
                     new_kwargs["prompt_cache_key"] = prompt_cache_key

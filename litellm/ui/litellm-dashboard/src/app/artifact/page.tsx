@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ArtifactShareDialog } from "@/app/(dashboard)/artifacts/_components/ArtifactShareDialog";
@@ -14,9 +14,18 @@ import {
   openArtifact,
   updateArtifactSharing,
 } from "@/app/(dashboard)/artifacts/api";
+import { allowedDestination } from "@/app/(dashboard)/artifacts/domains";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { redirectToLogin } from "@/app/(dashboard)/hooks/redirectToLogin";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { ApiError } from "@/lib/http/client";
 import { getRequestBaseUrl } from "@/lib/http/runtime";
@@ -74,6 +83,33 @@ function ArtifactFrameView({
     },
   });
 
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [, , signedIn] = artifactQueryKey;
+  const policy = !signedIn || artifact.visibility === "public" ? null : artifact.viewer_policy;
+  const [requested, setRequested] = useState<string>();
+  const destination = requested && policy ? allowedDestination(requested, policy.allowed_link_domains) : undefined;
+  const requestLink = useCallback(
+    (href: string) => {
+      if (!policy || !allowedDestination(href, policy.allowed_link_domains)) {
+        toast.error(t("artifacts.viewer.blocked"));
+        return;
+      }
+      setRequested((current) => current ?? href);
+    },
+    [policy, t],
+  );
+  useEffect(() => {
+    if (!policy?.allowed_link_domains.length || artifact.source.format !== "html") return;
+    function receive(event: MessageEvent) {
+      // Both frames have opaque origins. A message may request confirmation, never open a tab.
+      const inner = frame.current?.contentWindow?.frames[0];
+      if (!inner || event.source !== inner || !navigator.userActivation?.isActive) return;
+      if (event.data?.type === "artifact-link" && typeof event.data.href === "string") requestLink(event.data.href);
+    }
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [artifact.source.format, policy, requestLink]);
+
   const share = artifact.can_edit && (
     <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
       <Share2 />
@@ -90,6 +126,8 @@ function ArtifactFrameView({
         title={artifact.title}
         notice={t("artifacts.reader.author", { owner })}
         share={share}
+        policy={policy}
+        requestLink={requestLink}
       />
     ),
     html: (content) => (
@@ -102,11 +140,12 @@ function ArtifactFrameView({
           {share}
         </div>
         <iframe
+          ref={frame}
           title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
           className="min-h-0 w-full flex-1 border-0"
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
-          srcDoc={artifactFrameDocument(content)}
+          srcDoc={artifactFrameDocument(content, policy)}
         />
       </div>
     ),
@@ -114,6 +153,39 @@ function ArtifactFrameView({
   return (
     <>
       {viewers[artifact.source.format](artifact.source.content)}
+      {destination && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setRequested(undefined);
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("artifacts.viewer.confirmLink")}</DialogTitle>
+              <DialogDescription>{t("artifacts.viewer.leaving")}</DialogDescription>
+            </DialogHeader>
+            <div dir="ltr" className="max-h-48 overflow-auto break-all rounded-md bg-muted p-3 text-sm">
+              <strong>{destination.origin}</strong>
+              <span className="text-muted-foreground">{destination.href.slice(destination.origin.length)}</span>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setRequested(undefined)}>
+                {t("artifacts.shareDialog.cancel")}
+              </Button>
+              <a
+                className={buttonVariants()}
+                href={destination.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setRequested(undefined)}
+              >
+                {t("artifacts.viewer.openLink")}
+              </a>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {artifact.can_edit && (
         <ArtifactShareDialog
           scope={scope}
@@ -144,6 +216,7 @@ function ArtifactViewer() {
     queryFn: () => openArtifact(artifactId, signedIn),
     enabled: !!artifactId && !authLoading,
     retry: false,
+    gcTime: 0,
   };
   const opened = useQuery(artifactQuery);
   // A visitor with no session can open only a public artifact, so anything else sends them to sign in and back.
@@ -165,7 +238,14 @@ function ArtifactViewer() {
     return <Message title={t("artifacts.viewer.missingTitle")} body={t("artifacts.viewer.missingBody")} />;
   }
   const scope = JSON.stringify([getRequestBaseUrl(), userID, userRole]);
-  return <ArtifactFrameView artifact={opened.data} scope={scope} artifactQueryKey={artifactQueryKey} />;
+  return (
+    <ArtifactFrameView
+      key={JSON.stringify([scope, artifactId, opened.data.content_hash])}
+      artifact={opened.data}
+      scope={scope}
+      artifactQueryKey={artifactQueryKey}
+    />
+  );
 }
 
 export default function ArtifactPage() {

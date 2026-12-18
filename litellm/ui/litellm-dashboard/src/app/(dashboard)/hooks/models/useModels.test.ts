@@ -6,6 +6,7 @@ import {
   AUTO_ROUTER_LIST_STALE_MS,
   isAutoRouterDeployment,
   selectAutoRouterModelGroups,
+  selectModelAccessGroupMembers,
   selectPlainChatModelGroups,
   useAllProxyModels,
   useAutoRouterModelGroups,
@@ -13,6 +14,7 @@ import {
   useShowCreatedAutoRouter,
   useInfiniteModelInfo,
   useModelHub,
+  useModelAccessGroupMembers,
   useModelAccessGroupNames,
   useModelsInfo,
   usePlainChatModelGroups,
@@ -1403,6 +1405,68 @@ describe("useAutoRouterModelGroups", () => {
         .map((query) => query.queryKey);
 
       expect(keys.some((key) => JSON.stringify(key).includes("autoRouters"))).toBe(true);
+    });
+  });
+
+  describe("selectModelAccessGroupMembers and useModelAccessGroupMembers", () => {
+    it("maps each access group to its unique member model names", () => {
+      const deployments: AutoRouterDeployment[] = [
+        { model_name: "model-A", model_info: { access_groups: ["group-X", "group-shared"] } },
+        { model_name: "model-B", model_info: { access_groups: ["group-X"] } },
+        { model_name: "model-A", model_info: { access_groups: ["group-X"] } },
+        { model_name: "model-outside", model_info: { access_groups: null } },
+      ];
+
+      const result = selectModelAccessGroupMembers(deployments);
+
+      expect(result.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.membersByGroup.get("group-shared")).toEqual(new Set(["model-A"]));
+      expect(result.membersByGroup.has("model-outside")).toBe(false);
+      expect(result.deployedModelNames).toEqual(new Set(["model-A", "model-B", "model-outside"]));
+    });
+
+    it("fetches deployments with includeTeamModels disabled and suppresses error toasts", async () => {
+      const deploymentsResponse: PaginatedModelInfoResponse = {
+        data: [
+          { model_name: "model-A", model_info: { access_groups: ["group-X"] } },
+          { model_name: "model-B", model_info: { access_groups: ["group-X"] } },
+        ],
+        total_count: 2,
+        current_page: 1,
+        total_pages: 1,
+        size: 1000,
+      };
+      (modelInfoCall as any).mockResolvedValue(deploymentsResponse);
+
+      const { result } = renderHook(() => useModelAccessGroupMembers({ enabled: true }), { wrapper });
+
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      expect(result.current.data?.membersByGroup.get("group-X")).toEqual(new Set(["model-A", "model-B"]));
+      expect(result.current.data?.deployedModelNames).toEqual(new Set(["model-A", "model-B"]));
+      expect(modelInfoCall).toHaveBeenCalledWith(
+        "test-access-token",
+        "test-user-id",
+        "Admin",
+        1,
+        1000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { includeTeamModels: false, suppressToast: true },
+      );
+    });
+
+    it("does not fetch when enabled is false", () => {
+      renderHook(() => useModelAccessGroupMembers({ enabled: false }), { wrapper });
+      expect(modelInfoCall).not.toHaveBeenCalled();
     });
   });
 });

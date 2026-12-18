@@ -76,6 +76,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.credentials_repository import CredentialsRepository
@@ -635,6 +636,7 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 @router.get(
     "/credentials/user_connections",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserProviderConnectionsResponse,
@@ -694,6 +696,7 @@ def _decode_flow_handle(flow_handle: str) -> UserConnectionFlowHandle | None:
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/start",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionStartResponse,
@@ -742,6 +745,7 @@ async def start_user_connection(
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/poll",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionPollResponse,
@@ -828,6 +832,7 @@ async def poll_user_connection(
 
 @router.delete(
     "/credentials/{credential_name:path}/user_connection",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionDeleteResponse,

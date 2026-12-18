@@ -93,6 +93,7 @@ _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = 
         ("GET", "/skill-hub/skills/{name}/archive"),
     ),
     "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
+    "hosted_connector_routes": (("GET", "/v1/mcp/connectors"), ("POST", "/v1/mcp/connectors")),
 }
 """Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
 skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
@@ -830,10 +831,13 @@ class RouteChecks:
 
         if is_proxy_credential_pass_through_route(route):
             return True
-        route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
-        if route_info is None:
-            return False
-        return route_info.get("auth") is True
+        served: Final = list(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method))
+        checked: Final = (
+            served
+            if served or method is None or method.upper() != "HEAD"
+            else list(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method="GET"))
+        )
+        return any(route_info.get("auth") is True for route_info in checked)
 
     @staticmethod
     def _auth_pass_through_denied_exception(route: str) -> HTTPException:

@@ -105,6 +105,7 @@ import type {
   SkillUploadMetadata,
 } from "./claude_code_plugins/types";
 import type { ModelBudgetUsage, ModelMaxBudget } from "./key_team_helpers/ModelMaxBudgetEditor";
+import type { BudgetLimitUsage, StoredBudgetLimit } from "./key_team_helpers/budgetLimitsPayload";
 import type { StoredModelMaxBudget } from "./key_team_helpers/modelMaxBudgetPayload";
 import type { ObjectPermission } from "./object_permission_types";
 import type { components } from "@/lib/http/schema";
@@ -239,6 +240,9 @@ export const getProxyBaseUrl = (): string => {
   const browserLocation = getWindowLocation();
   return browserLocation?.origin ?? "";
 };
+
+export const getServingProxyBaseUrl = (): string =>
+  controlPlaneProxyOrigin() ?? discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "";
 
 export const getRuntimeBackendBaseUrl = (): string | null => runtimeBackendBaseUrl;
 
@@ -1198,9 +1202,12 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
+  budget_limits?: StoredBudgetLimit[] | null;
+  budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
   metadata: Record<string, any> | null;
   created_at: string | null;
   updated_at: string | null;
@@ -1703,7 +1710,7 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean } = {},
+  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1711,14 +1718,14 @@ export const modelInfoCall = async (
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/v2/model/info` : `/v2/model/info`;
     const params = new URLSearchParams();
-    params.append("include_team_models", "true");
+    params.append("include_team_models", options.includeTeamModels === false ? "false" : "true");
     params.append("page", page.toString());
     params.append("size", size.toString());
     if (search && search.trim()) {
       params.append("search", search.trim());
     }
     if (modelName && modelName.trim()) {
-      params.append("model", modelName.trim());
+      params.append("model", modelName);
     }
     if (modelId && modelId.trim()) {
       params.append("modelId", modelId.trim());
@@ -1739,7 +1746,7 @@ export const modelInfoCall = async (
       params.append("exclude_auto_routers", "true");
     }
     if (accessGroup && accessGroup.trim()) {
-      params.append("access_group", accessGroup.trim());
+      params.append("access_group", accessGroup);
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
@@ -1762,7 +1769,7 @@ export const modelInfoCall = async (
     if (!response.ok) {
       let errorData = await response.text();
       errorData += `error shown=${ModelListerrorShown}`;
-      if (!ModelListerrorShown) {
+      if (!options.suppressToast && !ModelListerrorShown) {
         if (errorData.includes("No model list passed")) {
           errorData = i18n.t("networking.noModelsExist");
         }
@@ -2756,7 +2763,7 @@ export const teamMemberAddCall = async (accessToken: string, teamId: string, for
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to add team member";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to add team member";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;
@@ -2814,7 +2821,7 @@ export const teamBulkMemberAddCall = async (
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to bulk add team members";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to bulk add team members";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;
