@@ -2024,9 +2024,16 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
             {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
             id="vertex_ai_regional_openai_compatible",
         ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890",
+            _DOWNLOADED_PDF_PART,
+            id="vertex_ai_self_deployed_model_endpoint",
+        ),
         pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
         pytest.param(
-            "https://googleapis.com.gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="google_lookalike_host"
+            "https://aiplatform.googleapis.com.gateway.example.test/v1/projects/p/locations/global/endpoints/openapi",
+            _DOWNLOADED_PDF_PART,
+            id="google_lookalike_host",
         ),
     ],
 )

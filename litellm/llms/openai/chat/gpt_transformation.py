@@ -140,16 +140,24 @@ def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: st
 GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
 VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
 VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
+VERTEX_AI_OPENAPI_ENDPOINT: Final = ("endpoints", "openapi")
+
+
+def _is_vertex_ai_openapi_endpoint(hostname: str, path: str) -> bool:
+    if hostname != VERTEX_AI_GLOBAL_HOST and not hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX):
+        return False
+    segments: Final = tuple(segment for segment in path.split("/") if segment)
+    return VERTEX_AI_OPENAPI_ENDPOINT in zip(segments, segments[1:])
 
 
 def _targets_google_openai_compatible_endpoint(api_base: str | None) -> bool:
     resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return False
-    hostname: Final = urlparse(resolved_api_base).hostname
-    if hostname is None:
+    url: Final = urlparse(resolved_api_base)
+    if url.hostname is None:
         return False
-    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
+    return url.hostname == GEMINI_API_HOST or _is_vertex_ai_openapi_endpoint(url.hostname, url.path)
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
