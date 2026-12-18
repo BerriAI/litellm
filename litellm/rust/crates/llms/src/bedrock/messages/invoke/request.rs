@@ -14,10 +14,7 @@ use crate::{
     base_llm::{
         auth::Headers,
         messages::{
-            context::{
-                MessagesModelCapabilities, MessagesTransformContext, SupportedEffortTiers,
-                ThinkingBudgets,
-            },
+            context::{MessagesModelCapabilities, MessagesTransformContext, ThinkingBudgets},
             normalization::normalize_system_role_messages,
         },
     },
@@ -336,12 +333,17 @@ fn resolve_clear_thinking_budget_tokens(
 fn declared_effort_from_thinking_budget(
     budget: i128,
     budgets: &ThinkingBudgets,
-    tiers: SupportedEffortTiers,
+    capabilities: &MessagesModelCapabilities,
 ) -> &'static str {
-    match effort_from_thinking_budget(budget, budgets) {
-        "xhigh" if tiers.any() && !tiers.xhigh && tiers.max => "max",
-        "xhigh" if tiers.any() && !tiers.xhigh => "high",
-        effort => effort,
+    let tiers = capabilities.effort_tiers;
+    match (
+        capabilities.bedrock.deployment_effort,
+        effort_from_thinking_budget(budget, budgets),
+    ) {
+        (Some(deployment), effort) => deployment.levels.nearest(effort, deployment.rounding),
+        (None, "xhigh") if tiers.any() && !tiers.xhigh && tiers.max => "max",
+        (None, "xhigh") if tiers.any() && !tiers.xhigh => "high",
+        (None, effort) => effort,
     }
 }
 
@@ -350,7 +352,7 @@ fn inject_adaptive_thinking_for_clear_thinking(
     body: &mut Body,
     budget: i128,
     budgets: &ThinkingBudgets,
-    tiers: SupportedEffortTiers,
+    capabilities: &MessagesModelCapabilities,
     drops_unknown: bool,
 ) {
     let mut output_config = match body.get("output_config") {
@@ -358,7 +360,7 @@ fn inject_adaptive_thinking_for_clear_thinking(
         _ => Map::new(),
     };
     output_config.entry("effort").or_insert_with(|| {
-        Value::String(declared_effort_from_thinking_budget(budget, budgets, tiers).into())
+        Value::String(declared_effort_from_thinking_budget(budget, budgets, capabilities).into())
     });
     let thinking = match body.get("thinking") {
         Some(Value::Object(thinking)) => thinking.clone(),
@@ -404,7 +406,7 @@ fn ensure_thinking_for_clear_thinking_context_management(
                     body,
                     budget,
                     budgets,
-                    capabilities.effort_tiers,
+                    capabilities,
                     drops_unknown,
                 );
                 return Ok(true);
@@ -434,7 +436,7 @@ fn ensure_thinking_for_clear_thinking_context_management(
             body,
             i128::from(minimum),
             budgets,
-            capabilities.effort_tiers,
+            capabilities,
             drops_unknown,
         );
     } else {
@@ -708,7 +710,10 @@ mod tests {
     use crate::{
         anthropic::model_capabilities::with_invoke_flags,
         base_llm::messages::{
-            context::{BedrockCapabilities, NativeOutputSupport, SupportedEffortTiers},
+            context::{
+                BedrockCapabilities, DeploymentEffort, EffortRounding, NativeOutputSupport,
+                SupportedEffortTiers,
+            },
             transformation::MessagesDialect,
         },
         bedrock::messages::invoke::transformation::BedrockInvokeMessagesConfig,
@@ -744,6 +749,23 @@ mod tests {
         MessagesModelCapabilities {
             effort_tiers,
             ..adaptive()
+        }
+    }
+
+    fn adaptive_with_deployment_levels(
+        levels: SupportedEffortTiers,
+        rounding: EffortRounding,
+    ) -> MessagesModelCapabilities {
+        let capabilities = adaptive_with_tiers(SupportedEffortTiers {
+            max: true,
+            ..SupportedEffortTiers::default()
+        });
+        MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                deployment_effort: Some(DeploymentEffort { levels, rounding }),
+                ..capabilities.bedrock
+            },
+            ..capabilities
         }
     }
 
@@ -1011,6 +1033,11 @@ mod tests {
     #[case::xhigh_kept_when_no_tier_is_declared(adaptive_with_tiers(SupportedEffortTiers::default()), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
     #[case::declared_lower_tier_kept(adaptive_with_tiers(SupportedEffortTiers { max: true, ..SupportedEffortTiers::default() }), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 4096}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
     #[case::caller_effort_kept(adaptive_with_tiers(SupportedEffortTiers { max: true, ..SupportedEffortTiers::default() }), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}, "output_config": {"effort": "xhigh"}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
+    #[case::deployment_levels_cap_the_effort(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, medium: true, high: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
+    #[case::deployment_declared_level_kept(adaptive_with_deployment_levels(SupportedEffortTiers { xhigh: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
+    #[case::deployment_rounds_down(adaptive_with_deployment_levels(SupportedEffortTiers { medium: true, max: true, ..SupportedEffortTiers::default() }, EffortRounding::Down), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("medium"))]
+    #[case::deployment_rounds_a_lower_budget_up(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, max: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 4096}}), true, Some(json!({"type": "adaptive"})), Some("max"))]
+    #[case::deployment_keeps_the_caller_effort(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}, "output_config": {"effort": "max"}}), true, Some(json!({"type": "adaptive"})), Some("max"))]
     fn clear_thinking_injects_the_thinking_bedrock_requires(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] request: Value,

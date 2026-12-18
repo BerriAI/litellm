@@ -7,7 +7,11 @@ import litellm
 from litellm.litellm_core_utils.fallback_generalizations import get_fallback_generalization_rules
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import changed_in_place
-from litellm.rust_bridge.host.model_capabilities import anthropic_model_capabilities, model_cost_document
+from litellm.rust_bridge.host.model_capabilities import (
+    anthropic_model_capabilities,
+    deployment_effort,
+    model_cost_document,
+)
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -227,3 +231,35 @@ def test_model_cost_document_moves_with_a_write(monkeypatch: pytest.MonkeyPatch)
     assert moved != version
     assert document is not None
     assert "claude-test-document-write" in document
+
+
+def _levels(*declared: str) -> dict[str, bool]:
+    return {level: level in declared for level in ("minimal", "low", "medium", "high", "xhigh", "max")}
+
+
+@pytest.mark.parametrize(
+    ("model_info", "expected"),
+    [
+        pytest.param(None, None, id="no-model-info"),
+        pytest.param({"id": "deployment"}, None, id="no-levels"),
+        pytest.param({"reasoning_effort_levels": ["none"]}, None, id="only-off"),
+        pytest.param(
+            {"reasoning_effort_levels": ["low", "high"]}, {"levels": _levels("low", "high"), "rounding": "up"}, id="up"
+        ),
+        pytest.param(
+            {"reasoning_effort_levels": ["medium", "max"], "reasoning_effort_rounding": "down"},
+            {"levels": _levels("medium", "max"), "rounding": "down"},
+            id="down",
+        ),
+    ],
+)
+def test_deployment_effort_is_the_deployments_own_levels_and_rounding(
+    model_info: dict[str, object] | None, expected: dict[str, object] | None
+) -> None:
+    assert deployment_effort(model_info) == expected
+
+
+def test_deployment_effort_falls_back_to_the_global_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "reasoning_effort_rounding", "down")
+
+    assert deployment_effort({"reasoning_effort_levels": ["high"]}) == {"levels": _levels("high"), "rounding": "down"}
