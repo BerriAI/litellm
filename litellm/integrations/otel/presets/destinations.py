@@ -126,7 +126,9 @@ _LANGFUSE_OTEL_PATH: Final = "/api/public/otel"
 
 def langfuse_otel_endpoint(host: str) -> str:
     normalized: Final = host if host.startswith("http") else f"https://{host}"
-    base: Final = normalized.rstrip("/").removesuffix("/v1/traces").removesuffix(_LANGFUSE_OTEL_PATH)
+    base: Final = (
+        normalized.rstrip("/").removesuffix(f"{_LANGFUSE_OTEL_PATH}/v1/traces").removesuffix(_LANGFUSE_OTEL_PATH)
+    )
     return f"{base.rstrip('/')}{_LANGFUSE_OTEL_PATH}"
 
 
