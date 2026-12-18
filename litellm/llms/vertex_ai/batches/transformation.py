@@ -60,6 +60,13 @@ def _int_field(mapping: Mapping[str, object], key: str) -> int:
     return int(value) if isinstance(value, str) and value.isdigit() else 0
 
 
+def _vertex_count(stats: Mapping[str, object], key: str) -> int | None:
+    value: Final = stats.get(key, 0)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    return int(value) if isinstance(value, str) and value.isdigit() else None
+
+
 def _parse_optional_vertex_datetime(value: str | None) -> int | None:
     if not value:
         return None
@@ -259,7 +266,7 @@ class VertexAIBatchTransformation:
         cls, response: VertexBatchPredictionResponse
     ) -> LiteLLMBatch:
         status: Final = cls._get_batch_job_status_from_vertex_ai_batch_response(response)
-        terminal_at: Final = _parse_optional_vertex_datetime(response.get("endTime"))
+        terminal_at: Final = _parse_optional_vertex_datetime(response.get("endTime") or response.get("updateTime"))
         return LiteLLMBatch(
             id=cls.get_batch_id_from_vertex_ai_batch_response(response),
             completion_window="24h",
@@ -284,11 +291,13 @@ class VertexAIBatchTransformation:
         cls, response: VertexBatchPredictionResponse
     ) -> BatchRequestCounts | None:
         stats: Final = response.get("completionStats")
-        if not isinstance(stats, Mapping) or not stats:
+        if not isinstance(stats, Mapping):
             return None
-        completed: Final = _int_field(stats, "successfulCount")
-        failed: Final = _int_field(stats, "failedCount")
-        incomplete: Final = _int_field(stats, "incompleteCount")
+        completed: Final = _vertex_count(stats, "successfulCount")
+        failed: Final = _vertex_count(stats, "failedCount")
+        incomplete: Final = _vertex_count(stats, "incompleteCount")
+        if completed is None or failed is None or incomplete is None:
+            return None
         return BatchRequestCounts(
             completed=completed,
             failed=failed,
