@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
@@ -448,10 +449,17 @@ async def new_end_user(
         ## CREATE BUDGET ## if set
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
+            budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
+            json_budget_fields: Final = {
+                field: safe_dumps(budget_fields[field])
+                for field in ("model_max_budget", "model_tpm_limit", "model_rpm_limit")
+                if budget_fields.get(field) is not None
+            }
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
-                        **prisma_client.jsonify_object(_new_budget.model_dump(exclude_unset=True)),
+                        **budget_fields,
+                        **json_budget_fields,
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

@@ -453,6 +453,8 @@ def get_ssl_verify(
 def get_ssl_configuration(
     ssl_verify: VerifyTypes | None = None,
     http2: bool = False,
+    *,
+    cached: bool = True,
 ) -> bool | str | ssl.SSLContext:
     """
     Unified SSL configuration function that handles ssl_context and ssl_verify logic.
@@ -477,6 +479,7 @@ def get_ssl_configuration(
             - str: Path to CA bundle file
         http2: Whether the context is for an HTTP/2 client. httpx sets ALPN on the context it is given,
             so HTTP/2 clients get their own cached context instead of sharing the HTTP/1.1 one
+        cached: False returns a new SSLContext the caller may modify without affecting other clients.
 
     Returns:
         Union[bool, str, ssl.SSLContext]: Appropriate SSL configuration
@@ -500,6 +503,13 @@ def get_ssl_configuration(
             cafile = ssl_cert_file
         else:
             cafile = certifi.where()
+
+    if ssl_verify is not False and not cached:
+        return _create_ssl_context(
+            cafile=cafile,
+            ssl_security_level=ssl_security_level,
+            ssl_ecdh_curve=ssl_ecdh_curve,
+        )
 
     if ssl_verify is not False:
         # Create cache key from configuration parameters
@@ -773,6 +783,7 @@ class AsyncHTTPHandler:
         follow_redirects: bool = True,
         http2: bool = False,
         token_exchange_engine: JwtBearerTokenExchangeEngine = default_token_exchange_engine,
+        client: httpx.AsyncClient | None = None,
     ):
         self.timeout = timeout
         self.event_hooks = event_hooks
@@ -782,13 +793,18 @@ class AsyncHTTPHandler:
         self.token_exchange_engine = token_exchange_engine
         self.follow_redirects = follow_redirects
         self.http2 = http2
-        self._owns_client = True
-        self._client = self.create_client(
-            timeout=timeout,
-            event_hooks=event_hooks,
-            ssl_verify=ssl_verify,
-            shared_session=shared_session,
-        )
+        self._keeps_callers_client = client is not None
+        if client is not None:
+            self._owns_client = False
+            self._client = client
+        else:
+            self._owns_client = True
+            self._client = self.create_client(
+                timeout=timeout,
+                event_hooks=event_hooks,
+                ssl_verify=ssl_verify,
+                shared_session=shared_session,
+            )
         self.client_alias = client_alias
 
     @property
@@ -891,6 +907,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
+        extensions: dict[str, Any] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -910,6 +927,7 @@ class AsyncHTTPHandler:
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = await self.client.get(
@@ -918,6 +936,7 @@ class AsyncHTTPHandler:
             headers=request_headers,
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
         return response
 
@@ -958,6 +977,7 @@ class AsyncHTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response:
         request: Final = self.client.build_request(
             "GET",
@@ -965,6 +985,7 @@ class AsyncHTTPHandler:
             headers=MappingProxyType({**headers, "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = await self.client.send(request, stream=True, follow_redirects=False)
         return await self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)
@@ -1015,8 +1036,10 @@ class AsyncHTTPHandler:
         logging_obj: LiteLLMLoggingObject | None = None,
         files: RequestFiles | None = None,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         try:
             if timeout is None:
                 timeout = self.timeout
@@ -1035,12 +1058,14 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 anchor_handler_to(response, self)
             response.raise_for_status()
             return response
         except httpx.ConnectError:
+            if self._keeps_callers_client:
+                raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
@@ -1054,6 +1079,7 @@ class AsyncHTTPHandler:
                     headers=headers,
                     stream=stream,
                     content=content,
+                    follow_redirects=follow_redirects,
                 )
             finally:
                 await new_client.aclose()
@@ -1250,12 +1276,14 @@ class AsyncHTTPHandler:
         headers: dict | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         """
         Making request for a single connection client.
 
         Used for retrying connection client errors.
         """
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
         request_data, request_content = _prepare_request_data_and_content(data, content)
 
@@ -1268,7 +1296,7 @@ class AsyncHTTPHandler:
             headers=await _with_current_bearer(headers, url, self.token_exchange_engine),
             content=request_content,
         )
-        response: Final = await client.send(req, stream=stream)
+        response: Final = await client.send(req, stream=stream, follow_redirects=_follow_redirects)
         response.raise_for_status()
         return response
 
@@ -1681,6 +1709,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1699,6 +1728,7 @@ class HTTPHandler:
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = self.client.get(
@@ -1707,6 +1737,7 @@ class HTTPHandler:
             headers=headers,
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
 
         return response
@@ -1720,6 +1751,7 @@ class HTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response:
         request: Final = self.client.build_request(
             "GET",
@@ -1727,6 +1759,7 @@ class HTTPHandler:
             headers=MappingProxyType({**(headers or {}), "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = self.client.send(request, stream=True, follow_redirects=False)
         return self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)

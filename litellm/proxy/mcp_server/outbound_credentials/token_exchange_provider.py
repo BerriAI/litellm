@@ -21,6 +21,7 @@ from litellm.constants import (
     MCP_OAUTH2_TOKEN_EXPIRY_BUFFER_SECONDS,
     MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE,
 )
+from litellm.litellm_core_utils.url_utils import OutboundDNSResolutionError, SSRFError
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     InMemoryTokenCacheBackend,
 )
@@ -28,6 +29,10 @@ from litellm.proxy.mcp_server.outbound_credentials.token_exchanger import (
     OboTokenExchanger,
     SubjectTokenRejected,
     TokenExchangeClientError,
+    TokenExchangeEndpointRefused,
+)
+from litellm.proxy._experimental.mcp_server.outbound_credentials.types import (
+    OAuthEndpointTrust,
 )
 
 # RFC 6749 5.2 error codes that mean the gateway's own request/credentials are wrong (not the
@@ -62,10 +67,19 @@ def _oauth_error_fields(response: httpx.Response) -> tuple[str | None, str | Non
 
 
 async def _post_exchange_endpoint(
-    url: str, form: dict[str, str], client_auth_headers: dict[str, str]
+    url: str,
+    form: dict[str, str],
+    client_auth_headers: dict[str, str],
+    *,
+    endpoint_trust: OAuthEndpointTrust | None = None,
 ) -> dict[str, object] | None:
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
+    )
+    from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: PLC0415
+        post_mcp_oauth_endpoint,
+        should_follow_mcp_oauth_redirects,
+        validate_trusted_oauth_endpoint,
     )
     from litellm.types.llms.custom_http import httpxSpecialProvider  # noqa: PLC0415
 
@@ -74,9 +88,21 @@ async def _post_exchange_endpoint(
     # A 4xx is the IdP rejecting the subject (non-retryable -> 401 via SubjectTokenRejected); any
     # other failure is a miss (-> None -> upstream_unavailable -> 503), matching v1's fail-closed.
     headers: Final = {"Accept": "application/json", **client_auth_headers}
+    trust: Final = endpoint_trust or OAuthEndpointTrust()
     try:
+        pinned_ips: Final = await validate_trusted_oauth_endpoint(
+            url,
+            configured_urls=trust.configured_urls,
+        )
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore
-        response: Final = await client.post(url, headers=headers, data=form)  # pyright: ignore
+        response: Final = await post_mcp_oauth_endpoint(
+            client,
+            url,
+            pinned_ips=pinned_ips,
+            headers=headers,
+            data=form,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
+        )
         response.raise_for_status()  # pyright: ignore
         parsed: Final[object] = response.json()  # pyright: ignore
     except httpx.HTTPStatusError as status_err:
@@ -99,6 +125,8 @@ async def _post_exchange_endpoint(
         return None
     except Exception as exc:  # noqa: BLE001
         verbose_logger.warning("MCP token exchange request failed: %s", exc)
+        if isinstance(exc, SSRFError) and not isinstance(exc, OutboundDNSResolutionError):
+            raise TokenExchangeEndpointRefused from exc
         return None
     if not isinstance(parsed, dict):
         # A valid-but-non-object JSON body (list/string/number) would crash the field parsing; map it
@@ -109,8 +137,17 @@ async def _post_exchange_endpoint(
 
 
 def build_token_exchanger() -> OboTokenExchanger:
+    async def _trusted_post(
+        url: str,
+        form: dict[str, str],
+        client_auth_headers: dict[str, str],
+        endpoint_trust: OAuthEndpointTrust,
+    ) -> dict[str, object] | None:
+        return await _post_exchange_endpoint(url, form, client_auth_headers, endpoint_trust=endpoint_trust)
+
     return OboTokenExchanger(
         _post_exchange_endpoint,
+        trusted_http_post=_trusted_post,
         cache=InMemoryTokenCacheBackend(max_size=MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE),
         default_ttl_seconds=MCP_OAUTH2_TOKEN_CACHE_DEFAULT_TTL,
         min_ttl_seconds=MCP_OAUTH2_TOKEN_CACHE_MIN_TTL,

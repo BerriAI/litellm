@@ -31,7 +31,7 @@ import hashlib
 import json
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Final, Literal
 
 import httpx
@@ -40,6 +40,7 @@ from pydantic import ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.url_utils import OutboundDNSResolutionError, SSRFError
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     InMemoryTokenCacheBackend,
     OAuthToken,
@@ -54,6 +55,7 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     ClientCredentialsConfig,
     CredError,
     HeaderCarrier,
+    OAuthEndpointTrust,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -83,8 +85,13 @@ class TokenEndpointUnreachable(LiteLLMBaseModel):
     detail: str
 
 
+class TokenEndpointRefused(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    tag: Literal["refused"] = "refused"
+
+
 TokenEndpointOutcome = Annotated[
-    TokenEndpointSuccess | TokenEndpointDenied | TokenEndpointUnreachable,
+    TokenEndpointSuccess | TokenEndpointDenied | TokenEndpointUnreachable | TokenEndpointRefused,
     Field(discriminator="tag"),
 ]
 
@@ -95,7 +102,11 @@ _TOKEN_BODY_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[st
 
 
 async def post_client_credentials_grant(
-    url: str, form: dict[str, str], headers: dict[str, str]
+    url: str,
+    form: dict[str, str],
+    headers: dict[str, str],
+    *,
+    endpoint_trust: OAuthEndpointTrust | None = None,
 ) -> TokenEndpointOutcome:
     """POST the grant to the token endpoint and classify the transport outcome.
 
@@ -110,12 +121,27 @@ async def post_client_credentials_grant(
         describe_upstream_response,
         safe_upstream_url,
     )
+    from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: PLC0415  # defer v1 helper import to call time
+        post_mcp_oauth_endpoint,
+        should_follow_mcp_oauth_redirects,
+        validate_trusted_oauth_endpoint,
+    )
     from litellm.types.llms.custom_http import httpxSpecialProvider  # noqa: PLC0415  # deferred with the handler import
 
+    trust: Final = endpoint_trust or OAuthEndpointTrust()
     try:
+        pinned_ips: Final = await validate_trusted_oauth_endpoint(
+            url,
+            configured_urls=trust.configured_urls,
+        )
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-        response: Final = await client.post(  # pyright: ignore[reportUnknownMemberType]  # handler params are coarsely typed
-            url, headers={"Accept": "application/json", **headers}, data=form
+        response: Final = await post_mcp_oauth_endpoint(
+            client,
+            url,
+            pinned_ips=pinned_ips,
+            headers={"Accept": "application/json", **headers},
+            data=form,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
     except httpx.HTTPStatusError as status_err:
         status_code: Final = status_err.response.status_code
@@ -124,6 +150,12 @@ async def post_client_credentials_grant(
             describe_upstream_http_failure(status_err),
         )
         return TokenEndpointDenied(status_code=status_code, detail=f"token endpoint returned HTTP {status_code}")
+    except OutboundDNSResolutionError:
+        verbose_logger.warning("OAuth2 client_credentials could not resolve %s", safe_upstream_url(httpx.URL(url)))
+        return TokenEndpointUnreachable(detail="DNS resolution failed")
+    except SSRFError as exc:
+        verbose_logger.warning("OAuth2 client_credentials token endpoint refused: %s", exc)
+        return TokenEndpointRefused()
     except Exception as exc:  # noqa: BLE001  # any transport failure is the same outcome: unreachable
         verbose_logger.warning(
             "OAuth2 client_credentials POST %s failed: %s", safe_upstream_url(httpx.URL(url)), type(exc).__name__
@@ -169,6 +201,7 @@ class _PreparedGrant:
     form: dict[str, str]
     headers: dict[str, str]
     identity_key: str
+    endpoint_trust: OAuthEndpointTrust = field(default_factory=OAuthEndpointTrust)
 
 
 class ClientCredentialsTokenSource:
@@ -248,8 +281,19 @@ class ClientCredentialsTokenSource:
                             return None
 
     async def _fetch_and_cache(self, server_id: str, grant: _PreparedGrant) -> Result[OAuthToken, CredError]:
-        outcome: Final = await self._post(grant.token_url, grant.form, grant.headers)
+        outcome: Final = (
+            await post_client_credentials_grant(
+                grant.token_url,
+                grant.form,
+                grant.headers,
+                endpoint_trust=grant.endpoint_trust,
+            )
+            if self._post is post_client_credentials_grant
+            else await self._post(grant.token_url, grant.form, grant.headers)
+        )
         match outcome:
+            case TokenEndpointRefused():
+                return Error(CredError.of_oauth_endpoint_refused("token_url"))
             case TokenEndpointUnreachable():
                 return Error(CredError.of_upstream_unavailable(f"OAuth2 token endpoint unreachable: {outcome.detail}"))
             case TokenEndpointDenied():
@@ -320,6 +364,7 @@ def _prepare_grant(config: ClientCredentialsConfig) -> Result[_PreparedGrant, Cr
             form=form,
             headers=client_auth.headers,
             identity_key=_identity_key(config),
+            endpoint_trust=config.endpoint_trust,
         )
     )
 

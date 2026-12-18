@@ -21,7 +21,11 @@ from pydantic import SecretStr
 from typing_extensions import assert_never
 
 from litellm.mcp_client.client import MCPClient, strip_auth_scheme, to_basic_credentials
-from litellm.proxy.mcp_server.exceptions import TOKEN_EXCHANGE_SUBJECT_ERROR, MCPServerURLCredentialsError
+from litellm.proxy.mcp_server.exceptions import (
+    TOKEN_EXCHANGE_SUBJECT_ERROR,
+    MCPOAuthEndpointRefused,
+    MCPServerURLCredentialsError,
+)
 from litellm.proxy.mcp_server.oauth_utils import resolve_upstream_resource
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.outbound_credentials.types import (
@@ -36,6 +40,8 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     IdJagResourceClient,
     IdJagSubjectSource,
     NoneConfig,
+    OAuthEndpointRefusal,
+    OAuthEndpointTrust,
     PassthroughConfig,
     PrivateKeyJwtAuth,
     ServerSpec,
@@ -144,6 +150,19 @@ def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
     return None
 
 
+def _oauth_endpoint_trust(server: MCPServer, *configured_candidates: tuple[str, str | None]) -> OAuthEndpointTrust:
+    from_config: Final = getattr(server, "oauth_endpoints_from_config", False) is True
+    admin_trusted: Final = getattr(server, "admin_trusted_oauth_urls", None) or {}
+    configured: Final = tuple(
+        url
+        for field_name, url in configured_candidates
+        if url and (from_config or admin_trusted.get(field_name) == url)
+    )
+    return OAuthEndpointTrust(
+        configured_urls=configured,
+    )
+
+
 def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
     """Build a client_credentials (M2M) spec; the explicit ``oauth2_flow`` opt-in owns the server.
 
@@ -165,6 +184,7 @@ def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
             audience=server.audience,
             upstream_resource=resolve_upstream_resource(server),
             token_endpoint_auth_method=server.token_endpoint_auth_method,
+            endpoint_trust=_oauth_endpoint_trust(server, ("token_url", server.configured_token_url)),
         ),
     )
 
@@ -183,11 +203,17 @@ def _token_exchange_spec(server: MCPServer, resource: str) -> ServerSpec:
             profile=profile,
             subject_token_type=server.subject_token_type or DEFAULT_SUBJECT_TOKEN_TYPE,
             token_exchange_endpoint=endpoint,
+            token_exchange_endpoint_field="token_exchange_endpoint" if server.token_exchange_endpoint else "token_url",
             audience=server.audience,
             client_id=server.client_id,
             client_secret=SecretStr(server.client_secret) if server.client_secret else None,
             token_endpoint_auth_method=server.token_endpoint_auth_method,
             scopes=tuple(server.scopes or ()),
+            endpoint_trust=_oauth_endpoint_trust(
+                server,
+                ("token_exchange_endpoint", server.token_exchange_endpoint),
+                ("token_url", server.configured_token_url),
+            ),
         ),
     )
 
@@ -255,6 +281,11 @@ def _id_jag_spec(server: MCPServer, resource: str) -> ServerSpec | None:
             audience=server.audience,
             resource=server.id_jag_resource,
             scopes=tuple(server.scopes or ()),
+            endpoint_trust=_oauth_endpoint_trust(
+                server,
+                ("token_exchange_endpoint", server.token_exchange_endpoint),
+                ("id_jag_resource_token_endpoint", server.id_jag_resource_token_endpoint),
+            ),
         ),
     )
 
@@ -321,6 +352,9 @@ def raise_public(error: CredError) -> NoReturn:
         case "url_credentials_not_allowed":
             raise MCPServerURLCredentialsError()
         case "upstream_unavailable":
+            failure: Final = error.upstream_unavailable
+            if isinstance(failure, OAuthEndpointRefusal):
+                raise MCPOAuthEndpointRefused(failure.field)
             raise HTTPException(status_code=503, detail=error.summary)
         case "unsupported_mode":
             raise HTTPException(status_code=500, detail=error.summary)

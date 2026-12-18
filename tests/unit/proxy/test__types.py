@@ -760,3 +760,10 @@ def test_a_customer_request_with_only_known_fields_is_accepted(
     request_type: type[BaseModel], body: dict[str, object]
 ) -> None:
     assert request_type.model_validate(body).model_dump(exclude_unset=True) == body
+
+
+def test_config_update_keeps_the_request_parser_setting() -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
+    assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False

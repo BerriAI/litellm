@@ -369,6 +369,7 @@ include = [
     "litellm/proxy/common_utils/codex_bedrock_mantle_models_0.166.0.json",
     "litellm/proxy/common_utils/codex_bedrock_runtime_models_0.166.0.json",
     { path = "model_prices_and_context_window.json", format = "sdist" },
+    "litellm/proxy/schema.prisma",
 ]
 exclude = [
     "litellm/scripts",

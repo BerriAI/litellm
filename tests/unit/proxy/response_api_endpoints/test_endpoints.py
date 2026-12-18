@@ -3163,6 +3163,7 @@ class TestResponsesWSFirstFrameModelAuth:
         import litellm
         from litellm.exceptions import RateLimitError
         from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -3182,7 +3183,7 @@ class TestResponsesWSFirstFrameModelAuth:
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
+            data["litellm_metadata"]["standard_logging_guardrail_information"] = [proxy_recorded({"guardrail_cost": 0.5})]
             if outcome == "blocked":
                 raise blocked
             return {**data, "input": "my email is <EMAIL_ADDRESS>"}
@@ -4352,6 +4353,7 @@ class TestResponsesWSFirstFrameModelAuth:
         from unittest.mock import create_autospec
 
         from litellm.exceptions import RateLimitError
+        from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -4390,7 +4392,7 @@ class TestResponsesWSFirstFrameModelAuth:
         clock_jumps = []
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            recorded = [{"guardrail_cost": guardrail_costs[data["input"]]}]
+            recorded = [proxy_recorded({"guardrail_cost": guardrail_costs[data["input"]]})]
             return {
                 **data,
                 "litellm_metadata": {**data["litellm_metadata"], "standard_logging_guardrail_information": recorded},

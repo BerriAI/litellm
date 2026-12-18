@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, takewhile, tee
 from types import MappingProxyType
-from typing import Final, TypeVar
+from typing import Any, Final, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -344,6 +344,7 @@ class _ImageBodyReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
@@ -351,6 +352,7 @@ class _ImageBodyReader:
             headers={**(headers or {}), "Accept-Encoding": "identity"},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             if (response.headers.get("content-encoding") or "identity").lower() != "identity":
                 raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
@@ -369,6 +371,7 @@ class _AsyncBodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> Response:
         async with self.client.stream(
             "GET",
@@ -376,6 +379,7 @@ class _AsyncBodyPrefixReader:
             headers=headers,
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 

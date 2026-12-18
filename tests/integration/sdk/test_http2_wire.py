@@ -13,7 +13,6 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -131,6 +130,9 @@ async def _peer(log: PeerLog, scope: Scope, receive: ASGIReceiveCallable, send: 
         return
     if scope["path"].endswith(":search"):
         await _send_json(send, {"results": [{"id": f"http/{version}"}]})
+        return
+    if scope["path"] == "/post":
+        await _send_json(send, {"http_version": version, "listener": scope["server"]})
         return
     if scope["path"] == "/stream":
         await send(
@@ -706,6 +708,84 @@ def test_forced_ipv4_handlers_honour_ssl_verify_false(monkeypatch: pytest.Monkey
         _set_http2(monkeypatch, enabled)
         _assert_negotiated(_async_exchange(http2_tls_peer.url), enabled)
         _assert_negotiated(_sync_exchange(http2_tls_peer.url), enabled)
+
+
+@pytest.mark.parametrize(
+    ("http2", "pinned_ips", "expected_version"),
+    [(True, (), "HTTP/2"), (True, ("127.0.0.1",), "HTTP/1.1"), (False, ("127.0.0.1",), "HTTP/1.1")],
+    ids=["ordinary-http2", "pinned-http2", "pinned-http1"],
+)
+def test_oauth_post_negotiates_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    http2_tls_peer: TlsPeer,
+    http2: bool,
+    pinned_ips: tuple[str, ...],
+    expected_version: str,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.mcp_server.oauth_utils import post_mcp_oauth_endpoint
+
+    _set_http2(monkeypatch, http2)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("SSL_VERIFY", "False")
+    monkeypatch.setenv("NO_PROXY", "*")
+    listener: Final = httpx.URL(http2_tls_peer.url)
+    endpoint: Final = listener.copy_with(host="oauth.invalid") if pinned_ips else listener
+
+    async def post() -> httpx.Response:
+        handler: Final = AsyncHTTPHandler()
+        try:
+            return await post_mcp_oauth_endpoint(
+                handler, f"{endpoint}/post", pinned_ips=pinned_ips, data={"grant_type": "client_credentials"}
+            )
+        finally:
+            await handler.close()
+
+    response: Final = asyncio.run(post())
+    assert response.status_code == 200, response.text
+    assert response.http_version == expected_version
+    assert response.json() == {
+        "http_version": expected_version.removeprefix("HTTP/"),
+        "listener": [listener.host, listener.port],
+    }
+
+
+@pytest.mark.parametrize("http2", [False, True], ids=["http1", "http2"])
+def test_pinned_oauth_post_connection_error_never_resolves_the_hostname(
+    monkeypatch: pytest.MonkeyPatch, http2: bool
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.mcp_server.oauth_utils import post_mcp_oauth_endpoint
+
+    _set_http2(monkeypatch, http2)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("NO_PROXY", "*")
+    lookups: Final[queue.SimpleQueue[str]] = queue.SimpleQueue()
+    resolve: Final = socket.getaddrinfo
+
+    def refuse_pinned_hostname(host: str | bytes | None, *args: object, **kwargs: object) -> object:
+        if host in ("oauth.invalid", b"oauth.invalid"):
+            lookups.put(str(host))
+            raise socket.gaierror(socket.EAI_NONAME, "pinned hostname resolved")
+        return resolve(host, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse_pinned_hostname)
+
+    async def post(endpoint: str) -> None:
+        handler: Final = AsyncHTTPHandler()
+        try:
+            with pytest.raises(httpx.ConnectError):
+                await post_mcp_oauth_endpoint(
+                    handler, endpoint, pinned_ips=("127.0.0.1",), data={"grant_type": "client_credentials"}
+                )
+        finally:
+            await handler.close()
+
+    with socket.socket() as closed_to_connections:
+        closed_to_connections.bind(("127.0.0.1", allocate_port()))
+        asyncio.run(post(f"https://oauth.invalid:{closed_to_connections.getsockname()[1]}/token"))
+
+    assert lookups.empty()
 
 
 def _ca_dir_holding(cert_file: Path, ca_dir: Path) -> Path:

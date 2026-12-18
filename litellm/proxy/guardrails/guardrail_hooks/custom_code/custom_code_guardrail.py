@@ -34,17 +34,21 @@ Example: block when response rejects the user (input_type response only):
     and returns block() so the guardrail raises a block error.
 """
 
+import ast
 import asyncio
+import datetime
+import enum
 import functools
 import inspect
+import operator
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import Field
+from pydantic import BaseModel, Field
 from typing_extensions import TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
@@ -69,11 +73,218 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 DEFAULT_EXECUTION_TIMEOUT_SECONDS: Final = 30.0
+_PLAIN_SCALARS: Final = (str, int, float, bool, type(None))
+_NON_PLAIN: Final = object()
+_RAW_DICT_ITEMS: Final = cast(  # cast-ok: unbound dict.items reads built-in dict storage without subclass hooks
+    Callable[[dict[object, object]], Iterable[tuple[object, object]]],
+    dict.items,
+)
+
+
+def _plain_datetime(value: datetime.datetime) -> object:
+    tz: Final = value.tzinfo
+    if tz is None or type(tz) is datetime.timezone:
+        return value
+    try:
+        offset: Final = value.utcoffset()
+    except Exception:
+        return _NON_PLAIN
+    if type(offset) is not datetime.timedelta:
+        return _NON_PLAIN
+    try:
+        plain_tz: Final = datetime.timezone(offset)
+    except ValueError:
+        return _NON_PLAIN
+    return datetime.datetime(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        value.microsecond,
+        tzinfo=plain_tz,
+        fold=value.fold,
+    )
+
+
+def _plain_scalar(value: object) -> object:
+    if type(value) in _PLAIN_SCALARS:
+        return value
+    if type(value) is datetime.datetime:
+        return _plain_datetime(value)
+    if isinstance(value, enum.Enum):
+        enum_value: Final[object] = value.value  # pyright: ignore[reportAny]  # typeshed types Enum.value as Any
+        if type(enum_value) in _PLAIN_SCALARS:
+            return enum_value
+        if type(enum_value) is datetime.datetime:
+            return _plain_datetime(enum_value)
+    return _NON_PLAIN
+
+
+_CopyFrame: TypeAlias = tuple[Literal["copy"], object, Callable[[object], None]]
+_DictFrame: TypeAlias = tuple[Literal["dict"], int, dict[object, object], bool, Callable[[object], None]]
+_ListFrame: TypeAlias = tuple[Literal["list"], int, list[object], Callable[[object], None]]
+_StackFrame: TypeAlias = _CopyFrame | _DictFrame | _ListFrame
+
+
+def _copy_plain_value(
+    root: object,
+    *,
+    dump_models: bool = False,
+    pairs: list[tuple[object, object]] | None = None,  # mutable-ok: collects (source, copy) container pairs
+) -> object:
+    memo: Final[dict[int, object]] = {}  # mutable-ok: tracks copied containers for cycle/DAG preservation
+    root_box: Final[list[object]] = []  # mutable-ok: receives the copied root value from the iterative stack
+    stack: Final[list[_StackFrame]] = [  # mutable-ok: explicit iterative traversal stack (avoids recursion)
+        ("copy", root, root_box.append)
+    ]
+    dumped_models: Final = list[object]()
+    recorded: Final = list[tuple[object, object]]() if pairs is None else pairs
+
+    while stack:
+        frame = stack.pop()
+        if frame[0] == "dict":
+            _, identity, fields, had_fields, store = frame
+            for key in tuple(key for key, value in fields.items() if key is _NON_PLAIN or value is _NON_PLAIN):
+                del fields[key]
+            memo[identity] = fields if fields or not had_fields else _NON_PLAIN
+            store(memo[identity])
+            continue
+        if frame[0] == "list":
+            _, identity, elements, store = frame
+            invalid = any(element is _NON_PLAIN for element in elements)
+            if invalid:
+                elements.clear()
+            memo[identity] = _NON_PLAIN if invalid else elements
+            store(memo[identity])
+            continue
+
+        _, item, store = frame
+        plain_scalar = _plain_scalar(item)
+        if plain_scalar is not _NON_PLAIN:
+            store(plain_scalar)
+            continue
+        identity = id(item)
+        if identity in memo:
+            store(memo[identity])
+            continue
+        if dump_models and isinstance(item, BaseModel):
+            try:
+                dumped = item.model_dump()
+                dumped_models.append(dumped)
+                stack.append(("copy", dumped, store))
+            except ValueError:
+                store(_NON_PLAIN)
+            continue
+        if isinstance(item, dict):
+            copied_dict: dict[object, object] = {}  # mutable-ok: populated before returning so cycles resolve
+            memo[identity] = copied_dict
+            recorded.append((item, copied_dict))
+            raw_items = tuple(
+                _RAW_DICT_ITEMS(cast(dict[object, object], item))  # cast-ok: narrowed from object by isinstance(dict)
+            )
+            validated_pairs = tuple((_plain_scalar(key), value) for key, value in raw_items)
+            stack.append(("dict", identity, copied_dict, bool(raw_items), store))
+            for plain_key, member_value in reversed(validated_pairs):
+                stack.append(("copy", member_value, functools.partial(operator.setitem, copied_dict, plain_key)))
+            continue
+        if type(item) in (list, tuple):
+            copied_list: list[object] = []  # mutable-ok: populated before returning so cycles resolve
+            memo[identity] = copied_list
+            recorded.append((item, copied_list))
+            stack.append(("list", identity, copied_list, store))
+            for child in reversed(cast(Sequence[object], item)):  # cast-ok: narrowed from object by exact type check
+                stack.append(("copy", child, copied_list.append))
+            continue
+        store(_NON_PLAIN)
+
+    return root_box[0] if root_box else _NON_PLAIN
+
+
+def _copy_plain_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    entries: Final = ((key, value) for key, value in fields.items() if type(key) is str)
+    copied_entries: Final = ((key, _copy_plain_value(value)) for key, value in entries)
+    return {key: value for key, value in copied_entries if value is not _NON_PLAIN}
 
 
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
     bucket: Final = request_data.get(key)
-    return bucket if isinstance(bucket, Mapping) else {}
+    if isinstance(bucket, Mapping):
+        return cast(Mapping[str, object], bucket)  # cast-ok: narrowed from object by isinstance(Mapping)
+    return {}
+
+
+def _same_plain_value(before: object, after: object) -> bool:
+    pending: Final = [(before, after)]
+    seen: Final = set[tuple[int, int]]()
+    while pending:
+        left, right = pending.pop()
+        if left is right or (id(left), id(right)) in seen:
+            continue
+        if type(left) is not type(right):
+            return False
+        seen.add((id(left), id(right)))
+        if type(left) in (list, dict):
+            first, second = cast(Collection[object], left), cast(Collection[object], right)  # cast-ok: type checked
+            if len(first) != len(second):
+                return False
+            pending.extend(zip(first, second))
+            if type(left) is dict:
+                dictionaries = (cast(dict[object, object], left), cast(dict[object, object], right))  # cast-ok: dicts
+                pending.extend(zip(*(mapping.values() for mapping in dictionaries)))
+        elif left != right:
+            return False
+    return True
+
+
+def _nests(original: object, old: object, new: object) -> bool:
+    return type(original) in (dict, list) and type(original) is type(old) is type(new)
+
+
+def _containers(root: object) -> Mapping[int, object]:
+    found: Final[dict[int, object]] = {}  # mutable-ok: holds each container so its id stays unique
+    pending: Final = [root]
+    while pending:
+        item = pending.pop()
+        if id(item) in found or not isinstance(item, (dict, list)):
+            continue
+        found[id(item)] = item
+        pending.extend(item.values() if isinstance(item, dict) else item)
+    return found
+
+
+def _resolve(new_value: object, old_value: object, current: object, origins: Mapping[int, object]) -> object:
+    if id(new_value) in origins:
+        return origins[id(new_value)]
+    if old_value is not _NON_PLAIN and _same_plain_value(old_value, new_value):
+        return current
+    return new_value
+
+
+def _write_back(root: object, origins: Mapping[int, object], snapshots: Mapping[int, object]) -> None:
+    pending: Final = [root]
+    seen: Final = set[int]()
+    while pending:
+        new = pending.pop()
+        original, old = origins.get(id(new)), snapshots.get(id(new))
+        if id(new) in seen or not _nests(original, old, new):
+            continue
+        seen.add(id(new))
+        if isinstance(original, list) and isinstance(old, list) and isinstance(new, list):
+            pending.extend(value for value in new if id(value) in origins)
+            slots = zip(new, [*old, *[_NON_PLAIN] * len(new)], [*original, *[_NON_PLAIN] * len(new)])
+            resolved = [_resolve(value, was, current, origins) for value, was, current in slots]
+            if len(resolved) != len(original) or any(a is not b for a, b in zip(resolved, original)):
+                original[:] = resolved
+        elif isinstance(original, dict) and isinstance(old, dict) and isinstance(new, dict):
+            pending.extend(value for value in new.values() if id(value) in origins)
+            for key in old.keys() - new.keys():
+                original.pop(key, None)
+            for key, value in new.items():
+                target = _resolve(value, old.get(key, _NON_PLAIN), original.get(key, _NON_PLAIN), origins)
+                if original.get(key, _NON_PLAIN) is not target:
+                    original[key] = target
 
 
 class CustomCodeGuardrailError(Exception):
@@ -112,6 +323,14 @@ class CustomCodeGuardrailConfigModel(GuardrailConfigModel):
         ),
     )
 
+    full_request_metadata: bool = Field(
+        default=False,
+        description=(
+            "When true, apply_guardrail receives the request metadata as the proxy merged it, "
+            "rather than a plain-data copy. Off by default."
+        ),
+    )
+
 
 class CustomCodeGuardrail(CustomGuardrail):
     """
@@ -143,6 +362,7 @@ class CustomCodeGuardrail(CustomGuardrail):
         custom_code: str,
         guardrail_name: str | None = "custom_code",
         execution_timeout: float | None = None,
+        full_request_metadata: bool = False,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
         """
@@ -160,6 +380,7 @@ class CustomCodeGuardrail(CustomGuardrail):
         self.execution_timeout: float = (
             DEFAULT_EXECUTION_TIMEOUT_SECONDS if execution_timeout is None else execution_timeout
         )
+        self.full_request_metadata: bool = full_request_metadata
         self._compiled_function: Callable[..., object] | None = None
         self._compile_lock = threading.Lock()
         self._compile_error: str | None = None
@@ -192,7 +413,11 @@ class CustomCodeGuardrail(CustomGuardrail):
     def _do_compile(self) -> None:
         """Internal compilation method without lock. Expected to run inside _compile_lock."""
         exec_globals: Final = build_sandbox_globals()
-        compiled: Final = compile_sandboxed(self.custom_code)
+        tree: Final = ast.parse(self.custom_code, filename="<guardrail>", mode="exec")
+        has_removed_auth_ref: Final = any(
+            isinstance(node, ast.Constant) and node.value == "user_api_key_auth" for node in ast.walk(tree)
+        )
+        compiled: Final = compile_sandboxed(tree)
 
         def load_module() -> None:
             exec(compiled, exec_globals)  # noqa: S102
@@ -210,6 +435,13 @@ class CustomCodeGuardrail(CustomGuardrail):
             raise CustomCodeCompilationError("'apply_guardrail' must be a callable function")
 
         self._compiled_function = apply_fn
+        if has_removed_auth_ref:
+            verbose_proxy_logger.warning(
+                "Custom code guardrail '%s' references 'user_api_key_auth', which is no longer "
+                "passed in request_data['metadata']. Use request_data['user_id'], 'team_id', "
+                "'end_user_id', or flat metadata['user_api_key_*'] keys instead.",
+                self.guardrail_name,
+            )
 
     def _compile_custom_code(self) -> None:
         """
@@ -278,9 +510,8 @@ class CustomCodeGuardrail(CustomGuardrail):
 
         start_time: Final = time.time()
         try:
-            safe_request_data: Final = self._prepare_safe_request_data(request_data)
             resolved_result: Final = await self._call_compiled(
-                self._compiled_function, inputs, safe_request_data, input_type
+                self._compiled_function, inputs, request_data, input_type
             )
             return self._process_result(
                 result=resolved_result,
@@ -323,6 +554,38 @@ class CustomCodeGuardrail(CustomGuardrail):
         self,
         compiled_function: Callable[..., object],
         inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+    ) -> object:
+        """Run the user's function on plain copies of its arguments, then apply its in-place edits to ``inputs``."""
+        copied: Final = list[tuple[object, object]]()
+        arguments: Final = self._plain_arguments(inputs, request_data, input_type, copied)
+        snapshot: Final = list[tuple[object, object]]()
+        _copy_plain_value(arguments[0], pairs=snapshot)
+        caller: Final = _containers(inputs)
+        origins: Final = {id(copy): item for item, copy in copied if id(item) in caller}
+        result: Final = await self._run_compiled(compiled_function, *arguments)
+        _write_back(arguments[0], origins, {id(plain): copy for plain, copy in snapshot})
+        return result
+
+    def _plain_arguments(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        pairs: list[tuple[object, object]] | None = None,  # mutable-ok: collects (source, copy) container pairs
+    ) -> tuple[Mapping[str, object], Mapping[str, object], Literal["request", "response"]]:
+        plain_inputs: Final = _copy_plain_value(inputs, dump_models=True, pairs=pairs)
+        return (
+            cast(Mapping[str, object], plain_inputs) if type(plain_inputs) is dict else {},  # cast-ok: copy of a dict
+            self._prepare_safe_request_data(request_data),
+            input_type,
+        )
+
+    async def _run_compiled(
+        self,
+        compiled_function: Callable[..., object],
+        inputs: Mapping[str, object],
         safe_request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
     ) -> object:
@@ -358,15 +621,29 @@ class CustomCodeGuardrail(CustomGuardrail):
             Safe subset of request data
         """
         metadata: Final = {
-            **_metadata_bucket(request_data, "metadata"),
-            **_metadata_bucket(request_data, "litellm_metadata"),
+            key: value
+            for key, value in {
+                **_metadata_bucket(request_data, "metadata"),
+                **_metadata_bucket(request_data, "litellm_metadata"),
+            }.items()
+            if key != "user_api_key_auth"
         }
+        if self.full_request_metadata:
+            return {
+                "model": request_data.get("model"),
+                "user_id": metadata.get("user_api_key_user_id"),
+                "team_id": metadata.get("user_api_key_team_id"),
+                "end_user_id": metadata.get("user_api_key_end_user_id"),
+                "metadata": metadata,
+            }
+        plain_metadata: Final = _copy_plain_fields(metadata)
+        plain_model: Final = _plain_scalar(request_data.get("model"))
         return {
-            "model": request_data.get("model"),
-            "user_id": metadata.get("user_api_key_user_id"),
-            "team_id": metadata.get("user_api_key_team_id"),
-            "end_user_id": metadata.get("user_api_key_end_user_id"),
-            "metadata": metadata,
+            "model": None if plain_model is _NON_PLAIN else plain_model,
+            "user_id": plain_metadata.get("user_api_key_user_id"),
+            "team_id": plain_metadata.get("user_api_key_team_id"),
+            "end_user_id": plain_metadata.get("user_api_key_end_user_id"),
+            "metadata": plain_metadata,
         }
 
     def _process_result(

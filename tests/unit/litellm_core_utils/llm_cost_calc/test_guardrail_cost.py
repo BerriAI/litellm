@@ -1,5 +1,6 @@
 import json
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import JsonValue
@@ -15,6 +16,9 @@ from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
     guardrail_information_cost,
     guardrail_share_of_spend,
 )
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 
 
 @pytest.fixture
@@ -362,3 +366,18 @@ def test_guardrail_share_of_spend_is_the_billed_guardrail_cost_capped_at_the_row
         {"guardrail_name": "report-only", "guardrail_cost": 0.4, "guardrail_cost_in_spend": False},
     ]
     assert guardrail_share_of_spend({"guardrail_information": information}, spend) == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_entry_is_billed_on_a_failed_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", _TRACE_PRICING)
+    entry: Final = guardrail_cost.native_bedrock_guardrail_information(_converse_trace(), None, None)
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={"model": "m", "messages": [], "metadata": {"standard_logging_guardrail_information": [entry]}},
+        original_exception=Exception("blocked"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    assert writer.update_database.call_args.kwargs["response_cost"] == pytest.approx(0.0011)

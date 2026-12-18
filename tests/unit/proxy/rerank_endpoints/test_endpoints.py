@@ -59,7 +59,9 @@ def _build_request(headers: tuple[tuple[bytes, bytes], ...] = ()) -> Request:
 
 
 async def _call_rerank(
-    hidden_params: dict = HIDDEN_PARAMS, general_settings: Mapping[str, object] = MappingProxyType({})
+    hidden_params: dict = HIDDEN_PARAMS,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+    request: Request | None = None,
 ) -> Response:
     response = RerankResponse(id="rerank-1", results=[{"index": 0, "relevance_score": 0.9}])
     response._hidden_params = dict(hidden_params)
@@ -87,12 +89,28 @@ async def _call_rerank(
         patch.object(proxy_server_mod, "general_settings", general_settings),  # test-quality-ok: the rerank route reads these proxy_server module globals; no injection seam on the FastAPI handler
     ):
         await rerank(
-            request=_build_request(headers=((b"x-litellm-call-id", b"call-123"),)),
+            request=request if request is not None else _build_request(headers=((b"x-litellm-call-id", b"call-123"),)),
             fastapi_response=fastapi_response,
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
         )
 
     return fastapi_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parse_like_route", (True, False))
+async def test_rerank_uses_the_body_cached_by_authorization(monkeypatch, parse_like_route):
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+
+    monkeypatch.setitem(proxy_server_mod.general_settings, "parse_request_body_like_route", parse_like_route)
+    request = _build_request()
+    safe_set_request_parsed_body(request, {"model": "authorized-model", "query": "q", "documents": ["a"]})
+    async def body_already_read():
+        raise AssertionError("rerank reread the body after authorization")
+
+    monkeypatch.setattr(request, "body", body_already_read)
+    response = await _call_rerank(request=request)
+    assert response.status_code == 200
 
 
 @pytest.mark.asyncio
