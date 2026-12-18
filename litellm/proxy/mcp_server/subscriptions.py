@@ -59,6 +59,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 )
 from litellm.proxy.mcp_server.catalog import (
     ToolListingFailedOutright,
+    wire_page_has_failure,
 )
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity as configuration_identity,  # pyright: ignore[reportPrivateUsage]  # reuse catalog-owned configuration identity without treating discovered metadata as configuration
@@ -319,7 +320,43 @@ async def subscription_capabilities(context: OperationContext) -> tuple[frozense
     )
 
 
-async def _listing(event: ServerEvent, context: OperationContext, *, read_only: bool = False) -> str | None:
+def _first_page(result: ListToolsResult) -> tuple[str, bool]:
+    digest: Final = hashlib.sha256()
+    for tool in result.tools:
+        digest.update(tool.model_dump_json().encode())
+    return digest.hexdigest(), result.next_cursor is not None
+
+
+class StartupReply:
+    def __init__(self) -> None:
+        self.finished = asyncio.Event()
+        self.page: tuple[str, bool] | None = None
+
+    def record(self, result: ListToolsResult) -> None:
+        if not self.finished.is_set():
+            self.page = _first_page(result)
+
+    def finish(self, *, sent: bool) -> None:
+        if not sent:
+            self.page = None
+        self.finished.set()
+
+
+class _Comparison:
+    def __init__(self) -> None:
+        self.first: tuple[str, bool] | None = None
+        self.incomplete = False
+
+    def observe(self, result: ListToolsResult | None) -> None:
+        if result is not None and self.first is None:
+            self.first = _first_page(result)
+        if result is None or wire_page_has_failure(result):
+            self.incomplete = True
+
+
+async def _listing(
+    event: ServerEvent, context: OperationContext, *, read_only: bool = False, comparison: _Comparison | None = None
+) -> str | None:
     if isinstance(event, ResourceUpdated):
         return None
     operation: Final = (
@@ -340,7 +377,11 @@ async def _listing(event: ServerEvent, context: OperationContext, *, read_only: 
                     operation.model_copy(update={"params": PaginatedRequestParams(cursor=cursor)}), read
                 )
             except ToolListingFailedOutright:
+                if comparison is not None:
+                    comparison.observe(None)
                 return digest.hexdigest()
+            if comparison is not None and isinstance(result, ListToolsResult):
+                comparison.observe(result)
             items = (
                 result.tools
                 if isinstance(result, ListToolsResult)
@@ -448,6 +489,32 @@ class StartupCatalog:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._views: Mapping[ServerEvent, str | None] = {}
+        self._reply: StartupReply | None = None
+        self._post: tuple[str, bool] | None = None
+        self._uncertain = False
+        self._armed = False
+        self._reconciled = asyncio.Event()
+
+    def begin_reply(self) -> StartupReply | None:
+        if self._armed or self._reply is not None:
+            return None
+        self._reply = StartupReply()
+        return self._reply
+
+    async def announce(self, bus: _ListenerBus, changed: tuple[ServerEvent, ...]) -> None:
+        await bus.ready.wait()
+        for event in changed:
+            if not isinstance(event, ToolsListChanged):
+                await bus.publish(event)
+        if self._reply is not None:
+            await self._reply.finished.wait()
+        page: Final = self._reply.page if self._reply is not None else None
+        tools_changed: Final = (
+            page != self._post if page is not None and self._post is not None else ToolsListChanged() in changed
+        )
+        if tools_changed or self._uncertain:
+            await bus.publish(ToolsListChanged())
+        self._reconciled.set()
 
     async def baseline(self, events: tuple[ServerEvent, ...], context: OperationContext) -> None:
         async with self._lock:
@@ -455,18 +522,45 @@ class StartupCatalog:
                 if event not in self._views:
                     await self._sample(event, context)
 
-    async def _sample(self, event: ServerEvent, context: OperationContext) -> bool:
-        view: Final = await _listing(event, context, read_only=True)
+    async def _sample(
+        self,
+        event: ServerEvent,
+        context: OperationContext,
+        check: Callable[[], Awaitable[OperationContext]] | None = None,
+    ) -> bool:
+        sample: Final = _Comparison()
+        view: Final = await _listing(event, context, read_only=True, comparison=sample)
+        if sample.incomplete and check is not None:
+            from secrets import randbelow
+
+            await asyncio.sleep((50 + randbelow(100)) / 1000)
+            retry: Final = _Comparison()
+            retried: Final = await _listing(event, await check(), read_only=True, comparison=retry)
+            return self._commit(event, retried, retry)
+        return self._commit(event, view, sample)
+
+    def _commit(self, event: ServerEvent, view: str | None, sample: _Comparison) -> bool:
+        if isinstance(event, ToolsListChanged) and not self._armed and event in self._views:
+            self._post = sample.first
+            self._uncertain = sample.incomplete
+        if sample.incomplete and event in self._views:
+            return True
         changed: Final = event in self._views and self._views[event] != view
         self._views = {**self._views, event: view}
         return changed
 
     async def arm(
-        self, targets: tuple[SubscriptionTarget, ...], events: tuple[ServerEvent, ...], context: OperationContext
+        self,
+        targets: tuple[SubscriptionTarget, ...],
+        events: tuple[ServerEvent, ...],
+        check: Callable[[], Awaitable[OperationContext]],
     ) -> tuple[ServerEvent, ...]:
+        context: Final = await check()
         for target in targets:
             operations.global_mcp_server_manager.invalidate_discovery_lists(target.server.server_id)
-        return tuple([event for event in events if await self._sample(event, context)])
+        changes: Final = tuple([event for event in events if await self._sample(event, context, check)])
+        self._armed = True
+        return changes
 
     async def forward(
         self,
@@ -475,16 +569,19 @@ class StartupCatalog:
         bus: _ListenerBus,
         check: Callable[[], Awaitable[OperationContext]],
     ) -> NoReturn:
-        await bus.ready.wait()
+        await self._reconciled.wait()
         async for event in stream:
-            if await self.changed(target, event, await check()):
+            if await self.changed(target, event, check):
                 await bus.publish(event)
         raise MCPError(code=-32001, message="Upstream subscription ended; listen again and refresh")
 
-    async def changed(self, target: SubscriptionTarget, event: ServerEvent, context: OperationContext) -> bool:
+    async def changed(
+        self, target: SubscriptionTarget, event: ServerEvent, check: Callable[[], Awaitable[OperationContext]]
+    ) -> bool:
         async with self._lock:
+            context: Final = await check()
             operations.global_mcp_server_manager.invalidate_discovery_lists(target.server.server_id)
-            return await self._sample(event, context)
+            return await self._sample(event, context, check)
 
 
 async def _relay_baseline(
@@ -497,12 +594,6 @@ async def _relay_baseline(
         return {event: await _listing(event, context) for event in events}
     await startup.baseline(_catalog_events(supported), context)
     return {}
-
-
-async def _announce_changes(bus: _ListenerBus, changed: tuple[ServerEvent, ...]) -> None:
-    await bus.ready.wait()
-    for event in changed:
-        await bus.publish(event)
 
 
 def _catalog_events(notifications: SubscriptionFilter) -> tuple[ServerEvent, ...]:
@@ -780,9 +871,9 @@ class GatewaySubscriptions:
                 or None,
             )
             if startup is not None:
-                changed: Final = await startup.arm(targets, _catalog_events(notifications), await check())
+                changed: Final = await startup.arm(targets, _catalog_events(notifications), check)
 
-                group.start_soon(_announce_changes, bus, changed)
+                group.start_soon(startup.announce, bus, changed)
             group.start_soon(_recheck_authorization, check)
             try:
                 if ctx.protocol_version != "2026-07-28":

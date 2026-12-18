@@ -733,6 +733,58 @@ async def test_automatic_listener_connections_are_bounded_and_a_failed_peer_is_i
             release.set()
             await service.wait_initialized(ctx)
         reads: Final = tuple(peers.reads.get_nowait() for _ in range(peers.reads.qsize()))
-        assert reads.count(("p5.example.com", "tools/list")) == 2
+        assert reads.count(("p5.example.com", "tools/list")) == 3
         assert ("p0.example.com", "tools/list") not in reads
         group.cancel_scope.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("earlier", "sent", "expect_change"),
+    [("same", True, False), ("stale", True, True), ("partial", True, True), ("stale", False, False)],
+)
+@pytest.mark.parametrize("finish_first", [False, True])
+async def test_startup_compares_the_committed_first_page_and_only_announces_after_delivery(
+    monkeypatch: pytest.MonkeyPatch, earlier: str, sent: bool, expect_change: bool, finish_first: bool
+) -> None:
+    import anyio
+
+    from litellm.proxy.mcp_server import operations
+
+    peers: Final = StartupPeers(2)
+    peers.release.set()
+    initial: Final = startup_catalog(monkeypatch, peers, 2)
+
+    async def check() -> OperationContext:
+        return initial
+
+    startup: Final = subscriptions.StartupCatalog()
+    reply: Final = startup.begin_reply()
+    assert reply is not None
+    current: Final = await operations.GatewayOperations().execute(ListToolsRequest(), initial)
+    assert len(current.tools) == 2
+    page: Final = {
+        "same": current,
+        "stale": ListToolsResult(tools=[]),
+        "partial": current.model_copy(update={"next_cursor": "more"}),
+    }[earlier]
+    reply.record(page)
+    if finish_first:
+        reply.finish(sent=sent)
+    events: Final = (ToolsListChanged(),)
+    await startup.baseline(events, initial)
+    changed: Final = await startup.arm(await subscriptions._targets(initial), events, check)
+    bus: Final = subscriptions._ListenerBus()
+    observed: Final = asyncio.Queue[object]()
+    unsubscribe: Final = bus.subscribe(observed.put_nowait)
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(startup.announce, bus, changed)
+            if not finish_first:
+                await anyio.lowlevel.checkpoint()
+                assert observed.empty()
+                reply.finish(sent=sent)
+        assert observed.qsize() == int(expect_change)
+        assert startup.begin_reply() is None
+    finally:
+        unsubscribe()

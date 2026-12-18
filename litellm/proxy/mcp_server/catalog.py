@@ -669,6 +669,16 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def wire_page_has_failure(result: PaginatedResult) -> bool:
+    from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
+
+    raw: Final = (result.meta or {}).get(SERVER_OUTCOMES_META_KEY)
+    if not isinstance(raw, Mapping):
+        return False
+    outcomes: Final = _OUTCOME_VALUES.validate_python(raw)
+    return any(isinstance(value, dict) and value.get("status") != "ok" for value in outcomes.values())
+
+
 async def paginate_catalog(
     *,
     method: str,
