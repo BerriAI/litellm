@@ -9726,6 +9726,57 @@ class TestStreamingClientDisconnectBilling:
         assert billed is False
 
     @pytest.mark.asyncio
+    async def test_a_cut_stream_behind_the_messages_cache_writer_bills_the_inner_streams_partial_response(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.caching.caching_handler import LLMCachingHandler
+        from litellm.llms.anthropic.pass_through.messages.response_cache import AnthropicMessagesStreamCacheWriter
+        from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+
+        partial: Final = ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_cached_bridge",
+                "object": "response",
+                "created_at": 1,
+                "status": "incomplete",
+                "model": "gpt-4o-mini",
+                "output": [],
+                "usage": {"input_tokens": 29, "output_tokens": 2, "total_tokens": 31},
+            }
+        )
+
+        class _BridgedResponsesStream:
+            def __aiter__(self) -> "_BridgedResponsesStream":
+                return self
+
+            async def __anext__(self) -> bytes:
+                raise StopAsyncIteration
+
+            def partial_response_on_disconnect(self) -> ResponseIncompleteEvent:
+                return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        logging_obj: Final = (await self._start_partial_stream()).logging_obj
+        cached_stream: Final = AnthropicMessagesStreamCacheWriter(
+            stream=_BridgedResponsesStream(),
+            caching_handler=LLMCachingHandler(
+                original_function=litellm.anthropic_messages, request_kwargs={}, start_time=datetime.datetime(2026, 1, 1)
+            ),
+        )
+
+        billed: Final = await _bill_partial_streamed_spend_on_disconnect(
+            {"litellm_logging_obj": logging_obj}, cached_stream
+        )
+        for _ in range(50):
+            if recorder.success_events:
+                break
+            await asyncio.sleep(0.1)
+
+        assert billed is True
+        assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"] == 29
+
+    @pytest.mark.asyncio
     async def test_a_cut_after_a_fallback_bills_the_partials_tokens_over_the_failed_attempts_stash(self, monkeypatch):
         from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 

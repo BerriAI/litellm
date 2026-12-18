@@ -12,8 +12,11 @@ import pytest
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
+import litellm
+from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
@@ -29,14 +32,16 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (
-    is_base64_encoded_unified_file_id,
     get_batch_id_from_unified_batch_id,
+    is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
+from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
@@ -344,6 +349,7 @@ class Harness:
     storage_factory: FakeStorageBackendFactory
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
+    cache_partition: str | None = None
 
     async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
         return await self.runner.create(
@@ -353,6 +359,7 @@ class Harness:
             provider="hosted_vllm",
             user_api_key_dict=self.user,
             request_tags=["tag-a"],
+            cache_partition=self.cache_partition,
         )
 
     async def create_and_finish(self, endpoint: str = CHAT_ENDPOINT) -> tuple[LiteLLMBatch, LiteLLMBatch]:
@@ -379,6 +386,7 @@ def make_runner(
     heartbeat_seconds: float = 30.0,
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
+    cache_partition: str | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -402,7 +410,7 @@ def make_runner(
         storage_backend_factory=storage_factory,
         upload_result_file=uploads,
     )
-    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user)
+    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, cache_partition)
 
 
 def seeded_batch(
@@ -805,6 +813,28 @@ async def test_create_rejects_a_row_carrying_client_side_credentials() -> None:
     assert harness.router.acompletion.await_count == 0
 
 
+SERVICE_KEY_ROWS: Final = jsonl(
+    chat_row("row-1", "hi 1"),
+    chat_row(
+        "row-2",
+        "hi 2",
+        model="sap/gpt-4o",
+        api_key=json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"}),
+    ),
+)
+
+
+async def test_create_rejects_a_row_whose_api_key_is_a_service_key_document() -> None:
+    harness: Final = make_runner(content=SERVICE_KEY_ROWS)
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+    assert raised.value.code == "400"
+    assert raised.value.message.startswith("Invalid batch input file: line 2")
+    assert "api_key is not allowed in request body" in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
 async def test_create_forwards_row_credentials_when_the_admin_opted_in() -> None:
     harness = make_runner(
         content=CREDENTIAL_ROWS, general_settings=MappingProxyType({"allow_client_side_credentials": True})
@@ -1143,3 +1173,112 @@ async def test_cancel_works_under_the_real_hooks_base64_batch_id() -> None:
     assert cancelled.status == "cancelling"
     assert harness.store.batch(batch.id).status == "cancelling"
     assert [write.unified_object_id for write in harness.table.writes] == [batch.id]
+
+
+TEAM_A: Final = UserAPIKeyAuth(api_key="team-a-token", user_id="user-a", team_id="team-a")
+TEAM_A_SECOND_KEY: Final = UserAPIKeyAuth(api_key="team-a-token-2", user_id="user-a2", team_id="team-a")
+TEAM_B: Final = UserAPIKeyAuth(api_key="team-b-token", user_id="user-b", team_id="team-b")
+
+
+class NumberedProvider:
+    """Numbers its reply after every call it gets, so a reply seen again was served from the response cache"""
+
+    def __init__(self) -> None:
+        self.params: tuple[Mapping[str, object], ...] = ()
+
+    async def answer(self, **params: object) -> ModelResponse:  # kwargs-ok: stands in for the router's keyword call
+        self.params = (*self.params, params)
+        sdk_params: Final = {
+            name: value for name, value in params.items() if name not in ("disable_fallbacks", "model")
+        }
+        return await litellm.acompletion(model="gpt-5.6", mock_response=f"reply {len(self.params)}", **sdk_params)
+
+
+async def run_cached_batch(
+    provider: NumberedProvider,
+    user: UserAPIKeyAuth,
+    row: Mapping[str, object],
+    exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY,
+) -> str:
+    partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(user, exact_cache_scope)
+    harness: Final = make_runner(content=jsonl(row), user=user, cache_partition=partition)
+    harness.router.acompletion.side_effect = provider.answer
+    await harness.create_and_finish()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    output: Final = harness.uploads.calls[0].lines()["row-1"]
+    return output["response"]["body"]["choices"][0]["message"]["content"]
+
+
+@pytest.fixture
+def response_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    return cache
+
+
+async def test_batch_rows_reuse_cached_replies_only_for_the_key_that_wrote_them(response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert await run_cached_batch(provider, TEAM_A, row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A, row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A_SECOND_KEY, row) == "reply 3"
+    assert await run_cached_batch(provider, TEAM_B, row) == "reply 4"
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [UserAPIKeyAuth(team_id="team-a"), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)],
+    ids=["team-only", "role-only"],
+)
+async def test_batch_rows_for_a_caller_without_a_key_or_user_skip_the_response_cache(
+    caller: UserAPIKeyAuth, response_cache: Cache
+) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert [await run_cached_batch(provider, caller, row) for _ in range(2)] == ["reply 1", "reply 2"]
+    assert list(response_cache.cache.cache_dict) == []
+
+
+async def test_team_scope_batch_rows_share_cached_replies_within_a_team_only(response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert await run_cached_batch(provider, TEAM_A, row, ExactCacheScope.TEAM) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A_SECOND_KEY, row, ExactCacheScope.TEAM) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, row, ExactCacheScope.TEAM) == "reply 3"
+
+
+@pytest.mark.parametrize(
+    "pinned",
+    [{"cache_key": "pinned-key"}, {"litellm_params": {"preset_cache_key": "pinned-key"}}],
+    ids=["cache_key", "preset_cache_key"],
+)
+async def test_batch_rows_keep_a_caller_pinned_cache_key_inside_the_callers_partition(
+    pinned: Mapping[str, object], response_cache: Cache
+) -> None:
+    provider: Final = NumberedProvider()
+    first_row: Final = chat_row("row-1", "when do we launch?", **pinned)
+    other_question_row: Final = chat_row("row-1", "a different question", **pinned)
+    assert await run_cached_batch(provider, TEAM_A, first_row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A, other_question_row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, other_question_row) == "reply 3"
+    partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(TEAM_A, ExactCacheScope.KEY)
+    assert response_cache.get_cache(cache_key=f"pinned-key:{partition}") is not None
+    assert response_cache.get_cache(cache_key="pinned-key") is None
+
+
+@pytest.mark.parametrize("claim", ["cache_key", "preset_cache_key", "litellm_params", "litellm_metadata"])
+async def test_batch_line_cannot_read_another_callers_cached_reply(claim: str, response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    assert await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?")) == "reply 1"
+    team_a_key: Final = response_cache.get_cache_key(**{**provider.params[0], "model": "gpt-5.6"})
+    team_a_partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(TEAM_A, ExactCacheScope.KEY)
+    claims: Final = {
+        "cache_key": {"cache_key": team_a_key},
+        "preset_cache_key": {"preset_cache_key": team_a_key},
+        "litellm_params": {"litellm_params": {"preset_cache_key": team_a_key}},
+        "litellm_metadata": {"litellm_metadata": {"user_api_key_exact_cache_partition": team_a_partition}},
+    }
+    team_b_row: Final = chat_row("row-1", "when do we launch?", **claims[claim])
+    assert await run_cached_batch(provider, TEAM_B, team_b_row) == "reply 2"
+    assert await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?")) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, team_b_row) == "reply 2"

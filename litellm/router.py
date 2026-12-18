@@ -3945,6 +3945,11 @@ class Router:
                 self.fallback_headers_adopted = True
                 return prepared
 
+            def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+                if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+                    return self._billing_source.usage_with_missing_counts_filled(usage)
+                return None
+
             def outlive_consumer_until_settled(self) -> None:
                 from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
 

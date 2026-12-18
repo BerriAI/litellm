@@ -476,6 +476,52 @@ class TestModelRateLimitConcurrency:
 
 
 @pytest.mark.asyncio
+async def test_router_counts_a_streamed_response_against_the_deployment_tpm() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "streamed-group",
+                "litellm_params": {
+                    "model": "openai/gpt-4.1-mini",
+                    "api_key": "k",
+                    "mock_response": "streamed answer",
+                    "tpm": 1,
+                },
+                "model_info": {"id": "streamed-deployment"},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    try:
+        await _streamed_answer(router)
+        refusal: Final = await _refusal_once_the_stream_is_logged(router)
+    finally:
+        router.discard()
+
+    assert "Model rate limit exceeded. TPM limit=1" in str(refusal)
+
+
+async def _streamed_answer(router: Router) -> None:
+    stream: Final = await router.acompletion(
+        model="streamed-group", messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    async for _ in stream:
+        pass
+
+
+async def _refusal_once_the_stream_is_logged(router: Router) -> litellm.RateLimitError:
+    for _ in range(200):
+        try:
+            await _streamed_answer(router)
+        except litellm.RateLimitError as refusal:
+            return refusal
+        await asyncio.sleep(0.01)
+    pytest.fail("the streamed response's tokens never counted against the deployment's tpm")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "limit,answer",
     [

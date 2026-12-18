@@ -6,7 +6,7 @@ Why separate file? Make it easy to see how transformation works
 
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sized
 from typing import Final
 
 import httpx
@@ -156,6 +156,12 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
 
         return request_data
 
+    @classmethod
+    def billed_units(cls, request_data: Mapping[str, object]) -> RerankBilledUnits:
+        records: Final = request_data.get("records", ())
+        record_count: Final = len(records) if isinstance(records, Sized) else 0
+        return RerankBilledUnits(search_units=math.ceil(record_count / cls.MAX_RECORDS_PER_SEARCH_UNIT))
+
     def transform_rerank_response(
         self,
         model: str,
@@ -211,9 +217,7 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
                 RerankResponseResult(index=result["index"], relevance_score=result["relevance_score"])
             )
 
-        input_record_count: Final = len(request_data.get("records", ()))
-        search_units: Final = math.ceil(input_record_count / self.MAX_RECORDS_PER_SEARCH_UNIT)
-        meta: Final = RerankResponseMeta(billed_units=RerankBilledUnits(search_units=search_units))
+        meta: Final = RerankResponseMeta(billed_units=self.billed_units(request_data))
 
         return RerankResponse(id=f"vertex_ai_rerank_{uuid.uuid4()}", results=rerank_results, meta=meta)
 

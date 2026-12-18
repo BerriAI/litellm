@@ -223,8 +223,13 @@ def create_cache_write_task(write_factory: Callable[[], Awaitable[None]]) -> "as
 
 
 def _request_cache_key(request_kwargs: Mapping[str, Any]) -> str | None:
-    """Read the caller-supplied ``cache_key`` off the request kwargs."""
-    return request_kwargs.get("cache_key", None)
+    """Read the caller-supplied ``cache_key`` off the request kwargs, inside the caller's exact-cache partition."""
+    caller_key: Final = request_kwargs.get("cache_key", None)
+    if caller_key is None:
+        return None
+    if litellm.cache is None:
+        return str(caller_key)
+    return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
 def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
