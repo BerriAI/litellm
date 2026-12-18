@@ -7,7 +7,7 @@
 ## Reject a call / response if it contains certain keywords
 
 
-from typing import Literal, cast
+from typing import Literal
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -19,10 +19,6 @@ from litellm.proxy.guardrails._content_utils import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm._logging import verbose_proxy_logger
 from fastapi import HTTPException
-
-
-def _without_empty_keywords(keywords: list[str]) -> list[str]:
-    return [keyword for keyword in keywords if keyword not in ("", None)]
 
 
 class ENTERPRISE_BannedKeywords(CustomLogger):
@@ -37,13 +33,13 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             )
 
         if isinstance(banned_keywords_list, list):
-            self.banned_keywords_list = _without_empty_keywords(cast("list[str]", banned_keywords_list))
+            self.banned_keywords_list = banned_keywords_list
 
         if isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
                 with open(banned_keywords_list, "r") as file:
                     data = file.read()
-                    self.banned_keywords_list = _without_empty_keywords(data.split("\n"))
+                    self.banned_keywords_list = [line for line in data.split("\n") if line.strip()]
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
@@ -64,6 +60,8 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
     def test_violation(self, test_str: str):
         for word in self.banned_keywords_list:
+            if word in ("", None):
+                continue
             if word in test_str.lower():
                 raise HTTPException(
                     status_code=400,
