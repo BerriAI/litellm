@@ -113,10 +113,10 @@ def _scim_request(
 
 
 def _delete_user_if_present(gateway: Gateway, user_id: str) -> None:
-    if read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)):
+    if gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)):
         deleted: Final = gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
         assert deleted.status_code == 200 and deleted.json() == 1, deleted.text
-    assert read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == []
+    assert gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == []
 
 
 def _team_members(gateway: Gateway, team_id: str) -> list[dict[str, JsonValue]]:
@@ -759,11 +759,12 @@ def test_entra_reads_user_id_as_username_before_any_lookup(scim_id_gateway: Gate
             return ScimUserResponse.model_validate(response.json()).userName
 
         def stored_profile() -> list[dict[str, JsonValue]]:
-            return read_rows(
+            return gateway.rows(
                 'SELECT metadata, updated_at::text FROM "LiteLLM_UserTable" WHERE user_id = %s', (signed_in,)
             )
 
         before: Final = stored_profile()
+        assert len(before) == 1
         assert read_back(signed_in) == signed_in
         assert read_back(provisioned) == provisioned
         lookup: Final = gateway.request(
@@ -779,7 +780,7 @@ def test_entra_reads_user_id_as_username_before_any_lookup(scim_id_gateway: Gate
         )
         assert by_email.status_code == 200
         assert ScimListResponse.model_validate(by_email.json()).totalResults == 0
-        assert len(before) == 1 and stored_profile() == before
+        assert stored_profile() == before
         assert (
             [resource.userName for resource in ScimListResponse.model_validate(lookup.json()).Resources],
             ScimUserResponse.model_validate(created.json()).userName,
@@ -839,7 +840,7 @@ def test_scim_id_mode_rejects_a_different_user_id_for_the_same_email(scim_id_gat
             )
             assert patched.status_code == 400, patched.text
         assert _scim_request(gateway, "GET", path).json() == before.json()
-        assert not read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (other,))
+        assert not gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (other,))
 
 
 @pytest.mark.parametrize(
