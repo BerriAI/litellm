@@ -1,6 +1,5 @@
 import asyncio
 import os
-import re
 from collections.abc import Callable, Mapping
 from functools import cache
 from typing import Any, Final, TypeAlias, cast
@@ -11,12 +10,15 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    current_turn_tool_outputs,
     get_last_user_message,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import effective_skip_tool_message_for_guardrail
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.guardrails._content_utils import split_text_at_whitespace
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -38,6 +40,7 @@ RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.ares
 
 _RESPONSES_API_CALL_TYPES: Final = RESPONSES_API_CALL_TYPES
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 
 def resolve_content_safety_api_version(configured: str | None) -> str:
@@ -220,38 +223,7 @@ class AzureGuardrailBase:
         Returns:
             List of text chunks, each not exceeding max_length
         """
-        if len(text) <= max_length:
-            return [text]
-
-        # Tokenize into alternating non-whitespace and whitespace runs so
-        # that original newlines, tabs, and multiple spaces are preserved
-        # within each chunk.
-        tokens: Final = [match.group(0) for match in re.finditer(r"\S+|\s+", text)]
-
-        chunks: Final[list[str]] = []
-        current_chunk = ""
-
-        for token in tokens:
-            # Would appending this token exceed the limit?
-            if len(current_chunk) + len(token) <= max_length:
-                current_chunk += token
-            else:
-                # Flush whatever we have accumulated so far
-                if current_chunk:
-                    chunks.append(current_chunk)
-                    current_chunk = ""
-
-                # Force-split any single token longer than max_length
-                while len(token) > max_length:
-                    chunks.append(token[:max_length])
-                    token = token[max_length:]
-
-                current_chunk = token
-
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        return chunks
+        return list(split_text_at_whitespace(text, max_length))
 
     def get_user_prompt(self, messages: list[AllMessageValues]) -> str | None:
         """
@@ -279,3 +251,14 @@ class AzureGuardrailBase:
         if messages is None:
             return None
         return self.get_user_prompt(cast(list[AllMessageValues], messages))  # cast-ok: sequence of request messages
+
+    def get_tool_outputs_from_request(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> tuple[str, ...]:
+        if effective_skip_tool_message_for_guardrail(self):
+            return ()
+        request_items: Final = data.get("input") if call_type in RESPONSES_API_CALL_TYPES else data.get("messages")
+        if not isinstance(request_items, (list, tuple)):
+            return ()
+        items: Final = _REQUEST_ITEMS.validate_python(request_items)
+        if call_type in RESPONSES_API_CALL_TYPES:
+            return ResponsesAPIRequestUtils.current_turn_tool_output_texts(items)
+        return tuple(tool_output.text for tool_output in current_turn_tool_outputs(items))

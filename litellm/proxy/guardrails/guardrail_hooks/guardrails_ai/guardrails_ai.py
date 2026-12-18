@@ -7,6 +7,7 @@
 
 import json
 import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 from fastapi import HTTPException
@@ -17,11 +18,14 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import effective_skip_tool_message_for_guardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.guardrails_ai import GuardrailsAIGuardrailConfigModel
@@ -37,15 +41,15 @@ class GuardrailsAIResponse(TypedDict):
 
 class InferenceData(TypedDict):
     name: str
-    shape: list[int]
-    data: list
+    shape: Sequence[int]
+    data: Sequence[str]
     datatype: str
 
 
 class GuardrailsAIResponsePreCall(TypedDict):
     modelname: str
     modelversion: str
-    outputs: list[InferenceData]
+    outputs: Sequence[InferenceData]
 
 
 class GuardrailsAI(CustomGuardrail):
@@ -141,9 +145,30 @@ class GuardrailsAI(CustomGuardrail):
         response = _json_response.get("outputs", [])[0].get("data", [])[0]
         return response
 
-    async def process_input(self, data: dict, call_type: str) -> dict[str, object]:
+    async def _validated_text(self, text: str, request_data: dict[str, object]) -> str:
+        if self.guardrails_ai_api_input_format == "inputs":
+            return await self.make_guardrails_ai_api_request_pre_call_request(
+                text_input=text, request_data=request_data
+            )
+        result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=request_data)
+        return result.get("validatedOutput") or result.get("rawLlmOutput") or text
+
+    async def _validated_text_or_original(self, text: str, request_data: dict[str, object]) -> str:
+        try:
+            return await self._validated_text(text, request_data)
+        except Exception as e:  # noqa: BLE001  # a tool output the guard cannot clear must not unmask the other texts
+            verbose_proxy_logger.warning(
+                "Guardrails AI: a tool output failed validation (%s), so it is logged unmasked", type(e).__name__
+            )
+            return text
+
+    async def process_input(
+        self, data: dict, call_type: str, *, keep_failed_tool_outputs: bool = False
+    ) -> dict[str, object]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            current_turn_tool_output_fields,
             get_last_user_message,
+            messages_with_tool_output_texts,
             set_last_user_message,
         )
 
@@ -154,17 +179,28 @@ class GuardrailsAI(CustomGuardrail):
         if "messages" not in data:  # invalid request
             return data
 
-        text: Final = get_last_user_message(data["messages"])
-        if text is None:
+        messages: Final[Sequence[AllMessageValues]] = data["messages"]
+        text: Final = get_last_user_message(list(messages))
+        tool_fields: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
+        )
+        validate_tool_text: Final = (
+            self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
+        )
+        validated_text: Final = None if text is None else await self._validated_text(text, data)
+        updated_text: Final = None if validated_text == text else validated_text
+        validated_tool_texts: Final = await gather_then_raise_first_failure(
+            validate_tool_text(field.text, data) for field in tool_fields
+        )
+        tool_output_rewrites: Final = {
+            field: validated_text
+            for field, validated_text in zip(tool_fields, validated_tool_texts)
+            if validated_text != field.text
+        }
+        if updated_text is None and not tool_output_rewrites:
             return data
-        if self.guardrails_ai_api_input_format == "inputs":
-            updated_text = await self.make_guardrails_ai_api_request_pre_call_request(
-                text_input=text, request_data=data
-            )
-        else:
-            _result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=data)
-            updated_text = _result.get("validatedOutput") or _result.get("rawLlmOutput") or text
-        data["messages"] = set_last_user_message(data["messages"], updated_text)
+        rewritten: Final = list(messages_with_tool_output_texts(messages, tool_output_rewrites))
+        data["messages"] = rewritten if updated_text is None else set_last_user_message(rewritten, updated_text)
 
         return data
 
@@ -194,7 +230,7 @@ class GuardrailsAI(CustomGuardrail):
         self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
         if call_type == "acompletion" or call_type == "completion":
-            kwargs = await self.process_input(data=kwargs, call_type=call_type)
+            kwargs = await self.process_input(data=kwargs, call_type=call_type, keep_failed_tool_outputs=True)
 
         return kwargs, result
 
