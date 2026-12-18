@@ -918,6 +918,19 @@ def test_openai_prefixed_realtime_translation_routes_denied_for_openai_virtual_k
     assert f"Tried to call route: {route}" in str(exc_info.value.detail)
 
 
+@pytest.mark.parametrize(
+    "route",
+    ["/openai_passthrough/v1/files", "/openai_passthrough/v1/batches/batch-abc/cancel", "/fireworks_ai/v1/batches"],
+)
+def test_openai_virtual_keys_stay_off_provider_prefixed_file_and_batch_routes(route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["openai_routes"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token)
+
+    assert exc_info.value.status_code == 403
+
+
 def test_virtual_key_allowed_routes_with_litellm_routes_member_name_denied():
     """Test that virtual key is denied when route is not in the allowed LiteLLMRoutes group"""
 
