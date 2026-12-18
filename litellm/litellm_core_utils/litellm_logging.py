@@ -207,7 +207,10 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_fields_from_provider_error,
+    relayed_provider_specific_fields,
+)
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     fully_redacted_response_obj_for_custom_logger,
@@ -10224,10 +10227,19 @@ def get_standard_logging_object_payload(
             custom_model_info=logging_obj.custom_model_info if custom_pricing else None,
         )
 
-        error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
+        raw_error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
             metadata=metadata,
             original_exception=original_exception,
             error_str=error_str,
+        )
+        raw_provider_fields: Final[object] = raw_error_information.get("provider_specific_fields")
+        error_information: Final = (
+            {
+                **raw_error_information,
+                "provider_specific_fields": redact_prompt_fields_from_provider_error(raw_provider_fields),
+            }
+            if should_redact_message_logging(kwargs) and isinstance(raw_provider_fields, Mapping)
+            else raw_error_information
         )
 
         ## get final response object ##

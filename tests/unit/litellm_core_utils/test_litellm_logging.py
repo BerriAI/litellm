@@ -20419,3 +20419,49 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+def test_failure_standard_logging_payload_redacts_provider_specific_fields_when_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+
+    now: Final = datetime.datetime.now()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = Logging(
+        model="azure/gpt-4o-mini",
+        messages=[{"role": "user", "content": "secret prompt"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=now,
+        litellm_call_id="call-redact-failure",
+        function_id="fn-redact-failure",
+    )
+    exc: Final = litellm.ContentPolicyViolationError(
+        message="Filtered",
+        model="gpt-4o-mini",
+        llm_provider="azure",
+    )
+    exc.body = {
+        "message": "Filtered",
+        "code": "content_filter",
+        "innererror": {"code": "ContentFiltered"},
+        "input": [{"content": "secret prompt"}],
+    }
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "azure/gpt-4o-mini", "litellm_params": {"metadata": {}}},
+        init_response_obj=None,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="failure",
+        error_str="Filtered",
+        original_exception=exc,
+    )
+    assert payload is not None
+    error_info: Final = payload["error_information"]
+    assert isinstance(error_info, Mapping)
+    provider_fields: Final = error_info.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"
