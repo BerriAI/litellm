@@ -135,14 +135,21 @@ def _requested_web_search_action(request_input: object, call_id: str) -> Action 
 
 
 def with_requested_web_search_action(
-    call: ResponseFunctionWebSearch, request_input: object
+    call: ResponseFunctionWebSearch, request_input: object, earlier_searches: Sequence[Mapping[str, object]] = ()
 ) -> ResponseFunctionWebSearch:
     """
     Anthropic can return a hosted search's result one response after its
     ``server_tool_use``, so the call built from that result alone has no query or
-    url. The request replays the earlier ``web_search_call``, which still has them.
+    url. The earlier ``web_search_call`` still has them, replayed in the request
+    or kept in the turns a ``previous_response_id`` loaded.
     """
-    match call.action, _requested_web_search_action(request_input, call.id):
+    match (
+        call.action,
+        (
+            _requested_web_search_action(request_input, call.id)
+            or _requested_web_search_action(earlier_searches, call.id)
+        ),
+    ):
         case ActionSearch(query="") as action, ActionSearch(query=query, queries=queries) if query:
             return call.model_copy(update={"action": action.model_copy(update={"query": query, "queries": queries})})
         case ActionOpenPage(url=None) as action, ActionOpenPage(url=str() as url):

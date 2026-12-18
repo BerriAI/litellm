@@ -229,8 +229,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         litellm_metadata: Mapping[str, object] | None = None,
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
+        earlier_searches: Sequence[Mapping[str, object]] = (),
     ):
         self.model: str = model
+        self.earlier_searches: Final = earlier_searches
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
         self.request_input: str | ResponseInputParam = request_input
@@ -774,6 +776,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if isinstance(web_search_call, ResponseFunctionWebSearch)
             else ResponseFunctionWebSearch.model_validate(web_search_call),
             self.request_input,
+            self.earlier_searches,
         )
         output_index: Final = self._get_or_assign_tool_output_index(call_id)
         progress_events: Final = (
@@ -1823,6 +1826,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 request_input=self.request_input,
                 chat_completion_response=self._with_usage_of_every_streamed_chunk(built, messages),
                 responses_api_request=self.responses_api_request,
+                earlier_searches=self.earlier_searches,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -1847,6 +1851,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     request_input=self.request_input,
                     chat_completion_response=litellm_model_response,
                     responses_api_request=self.responses_api_request,
+                    earlier_searches=self.earlier_searches,
                 )
             )
 

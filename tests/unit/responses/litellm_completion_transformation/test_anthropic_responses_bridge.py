@@ -2828,3 +2828,69 @@ def test_a_search_result_arriving_a_response_after_its_search_completes_the_sear
     assert _server_tool_uses_without_a_result(_sent(route)) == [], (
         "Anthropic rejects a replayed server_tool_use that has no result"
     )
+
+
+_STORED_SEARCH_BESIDE_STAGE_ONE: Final = {
+    "request_id": "chatcmpl-stage-one",
+    "call_type": "aresponses",
+    "session_id": "session-deferred-search",
+    "proxy_server_request": {
+        "model": _MODEL,
+        "input": "Search the rate and run both stages.",
+        "tools": _SEARCH_AND_EXEC_TOOLS,
+    },
+    "response": {
+        "id": "chatcmpl-stage-one",
+        "object": "chat.completion",
+        "created": 0,
+        "model": _MODEL,
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "toolu_stage_one",
+                            "type": "function",
+                            "function": {"name": "exec_command", "arguments": '{"cmd": "one"}'},
+                        }
+                    ],
+                    "provider_specific_fields": {
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_deferred",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": '{"query": "usd to php"}'},
+                            }
+                        ]
+                    },
+                },
+            }
+        ],
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_was_sent_with(stream: bool) -> None:
+    later_responses: Final = _search_beside_a_client_tool_then_its_result_a_response_later(stream)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_STORED_SEARCH_BESIDE_STAGE_ONE])):
+        response: Final = await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-stage-one",
+            input=[{"type": "function_call_output", "call_id": "toolu_stage_one", "output": "done"}],
+            tools=_SEARCH_AND_EXEC_TOOLS,
+            stream=stream,
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: later_responses[1])),
+        )
+        output: Final = [event async for event in response][-1].response.output if stream else response.output
+
+    assert [(item.id, *_search_calls([item])) for item in output if item.type == "web_search_call"] == [
+        ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
+    ], "the stored turn holds the query of the search this result-only response finishes"

@@ -174,6 +174,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
+    build_web_search_call,
     with_requested_web_search_action,
 )
 from litellm.types.utils import (
@@ -804,6 +805,26 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     if item_type in TOOL_CALL_OUTPUT_ITEM_TYPES:
         return True
     return item_type in (None, "message") and input_item.get("role") != "assistant"
+
+
+def _hosted_search_sent(call: ChatCompletionAssistantToolCall) -> Mapping[str, object] | None:
+    function: Final = call.get("function") or {}
+    tool_name: Final = function.get("name")
+    call_id: Final = call.get("id")
+    if tool_name not in ("web_search", "web_fetch") or not isinstance(call_id, str):
+        return None
+    try:
+        tool_input: Final = _STR_KEY_DICT_ADAPTER.validate_json(function.get("arguments") or "{}")
+    except ValidationError:
+        return None
+    return build_web_search_call(call_id, tool_input, None, "in_progress", tool_name).model_dump()
+
+
+def hosted_searches_sent(messages: object) -> tuple[Mapping[str, object], ...]:
+    server_tool_calls: Final = chain.from_iterable(
+        map(anthropic_server_tool_call_params, as_object_list(messages) or ())
+    )
+    return tuple(filter(None, map(_hosted_search_sent, server_tool_calls)))
 
 
 def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
@@ -4082,6 +4103,7 @@ class LiteLLMCompletionResponsesConfig:
         request_input: str | ResponseInputParam,
         responses_api_request: ResponsesAPIOptionalRequestParams,
         chat_completion_response: ModelResponse | dict,
+        earlier_searches: Sequence[Mapping[str, object]] = (),
     ) -> ResponsesAPIResponse:
         """
         Transform a Chat Completion response into a Responses API response
@@ -4119,6 +4141,7 @@ class LiteLLMCompletionResponsesConfig:
                 choices=getattr(chat_completion_response, "choices", []),
                 responses_api_request=responses_api_request,
                 request_input=request_input,
+                earlier_searches=earlier_searches,
             ),
             parallel_tool_calls=echoed.get("parallel_tool_calls", False),
             temperature=echoed.get("temperature"),
@@ -4163,6 +4186,7 @@ class LiteLLMCompletionResponsesConfig:
         choices: list[Choices],
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
+        earlier_searches: Sequence[Mapping[str, object]] = (),
     ) -> list[
         GenericResponseOutputItem
         | OutputCodeInterpreterCall
@@ -4193,7 +4217,7 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
         )
         responses_output.extend(
-            with_requested_web_search_action(call, request_input)
+            with_requested_web_search_action(call, request_input, earlier_searches)
             for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
         responses_output.extend(
