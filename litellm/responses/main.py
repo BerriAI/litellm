@@ -902,6 +902,12 @@ def _resolve_responses_api_provider_config(
     return OpenAILikeResponsesConfig()
 
 
+def _deployment_base_model(request_kwargs: Mapping[str, object], deployment_model_info: object) -> str | None:
+    return str_param(request_kwargs, "base_model") or str_param(
+        as_str_mapping(deployment_model_info) or {}, "base_model"
+    )
+
+
 def _with_reasoning_the_backend_accepts(
     fields: Mapping[str, object],
     *,
@@ -921,7 +927,7 @@ def _with_reasoning_the_backend_accepts(
     checked: Final = native_reasoning(
         requested,
         model=model,
-        base_model=str_param(request_kwargs, "base_model") or str_param(model_info or {}, "base_model"),
+        base_model=_deployment_base_model(request_kwargs, model_info),
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=model_info,
@@ -2140,6 +2146,7 @@ def responses(
             allowed_openai_params=allowed_openai_params,
             drop_params=normalize_drop_params(request_drop_params),
             declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
+            base_model=_deployment_base_model(request_kwargs, deployment_model_info),
         )
 
         litellm_logging_obj.update_from_kwargs(

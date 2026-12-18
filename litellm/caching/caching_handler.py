@@ -289,7 +289,7 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
-_CACHED_RESPONSE_FIELDS: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_CACHED_RESPONSE_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
 def _cached_model_response_json(result: ModelResponse) -> str:
@@ -898,7 +898,7 @@ class LLMCachingHandler:
                 llm_provider=str(kwargs.get("custom_llm_provider")),
             )
 
-    def _extract_model_from_cached_results(self, non_null_list: list[tuple[int, CachedEmbedding]]) -> str | None:
+    def _extract_model_from_cached_results(self, non_null_list: Sequence[tuple[int, CachedEmbedding]]) -> str | None:
         """
         Helper method to extract the model name from cached results.
 

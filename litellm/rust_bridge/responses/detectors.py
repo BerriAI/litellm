@@ -104,7 +104,7 @@ def input_rewrite(request: NativeCall) -> bool:
         *_model_and_provider(request),
     )
     config: Final = OpenAIResponsesAPIConfig()
-    replayable: Final = config._drop_bridge_minted_reasoning_items(unsigned)  # pyright: ignore[reportPrivateUsage]  # use the handler's replay policy
+    replayable: Final = config._drop_bridge_minted_items(unsigned)  # pyright: ignore[reportPrivateUsage]  # use the handler's replay policy
     normalized: Final = config._validate_input_param(replayable)  # pyright: ignore[reportPrivateUsage]  # use the handler's normalization
     cleaned: Final = config._drop_foreign_tool_call_item_ids(normalized)  # pyright: ignore[reportPrivateUsage]  # use the handler's id cleanup
     return config.strip_custom_tool_call_namespace_from_responses_input(cleaned) != items

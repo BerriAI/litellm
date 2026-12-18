@@ -242,8 +242,8 @@ def search_cost(request: CostRequest) -> float:
         configured_search_cost_per_query(request.litellm_logging_obj) if request.custom_pricing else None
     )
     completion_response: Final = request.completion_response
-    hidden_params: Final[object] = (
-        getattr(completion_response, "_hidden_params", None) if request.response_carries_usage else None
+    hidden_params: Final = (
+        attribute_or_none(completion_response, "_hidden_params") if request.response_carries_usage else None
     )
     provider = request.custom_llm_provider  # rebind-ok: a provider found for one candidate carries over to the next
     for candidate in request.candidates:
@@ -253,7 +253,7 @@ def search_cost(request: CostRequest) -> float:
                     hidden_params, SupportsGetWithDefault, "get"
                 ).get("custom_llm_provider", provider or None)
             if candidate.model is None:
-                raise model_is_none_error(f"{completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(completion_response, request.litellm_logging_obj)
             model, provider = (
                 _inferred_model_and_provider(candidate.model) if provider is None else (candidate.model, provider)
             )
