@@ -408,26 +408,7 @@ def _is_json_container_or_string(text: str) -> bool:
         return False
 
 
-def _json_tokens_of_broken_json(text: str, masked: str) -> tuple[_JsonToken, ...]:
-    if not _is_json_container_or_string(text) or _is_json_container_or_string(masked):
-        return ()
-    return _json_tokens(text)
-
-
 _KEEPS_JSON: Final[ContextVar[bool]] = ContextVar("presidio_keeps_json", default=False)
-_PII_TOKEN_KEYS: Final = ("pii_tokens", "presidio_reused_tokens")
-
-
-def _saved_pii_tokens(request_data: Mapping[str, object]) -> Mapping[str, object]:
-    metadata: Final = cast("Mapping[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
-    return {key: copy.copy(metadata[key]) for key in _PII_TOKEN_KEYS if key in metadata}
-
-
-def _restore_pii_tokens(request_data: Mapping[str, object], saved: Mapping[str, object]) -> None:
-    metadata: Final = cast("dict[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
-    for key in _PII_TOKEN_KEYS:
-        metadata.pop(key, None)
-    metadata.update(saved)
 
 
 def _is_json_or_cut_json(text: str, tokens: Sequence[_JsonToken]) -> bool:
@@ -717,6 +698,21 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
         len(detections),
     )
     return tuple(_collapse_run(detections[first:last]) for first, last in pairwise(boundaries) if first < last)
+
+
+def _json_tokens_a_mask_breaks(parts: Sequence[_TextPart], found: _Detections) -> tuple[_JsonToken, ...]:
+    """The values of a JSON text that stops being JSON once the detections are masked, and nothing for any other text."""
+    if isinstance(found, dict) or len(parts) != 1 or parts[0].before:
+        return ()
+    text: Final = parts[0].text
+    if not _is_json_container_or_string(text):
+        return ()
+    masked: Final = reduce(
+        lambda done, run: f"{done[: run.start]}<{run.entity_type}>{done[run.end :]}",
+        reversed(_resolve_overlapping_spans(found)),
+        text,
+    )
+    return () if _is_json_container_or_string(masked) else _json_tokens(text)
 
 
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
@@ -1526,25 +1522,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
     ) -> tuple[str, ...]:
-        async def masked(parts: Sequence[_TextPart]) -> tuple[_Detections, tuple[str, ...]]:
-            found: Final = await _with_cut_keys_detected(
+        async def detected(parts: Sequence[_TextPart]) -> _Detections:
+            return await _with_cut_keys_detected(
                 parts, await detections("".join(part.before + part.text for part in parts)), detections
             )
-            return found, await _anonymized_parts(parts, found, anonymized)
 
         async def masked_keeping_json() -> tuple[_Detections, tuple[str, ...]]:
-            saved_pii_tokens: Final = _saved_pii_tokens(request_data)
-            whole: Final = await masked(parts)
-            text: Final = "".join(part.text for part in parts)
-            json_tokens: Final = _json_tokens_of_broken_json(text, "".join(whole[1])) if _KEEPS_JSON.get() else ()
+            found: Final = await detected(parts)
+            json_tokens: Final = _json_tokens_a_mask_breaks(parts, found) if _KEEPS_JSON.get() else ()
             if not json_tokens:
-                return whole
-            _restore_pii_tokens(request_data, saved_pii_tokens)
-            masked_entity_count.clear()
-            found, values = await masked(
-                tuple(_TextPart(token.value, token.before, token.is_key) for token in json_tokens)
-            )
-            return found, (_with_json_values(text, json_tokens, values),)
+                return found, await _anonymized_parts(parts, found, anonymized)
+            values: Final = tuple(_TextPart(token.value, token.before, token.is_key) for token in json_tokens)
+            in_values: Final = await detected(values)
+            masked_values: Final = await _anonymized_parts(values, in_values, anonymized)
+            return in_values, (_with_json_values(parts[0].text, json_tokens, masked_values),)
 
         async def anonymized(text: str, results: _Detections) -> str:
             return await self.anonymize_text(
