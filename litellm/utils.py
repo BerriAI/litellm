@@ -7119,8 +7119,7 @@ def get_optional_params(
             status_code=400,
             llm_provider=custom_llm_provider,
             model=model,
-            message=f"extra_body can't set {', '.join(extra_body_request_fields)}, since litellm builds them from the "
-            "request. Send them as request fields, or set drop_params to drop them",
+            message=_extra_body_request_fields_error(extra_body_request_fields),
         )
     if extra_body_request_fields:
         verbose_logger.warning(
@@ -7202,6 +7201,25 @@ def _extra_body_request_fields_checked(
     if custom_llm_provider == "custom":
         return CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
     return CHAT_EXTRA_BODY_REQUEST_FIELDS
+
+
+_EXTRA_BODY_FIELD_FIXES: Final = MappingProxyType(
+    {
+        "messages": "send messages as the request's messages",
+        "model": "set the upstream model as the request's model or in the deployment's litellm_params",
+    }
+)
+
+
+def _extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
+    pronoun: Final = "it" if len(fields) == 1 else "them"
+    fixes: Final = " and ".join(
+        _EXTRA_BODY_FIELD_FIXES.get(field, f"send {field} as a request field") for field in fields
+    )
+    return (
+        f"extra_body can't set {', '.join(fields)}, since litellm builds {pronoun}. "
+        f"Instead, {fixes}, or set drop_params to drop {pronoun}"
+    )
 
 
 def _request_fields_in_extra_body(

@@ -1152,7 +1152,7 @@ def _attempt_call(
                 "caching": caching,
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, final, kwargs, model_name, group)
+            return AttemptCall(plan.host_op, _with_deployment_extra_body(final, kwargs), kwargs, model_name, group)
         case "moderation":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             kwargs["model"] = model_name

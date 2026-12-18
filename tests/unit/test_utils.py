@@ -4001,9 +4001,13 @@ _EXTRA_BODY_CHAT_ROUTES: Final = (
     ("hosted_vllm/served-model", "https://vllm.internal/v1/chat/completions", "https://vllm.internal/v1"),
     ("mistral/mistral-large-latest", "https://api.mistral.ai/v1/chat/completions", None),
 )
+_EXTRA_BODY_NATIVE_CHAT_ROUTES: Final = (
+    ("ollama_chat/llama3", "http://ollama.internal:11434/api/chat", "http://ollama.internal:11434"),
+    ("cohere/command-r-plus", "https://api.cohere.com/v2/chat", None),
+)
 
 
-@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize(("model", "url", "api_base"), (*_EXTRA_BODY_CHAT_ROUTES, *_EXTRA_BODY_NATIVE_CHAT_ROUTES))
 @pytest.mark.parametrize(
     "extra_body",
     (
@@ -4029,6 +4033,7 @@ def test_completion_answers_400_when_extra_body_sets_a_chat_request_field(
 
     assert rejected.value.status_code == 400
     assert all(field in rejected.value.message for field in ("messages", "model") if field in extra_body)
+    assert ("deployment's litellm_params" in rejected.value.message) == ("model" in extra_body)
     assert not upstream.called
 
 
@@ -4248,6 +4253,48 @@ def test_router_answers_400_when_the_callers_extra_body_sets_a_chat_request_fiel
 
     assert rejected.value.status_code == 400
     assert not upstream.called
+
+
+_GATEWAY_CHAT_URL: Final = "https://gateway.internal/v1/chat/completions"
+
+
+def test_sync_responses_sends_the_extra_body_model_the_operator_configures(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    _configured_router(
+        "custom_openai/served-model", "https://gateway.internal/v1", drop_params=False, configured_in="deployment"
+    ).responses(model="configured", input="scanned")
+
+    assert json.loads(upstream.calls.last.request.content)["model"] == "configured-model"
+
+
+async def test_acompletion_with_model_list_sends_the_extra_body_model_the_operator_configures(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = await litellm.acompletion(
+        model="configured",
+        messages=[{"role": "user", "content": "scanned"}],
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_key": "test-key",
+                    "api_base": "https://gateway.internal/v1",
+                    "extra_body": dict(_CONFIGURED_EXTRA_BODY),
+                },
+            }
+        ],
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        **_CONFIGURED_EXTRA_BODY,
+        "messages": [{"role": "user", "content": "scanned"}],
+    }
 
 
 class TestDropParamsWithPromptCacheKey:
