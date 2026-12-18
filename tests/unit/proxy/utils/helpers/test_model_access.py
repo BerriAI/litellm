@@ -1013,7 +1013,10 @@ async def test_get_available_models_for_user_lists_a_tagged_team_model_named_lik
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_id", [None, "agent-1"])
-async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str | None) -> None:
+@pytest.mark.parametrize("untagged_team_models", [0, 100], ids=["few-models", "many-untagged-team-models"])
+async def test_team_tag_lists_only_own_models_without_public_names(
+    agent_id: str | None, untagged_team_models: int
+) -> None:
     router: Final = Router(
         model_list=[
             {
@@ -1030,6 +1033,14 @@ async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str
                 "model_info": {"access_groups": [access_group], "team_id": team_id},
             }
             for team_id, access_group in (("team-1", "other-tag"), ("team-2", "my-tag"))
+        ]
+        + [
+            {
+                "model_name": f"model_name_team-1_untagged_{index}",
+                "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+                "model_info": {"team_id": "team-1"},
+            }
+            for index in range(untagged_team_models)
         ]
     )
 

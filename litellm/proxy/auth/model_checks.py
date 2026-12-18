@@ -250,6 +250,14 @@ def get_key_models(
 
 
 _ACCESS_GROUPS: Final = TypeAdapter(list[object])
+_DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP: Final = 32
+
+
+def _deployments_named_any_of(registry: RouterRegistry, names: frozenset[str]) -> Iterable[object]:
+    deployments: Final = registry.all()
+    if len(names) * _DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP >= len(deployments):
+        return deployments
+    return itertools.chain.from_iterable(registry.deployments(name, source="named") or () for name in names)
 
 
 def _configured_name_groups(
@@ -293,7 +301,9 @@ def team_visible_model_access_groups(
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
     access_groups: Final = registry.access_groups()
     team_only_names: Final = frozenset(itertools.chain.from_iterable(access_groups.values())) - shared_names
-    own_configured_names: Final = _team_configured_name_groups(registry.all(), team_id, team_only_names)
+    own_configured_names: Final = _team_configured_name_groups(
+        _deployments_named_any_of(registry, team_only_names), team_id, team_only_names
+    )
     return {
         group: list(
             dict.fromkeys(
