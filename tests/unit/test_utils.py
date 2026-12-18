@@ -11231,6 +11231,25 @@ def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyag
     assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
 
 
+@pytest.mark.parametrize(
+    ("model", "key_name"),
+    [
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "OPENAI_API_KEY"),
+        ("cohere_chat/command-r", "COHERE_API_KEY"),
+    ],
+)
+def test_validate_environment_checks_the_key_text_completion_openai_and_cohere_chat_authenticate_with(
+    monkeypatch: pytest.MonkeyPatch, model: str, key_name: str
+) -> None:
+    monkeypatch.delenv(key_name, raising=False)
+    without_key: Final = validate_environment(model=model)
+    monkeypatch.setenv(key_name, "provider-test-key")
+    with_key: Final = validate_environment(model=model)
+
+    assert without_key == {"keys_in_environment": False, "missing_keys": [key_name]}
+    assert with_key == {"keys_in_environment": True, "missing_keys": []}
+
+
 def test_get_supported_openai_params() -> None:
     assert isinstance(get_supported_openai_params("gpt-4"), list)
 
