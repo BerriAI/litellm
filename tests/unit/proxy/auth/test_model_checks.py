@@ -3716,7 +3716,7 @@ def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_nam
         expand_wildcard_routes=False,
         team_model_aliases={"stale-alias": internal_name},
     )
-    assert dropped_with_stale_alias_result == []
+    assert dropped_with_stale_alias_result == ["stale-alias"]
 
     callable_team_alias_result: Final = get_complete_model_list(
         key_models=["fast"],
@@ -3730,6 +3730,28 @@ def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_nam
         team_model_aliases={"fast": "gpt-4.1"},
     )
     assert callable_team_alias_result == ["fast"]
+
+
+@pytest.mark.parametrize(
+    ("key_models", "alias_target"),
+    [(["model-A"], "model-A"), (["openai/*"], "openai/gpt-4o")],
+)
+def test_team_scoped_listing_keeps_a_team_alias_whose_target_the_key_can_call(
+    key_models: list[str], alias_target: str
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    listed: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=["model-B"],
+        proxy_model_list=["model-A", "model-B"],
+        user_model=None,
+        infer_model_from_keys=False,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"team-alias": alias_target},
+    )
+    assert listed == ["team-alias"]
 
 
 def test_get_complete_model_list_keeps_global_model_alias_granted_by_target(monkeypatch: pytest.MonkeyPatch) -> None:

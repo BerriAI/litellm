@@ -490,6 +490,22 @@ async def test_model_group_info_lists_a_paused_model_but_describes_no_alias_by_i
 
 
 @pytest.mark.asyncio
+async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router: Router) -> None:
+    caller: Final = _team_member(
+        models=["gpt-4.1-mini", "gpt-4.1"], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": "gpt-4.1"}
+    )
+    target_caller: Final = _team_member(models=["gpt-4.1"])
+
+    listing: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None)
+    assert sorted(row["id"] for row in listing["data"]) == ["fast", "gpt-4.1-mini"]
+    groups: Final = await _model_group_rows(caller)
+    assert groups["fast"] == {**(await _model_group_rows(target_caller))["gpt-4.1"], "model_group": "fast"}
+    assert "gpt-4.1" not in groups
+    target: Final = await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=target_caller)
+    assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("target", "gated", "models"),
     [

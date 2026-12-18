@@ -537,7 +537,14 @@ def _intersect_key_and_team_models(
         else ()
     )
 
-    return tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases)))
+    listed: Final = tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases)))
+    listed_names: Final = frozenset(listed)
+    team_aliases_of_dropped_key_models: Final = tuple(
+        alias
+        for alias, target in (str_team_aliases or {}).items()
+        if alias not in listed_names and target not in listed_names and _allowed_by_key(target)
+    )
+    return (*listed, *team_aliases_of_dropped_key_models)
 
 
 def get_complete_model_list(
