@@ -658,10 +658,11 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
     Bedrock ids at all (``azure/gpt-4.1``, ``gpt-image-1.5``), and splitting one
     of those would produce a garbage candidate.
     """
+    profile_id: Final = _bedrock_profile_id(model)
+    if profile_id in get_bedrock_cross_region_inference_regions():
+        return ()
     base_model: Final = get_bedrock_base_model(model)
-    priced_as_bedrock: Final = any(
-        _priced_as_bedrock(_model_cost().get(name)) for name in (base_model, _bedrock_profile_id(model))
-    )
+    priced_as_bedrock: Final = any(_priced_as_bedrock(_model_cost().get(name)) for name in (base_model, profile_id))
     return _bedrock_names(base_model) if priced_as_bedrock else ()
 
 

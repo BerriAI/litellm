@@ -156,6 +156,15 @@ def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
         assert candidate in (model, model.split("/")[-1])
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["in", "us", "global", "bedrock/in", "bedrock/converse/ca", "arn:aws:bedrock:ap-south-1:1:inference-profile/in[1m]"],
+)
+def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model):
+    for candidate in _budget_model_candidates(model):
+        assert candidate in (model, model.split("/")[-1])
+
+
 # Test resolve_model_budget
 def test_resolve_model_budget():
     model_max_budget = {
