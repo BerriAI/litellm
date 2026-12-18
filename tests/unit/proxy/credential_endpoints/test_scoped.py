@@ -32,7 +32,7 @@ def _listed(value: object) -> list[object]:
 
 
 class Postgres:
-    """Stands in for the database client. It answers the repository's statements from two in-memory tables."""
+    """In-memory database client for route tests."""
 
     def __init__(self) -> None:
         self.rows: Final[dict[object, dict[str, object]]] = {}
@@ -47,9 +47,9 @@ class Postgres:
         yield self
 
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        if "pg_advisory_xact_lock" in query or "FOR KEY SHARE" in query:
+        if "pg_advisory_xact_lock" in query:
             return []
-        if '"LiteLLM_CredentialGrant" g' in query:
+        if "AS grantee" in query:
             held: Final = self.grants.get((args[0], args[1]))
             row: Final = self.rows.get(args[1])
             return [{**row, "grantee": held["user_id"], "resource": held["resource"]}] if held and row else []
@@ -71,15 +71,11 @@ class Postgres:
             return int(self.owned(*args[:3]))
         if statement.startswith('DELETE FROM "LiteLLM_ScopedCredentials" WHERE id'):
             return int(self.owned(*args) and bool(self.rows.pop(args[0])))
-        sandbox, user, *granted = args
-        if statement.startswith('DELETE FROM "LiteLLM_CredentialGrant" WHERE sandbox_id'):
-            for key in [key for key, held in self.grants.items() if (key[0], held["user_id"]) == (sandbox, user)]:
-                del self.grants[key]
-            return 1
-        kept_by_holder: Final = 'WHERE "LiteLLM_CredentialGrant".user_id = EXCLUDED.user_id' in statement
-        for credential, resource in zip(_listed(granted[0]), _listed(granted[1]), strict=True):
-            holder = self.grants.get((sandbox, credential), {"user_id": user})["user_id"]
-            if credential in self.rows and (holder == user or not kept_by_holder):
+        sandbox, user, credentials, resources = args
+        for key in [key for key, held in self.grants.items() if (key[0], held["user_id"]) == (sandbox, user)]:
+            del self.grants[key]
+        for credential, resource in zip(_listed(credentials), _listed(resources), strict=True):
+            if credential in self.rows and (sandbox, credential) not in self.grants:
                 self.grants[(sandbox, credential)] = {"user_id": user, "resource": resource or None}
         return 1
 
@@ -129,9 +125,14 @@ class Gateway:
         return [(item["id"], item["manage"]) for item in body["credentials"]]
 
     def grant(
-        self, headers: Mapping[str, str], sandbox: str, *credentials: str, session: str | None = None
+        self,
+        headers: Mapping[str, str],
+        sandbox: str,
+        *credentials: str,
+        session: str | None = None,
+        resource: str = "42",
     ) -> list[object]:
-        wanted: Final = [{"id": credential, "resource": "42"} for credential in credentials]
+        wanted: Final = [{"id": credential, "resource": resource} for credential in credentials]
         body: Final = {"session_id": session, "credentials": wanted}
         response: Final = self.http.put(f"/scoped-credentials/sandboxes/{sandbox}", json=body, headers=headers)
         assert response.status_code == 200, response.text
@@ -203,9 +204,23 @@ def test_team_credential_is_used_by_teammates_and_managed_only_by_its_admin(gate
     assert gateway.grant(_CAROL, "box", shared) == []
     gateway.grant(_BOB, "box", shared)
     gateway.grant(_ADMIN, "box", shared)
-    assert gateway.database.grants[("box", shared)]["user_id"] == "bob"
+    gateway.grant(_ADMIN, "box")
+    assert gateway.resolve("box", shared)[0] == 200
     assert gateway.http.delete(f"/scoped-credentials/{shared}", headers=_ADMIN).status_code == 200
+    assert gateway.resolve("box", shared) == (403, None)
     assert gateway.listed(_BOB) == []
+
+
+def test_sandboxes_share_a_credential_with_independent_resources_and_revocation(gateway: Gateway) -> None:
+    shared: Final = gateway.save(_ADMIN, team_id="red")
+    gateway.grant(_BOB, "first", shared, resource="42")
+    gateway.grant(_ADMIN, "second", shared, resource="43")
+    assert gateway.resolve("first", shared, "/orders/42")[0] == 200
+    assert gateway.resolve("first", shared, "/orders/43") == (403, None)
+    assert gateway.resolve("second", shared, "/orders/42") == (403, None)
+    gateway.grant(_BOB, "first")
+    assert gateway.resolve("first", shared) == (403, None)
+    assert gateway.resolve("second", shared, "/orders/43")[0] == 200
 
 
 @pytest.mark.parametrize(

@@ -89,28 +89,26 @@ class ScopedCredentialsRepository:
     async def grant(self, sandbox: str, user: str, credentials: Sequence[str], resources: Sequence[str]) -> None:
         async with self.writer.tx(timeout=timedelta(seconds=10)) as replacing:
             await replacing.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended($1, 0))", sandbox)
-            await replacing.query_raw(
-                'SELECT id FROM "LiteLLM_ScopedCredentials" WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE',
-                list(credentials),
-            )
             await replacing.execute_raw(
-                'DELETE FROM "LiteLLM_CredentialGrant" WHERE sandbox_id = $1 AND user_id = $2', sandbox, user
-            )
-            if not credentials:
-                return
-            await replacing.execute_raw(
-                """
-                WITH renewed AS (
-                    UPDATE "LiteLLM_ScopedCredentials" SET expires_at = now() + interval '24 hours'
-                    WHERE id = ANY($3::text[]) AND expires_at > now()
+                f"""
+                WITH locked AS (
+                    SELECT id, {_LIVE} AS live FROM "LiteLLM_ScopedCredentials" c
+                    WHERE (grants ? $1::text OR id = ANY($3::text[]))
+                      AND (grants -> $1::text IS NULL OR grants -> $1::text ->> 'user_id' = $2::text)
+                    ORDER BY id FOR UPDATE
                 )
-                INSERT INTO "LiteLLM_CredentialGrant" (sandbox_id, user_id, credential_id, resource, expires_at)
-                SELECT $1, $2, c.id, NULLIF(granted.resource, ''), now() + interval '24 hours'
-                FROM unnest($3::text[], $4::text[]) AS granted(id, resource)
-                JOIN "LiteLLM_ScopedCredentials" c ON c.id = granted.id
-                ON CONFLICT (sandbox_id, credential_id) DO UPDATE
-                    SET resource = EXCLUDED.resource, expires_at = EXCLUDED.expires_at
-                    WHERE "LiteLLM_CredentialGrant".user_id = EXCLUDED.user_id
+                UPDATE "LiteLLM_ScopedCredentials" c
+                SET grants = CASE WHEN wanted.id IS NULL THEN c.grants - $1::text
+                        ELSE jsonb_set(c.grants, ARRAY[$1::text], jsonb_build_object(
+                            'user_id', $2::text, 'resource', NULLIF(wanted.resource, ''),
+                            'expires_at', now() + interval '24 hours'))
+                    END,
+                    expires_at = CASE WHEN wanted.id IS NOT NULL AND c.expires_at IS NOT NULL
+                        THEN now() + interval '24 hours' ELSE c.expires_at END
+                FROM locked
+                LEFT JOIN unnest($3::text[], $4::text[]) AS wanted(id, resource)
+                    ON wanted.id = locked.id AND locked.live
+                WHERE c.id = locked.id
                 """,
                 sandbox,
                 user,
@@ -121,9 +119,10 @@ class ScopedCredentialsRepository:
     async def granted(self, sandbox: str, credential_id: str) -> Mapping[str, object] | None:
         rows: Final = await self.writer.query_raw(
             f"""
-            SELECT {_COLUMNS}, c.credential_b64 AS encrypted, g.user_id AS grantee, g.resource
-            FROM "LiteLLM_CredentialGrant" g JOIN "LiteLLM_ScopedCredentials" c ON c.id = g.credential_id
-            WHERE g.sandbox_id = $1 AND g.credential_id = $2 AND g.expires_at > now() AND {_LIVE}
+            SELECT {_COLUMNS}, c.credential_b64 AS encrypted,
+                   grants -> $1::text ->> 'user_id' AS grantee, grants -> $1::text ->> 'resource' AS resource
+            FROM "LiteLLM_ScopedCredentials" c
+            WHERE c.id = $2 AND (grants -> $1::text ->> 'expires_at')::timestamptz > now() AND {_LIVE}
             """,
             sandbox,
             credential_id,
@@ -132,4 +131,19 @@ class ScopedCredentialsRepository:
 
     async def expire(self) -> None:
         await self.writer.execute_raw('DELETE FROM "LiteLLM_ScopedCredentials" WHERE expires_at <= now()')
-        await self.writer.execute_raw('DELETE FROM "LiteLLM_CredentialGrant" WHERE expires_at <= now()')
+        await self.writer.execute_raw(
+            """
+            WITH expired AS (
+                SELECT c.id, stale.sandboxes
+                FROM "LiteLLM_ScopedCredentials" c
+                CROSS JOIN LATERAL (
+                    SELECT array_agg(key) AS sandboxes FROM jsonb_each(c.grants)
+                    WHERE (value ->> 'expires_at')::timestamptz <= now()
+                ) stale
+                WHERE c.grants <> '{}'::jsonb AND stale.sandboxes IS NOT NULL
+                FOR UPDATE OF c SKIP LOCKED
+            )
+            UPDATE "LiteLLM_ScopedCredentials" c SET grants = c.grants - expired.sandboxes
+            FROM expired WHERE c.id = expired.id
+            """
+        )

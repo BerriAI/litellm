@@ -249,24 +249,12 @@ model LiteLLM_ScopedCredentials {
   session_id     String?
   expires_at     DateTime? @client.Timestamptz(3)
   created_at     DateTime @default(now()) @client.Timestamptz(3)
-  grants         LiteLLM_CredentialGrant[]
+  grants         Json @default("{}")
 
   @@index([user_id])
   @@index([team_id])
   @@index([expires_at])
-}
-
-model LiteLLM_CredentialGrant {
-  sandbox_id    String
-  credential_id String
-  credential    LiteLLM_ScopedCredentials @relation(fields: [credential_id], references: [id], onDelete: Cascade)
-  user_id       String
-  resource      String?
-  expires_at    DateTime @client.Timestamptz(3)
-
-  @@id([sandbox_id, credential_id])
-  @@index([credential_id])
-  @@index([expires_at])
+  @@index([grants], type: Gin)
 }
 
 // Models on proxy
