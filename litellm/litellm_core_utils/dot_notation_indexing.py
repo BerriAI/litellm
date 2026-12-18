@@ -102,8 +102,6 @@ def _parse_path_segments(path: str) -> list[str]:
     """
     import re
 
-    # Match field names OR bracket expressions
-    # Pattern: field_name (escaped dots, or anything except . or [) | [anything_in_brackets except [ or ]]
     pattern: Final = r"(?:\\\.|[^\.\[])+|\[[^\]\[]*\]"
     return [path[match.start() : match.end()].replace("\\.", ".") for match in re.finditer(pattern, path)]
 
