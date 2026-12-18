@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
@@ -30,6 +30,19 @@ const results: DailyData[] = [
   },
 ];
 
+const makeDayWithSavings = (date: string, spend: number, autorouterSavings: number): DailyData => ({
+  date,
+  metrics: { ...metrics, spend, autorouter_savings_spend: autorouterSavings },
+  breakdown: {
+    model_groups: { "claude-haiku-4-5": { metrics: { ...metrics, spend }, metadata: {}, api_key_breakdown: {} } },
+    models: {},
+    mcp_servers: {},
+    providers: {},
+    api_keys: {},
+    entities: {},
+  },
+});
+
 describe("UsageBreakdownChart", () => {
   it("should render the current Usage chart controls and model leaderboard", () => {
     render(<UsageBreakdownChart results={results} loading={false} />);
@@ -41,6 +54,7 @@ describe("UsageBreakdownChart", () => {
     expect(screen.getByRole("radio", { name: "Linear" })).toBeChecked();
     expect(screen.getByText("claude-sonnet-4")).toBeInTheDocument();
     expect(within(screen.getByRole("listitem")).getByText("$9.00")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Compare to no routing" })).not.toBeInTheDocument();
   });
 
   it("should keep metric, time bucket and scale controls working in the compact panel", async () => {
@@ -76,5 +90,30 @@ describe("UsageBreakdownChart", () => {
 
     expect(screen.getByRole("status", { name: "Loading top models" })).toBeInTheDocument();
     expect(screen.queryByText("No usage in this range")).not.toBeInTheDocument();
+  });
+
+  it("toggles dashed counterfactual bars and the savings footer when routing savings exist", () => {
+    const routedResults = [makeDayWithSavings("2026-10-01", 100, 50), makeDayWithSavings("2026-10-02", 200, 100)];
+    const { container } = render(<UsageBreakdownChart results={routedResults} loading={false} />);
+
+    const toggle = screen.getByRole("switch", { name: "Compare to no routing" });
+    expect(toggle).not.toBeChecked();
+    expect(container.querySelectorAll('[data-slot="comparison-ghost-bar"]')).toHaveLength(0);
+    expect(screen.queryByText("Without routing")).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+
+    expect(toggle).toBeChecked();
+    expect(container.querySelectorAll('[data-slot="comparison-ghost-bar"]')).toHaveLength(2);
+    expect(screen.getByText("Without routing")).toBeInTheDocument();
+    expect(screen.getByText("Saved by routing")).toBeInTheDocument();
+    expect(screen.getByText("$300.00")).toBeInTheDocument();
+    expect(screen.getByText("$450.00")).toBeInTheDocument();
+    expect(screen.getByText("$150.00")).toBeInTheDocument();
+    expect(screen.getByText("33% lower")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Tokens" }));
+    expect(screen.queryByRole("switch", { name: "Compare to no routing" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Saved by routing")).not.toBeInTheDocument();
   });
 });
