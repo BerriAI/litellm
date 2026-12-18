@@ -1123,6 +1123,61 @@ async def test_replacement_rejections_do_not_stage_or_change_files(
     hub.archives.upsert.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "manifest, detail",
+    (
+        (
+            b"---\nname: portable-notes\ndescription: " + b"x" * 1025 + b"\n---\n\nRead notes.\n",
+            "Replacement SKILL.md description is too long (1024 characters maximum)",
+        ),
+        (
+            b"---\nname: Portable Notes\ndescription: Summarize synthetic notes.\n---\n\nRead notes.\n",
+            "Replacement SKILL.md name must contain lowercase letters, numbers, and single hyphens, and be 64 characters or fewer",
+        ),
+        (
+            b"---\nname: portable-notes\n---\n\nRead notes.\n",
+            "Replacement SKILL.md must contain valid YAML frontmatter declaring name and description",
+        ),
+    ),
+    ids=("long-description", "invalid-name", "invalid-frontmatter"),
+)
+async def test_replacement_reports_the_skill_manifest_validation_error(
+    pending_hub: HubClient, manifest: bytes, detail: str
+) -> None:
+    hub: Final = pending_hub
+    created: Final = await _upload(hub, _zip(FILES), version=None)
+    assert created.status_code == 200, created.text
+    _stored_upload(hub)
+    response: Final = await _replace_archive(hub, f"{HUB}/{NAME}", {**FILES, "SKILL.md": manifest}, {})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == detail
+    assert hub.database.litellm_skillsubmission.rows == ()
+    hub.plugins.update.assert_not_awaited()
+    hub.archives.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "manifest, detail",
+    (
+        (
+            b"---\nname: portable-notes\ndescription: " + b"x" * 1025 + b"\n---\n\nRead notes.\n",
+            "SKILL.md description is too long (1024 characters maximum)",
+        ),
+        (
+            b"---\nname: Portable Notes\ndescription: Summarize synthetic notes.\n---\n\nRead notes.\n",
+            "SKILL.md name must contain lowercase letters, numbers, and single hyphens, and be 64 characters or fewer",
+        ),
+    ),
+    ids=("long-description", "invalid-name"),
+)
+async def test_upload_reports_the_skill_manifest_validation_error(hub: HubClient, manifest: bytes, detail: str) -> None:
+    response: Final = await _upload(hub, _zip({**FILES, "SKILL.md": manifest}))
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == detail
+    hub.plugins.create.assert_not_awaited()
+    hub.archives.upsert.assert_not_awaited()
+
+
 @pytest.mark.parametrize("key", (MEMBER_KEY, OTHER_KEY, VIEWER_KEY))
 @pytest.mark.parametrize("method", ("GET", "POST"))
 async def test_skill_scan_requires_full_admin(hub: HubClient, key: str, method: str) -> None:
