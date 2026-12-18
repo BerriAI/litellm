@@ -11,6 +11,7 @@ OWNER_CREATED_AT: Final = datetime(2025, 6, 1, tzinfo=timezone.utc)
 
 async def _stored(repository: PersonalAccessTokenRepository, token_hash: str, user_id: str) -> PersonalAccessTokenRow:
     return await repository.create(
+        token_id=f"id-of-{token_hash}",
         token_hash=token_hash,
         name=f"name of {token_hash}",
         user_id=user_id,
@@ -24,7 +25,7 @@ async def test_a_created_token_reads_back_by_hash_and_by_id_as_the_row_that_was_
     repository: Final = PersonalAccessTokenRepository(TokenDatabase(), use_writer=True)
     created: Final = await _stored(repository, "hash-a", "owner")
     assert created == PersonalAccessTokenRow(
-        token_id=created.token_id,
+        token_id="id-of-hash-a",
         token_hash="hash-a",
         name="name of hash-a",
         user_id="owner",

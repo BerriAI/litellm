@@ -13421,6 +13421,7 @@ async def _proxy_holding_an_admins_token(monkeypatch: pytest.MonkeyPatch) -> tup
     database: Final = TokenDatabase()
     secret: Final = mint_personal_access_token()
     await PersonalAccessTokenRepository(database, use_writer=True).create(
+        token_id=f"token-of-{owner}",
         token_hash=proxy_utils.hash_token(secret),
         name="laptop",
         user_id=owner,

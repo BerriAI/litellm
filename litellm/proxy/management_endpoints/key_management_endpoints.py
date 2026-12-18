@@ -990,8 +990,6 @@ def _personal_key_generation_check(user_api_key_dict: UserAPIKeyAuth, data: Gene
 
 
 async def enforce_personal_key_generation_policy(user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest) -> None:
-    """Refuses a personal key request the way `/key/generate` does, with the 403 of the operator's
-    `custom_key_generate` hook or the 400 of `key_generation_settings.personal_key_generation`."""
     from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
 
     await _run_custom_key_generate_hook(proxy_server, data)
@@ -1739,15 +1737,61 @@ def _enforce_duration_upperbound(
         raise _over_upperbound_error(key, value, upperbound_value)
 
 
-def upperbound_key_duration(duration: str | None) -> str | None:
-    """How long a new credential lasts under `upperbound_key_generate_params.duration`. No ask gets the cap, and
-    an ask over the cap raises the 400 key generation raises."""
-    upperbound: Final = litellm.upperbound_key_generate_params
-    request: Final = GenerateKeyRequest(duration=duration)
-    _enforce_duration_upperbound(
-        request, "duration", duration, None if upperbound is None else upperbound.duration, fill_defaults=True
+def _apply_default_key_generate_params(data: GenerateKeyRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+    # check if user set default key/generate params on config.yaml
+    if litellm.default_key_generate_params is not None:
+        for elem in _model_items(data):
+            key, value = elem
+            if (
+                value is None
+                and (key != "budget_duration" or key not in data.model_fields_set)
+                and (
+                    key not in {"user_id", "team_id"}
+                    or key not in data.model_fields_set
+                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+                )
+                and key
+                in [
+                    "max_budget",
+                    "user_id",
+                    "team_id",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "duration",
+                ]
+            ):
+                default_value = litellm.default_key_generate_params.get(key)
+                if default_value is not None:
+                    setattr(data, key, default_value)
+            elif key == "models" and value == []:
+                setattr(data, key, litellm.default_key_generate_params.get(key, []))
+            elif key == "metadata" and value == {}:
+                setattr(data, key, litellm.default_key_generate_params.get(key, {}))
+
+
+def personal_key_settings(data: GenerateKeyRequest, user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    """Fills `data` with the key defaults and caps as key generation does, raising its 400 for a value over a cap,
+    and names every setting a personal key made from it would then carry."""
+    _apply_default_key_generate_params(data, user_api_key_dict)
+    _enforce_upperbound_key_params(data, fill_defaults=True)
+    filled: Final = frozenset(
+        name for name, value in _model_items(data) if name in data.model_fields_set and value not in (None, [], {})
     )
-    return request.duration
+    applied_later: Final = (
+        *(() if _default_allowed_routes_for(data, data.allowed_routes) is None else ("allowed_routes",)),
+        *(("object_permission",) if isinstance(_default_key_object_permission(), dict) else ()),
+    )
+    return filled | frozenset(applied_later)
+
+
+def _default_key_object_permission() -> object:
+    return (
+        litellm.default_key_generate_params.get("object_permission")
+        if litellm.default_key_generate_params is not None
+        else None
+    )
 
 
 def _enterprise_member_key_request(
@@ -1930,37 +1974,7 @@ async def _common_key_generation_helper(
     _requested_team_id: Final = data.team_id
     _requested_metadata: Final = data.metadata  # pyright: ignore[reportUnknownMemberType]  # request models declare `metadata` as bare dict
 
-    # check if user set default key/generate params on config.yaml
-    if litellm.default_key_generate_params is not None:
-        for elem in _model_items(data):
-            key, value = elem
-            if (
-                value is None
-                and (key != "budget_duration" or key not in data.model_fields_set)
-                and (
-                    key not in {"user_id", "team_id"}
-                    or key not in data.model_fields_set
-                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
-                )
-                and key
-                in [
-                    "max_budget",
-                    "user_id",
-                    "team_id",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "duration",
-                ]
-            ):
-                default_value = litellm.default_key_generate_params.get(key)
-                if default_value is not None:
-                    setattr(data, key, default_value)
-            elif key == "models" and value == []:
-                setattr(data, key, litellm.default_key_generate_params.get(key, []))
-            elif key == "metadata" and value == {}:
-                setattr(data, key, litellm.default_key_generate_params.get(key, {}))
+    _apply_default_key_generate_params(data, user_api_key_dict)
 
     # check if user set upperbound key/generate params on config.yaml
     _enforce_upperbound_key_params(data, fill_defaults=True)
@@ -2121,11 +2135,7 @@ async def _common_key_generation_helper(
     # checks above, so an admin-configured default (e.g. vector_stores, search_tools)
     # is never mistaken for a caller-requested permission and rejected by those
     # non-admin/no-team checks. Only fields the caller left unset are filled in.
-    _default_object_permission: Final = (
-        litellm.default_key_generate_params.get("object_permission")
-        if litellm.default_key_generate_params is not None
-        else None
-    )
+    _default_object_permission: Final = _default_key_object_permission()
     if isinstance(_default_object_permission, dict):
         _caller_object_permission: Final = data_json.get("object_permission")
         if _caller_object_permission is None:

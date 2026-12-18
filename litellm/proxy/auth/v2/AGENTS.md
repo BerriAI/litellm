@@ -9,4 +9,5 @@ Authenticates a fine-grained personal access token (`sk-pat-`) into one `Authent
 - The role handed downstream is always `internal_user`. It is never read from the owner, so an admin's token is not an admin
 - A token is bound to its owner's row, not only its id. It stores the row's creation time when it is minted, deleting a user deletes their tokens in the same transaction, and `authenticate` refuses a token whose owner row is not the one it was minted for, so a user created again with the same id inherits none
 - Each rule lives here once. Nothing here is copied into the Rust core, and nothing outside this package builds an `Authenticated`
+- These rules live in Python only for now, so a gateway that serves requests natively has to hand `sk-pat-` credentials to the Python host until they are ported to the Rust auth core
 - `bridge.py` is the only module that touches the legacy pipeline. An unknown token, and a store that cannot answer, return `None` there so the request continues on the virtual key path with that path's own errors and database outage policy

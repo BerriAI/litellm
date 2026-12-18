@@ -44,6 +44,7 @@ class PersonalAccessTokenRepository(PrismaTableRepository["prisma_models.LiteLLM
     async def create(
         self,
         *,
+        token_id: str,
         token_hash: str,
         name: str,
         user_id: str,
@@ -56,6 +57,7 @@ class PersonalAccessTokenRepository(PrismaTableRepository["prisma_models.LiteLLM
         return PersonalAccessTokenRow.model_validate(
             await self.table.create(
                 data={
+                    "token_id": token_id,
                     "token_hash": token_hash,
                     "name": name,
                     "user_id": user_id,

@@ -1,5 +1,3 @@
-"""Who presents a personal access token, or why nobody does."""
-
 from collections.abc import Awaitable, Callable
 from dataclasses import InitVar, dataclass
 from datetime import datetime, timedelta
@@ -21,8 +19,6 @@ _WITNESS: Final = _Witness()
 
 @dataclass(frozen=True, slots=True)
 class Authenticated:
-    """A caller that authenticated. Only `authenticate` holds the witness that builds one."""
-
     user_id: str
     token_id: str
     token_hash: str

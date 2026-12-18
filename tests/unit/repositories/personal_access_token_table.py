@@ -32,7 +32,6 @@ class TokenTable:
     async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
         record: Final = SimpleNamespace(
             **{**data, "grants": data["grants"].data},
-            token_id=f"token-{len(self.records)}",
             created_at=FIRST_CREATED_AT + timedelta(minutes=len(self.records)),
         )
         self.records = (*self.records, record)

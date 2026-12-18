@@ -1,5 +1,3 @@
-"""What an authenticated personal access token may call. A route the catalog does not name is refused."""
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import product

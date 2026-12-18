@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
@@ -49,15 +49,21 @@ def _host(
 
 
 async def _stored_token(
-    database: TokenDatabase, owner: str, *actions: str, expires_at: datetime | None = None, name: str = "laptop"
+    database: TokenDatabase,
+    owner: str,
+    *actions: str,
+    expires_at: datetime | None = None,
+    name: str = "laptop",
+    owner_created_at: datetime | None = None,
 ) -> str:
     secret: Final = mint()
     grants: Final[JsonValue] = [{"action": action, "target": {"user_id": owner}} for action in actions]
     await PersonalAccessTokenRepository(database, use_writer=True).create(
+        token_id=f"token-of-{owner}",
         token_hash=hash_token(secret),
         name=name,
         user_id=owner,
-        owner_created_at=None,
+        owner_created_at=owner_created_at,
         grants=grants,
         expires_at=expires_at,
     )
@@ -91,7 +97,7 @@ async def test_a_token_authenticates_as_an_internal_user_with_its_owners_limits_
         owner.user_id,
         hash_token(secret),
         hash_token(secret),
-        "work laptop",
+        f"pat-token-of-{owner.user_id}",
     )
     assert (caller.team_id, caller.org_id, caller.models, caller.metadata, caller.max_budget) == (
         None,
@@ -262,6 +268,61 @@ async def test_the_stored_owner_is_the_writers_row_whatever_the_cache_and_a_repl
     assert owner is not None
     assert (owner.user_id, owner.created_at) == (owner_id, current)
     assert await stored(_owner_id()) is None
+
+
+def _host_over_users(
+    auth_host: HostFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    database: TokenDatabase,
+    request: Request,
+    cached: LiteLLM_UserTable,
+    stored: datetime | None,
+) -> PythonAuthHost:
+    rows: Final = (
+        {} if stored is None else {cached.user_id: {"user_id": cached.user_id, "created_at": stored.isoformat()}}
+    )
+    install_rust_auth_stores(monkeypatch, RustAuthStores(user=FakeUserStore(rows=rows)))
+    return _host(auth_host, database, request, cached)
+
+
+@pytest.mark.parametrize(
+    "cached_created_at",
+    [datetime(2026, 5, 1, 8, 15, tzinfo=timezone.utc) - timedelta(days=400), None],
+    ids=["cached_row_of_an_earlier_user", "cached_row_without_a_creation_time"],
+)
+async def test_a_stale_cached_owner_does_not_refuse_a_token_the_database_row_was_minted_for(
+    auth_host: HostFactory, monkeypatch: pytest.MonkeyPatch, cached_created_at: datetime | None
+) -> None:
+    minted_for: Final = datetime(2026, 5, 1, 8, 15, tzinfo=timezone.utc)
+    stale: Final = LiteLLM_UserTable(user_id=_owner_id(), created_at=cached_created_at)
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, stale.user_id, *ALL_ACTIONS, owner_created_at=minted_for)
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host_over_users(auth_host, monkeypatch, database, request, stale, minted_for)
+    caller: Final = await authenticate_request(secret, request, host)
+    assert isinstance(caller, UserAPIKeyAuth)
+    assert caller.user_id == stale.user_id
+
+
+@pytest.mark.parametrize(
+    "stored_created_at",
+    [datetime(2026, 5, 1, 8, 15, tzinfo=timezone.utc) + timedelta(days=2), None],
+    ids=["database_row_of_a_later_user", "no_database_row"],
+)
+async def test_a_token_is_refused_as_owner_gone_when_the_database_agrees_with_the_cache(
+    auth_host: HostFactory, monkeypatch: pytest.MonkeyPatch, stored_created_at: datetime | None
+) -> None:
+    minted_for: Final = datetime(2026, 5, 1, 8, 15, tzinfo=timezone.utc)
+    later: Final = LiteLLM_UserTable(user_id=_owner_id(), created_at=minted_for + timedelta(days=2))
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, later.user_id, *ALL_ACTIONS, owner_created_at=minted_for)
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host_over_users(auth_host, monkeypatch, database, request, later, stored_created_at)
+    refused: Final = await _refusal(secret, request, host)
+    assert (refused.code, refused.message) == (
+        "401",
+        f"Authentication Error, User={later.user_id} who owns this personal access token no longer exists.",
+    )
 
 
 class _CacheThatForgetsAfterOneRead(UserApiKeyCache):

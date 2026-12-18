@@ -63,13 +63,17 @@ def _revoke_if_present(gateway: Gateway, token_id: str) -> None:
 
 
 def _create(
-    gateway: Gateway, creator: str, scopes: Sequence[str] = ALL_SCOPES, duration: str | None = None
+    gateway: Gateway,
+    creator: str,
+    scopes: Sequence[str] = ALL_SCOPES,
+    duration: str | None = None,
+    name: str | None = None,
 ) -> httpx.Response:
     return gateway.request(
         "POST",
         TOKENS,
         {
-            "name": f"integration-{uuid.uuid4().hex}",
+            "name": f"integration-{uuid.uuid4().hex}" if name is None else name,
             "scopes": list(scopes),
             **({} if duration is None else {"duration": duration}),
         },
@@ -83,8 +87,9 @@ def _mint(
     creator: str,
     scopes: Sequence[str] = ALL_SCOPES,
     duration: str | None = None,
+    name: str | None = None,
 ) -> _Token:
-    response: Final = _create(gateway, creator, scopes, duration)
+    response: Final = _create(gateway, creator, scopes, duration, name)
     assert response.status_code == 201, response.text
     body: Final = object_value(response.json())
     token_id: Final = string_value(body["token_id"])
@@ -165,7 +170,8 @@ def test_a_personal_access_token_serves_inference_billed_to_its_owner_under_its_
     with gateway.scenario() as scenario:
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
         owner: Final = scenario.user(user_role="internal_user")
-        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner))
+        alias: Final = f"integration-alias-{uuid.uuid4().hex}"
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner, key_alias=alias), name=alias)
         assert token.secret.startswith(TOKEN_PREFIX)
         assert _token_rows(gateway, token.token_id) == [
             {
@@ -179,7 +185,8 @@ def test_a_personal_access_token_serves_inference_billed_to_its_owner_under_its_
         assert response.json()["usage"]["total_tokens"] == 40
         rows: Final = eventually(
             lambda: read_rows(
-                'SELECT "user", api_key, spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                "SELECT \"user\", api_key, spend, metadata->>'user_api_key_alias' AS key_alias "
+                'FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
                 (string_value(response.json()["id"]),),
             ),
             lambda values: len(values) == 1,
@@ -187,6 +194,7 @@ def test_a_personal_access_token_serves_inference_billed_to_its_owner_under_its_
         )
         assert rows[0]["user"] == owner
         assert rows[0]["api_key"] == _digest(token.secret)
+        assert rows[0]["key_alias"] == f"pat-{token.token_id}"
         assert float(str(rows[0]["spend"])) == pytest.approx(20 * 0.001 + 20 * 0.002)
         eventually(
             lambda: read_rows('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=%s', (owner,)),
@@ -341,7 +349,10 @@ def test_a_revoked_token_gets_the_unknown_key_refusal_on_both_proxies(gateway: G
 def test_an_expired_token_is_refused_as_expired(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         owner: Final = scenario.user(user_role="internal_user")
-        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner), duration="1s")
+        key: Final = scenario.key(user_id=owner)
+        past_the_last_date: Final = _create(gateway, key, duration="5000000d")
+        assert past_the_last_date.status_code == 422, past_the_last_date.text
+        token: Final = _mint(gateway, scenario, key, duration="1s")
         refusal: Final = _error(_refused(gateway, token.secret))
         assert refusal.message.startswith("Authentication Error - Expired personal access token. Expiry time "), refusal
         assert (refusal.type, refusal.param, refusal.code) == ("expired_key", None, "401"), refusal
@@ -459,23 +470,43 @@ def test_a_view_only_user_cannot_create_a_token_or_a_key(gateway: Gateway) -> No
         assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (viewer,)) == []
 
 
+def test_an_admin_impersonating_a_user_cannot_mint_a_token_for_them(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        refused: Final = gateway.request(
+            "POST",
+            TOKENS,
+            {"name": f"integration-{uuid.uuid4().hex}", "scopes": list(ALL_SCOPES)},
+            headers={"X-LiteLLM-Impersonate-User": member},
+        )
+        assert refused.status_code == 403, refused.text
+        assert object_value(refused.json())["type"] == "urn:litellm:error:impersonation-not-allowed", refused.text
+        assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
+
+
 def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:
     base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     litellm_settings: Final = base["litellm_settings"]
     general_settings: Final = base["general_settings"]
     assert isinstance(litellm_settings, dict) and isinstance(general_settings, dict)
     refused_name: Final = f"integration-refused-{uuid.uuid4().hex}"
-    hook_message: Final = "This key name is refused by the operator hook"
+    refused_user: Final = f"integration-refused-user-{uuid.uuid4().hex}"
+    hook_message: Final = "This key is refused by the operator hook"
     (tmp_path / "key_generation_hook.py").write_text(
-        "async def refuse_one_name(data):\n"
-        f"    return {{'decision': data.key_alias != {refused_name!r}, 'message': {hook_message!r}}}\n"
+        "async def refuse_one_name_and_one_users_named_keys(data):\n"
+        f"    named_by_the_user = data.user_id == {refused_user!r} and data.key_alias is not None\n"
+        f"    refused = data.key_alias == {refused_name!r} or named_by_the_user\n"
+        f"    return {{'decision': not refused, 'message': {hook_message!r}}}\n"
     )
     config: Final = tmp_path / "personal-key-policy.yaml"
     config.write_text(
         yaml.safe_dump(
             {
                 **base,
-                "general_settings": {**general_settings, "custom_key_generate": "key_generation_hook.refuse_one_name"},
+                "general_settings": {
+                    **general_settings,
+                    "custom_key_generate": "key_generation_hook.refuse_one_name_and_one_users_named_keys",
+                },
                 "litellm_settings": {
                     **litellm_settings,
                     "key_generation_settings": {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
@@ -486,25 +517,31 @@ def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gat
     )
     with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
         admin_key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        owned.post("/user/new", {"user_id": refused_user, "user_role": "proxy_admin", "auto_create_key": False})
+        scenario.cleanups.callback(_delete_user_if_present, owned, refused_user)
+        refused_users_key: Final = string_value(owned.post("/key/generate", {"user_id": refused_user})["key"])
         hook_refused: Final = (
             owned.request("POST", "/key/generate", {"key_alias": refused_name}, key=admin_key),
             owned.request(
                 "POST", "/key/service-account/generate", {"team_id": scenario.team(), "key_alias": refused_name}
             ),
-            owned.request("POST", TOKENS, {"name": refused_name, "scopes": list(ALL_SCOPES)}, key=admin_key),
+            _create(owned, refused_users_key),
         )
         assert [(response.status_code, hook_message in response.text) for response in hook_refused] == [
             (403, True),
             (403, True),
             (403, True),
         ], hook_refused[2].text
-        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE name=%s', (refused_name,)) == []
+        assert hook_refused[2].headers["content-type"] == "application/problem+json", hook_refused[2].text
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (refused_user,)) == []
+        _ = _mint(owned, scenario, admin_key, name=refused_name)
 
         member: Final = scenario.user(user_role="internal_user")
         member_key: Final = scenario.key(user_id=member)
         refused_key: Final = owned.request("POST", "/key/generate", {}, key=member_key)
         refused_token: Final = _create(owned, member_key)
         assert (refused_key.status_code, refused_token.status_code) == (400, 400), refused_token.text
+        assert refused_token.headers["content-type"] == "application/problem+json", refused_token.text
         assert "Personal key creation has been restricted by admin" in refused_token.text
         assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
 
@@ -516,3 +553,38 @@ def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gat
         scenario.cleanups.callback(_revoke_if_present, owned, string_value(capped.json()["token_id"]))
         expires_at: Final = datetime.fromisoformat(string_value(capped.json()["expires_at"]))
         assert before + timedelta(hours=1) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=1)
+
+
+def test_a_proxy_that_caps_every_new_key_refuses_a_token_that_cannot_carry_the_cap(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    litellm_settings: Final = base["litellm_settings"]
+    assert isinstance(litellm_settings, dict)
+    config: Final = tmp_path / "capped-keys.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "litellm_settings": {
+                    **litellm_settings,
+                    "default_key_generate_params": {"max_budget": 0.25},
+                    "upperbound_key_generate_params": {"max_budget": 0.5, "rpm_limit": 3},
+                },
+            }
+        )
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        member_key: Final = scenario.key(user_id=member)
+        capped_key: Final = owned.post("/key/generate", {}, key=member_key)
+        scenario.cleanups.callback(owned.post, "/key/delete", {"keys": [capped_key["key"]]})
+        assert (capped_key["max_budget"], capped_key["rpm_limit"]) == (0.25, 3), capped_key
+        over_the_cap: Final = owned.request("POST", "/key/generate", {"max_budget": 5}, key=member_key)
+        assert over_the_cap.status_code == 400, over_the_cap.text
+
+        refused: Final = _create(owned, member_key)
+        assert (refused.status_code, refused.headers["content-type"]) == (400, "application/problem+json"), refused.text
+        assert object_value(refused.json())["type"] == "urn:litellm:error:key-limits-not-supported", refused.text
+        assert "limits a personal access token cannot carry: max_budget, rpm_limit." in refused.text
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []

@@ -1,24 +1,23 @@
-"""A user's own fine-grained personal access tokens, under `/management/v1/personal_access_tokens`."""
-
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Annotated, Final, TypeAlias
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from litellm._uuid import uuid
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.auth.v2.authentication import OwnerLookup
 from litellm.proxy.auth.v2.bridge import evict, stored_owner
 from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget, parse_grants, store_grants
-from litellm.proxy.auth.v2.token import mint
+from litellm.proxy.auth.v2.token import key_alias, mint
 from litellm.proxy.deps.database import DatabaseDep
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     enforce_personal_key_generation_policy,
-    upperbound_key_duration,
+    personal_key_settings,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.repositories.personal_access_token_repository import (
@@ -29,6 +28,7 @@ from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 router: Final = APIRouter(prefix=f"{MANAGEMENT_V1_PREFIX}/personal_access_tokens", tags=["personal access tokens"])
+_SETTINGS_A_TOKEN_CARRIES: Final = frozenset(("user_id", "key_alias", "duration"))
 
 
 class PersonalAccessTokenCreate(BaseModel):
@@ -59,9 +59,16 @@ class PersonalAccessTokenCreate(BaseModel):
 
     @field_validator("duration")
     @classmethod
-    def _duration_is_a_positive_span(cls, duration: str | None) -> str | None:
-        if duration is not None and duration_in_seconds(duration) <= 0:
+    def _duration_is_a_positive_span_with_an_expiry(cls, duration: str | None) -> str | None:
+        if duration is None:
+            return None
+        seconds: Final = duration_in_seconds(duration)
+        if seconds <= 0:
             raise ValueError("duration must be longer than zero")
+        try:
+            _ = datetime.now(timezone.utc) + timedelta(days=1, seconds=seconds)
+        except OverflowError as error:
+            raise ValueError("duration is too long") from error
         return duration
 
 
@@ -82,6 +89,20 @@ class CreatedPersonalAccessToken(PersonalAccessToken):
 def _problem(status: int, slug: str, title: str, detail: str) -> ManagementProblem:
     return ManagementProblem(
         ProblemDetail(type=f"{PROBLEM_TYPE_BASE}{slug}", title=title, status=status, detail=detail)
+    )
+
+
+def _refusal_text(detail: object) -> str:
+    match detail:
+        case {"error": str() as message}:
+            return message
+        case _:
+            return str(detail)
+
+
+def _key_policy_problem(refusal: HTTPException) -> ManagementProblem:
+    return _problem(
+        refusal.status_code, "key-policy-refusal", "Refused by the key policy", _refusal_text(refusal.detail)
     )
 
 
@@ -136,10 +157,32 @@ async def create_personal_access_token(
     """
     if caller.user_id is None:
         raise _problem(400, "caller-has-no-user", "Caller has no user", "This credential is not bound to a user.")
-    duration: Final = upperbound_key_duration(data.duration)
-    await enforce_personal_key_generation_policy(
-        caller, GenerateKeyRequest(user_id=caller.user_id, key_alias=data.name, duration=duration)
+    if caller.impersonated_by is not None:
+        raise _problem(
+            403,
+            "impersonation-not-allowed",
+            "Impersonation not allowed",
+            "A personal access token is created by its owner, not on their behalf through impersonation.",
+        )
+    token_id: Final = str(uuid.uuid4())
+    key_request: Final = GenerateKeyRequest(
+        user_id=caller.user_id, key_alias=key_alias(token_id), duration=data.duration
     )
+    try:
+        beyond_a_token: Final = personal_key_settings(key_request, caller) - _SETTINGS_A_TOKEN_CARRIES
+        if not beyond_a_token:
+            await enforce_personal_key_generation_policy(caller, key_request)
+    except HTTPException as refusal:
+        raise _key_policy_problem(refusal) from refusal
+    if beyond_a_token:
+        raise _problem(
+            400,
+            "key-limits-not-supported",
+            "Key limits not supported",
+            "This proxy requires keys to carry limits a personal access token cannot carry: "
+            f"{', '.join(sorted(beyond_a_token))}.",
+        )
+    duration: Final = key_request.duration
     owner: Final = await owners(caller.user_id)
     if owner is None:
         raise _problem(
@@ -150,6 +193,7 @@ async def create_personal_access_token(
         )
     secret: Final = mint()
     row: Final = await tokens.create(
+        token_id=token_id,
         token_hash=hash_token(secret),
         name=data.name,
         user_id=caller.user_id,

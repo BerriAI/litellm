@@ -1,6 +1,3 @@
-"""Where a personal access token meets the rest of the proxy. It holds the token cache, the public errors a
-refusal becomes, and the `UserAPIKeyAuth` the pipeline after authentication still reads."""
-
 from datetime import datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias
@@ -18,6 +15,7 @@ from litellm.proxy.auth.auth_checks import get_user_object
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.v2.authentication import (
     Authenticated,
+    Authentication,
     Expired,
     NotFound,
     OwnerDeactivated,
@@ -25,6 +23,7 @@ from litellm.proxy.auth.v2.authentication import (
     authenticate,
 )
 from litellm.proxy.auth.v2.authorization import Denied, authorize, operation_for
+from litellm.proxy.auth.v2.token import key_alias
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, get_management_object_ttl
 from litellm.repositories.personal_access_token_repository import (
@@ -55,7 +54,6 @@ def _cache_key(token_hash: str) -> str:
 
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def evict(token_hash: str) -> None:
-    """Drops a token from this worker and tells every other worker to, so a revoke does not wait out the cache."""
     TOKEN_CACHE.delete_cache(_cache_key(token_hash))
     await publish_cache_invalidation(cache_key=_cache_key(token_hash))
 
@@ -96,8 +94,6 @@ async def stored_owner(
     user_api_key_cache: "UserApiKeyCache",
     proxy_logging_obj: "ProxyLogging | None",
 ) -> LiteLLM_UserTable | None:
-    """The user's row as the database holds it now, read past the cache, so a new token is bound to a row that
-    exists. None when there is no such user."""
     try:
         owner: Final = await get_user_object(
             user_id=user_id,
@@ -152,25 +148,32 @@ async def _project(authenticated: Authenticated, owner: LiteLLM_UserTable, host:
         user_obj=owner,
         api_key=authenticated.token_hash,
         parent_otel_span=host.parent_otel_span,
-        valid_token_dict={"user_id": authenticated.user_id, "key_alias": authenticated.name},
+        valid_token_dict={"user_id": authenticated.user_id, "key_alias": key_alias(authenticated.token_id)},
         route=host.route,
         start_time=host.call().start_time,
     )
     return key.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER, "via_virtual_key": True})
 
 
-async def authenticate_request(secret: str, request: Request, host: "PythonAuthHost") -> UserAPIKeyAuth | None:
-    """The caller `secret` authenticates as when it is a personal access token allowed to make this request.
+async def _authentication(secret: str, host: "PythonAuthHost") -> Authentication:
+    now: Final = datetime.now(timezone.utc)
+    cached: Final = await authenticate(secret, tokens=partial(_token, host), owners=partial(_owner, host), now=now)
+    if not isinstance(cached, OwnerGone):
+        return cached
+    stored: Final = partial(
+        stored_owner,
+        prisma_client=host.prisma_client,
+        user_api_key_cache=host.user_api_key_cache,
+        proxy_logging_obj=host.proxy_logging_obj,
+    )
+    return await authenticate(secret, tokens=partial(_token, host), owners=stored, now=now)
 
-    None means it is not a known token, or the store could not say, and the request continues on the virtual
-    key path. A known token that is refused raises the public error for the refusal.
-    """
+
+async def authenticate_request(secret: str, request: Request, host: "PythonAuthHost") -> UserAPIKeyAuth | None:
     if host.prisma_client is None:
         return None
     try:
-        outcome: Final = await authenticate(
-            secret, tokens=partial(_token, host), owners=partial(_owner, host), now=datetime.now(timezone.utc)
-        )
+        outcome: Final = await _authentication(secret, host)
     except Exception as error:  # noqa: BLE001  # a store that cannot answer is not an authentication result
         verbose_proxy_logger.warning(
             "Personal access token lookup failed, continuing on the virtual key path: %s", type(error).__name__

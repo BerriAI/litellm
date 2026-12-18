@@ -6,6 +6,7 @@ from typing import Final
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 
 import litellm
 from litellm.models.user import LiteLLM_UserTable
@@ -78,8 +79,9 @@ def test_creating_a_token_returns_the_secret_once_and_stores_only_its_hash_with_
     assert response.status_code == 201, response.text
     secret: Final = response.json()["token"]
     assert secret.startswith(PREFIX)
+    (stored,) = database.table.records
     assert {name: value for name, value in response.json().items() if name != "token"} == {
-        "token_id": "token-0",
+        "token_id": stored.token_id,
         "name": "laptop",
         "grants": [
             {"action": "models.read", "target": {"user_id": "alice"}},
@@ -88,7 +90,6 @@ def test_creating_a_token_returns_the_secret_once_and_stores_only_its_hash_with_
         "expires_at": None,
         "created_at": FIRST_CREATED_AT.isoformat().replace("+00:00", "Z"),
     }
-    (stored,) = database.table.records
     assert (stored.token_hash, stored.user_id, stored.name, stored.owner_created_at) == (
         hash_token(secret),
         "alice",
@@ -128,6 +129,7 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "soon"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "0s"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "-1"},
+        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "5000000d"},
         {"name": "laptop", "scopes": ALL_SCOPES, "user_id": "bob"},
     ],
     ids=[
@@ -141,6 +143,7 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         "unparseable_duration",
         "zero_duration",
         "never_expires_sentinel",
+        "duration_past_the_last_representable_date",
         "another_users_id",
     ],
 )
@@ -166,14 +169,87 @@ def test_a_caller_whose_user_has_no_row_cannot_create_a_token() -> None:
     assert database.table.records == ()
 
 
+def _problem(response: Response) -> tuple[int, str, str, str]:
+    return (
+        response.status_code,
+        response.headers["content-type"],
+        response.json()["type"],
+        response.json()["detail"],
+    )
+
+
+def _refused_by_the_key_policy(status: int, detail: str) -> tuple[int, str, str, str]:
+    return (status, "application/problem+json", "urn:litellm:error:key-policy-refusal", detail)
+
+
+def test_an_impersonated_caller_cannot_create_a_token_and_can_still_list_and_revoke() -> None:
+    database: Final = TokenDatabase()
+    own: Final = _created(database, ALICE, "laptop")
+    on_behalf: Final = _client(ALICE.model_copy(update={"impersonated_by": "admin"}), database)
+    refused: Final = on_behalf.post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES})
+    assert (refused.status_code, refused.json()["type"]) == (403, "urn:litellm:error:impersonation-not-allowed")
+    assert [record.name for record in database.table.records] == ["laptop"]
+    assert [entry["token_id"] for entry in on_behalf.get(TOKENS).json()] == [own["token_id"]]
+    assert on_behalf.delete(f"{TOKENS}/{own['token_id']}").status_code == 204
+
+
+@pytest.mark.parametrize(
+    ("defaults", "caps", "named"),
+    [
+        ({"max_budget": 0.25}, None, "max_budget"),
+        (None, LiteLLM_UpperboundKeyGenerateParams(max_budget=0.5, rpm_limit=3), "max_budget, rpm_limit"),
+        ({"team_id": "team-1"}, None, "team_id"),
+        ({"models": ["gpt-x"]}, None, "models"),
+        ({"allowed_routes": ["llm_api_routes"]}, None, "allowed_routes"),
+        ({"object_permission": {"vector_stores": ["store-1"]}}, None, "object_permission"),
+    ],
+    ids=[
+        "default_budget",
+        "capped_budget_and_rate",
+        "default_team",
+        "default_models",
+        "default_routes",
+        "default_grants",
+    ],
+)
+def test_a_proxy_whose_keys_must_carry_a_setting_a_token_cannot_refuses_to_create_one(
+    monkeypatch: pytest.MonkeyPatch,
+    defaults: Mapping[str, object] | None,
+    caps: LiteLLM_UpperboundKeyGenerateParams | None,
+    named: str,
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_generate_params", defaults)
+    monkeypatch.setattr(litellm, "upperbound_key_generate_params", caps)
+    database: Final = TokenDatabase()
+    refused: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert _problem(refused) == (
+        400,
+        "application/problem+json",
+        "urn:litellm:error:key-limits-not-supported",
+        f"This proxy requires keys to carry limits a personal access token cannot carry: {named}.",
+    )
+    assert database.table.records == ()
+
+
+def test_a_default_key_duration_bounds_a_token_that_asks_for_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"duration": "2h"})
+    before: Final = datetime.now(timezone.utc)
+    created: Final = _client(ALICE, TokenDatabase()).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert created.status_code == 201, created.text
+    expires_at: Final = datetime.fromisoformat(created.json()["expires_at"])
+    assert before + timedelta(hours=2) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=2)
+
+
 def test_the_personal_key_policy_decides_who_may_create_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
     )
     database: Final = TokenDatabase()
     refused: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
-    assert refused.status_code == 400, refused.text
-    assert "Personal key creation has been restricted by admin" in refused.text
+    assert _problem(refused) == _refused_by_the_key_policy(
+        400,
+        "Personal key creation has been restricted by admin. Allowed roles=['proxy_admin']. Your role=internal_user",
+    )
     assert database.table.records == ()
     assert _client(ADMIN, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 201
 
@@ -194,36 +270,54 @@ def test_a_required_key_param_refuses_a_token_that_does_not_carry_it(monkeypatch
     database: Final = TokenDatabase()
     client: Final = _client(ALICE, database)
     unbounded: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
-    assert (unbounded.status_code, unbounded.json()) == (400, {"detail": "Required param duration not in data"})
+    assert _problem(unbounded) == _refused_by_the_key_policy(400, "Required param duration not in data")
     assert database.table.records == ()
     bounded: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30d"})
     assert bounded.status_code == 201, bounded.text
     monkeypatch.setattr(litellm, "key_generation_settings", {"personal_key_generation": {"required_params": ["tags"]}})
     untagged: Final = client.post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES, "duration": "30d"})
-    assert (untagged.status_code, untagged.json()) == (400, {"detail": "Required param tags not in data"})
+    assert _problem(untagged) == _refused_by_the_key_policy(400, "Required param tags not in data")
     assert tuple(record.name for record in database.table.records) == ("laptop",)
+
+
+class _OnlyAlicesOneHourKeys:
+    def __init__(self) -> None:
+        self.seen = ()
+
+    async def decide(self, data: GenerateKeyRequest) -> Mapping[str, object]:
+        self.seen = (*self.seen, data.key_alias)
+        return {
+            "decision": (data.user_id, data.duration) == ("alice", "1h"),
+            "message": "Only alice's one hour keys may be created",
+        }
 
 
 def test_the_operators_key_generate_hook_decides_on_the_personal_key_a_token_stands_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def only_alices_one_hour_laptop_key(data: GenerateKeyRequest) -> Mapping[str, object]:
-        return {
-            "decision": (data.user_id, data.key_alias, data.duration) == ("alice", "laptop", "1h"),
-            "message": "Only alice's one hour laptop key may be created",
-        }
-
-    monkeypatch.setattr(proxy_server, "user_custom_key_generate", only_alices_one_hour_laptop_key)
+    hook: Final = _OnlyAlicesOneHourKeys()
+    monkeypatch.setattr(proxy_server, "user_custom_key_generate", hook.decide)
     monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
     database: Final = TokenDatabase()
-    refused: Final = _client(ALICE, database).post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES})
-    assert (refused.status_code, refused.json()) == (403, {"detail": "Only alice's one hour laptop key may be created"})
-    assert _client(BOB, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 403
+    refused: Final = _client(BOB, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert _problem(refused) == _refused_by_the_key_policy(403, "Only alice's one hour keys may be created")
     shorter: Final = {"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"}
     assert _client(ALICE, database).post(TOKENS, json=shorter).status_code == 403
     assert database.table.records == ()
     allowed: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
     assert allowed.status_code == 201, allowed.text
+    assert hook.seen[-1] == f"pat-{allowed.json()['token_id']}"
+    assert "laptop" not in hook.seen
+
+
+def test_a_duration_over_the_key_cap_is_refused_in_the_endpoints_error_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
+    over: Final = _client(ALICE, TokenDatabase()).post(
+        TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "2h"}
+    )
+    assert _problem(over) == _refused_by_the_key_policy(
+        400, "duration is over max limit set in config - user_value=2h; max_value=1h"
+    )
 
 
 def test_a_token_expires_after_the_duration_it_asked_for() -> None:
