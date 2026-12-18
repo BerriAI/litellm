@@ -230,7 +230,8 @@ def runtime_pricing(
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    serving_call_type: Final = _MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
+    served_mode: Final = _served_mode(model, provider, model_info)
+    serving_call_type: Final = _MODE_CALL_TYPES.get(served_mode) if isinstance(served_mode, str) else None
     from_deployment: Final = (
         is_deployment_row
         and resolved is not None

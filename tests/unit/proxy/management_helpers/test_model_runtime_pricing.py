@@ -450,3 +450,10 @@ def test_a_bedrock_deployment_lists_the_rates_of_the_inference_profile_it_invoke
         "us.acme-profile",
         {"input_cost_per_token": OTHER_INPUT, "output_cost_per_token": OTHER_OUTPUT},
     )
+
+
+@pytest.mark.parametrize("mode", [["chat"], {"mode": "chat"}, 5])
+def test_a_model_info_mode_that_is_not_a_string_lists_the_row_like_one_without_a_mode(
+    catalog: None, mode: object
+) -> None:
+    assert _sources(_listed({}, {"id": "rp-odd-mode", "mode": mode})) == _sources(_listed({}, {"id": "rp-no-mode"}))
