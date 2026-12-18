@@ -1688,6 +1688,7 @@ def _clear_thinking_effort(model_info: dict[str, object] | None) -> object:
         ({"reasoning_effort_levels": ["low", "medium", "high"]}, "high"),
         ({"reasoning_effort_levels": ["medium", "max"], "reasoning_effort_rounding": "down"}, "medium"),
         ({"reasoning_effort_levels": ["xhigh"]}, "xhigh"),
+        ({"reasoning_effort_levels": ["minimal", "max"], "reasoning_effort_rounding": "down"}, "low"),
     ],
 )
 def test_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(model_info, expected_effort):

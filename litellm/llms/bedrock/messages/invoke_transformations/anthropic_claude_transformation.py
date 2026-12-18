@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.reasoning_effort_strength import (
 )
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
+    REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -391,11 +392,13 @@ class AmazonAnthropicClaudeMessagesConfig(
 
         effort: Final = cls._effort_from_thinking_budget(budget_tokens)
         if deployment_rounds_reasoning_effort(deployment_model_info):
-            return nearest_declared_reasoning_effort(
-                effort,
-                deployment_reasoning_effort_levels(deployment_model_info) or (),
-                deployment_reasoning_effort_rounding(deployment_model_info),
-            )
+            return REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT[
+                nearest_declared_reasoning_effort(
+                    effort,
+                    deployment_reasoning_effort_levels(deployment_model_info) or (),
+                    deployment_reasoning_effort_rounding(deployment_model_info),
+                )
+            ]
         tiers: Final = frozenset(
             level
             for level in REASONING_EFFORT_STRENGTH_ORDER

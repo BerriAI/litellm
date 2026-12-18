@@ -757,6 +757,11 @@ async def test_bedrock_mantle_runs_the_invoke_helpers_on_the_bedrock_capabilitie
             "medium",
             id="rounded-down",
         ),
+        pytest.param(
+            {"reasoning_effort_levels": ["minimal", "max"], "reasoning_effort_rounding": "down"},
+            "low",
+            id="minimal-sends-low",
+        ),
     ],
 )
 async def test_bedrock_invoke_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(
