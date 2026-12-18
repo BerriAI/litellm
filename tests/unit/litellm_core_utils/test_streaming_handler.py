@@ -12793,7 +12793,13 @@ def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_toke
             _openai_chat_chunk(
                 [
                     {"index": 1, "delta": {}, "finish_reason": None},
-                    {"index": 2, "delta": {"content": last_text}, "finish_reason": "length", "token_ids": [99]},
+                    {
+                        "index": 2,
+                        "delta": {"content": last_text},
+                        "finish_reason": "length",
+                        "token_ids": [99],
+                        "logprobs": {"content": [{"token": "z", "logprob": -0.5, "bytes": None, "top_logprobs": []}]},
+                    },
                 ]
             ),
             _openai_chat_chunk([{"index": 1, "delta": {"content": "x"}, "finish_reason": None}]),
@@ -12814,6 +12820,11 @@ def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_toke
         (1, [12, 13]),
         (2, [99]),
     ], emitted
+    assert [
+        (choice.index, [entry["token"] for entry in logprobs["content"]])
+        for choice in choices
+        if (logprobs := choice.model_dump().get("logprobs"))
+    ] == [(2, ["z"])], emitted
 
 
 def test_openai_stream_keeps_a_later_choices_packed_finish_and_token_ids_behind_a_choice_with_only_token_ids(
@@ -12829,7 +12840,13 @@ def test_openai_stream_keeps_a_later_choices_packed_finish_and_token_ids_behind_
             _openai_chat_chunk(
                 [
                     {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12, 13]},
-                    {"index": 1, "delta": {}, "finish_reason": "length", "token_ids": [99]},
+                    {
+                        "index": 1,
+                        "delta": {},
+                        "finish_reason": "length",
+                        "token_ids": [99],
+                        "logprobs": {"content": [{"token": "z", "logprob": -0.5, "bytes": None, "top_logprobs": []}]},
+                    },
                 ]
             ),
             _openai_chat_chunk([{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]),
@@ -12845,6 +12862,11 @@ def test_openai_stream_keeps_a_later_choices_packed_finish_and_token_ids_behind_
         (0, [12, 13]),
         (1, [99]),
     ], emitted
+    assert [
+        (choice.index, [entry["token"] for entry in logprobs["content"]])
+        for choice in choices
+        if (logprobs := choice.model_dump().get("logprobs"))
+    ] == [(1, ["z"])], emitted
 
 
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(

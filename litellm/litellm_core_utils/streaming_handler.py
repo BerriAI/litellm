@@ -280,15 +280,16 @@ def _finish_reasons_by_index(upstream_chunk: object) -> Mapping[int, str]:
     return MappingProxyType(dict(filter(None, map(_indexed_finish_reason, object_items(choices)))))
 
 
-def _sibling_choice_with_its_upstream_delta(upstream_chunk: object, index: int) -> StreamingChoices:
-    upstream_delta: Final = next(
+def _sibling_choice_from_upstream(upstream_chunk: object, index: int) -> StreamingChoices:
+    upstream_choice: Final = next(
         (
-            attribute_or_none(choice, "delta")
+            choice
             for choice in object_items(attribute_or_none(upstream_chunk, "choices"))
             if attribute_or_none(choice, "index") == index
         ),
         None,
     )
+    upstream_delta: Final = attribute_or_none(upstream_choice, "delta")
     sibling: Final = StreamingChoices(
         index=index,
         delta=(
@@ -296,6 +297,7 @@ def _sibling_choice_with_its_upstream_delta(upstream_chunk: object, index: int) 
             if isinstance(upstream_delta, BaseModel)
             else Delta(content=None)
         ),
+        logprobs=attribute_or_none(upstream_choice, "logprobs"),
     )
     _apply_choice_fields(sibling, _upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
     return sibling
@@ -2656,7 +2658,7 @@ class CustomStreamWrapper:
         }
         emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
         model_response.choices.extend(
-            _sibling_choice_with_its_upstream_delta(response_obj.get("original_chunk"), index)
+            _sibling_choice_from_upstream(response_obj.get("original_chunk"), index)
             for index in sibling_finish_reasons
             if index not in emitted_indices
         )
@@ -2671,8 +2673,7 @@ class CustomStreamWrapper:
             if index != _CLOSING_CHOICE_INDEX
         }
         finished_choices: Final = [
-            _sibling_choice_with_its_upstream_delta(response_obj.get("original_chunk"), index)
-            for index in sibling_finish_reasons
+            _sibling_choice_from_upstream(response_obj.get("original_chunk"), index) for index in sibling_finish_reasons
         ]
         for choice in finished_choices:
             self._finish_sibling_choice(choice, sibling_finish_reasons[choice.index])
