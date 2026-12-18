@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -32,6 +33,7 @@ EMISSARY_FORWARDED_HEADERS: Final = frozenset(
     }
 )
 _INVALID_ROUTER_CONFIG: Final = "Invalid router_config"
+_DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _JSON: Final = TypeAdapter(object)
 
@@ -174,5 +176,7 @@ class EmissaryClient:
     async def report_usage(
         self, decision_id: str, payload: Mapping[str, object], timeout_s: float
     ) -> None | EmissaryCallFailure:
-        response: Final = await self._post(f"/v1/route/{decision_id}/usage", payload, timeout_s)
+        if decision_id in _DOT_SEGMENTS:
+            return EmissaryCallFailure("invalid_response")
+        response: Final = await self._post(f"/v1/route/{quote(decision_id, safe='')}/usage", payload, timeout_s)
         return response if isinstance(response, EmissaryCallFailure) else None

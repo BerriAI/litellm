@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_strategy.auto_router.auto_router import PreRoutingHookResponse
+    from litellm.router_strategy.emissary_router.usage_reporter import EmissaryUsageReporter
 
 # The live registry dicts: model_name -> the strategies registered under it, one per tag set.
 StrategyRegistry: TypeAlias = "dict[str, list[TaggedPreRoutingStrategy[Any]]]"
@@ -194,6 +195,7 @@ class PreRoutingStrategies:
         self._capability_limit: object = capability_limit
         self._pins: Final = pins
         self._affinity: object = None
+        self._emissary_reporters: tuple[EmissaryUsageReporter, ...] = ()
         # The router's own `_ensure_deployment_affinity_callback` (its optional checks), when set.
         self.ensure_affinity: Callable[[], None] | None = None
 
@@ -239,6 +241,7 @@ class PreRoutingStrategies:
         self._hosted._core_auto_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_switchyard_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_emissary_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
+        self._sync_emissary_reporters()
 
     def register(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         """The end of ``_add_deployment``: an auto, complexity or quality marker registers its router
@@ -264,8 +267,10 @@ class PreRoutingStrategies:
         model_name: Final = deployment.model_name
         tags: Final = _deployment_tags(deployment)
         previous: Final = deployment if replaced else None
-        for registry in (self.auto, self.complexity, self.quality, self.switchyard, self.emissary):
+        for registry in (self.auto, self.complexity, self.quality, self.switchyard):
             _ = _unregister(registry, model_name, tags, previous)
+        if _unregister(self.emissary, model_name, tags, previous):
+            self._sync_emissary_reporters()
         if _unregister(self.adaptive, model_name, tags, previous):
             self._sync_adaptive_router_hooks()
 
@@ -327,7 +332,7 @@ class PreRoutingStrategies:
         self._sync_adaptive_router_hooks()
 
     def retire(self) -> None:
-        """Release the adaptive routers' post-call hooks this router registered."""
+        """Release the adaptive routers' post-call hooks and the Emissary usage reporters this router registered."""
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
 
         own: Final = frozenset(id(tagged.strategy) for tagged in chain.from_iterable(self.adaptive.values()))
@@ -339,6 +344,8 @@ class PreRoutingStrategies:
         if self._affinity is not None:
             hooks.append(self._affinity)
             self._affinity = None
+        hooks.extend(self._emissary_reporters)
+        self._emissary_reporters = ()
         if hooks:
             self._host.callbacks.drop_callbacks(hooks)
 
@@ -559,6 +566,7 @@ class PreRoutingStrategies:
         )
         router: Final = EmissaryRouter(deployment.model_name, config, client, template, breaker)
         self._register(self.emissary, deployment, router, "Emissary", replace_existing=replace_existing)
+        self._sync_emissary_reporters()
 
     def _init_adaptive_router(self, deployment: Deployment) -> None:
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
@@ -610,6 +618,26 @@ class PreRoutingStrategies:
             callbacks.add_litellm_callback(AdaptiveRouterPostCallHook(adaptive_router=tagged.strategy))
         if self.adaptive:
             callbacks.add_litellm_callback(AdaptiveRouterResponseHeaderHook())
+
+    def _sync_emissary_reporters(self) -> None:
+        """One usage reporter per registered Emissary router, in place of the ones this router registered before."""
+        from litellm.router_strategy.emissary_router.usage_reporter import EmissaryUsageReporter
+
+        callbacks: Final = self._host.callbacks
+        for reporter in self._emissary_reporters:
+            callbacks.remove_callback_from_all_lists(reporter)
+        registry: Final = self._ctx.registry  # pyright: ignore[reportAttributeAccessIssue]  # the core's RoutingContext
+
+        def group_of_deployment(model_id: str) -> str | None:
+            deployment: Final = registry().deployment(model_id)
+            return deployment.model_name if deployment is not None else None
+
+        self._emissary_reporters = tuple(
+            EmissaryUsageReporter(tagged.strategy, group_of_deployment)
+            for tagged in chain.from_iterable(self.emissary.values())
+        )
+        for reporter in self._emissary_reporters:
+            callbacks.add_litellm_callback(reporter)
 
 
 # -- the request side --------------------------------------------------------------------------

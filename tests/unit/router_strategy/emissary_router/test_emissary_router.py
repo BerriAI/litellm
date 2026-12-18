@@ -159,6 +159,19 @@ async def test_first_call_serves_first_candidate_with_effort() -> None:
 
 
 @pytest.mark.asyncio
+async def test_state_carries_the_deciding_strategy_key() -> None:
+    router: Final = emissary(FakeClient(answer(SONNET)))
+    kwargs: Final = request()
+
+    _ = await hook(router, kwargs)
+    stored: Final = read_route_state(kwargs)
+
+    assert stored is not None
+    assert stored.strategy_key == router.strategy_key
+    assert router.strategy_key != emissary(FakeClient()).strategy_key
+
+
+@pytest.mark.asyncio
 async def test_calls_walk_the_list_then_stay_on_last() -> None:
     fake: Final = FakeClient(answer(HAIKU, SONNET, OPUS))
     router: Final = emissary(fake)
@@ -303,6 +316,7 @@ async def test_decided_upstream() -> None:
     kwargs: Final = request()
     upstream: Final = EmissaryRouteState(
         router_model_name="emissary-a",
+        strategy_key="upstream-strategy",
         trace_id="t1",
         decision_id="d-up",
         reason=None,
@@ -331,6 +345,7 @@ async def test_forged_state_with_unmapped_group_is_ignored() -> None:
     kwargs: Final = request()
     forged: Final = EmissaryRouteState(
         router_model_name=ROUTER,
+        strategy_key="forged-strategy",
         trace_id="t1",
         decision_id="d-forged",
         reason=None,

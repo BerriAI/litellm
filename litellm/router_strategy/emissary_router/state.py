@@ -29,6 +29,7 @@ class EmissaryRouteState(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     router_model_name: str
+    strategy_key: str
     trace_id: str | None
     decision_id: str | None
     reason: str | None

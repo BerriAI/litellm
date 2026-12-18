@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Protocol
@@ -69,6 +70,7 @@ class EmissaryRouter:
         self.model_name = model_name
         self.config = config
         self.client = client
+        self.strategy_key: Final = uuid.uuid4().hex
         self._template: Final = template
         self._breaker: Final = breaker
         self._log_throttle: Final = RedisTimeoutLogThrottle(_LOG_INTERVAL_SECONDS)
@@ -92,6 +94,7 @@ class EmissaryRouter:
     ) -> EmissaryRouteState:
         return EmissaryRouteState(
             router_model_name=self.model_name,
+            strategy_key=self.strategy_key,
             trace_id=trace_id,
             decision_id=decided.decision_id if decided is not None else None,
             reason=decided.reason if decided is not None else None,
@@ -143,6 +146,7 @@ class EmissaryRouter:
             return self._fallback(trace_id, "no_mapped_candidate", decided=response)
         return EmissaryRouteState(
             router_model_name=self.model_name,
+            strategy_key=self.strategy_key,
             trace_id=trace_id,
             decision_id=response.decision_id,
             reason=response.reason,

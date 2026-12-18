@@ -159,3 +159,30 @@ async def test_report_usage_posts_to_decision() -> None:
     assert str(seen[0].url) == "https://e.test/v1/route/d1/usage"
     assert json.loads(seen[0].content) == {"tokens": 3}
     assert seen[0].headers["authorization"] == "Bearer k"
+
+
+@pytest.mark.asyncio
+async def test_report_usage_percent_encodes_decision_id() -> None:
+    seen: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(202)
+
+    assert await _client(respond).report_usage("a/../b", {}, timeout_s=1.0) is None
+    assert seen[0].url.raw_path == b"/v1/route/a%2F..%2Fb/usage"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision_id", [".", ".."])
+async def test_report_usage_refuses_dot_segment_decision_id(decision_id: str) -> None:
+    seen: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(202)
+
+    result: Final = await _client(respond).report_usage(decision_id, {}, timeout_s=1.0)
+
+    assert result == EmissaryCallFailure("invalid_response")
+    assert seen == []
