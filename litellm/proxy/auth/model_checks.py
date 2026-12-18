@@ -361,25 +361,42 @@ def _lists_only_under_a_known_provider(route: str) -> bool:
     return bool(has_provider) and provider in LLM_PROVIDER_PREFIXES
 
 
+_REGEX_SYNTAX_BESIDES_ANY_CHARACTER: Final = frozenset("^$+?{}[]\\|()")
+
+
+def _pattern_can_match_a_name_starting_with(name_start: str, pattern: str) -> bool:
+    if not _REGEX_SYNTAX_BESIDES_ANY_CHARACTER.isdisjoint(pattern):
+        return True
+    return all(expected in (".", actual) for expected, actual in zip(pattern.partition("*")[0], name_start))
+
+
 def _can_list_a_name_matching(route: str, patterns: Sequence[str]) -> bool:
     if not _lists_only_under_a_known_provider(route):
         return True
     route_start: Final = route.partition("*")[0]
-    return any(_prefixes_overlap(route_start, pattern.partition("*")[0]) for pattern in patterns)
+    return any(_pattern_can_match_a_name_starting_with(route_start, pattern) for pattern in patterns)
 
 
-def _without_routes_needing_no_expansion(
-    models: Sequence[str], expanded_elsewhere: Collection[str], *patterns_to_match: Sequence[str]
-) -> tuple[str, ...]:
-    return tuple(
-        model
-        for model in models
-        if "*" not in model
-        or (
-            model not in expanded_elsewhere
-            and all(_can_list_a_name_matching(model, patterns) for patterns in patterns_to_match)
-        )
+def _route_deployment_ids(route: str, llm_router: Router | None, team_id: str | None) -> frozenset[object]:
+    deployments: Final = llm_router.registry().deployments(route, team_id=team_id) if llm_router is not None else None
+    return frozenset(_model_info_field(deployment, "id") for deployment in deployments or ())
+
+
+def _team_route_lists_names_the_key_routes_miss(
+    route: str, key_wildcard_patterns: Sequence[str], route_deployment_ids: Callable[[str], frozenset[object]]
+) -> bool:
+    if route in key_wildcard_patterns or not _can_list_a_name_matching(route, key_wildcard_patterns):
+        return False
+    deployment_ids: Final = route_deployment_ids(route)
+    deployment_ids_key_routes_list: Final = frozenset[object]().union(
+        *(route_deployment_ids(pattern) for pattern in key_wildcard_patterns)
     )
+    return not deployment_ids or not deployment_ids <= deployment_ids_key_routes_list
+
+
+_GRANTS_EVERY_MODEL: Final = frozenset(
+    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value, "*")
+)
 
 
 def _intersect_key_and_team_models(
@@ -393,10 +410,7 @@ def _intersect_key_and_team_models(
     expand_wildcard_routes: bool = True,
     model_access_groups: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
-    if (
-        SpecialModelNames.all_proxy_models.value in team_models
-        or SpecialModelNames.all_team_models.value in team_models
-    ):
+    if not _GRANTS_EVERY_MODEL.isdisjoint(team_models):
         return tuple(key_models)
 
     effective_key_models: Final = tuple(
@@ -408,10 +422,7 @@ def _intersect_key_and_team_models(
     if not effective_key_models or not effective_team_models:
         return ()
 
-    if (
-        SpecialModelNames.all_proxy_models.value in effective_key_models
-        or SpecialModelNames.all_team_models.value in effective_key_models
-    ):
+    if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
         return effective_team_models
 
     team_wildcard_patterns: Final = tuple(model for model in effective_team_models if "*" in model)
@@ -424,11 +435,17 @@ def _intersect_key_and_team_models(
         team_id=team_id,
         expand_wildcard_routes=expand_wildcard_routes,
     )
+    route_deployment_ids: Final = functools.cache(
+        functools.partial(_route_deployment_ids, llm_router=llm_router, team_id=team_id)
+    )
     expanded_team_models: Final = (
         _expand_wildcard_models(
             (
-                _without_routes_needing_no_expansion(
-                    effective_team_models, key_wildcard_patterns, key_wildcard_patterns
+                tuple(
+                    model
+                    for model in effective_team_models
+                    if "*" not in model
+                    or _team_route_lists_names_the_key_routes_miss(model, key_wildcard_patterns, route_deployment_ids)
                 )
                 if expand_wildcard_routes
                 else effective_team_models
@@ -441,28 +458,12 @@ def _intersect_key_and_team_models(
         if key_wildcard_patterns
         else effective_team_models
     )
-    expanded_proxy_models: Final = (
-        _expand_wildcard_models(
-            _without_routes_needing_no_expansion(
-                proxy_model_list,
-                frozenset((*key_wildcard_patterns, *team_wildcard_patterns)),
-                key_wildcard_patterns,
-                team_wildcard_patterns,
-            ),
-            return_wildcard_routes=False,
-            llm_router=llm_router,
-            team_id=team_id,
-            expand_wildcard_routes=expand_wildcard_routes,
-        )
-        if key_wildcard_patterns and team_wildcard_patterns
-        else ()
-    )
 
     from litellm.proxy.proxy_server import general_settings_view
 
     internal_to_public: Final = (
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view())
-        if llm_router is not None
+        if llm_router is not None and any(model.startswith("model_name_") for model in effective_team_models)
         else {}
     )
     team_public_names: Final = tuple(
@@ -536,19 +537,8 @@ def _intersect_key_and_team_models(
         if key_wildcard_patterns
         else ()
     )
-    from_proxy: Final = (
-        tuple(
-            model
-            for model in expanded_proxy_models
-            if "*" not in model
-            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
-            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_wildcard_patterns)
-        )
-        if key_wildcard_patterns and team_wildcard_patterns
-        else ()
-    )
 
-    return tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases, *from_proxy)))
+    return tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases)))
 
 
 def get_complete_model_list(
