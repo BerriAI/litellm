@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from datetime import date
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -16,7 +16,11 @@ import litellm
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
-from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    resolve_supported_reasoning_efforts,
+)
+from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
@@ -669,6 +673,33 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
     assert openai_efforts
 
     assert resolve_supported_reasoning_efforts(prices[row], deployment_is_mapped=True) == openai_efforts
+
+
+AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global"))
+
+
+def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
+    parts: Final = name.split("/")
+    if len(parts) != 3 or parts[0] != "azure" or parts[1] not in AZURE_DATA_ZONES:
+        return None
+    global_row: Final = f"azure/{parts[2]}"
+    return global_row if global_row in prices and AzureOpenAIGPT5Config.is_model_gpt_5_model(name) else None
+
+
+def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_row_accepts(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = tuple(
+        (name, global_row) for name in prices if (global_row := _azure_data_zone_global_row(name, prices)) is not None
+    )
+    assert pairs
+    refused: Final = tuple(
+        f"{zone} refuses {level}, which {twin} accepts"
+        for (zone, twin), level in product(pairs, REASONING_EFFORT_ADVERTISEMENT_ORDER)
+        if AzureOpenAIGPT5Config.refuses_reasoning_effort_level(zone, level)
+        and not AzureOpenAIGPT5Config.refuses_reasoning_effort_level(twin, level)
+    )
+    assert refused == ()
 
 
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
