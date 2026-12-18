@@ -526,8 +526,6 @@ def get_supports_response_schema(
 
 
 def supports_response_json_schema(model: str, custom_llm_provider: str | None = None) -> bool:
-    """Gemini 1.x only takes the OpenAPI-style responseSchema. Every later Gemini model, numbered or not,
-    takes responseJsonSchema, which keeps additionalProperties and standard lowercase JSON Schema types."""
     return gemini_row_flag(model, "gemini_supports_response_json_schema", custom_llm_provider=custom_llm_provider)
 
 
