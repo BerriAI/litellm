@@ -7,7 +7,7 @@ import json
 import secrets
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Final
@@ -35,6 +35,8 @@ class AuthorizationServer:
     granted_scope: Callable[[str], str] | None = None
     authorization_code_expires_in: int | None = 3600
     invalid_grant_status: int = 400
+    id_token: Callable[[str], str] | None = None
+    served_jwks: Sequence[object] | None = None
 
     @property
     def issuer(self) -> str:
@@ -123,6 +125,8 @@ def oauth_server(
     granted_scope: Callable[[str], str] | None = None,
     authorization_code_expires_in: int | None = 3600,
     invalid_grant_status: int = 400,
+    id_token: Callable[[str], str] | None = None,
+    served_jwks: Sequence[object] | None = None,
 ) -> Iterator[AuthorizationServer]:
     """``mint(grant)``, when given, chooses each issued access token instead of a random one.
     ``granted_scope(requested)``, when given, is the ``scope`` the token response reports."""
@@ -153,8 +157,13 @@ def oauth_server(
                     ],
                     "code_challenge_methods_supported": ["S256"],
                     "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+                    **({"jwks_uri": server.issuer + "/jwks"} if server.id_token is not None else {}),
                 },
             )
+        if path == "/jwks" and server.served_jwks is not None:
+            return _json(200, {"keys": list(server.served_jwks)})
+        if path == "/jwks" and server.id_token is not None:
+            return _json(401, {"error": "unauthorized", "error_description": "signing keys need authentication"})
         if path == "/register" and request.method == "POST":
             metadata: Final = json.loads(request.body or b"{}")
             client_id: Final = f"dcr-{uuid.uuid4().hex[:12]}"
@@ -185,6 +194,7 @@ def oauth_server(
                     "redirect_uri": query["redirect_uri"],
                     "code_challenge": query["code_challenge"],
                     "scope": query.get("scope", " ".join(scopes)),
+                    "nonce": query.get("nonce", ""),
                 }
             location: Final = (
                 query["redirect_uri"]
@@ -204,7 +214,10 @@ def oauth_server(
                     return _json(400, {"error": "invalid_client", "error_description": "code issued to another client"})
                 if not _pkce_matches(issued["code_challenge"], form.get("code_verifier", "")):
                     return _json(400, {"error": "invalid_grant", "error_description": "pkce verifier mismatch"})
-                return _json(200, server.issue("authorization_code", client_id, "integration-user", issued["scope"]))
+                tokens: Final = server.issue("authorization_code", client_id, "integration-user", issued["scope"])
+                if server.id_token is None:
+                    return _json(200, tokens)
+                return _json(200, {**tokens, "id_token": server.id_token(issued["nonce"])})
             if grant == "refresh_token":
                 with server.lock:
                     expected_refresh_secret: Final = server.rotated_secrets.get(client_id)
@@ -262,6 +275,8 @@ def oauth_server(
                 granted_scope=granted_scope,
                 authorization_code_expires_in=authorization_code_expires_in,
                 invalid_grant_status=invalid_grant_status,
+                id_token=id_token,
+                served_jwks=served_jwks,
             )
         )
         yield holder[0]

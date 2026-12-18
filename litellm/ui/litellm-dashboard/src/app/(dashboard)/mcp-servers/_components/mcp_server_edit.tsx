@@ -1108,6 +1108,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     <OAuthFormFields
                       isM2M={isM2MFlow}
                       isEditing
+                      hasIdentityBinding={Boolean(mcpServer.oauth_identity_binding)}
                       oauthFlow={{
                         startOAuthFlow,
                         status: oauthStatus,

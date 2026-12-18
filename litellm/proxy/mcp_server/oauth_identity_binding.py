@@ -11,7 +11,7 @@ and are logged in audit mode.
 import hashlib
 import hmac
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 
@@ -98,6 +98,8 @@ class BindingValidator(Protocol):
 
 
 async def _fetch_issuer_jwks(binding: MCPOAuthIdentityBinding) -> Sequence[Mapping[str, object]]:
+    if binding.jwks is not None:
+        return binding.jwks["keys"]
     jwks_url: Final[str] = binding.jwks_url or await _discover_jwks_url(binding.issuer)
     cached: Final = await _jwks_cache.async_get_cache(jwks_url)
     if isinstance(cached, list):
@@ -125,38 +127,70 @@ async def _discover_jwks_url(issuer: str) -> str:
     return jwks_uri
 
 
-def _select_signing_key(id_token: str, keys: Sequence[Mapping[str, object]]) -> "jwt.PyJWK | _BindingRejection":
+def _kid(key: Mapping[str, object]) -> object:
+    return key.get("kid") if isinstance(key, Mapping) else None  # pyright: ignore[reportUnnecessaryIsInstance]  # a served JWKS can hold null or a string
+
+
+def _loadable_keys(keys: Sequence[Mapping[str, object]]) -> "Iterator[jwt.PyJWK]":
+    for key in keys:
+        try:
+            yield jwt.PyJWK(dict(key))
+        except Exception as exc:  # noqa: BLE001  # a key PyJWT cannot load verifies no token, so it is not a match
+            verbose_logger.warning(
+                "oauth_identity_binding: skipped unloadable signing key kid=%r (%s)", _kid(key), type(exc).__name__
+            )
+
+
+def _select_signing_keys(
+    id_token: str, keys: Sequence[Mapping[str, object]]
+) -> "tuple[jwt.PyJWK, ...] | _BindingRejection":
     header: Final = jwt.get_unverified_header(id_token)
     kid: Final = header.get("kid")
-    for key in keys:
-        if kid is None or key.get("kid") == kid:
-            return jwt.PyJWK(dict(key))
-    return _BindingRejection(
+    candidates: Final = tuple(keys[:1]) if kid is None else tuple(key for key in keys if _kid(key) == kid)
+    if not candidates:
+        return _BindingRejection(
+            code="oauth_identity_binding_failed",
+            description=f"id_token signing key (kid={kid!r}) not found in the issuer's JWKS",
+        )
+    return tuple(_loadable_keys(candidates)) or _BindingRejection(
         code="oauth_identity_binding_failed",
-        description=f"id_token signing key (kid={kid!r}) not found in the issuer's JWKS",
+        description="invalid id_token header or issuer signing key",
     )
 
 
 def _decode_id_token(
     id_token: str,
     binding: MCPOAuthIdentityBinding,
-    signing_key: "jwt.PyJWK",
+    signing_keys: "Sequence[jwt.PyJWK]",
 ) -> "Mapping[str, object] | _BindingRejection":
-    try:
-        decode_options: Final[Options] = {"require": ("iss", "exp", "aud", "sub", "iat")}
-        return jwt.decode(
-            id_token,
-            signing_key.key,
-            algorithms=_ALLOWED_ID_TOKEN_ALGORITHMS,
-            issuer=binding.issuer,
-            audience=binding.audiences,
-            options=decode_options,
-        )
-    except jwt.InvalidTokenError as exc:
-        return _BindingRejection(
-            code="oauth_identity_binding_failed",
-            description=f"id_token validation failed: {exc}",
-        )
+    decode_options: Final[Options] = {"require": ("iss", "exp", "aud", "sub", "iat")}
+    for signing_key in signing_keys:
+        try:
+            return jwt.decode(
+                id_token,
+                signing_key.key,
+                algorithms=_ALLOWED_ID_TOKEN_ALGORITHMS,
+                issuer=binding.issuer,
+                audience=binding.audiences,
+                options=decode_options,
+            )
+        except jwt.InvalidSignatureError:
+            continue
+        except jwt.InvalidTokenError as exc:
+            return _BindingRejection(
+                code="oauth_identity_binding_failed",
+                description=f"id_token validation failed: {exc}",
+            )
+        except Exception as exc:  # noqa: BLE001  # a key that cannot check this token is not a match, never a 500
+            verbose_logger.warning(
+                "oauth_identity_binding: skipped signing key kid=%r that cannot verify the id_token (%s)",
+                signing_key.key_id,
+                type(exc).__name__,
+            )
+    return _BindingRejection(
+        code="oauth_identity_binding_failed",
+        description="id_token validation failed: Signature verification failed",
+    )
 
 
 def _upstream_principal(
@@ -235,7 +269,7 @@ async def current_binding_proof(
 
 def _binding_proof(binding: MCPOAuthIdentityBinding, user_id: str, server_id: str, principal: str) -> str:
     payload: Final = json.dumps(
-        ("oidc-nonce-v1", server_id, user_id, principal, binding.model_dump(mode="json")),
+        ("oidc-nonce-v1", server_id, user_id, principal, binding.model_dump(mode="json", exclude={"jwks"})),
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()
@@ -334,15 +368,15 @@ async def _evaluate_binding(
             description=f"could not fetch the issuer's JWKS: {exc}",
         )
     try:
-        signing_key: Final = _select_signing_key(id_token, keys)
+        signing_keys: Final = _select_signing_keys(id_token, keys)
     except (jwt.PyJWTError, ValueError, TypeError):
         return _BindingRejection(
             code="oauth_identity_binding_failed",
             description="invalid id_token header or issuer signing key",
         )
-    if isinstance(signing_key, _BindingRejection):
-        return signing_key
-    claims: Final = _decode_id_token(id_token, binding, signing_key)
+    if isinstance(signing_keys, _BindingRejection):
+        return signing_keys
+    claims: Final = _decode_id_token(id_token, binding, signing_keys)
     if isinstance(claims, _BindingRejection):
         return claims
     if grant_type == "authorization_code" and (binding.mode == "enforce" or expected_nonce is not None):
