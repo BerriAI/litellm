@@ -1023,7 +1023,16 @@ class _ProviderModel(NamedTuple):
     retired: bool
 
 
+_IMAGE_SIZE_SEGMENT: Final = re.compile(r"\d+-x-\d+")
+
+
+def _is_image_size_price_key(key: str) -> bool:
+    return any(_IMAGE_SIZE_SEGMENT.fullmatch(segment) for segment in key.split("/"))
+
+
 def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
+    if _is_image_size_price_key(key):
+        return False
     match listing:
         case "openai":
             return not is_openai_finetune_model(key)

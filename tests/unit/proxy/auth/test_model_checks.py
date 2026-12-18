@@ -1,5 +1,6 @@
 import itertools
 import json
+import re
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import Final
@@ -4166,3 +4167,24 @@ def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_
     )
 
     assert unlisted == [], f"`<provider>/*` does not list these decision models: {unlisted}"
+
+
+def test_provider_wildcard_lists_no_cost_map_row_keyed_by_an_image_size(local_model_cost_map: None) -> None:
+    size_priced: Final = {
+        (str(row["litellm_provider"]), model)
+        for model, row in litellm.model_cost.items()
+        if any(re.fullmatch(r"\d+-x-\d+", segment) for segment in model.split("/"))
+    }
+    assert size_priced, "the bundled cost map prices no image by its size"
+    listed_by_wildcard: Final = {
+        provider: frozenset(get_known_models_from_wildcard(f"{provider}/*"))
+        for provider in {provider for provider, _model in size_priced}
+    }
+
+    listed: Final = sorted(
+        (provider, model)
+        for provider, model in size_priced
+        if _under_wildcard_prefix(model, provider, provider) in listed_by_wildcard[provider]
+    )
+
+    assert listed == [], f"`<provider>/*` lists these per-size image price rows as models: {listed}"
