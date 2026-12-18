@@ -283,13 +283,23 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
-def _is_other_endpoints_entry(call_type: str, cached_result: object) -> bool:
+def _is_messages_entry(cached: Mapping[str, object]) -> bool:
+    return (
+        CACHED_STREAM_EVENTS_KEY in cached
+        or cached.get("type") == "message"
+        or (cached.get("role") == "assistant" and isinstance(cached.get("content"), list))
+    )
+
+
+def _cached_entry_does_not_fit(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> bool:
     cached: Final = as_str_mapping(cached_result)
     if cached is None:
         return False
-    is_messages_entry: Final = CACHED_STREAM_EVENTS_KEY in cached or cached.get("type") == "message"
-    reads_messages: Final = call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
-    return is_messages_entry != reads_messages
+    if call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+        return _is_messages_entry(cached)
+    if not _is_messages_entry(cached):
+        return True
+    return (CACHED_STREAM_EVENTS_KEY in cached) != (kwargs.get("stream") is True)
 
 
 def _text_choice_carries_output(choice: TextChoices) -> bool:
@@ -755,8 +765,8 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
-            if _is_other_endpoints_entry(original_function.__name__, cached_result):
-                verbose_logger.debug("LiteLLM Cache: cached entry belongs to another endpoint, treating it as a miss")
+            if _cached_entry_does_not_fit(original_function.__name__, new_kwargs, cached_result):
+                verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
@@ -1287,8 +1297,8 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        if _is_other_endpoints_entry(call_type, cached_result):
-            verbose_logger.debug("LiteLLM Cache: cached entry belongs to another endpoint, treating it as a miss")
+        if _cached_entry_does_not_fit(call_type, new_kwargs, cached_result):
+            verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
             self._forget_worker_copy()
             return None
         return cached_result

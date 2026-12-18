@@ -628,9 +628,9 @@ async def _cache_a_chat_completion_entry(cache_key: str) -> None:
         pytest.param(_cache_a_chat_completion_entry, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
     ],
 )
+@pytest.mark.usefixtures("local_cache")
 @pytest.mark.asyncio
 async def test_another_endpoints_entry_under_the_caller_cache_key_is_a_messages_cache_miss(
-    local_cache,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     caller_cache_key: str,
@@ -681,9 +681,9 @@ async def _sync_chat_call(cache_key: str) -> object:
         pytest.param(_sync_chat_call, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="sync-chat"),
     ],
 )
+@pytest.mark.usefixtures("local_cache")
 @pytest.mark.asyncio
 async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_other_endpoints(
-    local_cache,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     caller_cache_key: str,
@@ -702,3 +702,114 @@ async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_o
 
     assert getattr(response, "object", None) == upstream_body["object"]
     assert upstream.call_count == 2
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_without_a_caller_cache_key_a_bridged_messages_call_still_caches_its_chat_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=dict(_CHAT_BODY))
+    )
+    prompt: Final = [{"role": "user", "content": "which greek letter?"}]
+
+    messages_reply: Final = await handler.anthropic_messages(**_SELF_HOSTED_MODEL, max_tokens=16, messages=prompt)
+    await _await_cache_writes()
+    chat_reply: Final = await litellm.acompletion(**_SELF_HOSTED_MODEL, messages=prompt, max_tokens=16)
+
+    assert messages_reply["type"] == "message"
+    assert chat_reply.choices[0].message.content == "ALPHA"
+    assert upstream.call_count == 1
+
+
+_ANTHROPIC_URL: Final = r"https://api\.anthropic\.com/v1/messages"
+_NATIVE_MODEL: Final = {"model": "anthropic/claude-sonnet-4-5", "api_key": "fake-key"}
+
+
+def _anthropic_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        return httpx.Response(200, content=b"".join(STREAM_EVENTS), headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json=_anthropic_response("msg_json", "BRAVO"))
+
+
+async def _native_json_call(**cache_params: str) -> Mapping[str, object]:
+    response: Final = await handler.anthropic_messages(
+        **_NATIVE_MODEL,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        **cache_params,
+    )
+    await _await_cache_writes()
+    return response
+
+
+async def _native_stream_call(**cache_params: str) -> bytes:
+    events: Final = b"".join(
+        await _collect(
+            await handler.anthropic_messages(
+                **_NATIVE_MODEL,
+                max_tokens=16,
+                messages=[{"role": "user", "content": "which greek letter?"}],
+                stream=True,
+                **cache_params,
+            )
+        )
+    )
+    await _await_cache_writes()
+    return events
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_messages_entry_under_the_caller_cache_key_is_a_miss_for_a_json_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await _native_stream_call(cache_key=caller_cache_key)
+
+    response: Final = await _native_json_call(cache_key=caller_cache_key)
+
+    assert response["content"] == [{"type": "text", "text": "BRAVO"}]
+    assert upstream.call_count == 2
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_json_messages_entry_under_the_caller_cache_key_is_a_miss_for_a_streamed_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await _native_json_call(cache_key=caller_cache_key)
+
+    events: Final = await _native_stream_call(cache_key=caller_cache_key)
+
+    assert events == b"".join(STREAM_EVENTS)
+    assert upstream.call_count == 2
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_messages_reply_without_a_type_field_is_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    typeless_reply: Final = {key: value for key, value in _anthropic_response("msg_1", "ALPHA").items() if key != "type"}
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=typeless_reply)
+    )
+
+    fresh: Final = await _native_json_call()
+    cached: Final = await _native_json_call()
+
+    assert cached["content"] == fresh["content"]
+    assert upstream.call_count == 1

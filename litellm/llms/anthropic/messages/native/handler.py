@@ -274,11 +274,20 @@ def _without_forced_native_tool_search(
     )
 
 
+def _bridge_cache_shares_the_messages_entry(kwargs: Mapping[str, object]) -> bool:
+    cache: Final = litellm.cache
+    return cache is not None and (kwargs.get("cache_key") is not None or cache.is_semantic_cache())
+
+
 def _without_duplicate_bridge_cache(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     messages_cache: Final = logging_obj.llm_caching_handler if isinstance(logging_obj, LiteLLMLoggingObj) else None
-    if messages_cache is None or not messages_cache.should_store_result_in_cache(
-        original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+    if (
+        messages_cache is None
+        or not _bridge_cache_shares_the_messages_entry(kwargs)
+        or not messages_cache.should_store_result_in_cache(
+            original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+        )
     ):
         return kwargs
     return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
