@@ -120,7 +120,8 @@ def _document(document: DecisionsDocument) -> Mapping[str, object]:
 def _input_file(part: OpenAIDecisionInputFile) -> Mapping[str, object]:
     if part.file_url is not None:
         return {"type": "document", "uri": part.file_url, "mime_type": "application/pdf"}
-    assert part.file_data is not None
+    if part.file_data is None:
+        raise ValueError("input_file requires file_data or file_url")
     header, data = part.file_data.split(",", 1)
     return {"type": "document", "data": data, "mime_type": header.removeprefix("data:").split(";", 1)[0].lower()}
 
