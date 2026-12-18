@@ -9,11 +9,12 @@ from integration._support.client import Gateway, gateway_from_environment
 from integration._support.database import write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import AuthorizationServer, oauth_server
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import CONFIGURATION, OwnedState, owned_proxy
 from pydantic import JsonValue, TypeAdapter
 
 _SERVER: Final = "tickets-stable"
 _PLAIN: Final = "archive-stable"
+_SHARED: Final = "shared-stable"
 _DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
 _ENV: Final = {"TEST_MACHINE_SECRET": "stub-machine", "TEST_INTERACTIVE_SECRET": "stub-interactive"}
 
@@ -42,6 +43,10 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
             "client_secret": "os.environ/TEST_MACHINE_SECRET",
             "token_url": issuer.issuer + "/token",
         }
+        archive: Final = {
+            **_archive(peer, issuer),
+            "additional_auth": [{**machine, "id": "Reader", "client_id": "reader"}],
+        }
         servers: Final = {
             "tickets": {
                 **peer.registration(),
@@ -57,10 +62,8 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
                     {**machine, "client_id": name.lower(), "id": name} for name in ("Reader", "Writer")
                 ],
             },
-            "archive": {
-                **_archive(peer, issuer),
-                "additional_auth": [{**machine, "id": "Reader", "client_id": "reader"}],
-            },
+            "archive": archive,
+            "shared": {**archive, "server_id": _SHARED, "alias": "shared", "allow_all_keys": True},
         }
         config.write_text(_DEFAULTS.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
         with owned_proxy(gateway, directory, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as active:
@@ -154,6 +157,48 @@ def test_every_grant_requires_an_explicit_server_on_the_key(
     assert response.status_code == 400, response.text
     assert "mcp_servers" in response.text
     assert _row_counts(gateway) == before
+
+
+@pytest.mark.parametrize(("profile", "client"), [("Reader", "reader"), ("default", "ordinary")])
+def test_team_key_can_select_a_profile_on_an_open_server_outside_the_team_list(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer], profile: str, client: str
+) -> None:
+    gateway, peer, issuer = tickets
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(object_permission={"mcp_servers": [_SERVER]})
+        key: Final = scenario.key(team_id=team, object_permission=_permission(_SHARED, profile))
+        assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": {_SHARED: profile}, "soft_budget": None}]
+        peer.drain()
+        response: Final = call_tool(gateway, key, _SHARED, "shared-add", {"a": 2, "b": 3})
+        assert response.status_code == 200, response.text
+        assert _upstream_client(peer, issuer) == client
+
+
+def test_strict_scope_blocks_an_open_server_grant_outside_the_team_list(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer], tmp_path: Path
+) -> None:
+    gateway, peer, issuer = tickets
+    config: Final = tmp_path / "strict.yaml"
+    settings: Final = CONFIGURATION.validate_python(yaml.safe_load(_DEFAULTS.read_text()))
+    settings["general_settings"] = {
+        **CONFIGURATION.validate_python(settings["general_settings"]),
+        "mcp_allow_all_keys_respects_mcp_scope": True,
+    }
+    settings["mcp_servers"] = {
+        "archive": {**_archive(peer, issuer), "allow_all_keys": True},
+        "tickets": {**peer.registration(), "server_id": _SERVER, "alias": "tickets"},
+    }
+    config.write_text(yaml.safe_dump(settings))
+    with owned_proxy(gateway, tmp_path, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as strict:
+        with strict.scenario() as scenario:
+            team: Final = scenario.team(object_permission={"mcp_servers": [_SERVER]})
+            before: Final = _row_counts(strict)
+            response: Final = strict.request(
+                "POST", "/key/generate", {"team_id": team, "object_permission": _permission(_PLAIN, "default")}
+            )
+            assert response.status_code == 400, response.text
+            assert "accessible config server ID" in response.text
+            assert _row_counts(strict) == before
 
 
 def test_profile_grant_cannot_exceed_team_scope(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
