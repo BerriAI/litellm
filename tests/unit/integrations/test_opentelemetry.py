@@ -7346,7 +7346,7 @@ class TestOpentelemetryUnitTests:
             "standard_logging_object": {"error_information": error_info, "error_str": "Filtered"},
         }
 
-        monkeypatch.setattr(otel_integration, "_capture_in_span", lambda: False)
+        monkeypatch.setattr(litellm, "turn_off_message_logging", True)
         redacted_span: Final = MagicMock()
         otel_integration._record_exception_on_span(span=redacted_span, kwargs=kwargs)
         redacted_attrs: Final = {call.args[0]: call.args[1] for call in redacted_span.set_attribute.call_args_list}
@@ -7354,7 +7354,7 @@ class TestOpentelemetryUnitTests:
         assert redacted_payload["innererror"] == {"code": "ContentFiltered"}
         assert redacted_payload["input"] == "REDACTED_BY_LITELM"
 
-        monkeypatch.setattr(otel_integration, "_capture_in_span", lambda: True)
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
         full_span: Final = MagicMock()
         otel_integration._record_exception_on_span(span=full_span, kwargs=kwargs)
         full_attrs: Final = {call.args[0]: call.args[1] for call in full_span.set_attribute.call_args_list}

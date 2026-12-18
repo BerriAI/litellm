@@ -2840,3 +2840,32 @@ async def test_redaction_with_metadata_completion_api():
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
 
+
+def test_redact_standard_logging_payload_redacts_error_provider_specific_fields() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    payload: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+                "request": json.dumps({"messages": [{"role": "user", "content": "encoded prompt"}]}),
+            },
+        },
+    }
+    redacted: Final = redacted_standard_logging_payload(payload)
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    provider_fields: Final = error_info["provider_specific_fields"]
+    assert isinstance(provider_fields, dict)
+    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "encoded prompt" not in str(provider_fields["request"])
+    assert json.loads(str(provider_fields["request"]))["messages"] == "REDACTED_BY_LITELM"
+
