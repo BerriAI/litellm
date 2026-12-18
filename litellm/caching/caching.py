@@ -188,6 +188,32 @@ _RECURSIVE_REPR_PLACEHOLDERS: Final[Mapping[type, str]] = MappingProxyType(
 )
 _WALKED_TYPES: Final = frozenset(_RECURSIVE_REPR_PLACEHOLDERS)
 _NO_IDS: Final[frozenset[int]] = frozenset()
+_STRUCTURED_CACHE_PARAMS: Final = frozenset(
+    {
+        "audio",
+        "cache_control",
+        "container",
+        "context_management",
+        "function_call",
+        "functions",
+        "input",
+        "logit_bias",
+        "mcp_servers",
+        "messages",
+        "output_config",
+        "output_format",
+        "prediction",
+        "reasoning",
+        "response_format",
+        "stream_options",
+        "system",
+        "text",
+        "thinking",
+        "tool_choice",
+        "tools",
+        "web_search_options",
+    }
+)
 _ORDERED_WRAPPER_FIELDS: Final = frozenset(
     {
         "function",
@@ -201,6 +227,10 @@ _ORDERED_WRAPPER_FIELDS: Final = frozenset(
         "user_location",
         "approximate",
         "edits",
+        "trigger",
+        "keep",
+        "clear_at_least",
+        "tool_configuration",
     }
 )
 _ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
@@ -243,40 +273,27 @@ def _ids_to_walk(value: object, path: frozenset[int], depth: int) -> frozenset[i
 
 
 def _repr_items_fragments(
-    items: Iterable[object], walk: frozenset[int], seen: frozenset[int], depth: int, order_objects: bool
+    items: Iterable[object], walk: frozenset[int], seen: frozenset[int], depth: int
 ) -> Iterator[str]:
     for index, item in enumerate(items):
         if index:
             yield ", "
-        yield from _repr_fragments(item, walk, seen, depth, order_objects)
+        yield from _repr_fragments(item, walk, seen, depth)
 
 
 def _repr_entries_fragments(
-    value: Mapping[object, object], walk: frozenset[int], seen: frozenset[int], depth: int, order_objects: bool
+    entries: Iterable[tuple[object, object]], walk: frozenset[int], seen: frozenset[int], depth: int
 ) -> Iterator[str]:
-    entries: Final[Iterable[tuple[object, object]]] = (
-        sorted(
-            cast(Mapping[str, object], value).items(),  # cast-ok: the guard requires exact string keys
-            key=_cache_key_entry_order,
-        )
-        if order_objects and all(type(key) is str for key in value)
-        else value.items()
-    )
-    role: Final = value.get("role")
-    ordered_fields: Final = (
-        _ORDERED_MESSAGE_FIELDS if isinstance(role, str) and role not in _TOOL_RESULT_ROLES else _ORDERED_WRAPPER_FIELDS
-    )
     for index, (key, item) in enumerate(entries):
         if index:
             yield ", "
         yield repr(key)
         yield ": "
-        yield from _repr_fragments(item, walk, seen, depth, order_objects and key in ordered_fields)
+        yield from _repr_fragments(item, walk, seen, depth)
 
 
-def _repr_fragments(
-    value: object, walk: frozenset[int], seen: frozenset[int], depth: int, order_objects: bool
-) -> Iterator[str]:
+def _repr_fragments(value: object, walk: frozenset[int], seen: frozenset[int], depth: int) -> Iterator[str]:
+    """Yields repr(value) in pieces, byte for byte, so cache keys stay stable without building one huge string"""
     placeholder: Final = _RECURSIVE_REPR_PLACEHOLDERS.get(type(value))
     if placeholder is None:
         yield repr(value)
@@ -284,7 +301,7 @@ def _repr_fragments(
     if id(value) in seen:
         yield placeholder
         return
-    if depth >= _REPR_WALK_MAX_DEPTH or (not order_objects and id(value) not in walk):
+    if id(value) not in walk or depth >= _REPR_WALK_MAX_DEPTH:
         yield repr(value)
         return
     inner_seen: Final = seen | frozenset((id(value),))
@@ -292,11 +309,10 @@ def _repr_fragments(
         case dict():
             yield "{"
             yield from _repr_entries_fragments(
-                cast(dict[object, object], value),  # cast-ok: an exact dict of unknown key/value types
+                cast(dict[object, object], value).items(),  # cast-ok: an exact dict of unknown key/value types
                 walk,
                 inner_seen,
                 depth + 1,
-                order_objects,
             )
             yield "}"
         case list():
@@ -306,16 +322,72 @@ def _repr_fragments(
                 walk,
                 inner_seen,
                 depth + 1,
-                order_objects,
             )
             yield "]"
         case tuple():
             items: Final = cast(tuple[object, ...], value)  # cast-ok: an exact tuple of unknown items
             yield "("
-            yield from _repr_items_fragments(items, walk, inner_seen, depth + 1, order_objects)
+            yield from _repr_items_fragments(items, walk, inner_seen, depth + 1)
             yield ",)" if len(items) == 1 else ")"
         case _:
             yield repr(value)
+
+
+@dataclass(frozen=True, slots=True)
+class _RecursionPlaceholder:
+    text: str
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _canonical_entries(value: Mapping[object, object], seen: frozenset[int], depth: int) -> Mapping[object, object]:
+    role: Final = value.get("role")
+    ordered_fields: Final = (
+        _ORDERED_MESSAGE_FIELDS if isinstance(role, str) and role not in _TOOL_RESULT_ROLES else _ORDERED_WRAPPER_FIELDS
+    )
+    entries: Final[Iterable[tuple[object, object]]] = (
+        sorted(
+            cast(Mapping[str, object], value).items(),  # cast-ok: the guard requires exact string keys
+            key=_cache_key_entry_order,
+        )
+        if all(type(key) is str for key in value)
+        else value.items()
+    )
+    return {
+        key: item if type(item) not in _WALKED_TYPES else _canonical_value(item, seen, depth, key in ordered_fields)
+        for key, item in entries
+    }
+
+
+def _canonical_value(value: object, seen: frozenset[int], depth: int, order_objects: bool) -> object:
+    placeholder: Final = _RECURSIVE_REPR_PLACEHOLDERS.get(type(value))
+    if placeholder is None:
+        return value
+    if id(value) in seen:
+        return _RecursionPlaceholder(placeholder)
+    if not order_objects or depth >= _REPR_WALK_MAX_DEPTH:
+        return value
+    inner_seen: Final = seen | frozenset((id(value),))
+    match value:
+        case dict():
+            return _canonical_entries(
+                cast(dict[object, object], value),  # cast-ok: an exact dict of unknown key/value types
+                inner_seen,
+                depth + 1,
+            )
+        case list():
+            return [
+                item if type(item) not in _WALKED_TYPES else _canonical_value(item, inner_seen, depth + 1, True)
+                for item in cast(list[object], value)  # cast-ok: an exact list of unknown items
+            ]
+        case tuple():
+            return tuple(
+                _canonical_value(item, inner_seen, depth + 1, True)
+                for item in cast(tuple[object, ...], value)  # cast-ok: an exact tuple of unknown items
+            )
+        case _:
+            return value
 
 
 def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], depth: int) -> bool:
@@ -335,12 +407,15 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
     return _level_holds_large_str(children, visited.union(fresh), depth + 1)
 
 
-def _format_fragments(value: object) -> Iterator[str]:
+def _format_fragments(value: object, *, order_objects: bool) -> Iterator[str]:
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
         return
-    walk: Final = _ids_to_walk(value, _NO_IDS, 0) if _level_holds_large_str((value,), _NO_IDS, 0) else _NO_IDS
-    yield from _repr_fragments(value, walk, _NO_IDS, 0, True)
+    canonical: Final = _canonical_value(value, _NO_IDS, 0, order_objects)
+    if not _level_holds_large_str((canonical,), _NO_IDS, 0):
+        yield repr(canonical)
+        return
+    yield from _repr_fragments(canonical, _ids_to_walk(canonical, _NO_IDS, 0), _NO_IDS, 0)
 
 
 def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
@@ -939,7 +1014,7 @@ class Cache:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
-            yield from _format_fragments(param_value)
+            yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
         if (endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG)) is not None:
             yield f"endpoint: {endpoint}"
         if is_semantic_cache:

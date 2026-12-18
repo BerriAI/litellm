@@ -1810,8 +1810,22 @@ def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
         ("prediction", {"type": "content", "content": "draft"}, {"content": "draft", "type": "content"}),
         (
             "mcp_servers",
-            [{"type": "url", "url": "https://mcp.example.com", "name": "docs"}],
-            [{"name": "docs", "url": "https://mcp.example.com", "type": "url"}],
+            [
+                {
+                    "type": "url",
+                    "url": "https://mcp.example.com",
+                    "name": "docs",
+                    "tool_configuration": {"enabled": True, "allowed_tools": ["search"]},
+                }
+            ],
+            [
+                {
+                    "tool_configuration": {"allowed_tools": ["search"], "enabled": True},
+                    "name": "docs",
+                    "url": "https://mcp.example.com",
+                    "type": "url",
+                }
+            ],
         ),
         ("cache_control", {"type": "ephemeral", "ttl": "1h"}, {"ttl": "1h", "type": "ephemeral"}),
         (
@@ -1821,8 +1835,26 @@ def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
         ),
         (
             "context_management",
-            {"edits": [{"type": "clear_tool_uses_20250919", "keep": {"type": "tool_uses", "value": 3}}]},
-            {"edits": [{"keep": {"type": "tool_uses", "value": 3}, "type": "clear_tool_uses_20250919"}]},
+            {
+                "edits": [
+                    {
+                        "type": "clear_tool_uses_20250919",
+                        "trigger": {"type": "input_tokens", "value": 30000},
+                        "keep": {"type": "tool_uses", "value": 3},
+                        "clear_at_least": {"type": "input_tokens", "value": 5000},
+                    }
+                ]
+            },
+            {
+                "edits": [
+                    {
+                        "clear_at_least": {"value": 5000, "type": "input_tokens"},
+                        "keep": {"value": 3, "type": "tool_uses"},
+                        "trigger": {"value": 30000, "type": "input_tokens"},
+                        "type": "clear_tool_uses_20250919",
+                    }
+                ]
+            },
         ),
         ("container", {"type": "auto", "file_ids": ["file_1"]}, {"file_ids": ["file_1"], "type": "auto"}),
     ),
@@ -1911,6 +1943,18 @@ def test_response_cache_keeps_schema_property_order(
         )
         is None
     )
+
+
+def test_response_cache_keeps_rerank_document_field_order() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    document: Final = {"title": "Refund policy", "body": "Refunds take five days"}
+    request: Final = {"model": "model", "query": "refunds", "documents": [document]}
+    response: Final = {"id": "cached-scores"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert cache.get_cache(**{**request, "documents": [dict(reversed(tuple(document.items())))]}) is None
 
 
 def test_response_cache_preserves_tool_order_and_definition_changes() -> None:
