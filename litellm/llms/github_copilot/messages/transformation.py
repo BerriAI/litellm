@@ -305,12 +305,11 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
                 if key.lower() not in caller_header_names
             }
         )
-        if user_session is not None:
-            pin_session_authorization(
-                caller_headers,
-                user_session.token,
-                user_session.integration_id,
-            )
+        pin_session_authorization(
+            caller_headers,
+            dynamic_api_key,
+            user_session.integration_id if user_session is not None else None,
+        )
 
         headers["openai-intent"] = "messages-proxy"
         headers["x-interaction-type"] = "messages-proxy"

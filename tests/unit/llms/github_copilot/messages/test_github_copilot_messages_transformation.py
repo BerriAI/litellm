@@ -762,6 +762,25 @@ def test_per_user_session_token_wins_over_caller_authorization():
     assert headers["Authorization"] == "Bearer user-copilot-token"
 
 
+@pytest.mark.parametrize("caller_header_name", ["authorization", "Authorization", "AUTHORIZATION"])
+def test_shared_login_copilot_token_wins_over_caller_authorization(caller_header_name: str):
+    config = GithubCopilotAnthropicMessagesConfig()
+    config.authenticator = MagicMock()
+    config.authenticator.get_api_key.return_value = "shared-copilot-token"
+    config.authenticator.get_api_base.return_value = None
+
+    headers, _ = config.validate_anthropic_messages_environment(
+        headers={caller_header_name: "Bearer caller-token"},
+        model="github_copilot/claude-sonnet-4.5",
+        messages=[],
+        optional_params={},
+        litellm_params={},
+    )
+
+    sent_authorization: Final = [value for name, value in headers.items() if name.lower() == "authorization"]
+    assert sent_authorization == ["Bearer shared-copilot-token"]
+
+
 def test_transform_response_carries_upstream_usage():
     config = GithubCopilotAnthropicMessagesConfig()
     raw = httpx.Response(
