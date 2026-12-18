@@ -302,12 +302,27 @@ def unchanged_google_carry(data: Mapping[str, object]) -> GoogleDecisionsCarry |
     return carried if current == carried.systemone_fields else None
 
 
+def _score_confidence(answer: ScoreAnswer) -> float | None:
+    levels: Final = tuple(chain(answer.probabilities, answer.legend))
+    if not all(level.isdecimal() for level in levels):
+        return None
+    top_level: Final = max((int(level) for level in levels), default=0)
+    if top_level == 0:
+        return None
+    spread: Final = sum(
+        probability * abs(int(level) - answer.score) for level, probability in answer.probabilities.items()
+    )
+    return 1 - 2 * spread / top_level
+
+
 def _derived_confidence(answer: DecisionAnswer) -> float | None:
     match answer:
         case NoulAnswer():
             return max(answer.noul, 1 - answer.noul)
-        case ChoiceAnswer() | ScoreAnswer():
+        case ChoiceAnswer():
             return max(answer.probabilities.values(), default=None)
+        case ScoreAnswer():
+            return _score_confidence(answer)
         case BoxAnswer():
             return None
         case _:

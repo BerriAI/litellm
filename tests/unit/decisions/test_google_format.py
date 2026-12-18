@@ -22,9 +22,33 @@ _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red
         ({"type": "noul", "noul": 0.3}, 0.7),
         ({"type": "choice", "choice": "b", "probabilities": {"a": 0.2, "b": 0.5, "c": 0.3}}, 0.5),
         ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {"a": 0.4, "b": 0.6}}, 0.55),
-        ({"type": "score", "score": 0.4, "legend": {"0": "Low", "1": "High"}, "probabilities": {"0": 0.6, "1": 0.4}}, 0.6),
+        # Google's own confidence for these gemini-decision-2 score answers, observed 2026-12-18
+        (
+            {
+                "type": "score",
+                "score": 1.8988383512602605,
+                "legend": {"0": "calm", "1": "mildly annoyed", "2": "angry"},
+                "probabilities": {"0": 0.0034662256145033695, "1": 0.09422919751073273, "2": 0.9023045768747638},
+            },
+            0.8174427626758718,
+        ),
+        (
+            {
+                "type": "score",
+                "score": 0.41593999167065404,
+                "legend": {"0": "level 0", "1": "level 1", "2": "level 2", "3": "level 3", "4": "level 4"},
+                "probabilities": {
+                    "0": 0.6022358113125725,
+                    "1": 0.38171800618282775,
+                    "2": 0.01447536312749912,
+                    "3": 0.0010120182755744974,
+                    "4": 0.0005588011015261429,
+                },
+            },
+            0.749506041658879,
+        ),
     ),
-    ids=("noul", "choice", "choice_reported", "score"),
+    ids=("noul", "choice", "choice_reported", "score_3_levels", "score_5_levels"),
 )
 def test_a_missing_confidence_is_filled_the_way_google_defines_it(
     answer: Mapping[str, object], confidence: float
@@ -37,6 +61,24 @@ def test_a_missing_confidence_is_filled_the_way_google_defines_it(
 
     assert google["answers"]["q"]["confidence"] == pytest.approx(confidence)
     assert "model" not in google
+
+
+@pytest.mark.parametrize(
+    "answer",
+    (
+        {"type": "score", "score": 0, "legend": {"0": "Only"}, "probabilities": {"0": 1.0}},
+        {"type": "score", "score": 0.5, "legend": {"low": "Low", "high": "High"}, "probabilities": {"low": 0.5}},
+    ),
+    ids=("one_level", "levels_not_indexes"),
+)
+def test_a_score_answer_without_numbered_levels_to_measure_gets_no_confidence(answer: Mapping[str, object]) -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
+    )
+
+    google: Final = google_response(response)
+
+    assert "confidence" not in google["answers"]["q"]
 
 
 @pytest.mark.parametrize(
