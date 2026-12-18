@@ -7229,7 +7229,7 @@
       "promptCache": "Prompt cache alerts",
       "promptCacheDescription": "Alert when an Anthropic deployment stops reading or writing a prompt cache it used before. Needs Redis, and can take a minute to apply.",
       "adminOnly": "Only gateway admins can change these settings.",
-      "notifications": "Opt in to Performance Alerts in email or Slack settings to receive a daily summary of new findings. Email summaries go to gateway admins.",
+      "notifications": "Opt in to All, Service, or Spend Alerts in Slack settings, or to Performance Alerts in email settings, to receive a daily summary of new findings. Email summaries go to gateway admins.",
       "connections": "Manage email and Slack connections",
       "freeNote": "Model deprecation alerts are unlimited. Performance monitoring includes 5 free alerts, then requires Enterprise.",
       "enterpriseNote": "Unlimited model deprecation and performance alerts with Enterprise.",
@@ -7784,7 +7784,9 @@
         "outageAlerts": "Outage Alerts",
         "regionOutageAlerts": "Region Outage Alerts",
         "modelDeprecationWarnings": "Model Deprecation Warnings",
-        "performanceAlerts": "Performance Alerts"
+        "performanceAlerts": "All Alerts (daily summary of service and spend alerts)",
+        "serviceAlerts": "Service Alerts (daily summary of traffic spikes, failed requests, and slower responses)",
+        "spendAlerts": "Spend Alerts (daily summary of spend spikes and prompt cache misses)"
       },
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",

@@ -6930,7 +6930,7 @@
       "promptCache": "提示缓存告警",
       "promptCacheDescription": "当某个 Anthropic 部署不再读取或写入之前使用过的提示缓存时发出告警。需要 Redis，最多一分钟后生效。",
       "adminOnly": "只有网关管理员可以更改这些设置。",
-      "notifications": "在邮件或 Slack 设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
+      "notifications": "在 Slack 设置中开启全部、服务或支出告警，或在邮件设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
       "connections": "管理邮件和 Slack 连接",
       "freeNote": "模型弃用告警不限数量。性能监控包含 5 条免费告警，之后需要企业版。",
       "enterpriseNote": "企业版提供不限数量的模型弃用告警和性能告警。",
@@ -7485,7 +7485,9 @@
         "outageAlerts": "服务中断告警",
         "regionOutageAlerts": "区域中断告警",
         "modelDeprecationWarnings": "模型弃用警告",
-        "performanceAlerts": "性能告警"
+        "performanceAlerts": "全部告警（服务与支出告警的每日摘要）",
+        "serviceAlerts": "服务告警（流量激增、失败请求和响应变慢的每日摘要）",
+        "spendAlerts": "支出告警（支出激增和提示缓存未命中的每日摘要）"
       },
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
