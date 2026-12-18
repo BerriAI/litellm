@@ -8748,11 +8748,12 @@ class TestMCPServerManager:
         signed: bool,
     ) -> None:
         import litellm
+        from litellm.proxy import proxy_server
+        from litellm.proxy.auth import auth_checks
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
-        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, MCPServerAccess
 
         monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
-        monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
         mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
@@ -8767,25 +8768,31 @@ class TestMCPServerManager:
         )
         personal_key: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
         if granting_team_metadata is not None:
-            monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
-            monkeypatch.setattr(
-                MCPRequestHandler,
-                "personal_key_team_server_grants",
-                AsyncMock(
-                    return_value=(
-                        (
-                            personal_key.model_copy(
-                                update={"team_id": "team-a", "team_metadata": granting_team_metadata}
-                            ),
-                            MCPServerAccess(server_ids=("docs",)),
-                        ),
-                        (
-                            personal_key.model_copy(update={"team_id": "team-b", "team_metadata": {}}),
-                            MCPServerAccess(server_ids=("other",)),
-                        ),
-                    )
+            team: Final = LiteLLM_TeamTable(
+                team_id="team-a",
+                object_permission_id="perm-team-a",
+                metadata=granting_team_metadata,
+                object_permission=LiteLLM_ObjectPermissionTable(
+                    object_permission_id="perm-team-a", mcp_servers=[server.server_id]
                 ),
             )
+            user_api_key_cache: Final = MagicMock()
+            user_api_key_cache.async_get_cache = AsyncMock(return_value=None)
+            user_api_key_cache.async_set_cache = AsyncMock()
+            monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+            monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+            monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: False)
+            monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+            monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock())
+            monkeypatch.setattr(
+                auth_checks,
+                "get_user_object",
+                AsyncMock(return_value=LiteLLM_UserTable(user_id="alice", teams=[team.team_id])),
+            )
+            monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(return_value=team))
+            monkeypatch.setattr(auth_checks, "get_team_membership", AsyncMock(return_value=None))
+            monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", AsyncMock(return_value=True))
+            monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
         await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
 

@@ -2810,28 +2810,19 @@ class MCPRequestHandler:
     @staticmethod
     async def guardrail_auth_for_listing(user_api_key_auth: UserAPIKeyAuth, server: MCPServer) -> UserAPIKeyAuth:
         """The auth whose guardrail selections apply to listing ``server``'s tools: the caller, or for a
-        caller reaching the server only through a team's grant, a copy carrying the lowest granting
-        ``team_id`` and its metadata, the server-level pick ``attributing_source_for_server`` makes."""
-        if is_mcp_admitted_user_subject(user_api_key_auth):
-            source: Final = await MCPRequestHandler.attributing_source_for_server(user_api_key_auth, server.server_id)
-            return MCPRequestHandler._with_granting_team(user_api_key_auth, source)
+        personal key reaching the server only through a team's grant, a copy carrying the lowest granting
+        ``team_id`` and its metadata, the team ``guardrail_auth_for_call`` picks when every tool is allowed."""
         if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
             return user_api_key_auth
-        return MCPRequestHandler._with_granting_team(
-            user_api_key_auth,
-            min(
-                (
-                    granting
-                    for granting, access in await MCPRequestHandler.personal_key_team_server_grants(user_api_key_auth)
-                    if server.server_id in access.server_ids
-                ),
-                key=lambda granting: granting.team_id or "",
-                default=None,
+        source: Final = min(
+            (
+                granting
+                for granting, access in await MCPRequestHandler.personal_key_team_server_grants(user_api_key_auth)
+                if server.server_id in access.server_ids
             ),
+            key=lambda granting: granting.team_id or "",
+            default=None,
         )
-
-    @staticmethod
-    def _with_granting_team(user_api_key_auth: UserAPIKeyAuth, source: UserAPIKeyAuth | None) -> UserAPIKeyAuth:
         if source is None or not source.team_id:
             return user_api_key_auth
         return user_api_key_auth.model_copy(
