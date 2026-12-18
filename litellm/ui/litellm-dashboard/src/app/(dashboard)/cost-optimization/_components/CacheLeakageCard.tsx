@@ -26,7 +26,13 @@ interface CacheLeakageCardProps {
   activity: DailyActivityRange;
 }
 
-const SORT_COLUMNS = ["uncachedPromptTokens", "cacheHitRatio", "potentialSavings"] as const;
+const SORT_COLUMNS = [
+  "uncachedPromptTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "cacheHitRatio",
+  "potentialSavings",
+] as const;
 type SortColumn = (typeof SORT_COLUMNS)[number];
 const SORT_DIRS = ["asc", "desc"] as const;
 type SortDir = (typeof SORT_DIRS)[number];
@@ -45,6 +51,8 @@ const LEAKAGE_URL_STATE = {
 
 const NATURAL_DIR: Record<SortColumn, SortDir> = {
   uncachedPromptTokens: "desc",
+  cacheReadTokens: "desc",
+  cacheWriteTokens: "desc",
   cacheHitRatio: "asc",
   potentialSavings: "desc",
 };
@@ -159,7 +167,7 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                       : t("costOptimization.cacheLeakage.nouns.virtualKey"),
                 })}
               </CardTitle>
-              <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
+              <p className="mt-1 text-sm text-muted-foreground">
                 {t("costOptimization.cacheLeakage.description", { subject })}
               </p>
             </div>
@@ -192,6 +200,20 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                     onSort={onSort}
                   />
                   <SortableHead
+                    column="cacheReadTokens"
+                    label={t("costOptimization.cacheLeakage.columns.cacheReads.label")}
+                    info={t("costOptimization.cacheLeakage.columns.cacheReads.info")}
+                    sort={sort}
+                    onSort={onSort}
+                  />
+                  <SortableHead
+                    column="cacheWriteTokens"
+                    label={t("costOptimization.cacheLeakage.columns.cacheWrites.label")}
+                    info={t("costOptimization.cacheLeakage.columns.cacheWrites.info")}
+                    sort={sort}
+                    onSort={onSort}
+                  />
+                  <SortableHead
                     column="cacheHitRatio"
                     label={t("costOptimization.cacheLeakage.columns.cacheHitRate.label")}
                     info={t("costOptimization.cacheLeakage.columns.cacheHitRate.info")}
@@ -214,9 +236,27 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
                       {row.label}
                       {row.sublabel && <span className="ml-1 text-xs text-muted-foreground">({row.sublabel})</span>}
                     </TableCell>
-                    <TableCell className="text-right">{formatNumberWithCommas(row.uncachedPromptTokens)}</TableCell>
-                    <TableCell className="text-right">{pct(row.cacheHitRatio)}</TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right tabular-nums">
+                      <div>
+                        {t("costOptimization.cacheLeakage.uncachedOfTotal", {
+                          uncached: formatNumberWithCommas(row.uncachedPromptTokens),
+                          total: formatNumberWithCommas(row.promptTokens),
+                        })}
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        {t("costOptimization.cacheLeakage.uncachedShare", {
+                          percent: pct(row.uncachedPromptRatio),
+                        })}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {formatNumberWithCommas(row.cacheReadTokens)}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {formatNumberWithCommas(row.cacheWriteTokens)}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{pct(row.cacheHitRatio)}</TableCell>
+                    <TableCell className="text-right tabular-nums">
                       {row.potentialSavings == null ? "—" : usd(row.potentialSavings)}
                     </TableCell>
                   </TableRow>
