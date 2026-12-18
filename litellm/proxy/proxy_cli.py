@@ -775,6 +775,7 @@ class ProxyInitializationHelpers:
             "workers": max(1, num_workers),
             "interface": Interfaces.ASGI,
             "websockets": True,
+            "respawn_failed_workers": True,
         }
         if granian_runtime_threads is not None:
             kwargs["runtime_threads"] = granian_runtime_threads
