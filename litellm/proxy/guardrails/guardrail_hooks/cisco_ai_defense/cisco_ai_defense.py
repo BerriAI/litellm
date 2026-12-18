@@ -1092,7 +1092,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
             guardrail_json_response=self._sanitize_response_for_logging(
-                inspect_response, surface=context.surface, action=action
+                inspect_response, surface=context.surface, action=action, message_order=context.message_order
             ),
             request_data=request_data,
             guardrail_status=("guardrail_intervened" if action in (_ACTION_BLOCK, _ACTION_REDACT) else "success"),
@@ -1185,6 +1185,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         inspect_response: object,
         surface: str,
         action: str | None = None,
+        message_order: tuple[int, ...] = (),
     ) -> dict[str, object]:
         """Drop bulky / privacy-sensitive fields, recursing into nested dicts.
 
@@ -1194,24 +1195,47 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """
         if not is_str_keyed_dict(inspect_response):
             return {"surface": surface, **({"action": action} if action else {})}
-        sanitized: Final = cls._strip_sensitive_keys(inspect_response)
+        sanitized: Final = cls._strip_sensitive_keys(inspect_response, message_order)
         sanitized["surface"] = surface
         if action:
             sanitized["action"] = action
         return sanitized
 
     @classmethod
-    def _strip_sensitive_keys(cls, d: Mapping[str, object]) -> dict[str, object]:
+    def _strip_sensitive_keys(cls, d: Mapping[str, object], message_order: tuple[int, ...] = ()) -> dict[str, object]:
         """Recursively strip privacy-sensitive keys from a verdict dict."""
         out: Final[dict[str, object]] = {}
         for key, value in d.items():
             if key.startswith("_") or key in cls._REDACTED_LOG_KEYS:
                 continue
             if isinstance(value, dict):
-                out[key] = cls._strip_sensitive_keys(value)
+                out[key] = cls._strip_sensitive_keys(value, message_order)
+            elif key in cls._MESSAGE_FINDING_KEYS and (findings := parts_of(value)):
+                out[key] = [cls._finding_in_request_order(finding, message_order) for finding in findings]
             else:
                 out[key] = value
         return out
+
+    _MESSAGE_FINDING_KEYS = frozenset({"detected_spans", "detected_pii"})
+
+    @classmethod
+    def _finding_in_request_order(cls, finding: object, message_order: tuple[int, ...]) -> object:
+        if not is_str_keyed_dict(finding):
+            return finding
+        index: Final = finding.get("message_index")
+        position: Final = cls._message_position(index)
+        if position is None or position >= len(message_order):
+            return finding
+        request_index: Final = message_order[position]
+        return {**finding, "message_index": str(request_index) if isinstance(index, str) else request_index}
+
+    @staticmethod
+    def _message_position(index: object) -> int | None:
+        if isinstance(index, str) and index.isascii() and index.isdigit():
+            return int(index)
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            return index
+        return None
 
     # ------------------------------------------------------------------
     # Verdict extraction helpers (sanitized content + JSON-RPC errors)

@@ -2309,28 +2309,98 @@ class TestCiscoAIDefenseInstructionOrder:
     async def test_mask_reply_of_another_length_is_applied_as_is(
         self, on_flagged_action: str
     ) -> None:
-        async def outcome(messages: list[dict[str, str]]) -> object:
-            g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action=on_flagged_action)
-            data: Final = {"messages": messages}
-            cisco_resp: Final = _redact_response(
-                sanitized_messages=[{"role": "user", "content": "card [REDACTED]"}]
+        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action=on_flagged_action)
+        data: Final = {
+            "messages": [
+                {"role": "user", "content": f"card {_CARD}"},
+                {"role": "user", "content": "and the expiry"},
+                {"role": "system", "content": _ENVIRONMENT},
+            ]
+        }
+        reply: Final = [
+            {"role": "system", "content": _ENVIRONMENT},
+            {"role": "user", "content": "card [REDACTED] and the expiry"},
+        ]
+
+        with _patch_inspection_post(g, AsyncMock(return_value=_redact_response(sanitized_messages=reply))):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
             )
-            with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-                try:
-                    await g.async_pre_call_hook(
-                        user_api_key_dict=UserAPIKeyAuth(),
-                        cache=DualCache(),
-                        data=data,
-                        call_type="completion",
-                    )
-                except HTTPException as exc:
-                    return exc.status_code
-            return data["messages"]
 
-        user: Final = {"role": "user", "content": f"card {_CARD}"}
-        system: Final = {"role": "system", "content": _ENVIRONMENT}
+        assert data["messages"] == reply
 
-        assert await outcome([user, system]) == await outcome([system, user])
+    @pytest.mark.parametrize("sent_index,request_index", [("1", "0"), (1, 0)])
+    @pytest.mark.asyncio
+    async def test_logged_findings_point_at_the_request_message(
+        self, sent_index: str | int, request_index: str | int
+    ) -> None:
+        g: Final = _make_guardrail(event_hook="pre_call")
+        data: Final = _claude_code_turn(f"card {_CARD}")
+        reply: Final = _mock_inspect_response(
+            {
+                "is_safe": False,
+                "classifications": ["PRIVACY_VIOLATION"],
+                "rules": [{"rule_name": "PCI"}],
+                "detected_spans": [
+                    {"message_index": sent_index, "start_index": 5, "end_index": 24}
+                ],
+                "action": "block",
+            }
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=reply)):
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="anthropic_messages",
+                )
+
+        logged: Final = data["metadata"]["standard_logging_guardrail_information"][0]
+        assert logged["guardrail_response"]["detected_spans"] == [
+            {"message_index": request_index, "start_index": 5, "end_index": 24}
+        ]
+
+    @pytest.mark.parametrize(
+        "finding",
+        [
+            "PII_ENTITY_TYPE_CREDIT_CARD_NUMBER",
+            {"start_index": 5},
+            {"message_index": "7"},
+            {"message_index": -1},
+            {"message_index": True},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_logged_findings_without_a_sent_position_are_kept(
+        self, finding: object
+    ) -> None:
+        g: Final = _make_guardrail(event_hook="pre_call")
+        data: Final = _claude_code_turn(f"card {_CARD}")
+        reply: Final = _mock_inspect_response(
+            {
+                "is_safe": False,
+                "rules": [{"rule_name": "PCI"}],
+                "detected_pii": [finding],
+                "action": "block",
+            }
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=reply)):
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="anthropic_messages",
+                )
+
+        logged: Final = data["metadata"]["standard_logging_guardrail_information"][0]
+        assert logged["guardrail_response"]["detected_pii"] == [finding]
 
     @pytest.mark.asyncio
     async def test_post_call_sends_the_conversation_in_request_order(self) -> None:
