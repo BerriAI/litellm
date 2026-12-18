@@ -1205,7 +1205,7 @@ def _boolean_free_branches(schema: Mapping[str, JsonValue]) -> Mapping[str, Json
     return {
         keyword: [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
         for keyword in ("anyOf", "oneOf")
-        if isinstance(branches := schema.get(keyword), list)
+        if isinstance(branches := schema.get(keyword), list) and any(isinstance(branch, bool) for branch in branches)
     }
 
 

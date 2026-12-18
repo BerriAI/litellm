@@ -4283,6 +4283,14 @@ def test_build_vertex_schema_treats_boolean_subschemas_as_their_object_form(
     assert build_vertex_schema(with_boolean_subschemas) == build_vertex_schema(equivalent)
 
 
+def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written() -> None:
+    source: Final = {"description": "where", "anyOf": []}
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"source": source}})
+
+    assert built["properties"]["source"] == source
+
+
 def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
     parameters: Final = {
         "type": "object",
