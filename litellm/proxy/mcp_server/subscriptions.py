@@ -241,28 +241,24 @@ class _RelayStarter(Protocol):
     ) -> Coroutine[object, object, None]: ...
 
 
+async def _start_relay(group: TaskGroup, relay: _RelayStarter, target: SubscriptionTarget) -> SubscriptionFilter:
+    return SubscriptionFilter.model_validate(
+        await group.start(relay, target)  # pyright: ignore[reportAny]  # anyio.TaskGroup.start returns Any
+    )
+
+
 async def _start_relays(
     group: TaskGroup,
     relay: _RelayStarter,
     targets: tuple[SubscriptionTarget, ...],
 ) -> tuple[SubscriptionFilter, ...]:
-    loop: Final = asyncio.get_running_loop()
-    pending: Final[tuple[asyncio.Future[SubscriptionFilter], ...]] = tuple(loop.create_future() for _ in targets)
-    try:
-        async with anyio.create_task_group() as start_group:
-
-            async def start_relay(slot: asyncio.Future[SubscriptionFilter], target: SubscriptionTarget) -> None:
-                slot.set_result(
-                    SubscriptionFilter.model_validate(
-                        await group.start(relay, target)  # pyright: ignore[reportAny]  # anyio.TaskGroup.start returns Any
-                    )
-                )
-
-            for slot, target in zip(pending, targets, strict=True):
-                start_group.start_soon(start_relay, slot, target)
-    except BaseExceptionGroup as exc_group:
-        _raise_unwrapped_group_error(exc_group)
-    return tuple(slot.result() for slot in pending)
+    started: Final = await asyncio.gather(
+        *(_start_relay(group, relay, target) for target in targets), return_exceptions=True
+    )
+    failures: Final = tuple(item for item in started if isinstance(item, BaseException))
+    if failures:
+        _raise_unwrapped_group_error(BaseExceptionGroup("Upstream subscription relays failed to start", failures))
+    return tuple(item for item in started if isinstance(item, SubscriptionFilter))
 
 
 class _AuthorizedSession(ServerSession):

@@ -655,7 +655,7 @@ async def test_upstream_targets_started_concurrently(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
+async def test_upstream_target_startup_failure_closes_peers_after_their_handshake_and_releases_slots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from collections.abc import Awaitable, Callable
@@ -679,8 +679,9 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
     empty_gateway: Final = _ListingGateway(result=ListToolsResult(tools=[]))
     monkeypatch.setattr("litellm.proxy.mcp_server.operations.GatewayOperations", lambda: empty_gateway)
 
-    cancelled_targets: Final = asyncio.Queue[int]()
-    target_0_started: Final = asyncio.Event()
+    handshakes: Final = asyncio.Queue[int]()
+    closed_sessions: Final = asyncio.Queue[int]()
+    peer_connecting: Final = asyncio.Event()
 
     def make_client(idx: int) -> Mock:
         upstream: Final = Mock(spec=ClientSession)
@@ -694,15 +695,15 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
         ) -> None:
             _ = on_notification
             if idx == 1:
-                await target_0_started.wait()
+                await peer_connecting.wait()
                 raise MCPError(code=-32000, message="upstream handshake failed")
-            target_0_started.set()
+            peer_connecting.set()
+            await asyncio.sleep(0.05)
+            handshakes.put_nowait(idx)
             try:
-                await asyncio.sleep(10.0)
                 await connected(upstream)
-            except asyncio.CancelledError:
-                cancelled_targets.put_nowait(idx)
-                raise
+            finally:
+                closed_sessions.put_nowait(idx)
 
         client: Final = Mock(spec=MCPClient)
         client.run_with_session = AsyncMock(side_effect=run_with_session)
@@ -734,7 +735,8 @@ async def test_upstream_target_startup_failure_cancels_peers_and_releases_slots(
 
     assert exc_info.value.error.code == -32000
     assert "upstream handshake failed" in exc_info.value.error.message
-    assert not cancelled_targets.empty()
+    assert frozenset(handshakes.get_nowait() for _ in range(handshakes.qsize())) == {0, 2}
+    assert frozenset(closed_sessions.get_nowait() for _ in range(closed_sessions.qsize())) == {0, 2}
     assert service._upstream_slots.borrowed_tokens == initial_upstream_borrowed
     assert service._slots.borrowed_tokens == initial_listener_borrowed
 
