@@ -2046,3 +2046,195 @@ async def test_parse_request_body_like_route_false_keeps_the_previous_sign_in_re
     assert await read_request_body(request) == expected_read
     assert (_safe_get_request_parsed_body(request) is not None) == expected_cached
     assert await read_raw_json_body(request) == expected_raw
+
+
+_CHUNK: Final = 4096
+_OVER_THE_DEFAULT_LIMIT: Final = 1024 * 1024 + 1
+
+
+def _over_the_default_limit(text: str, encoding: str = "utf-8") -> bytes:
+    """A meteorjson-rejected JSON object larger than the default repair limit."""
+    padded: Final = f'{text}"pad": "{"x" * _OVER_THE_DEFAULT_LIMIT}", "score": NaN}}'
+    return padded.encode(encoding)
+
+
+_BINARY_TAIL: Final = b"\xff\xfe\x80\x81\x00\x01" * (_OVER_THE_DEFAULT_LIMIT // 6 + 1)
+_BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(b"\x0a\x7b" + _BINARY_TAIL, {}, id="protobuf-length-123-prefix"),
+        pytest.param(
+            b"\x0a\x7b\x08\x96\x01" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            {},
+            id="protobuf-prefix-then-varint",
+        ),
+        pytest.param(b"{\x08" + _BINARY_TAIL, {}, id="brace-then-control-byte"),
+        pytest.param(
+            b"{'a': 1, 'pad': '" + b"x" * _OVER_THE_DEFAULT_LIMIT + b"'}",
+            {},
+            id="brace-then-single-quote",
+        ),
+        pytest.param(
+            b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"
+        ),
+        pytest.param(b"{" + _BINARY_TAIL, {}, id="brace-then-binary"),
+        pytest.param(_over_the_default_limit('{"a": NaN, '), _REFUSED, id="nan-utf-8"),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, '),
+            _REFUSED,
+            id="object-key-directly-after-brace",
+        ),
+        pytest.param(
+            _over_the_default_limit('{\n  \t\r "a": 1, '),
+            _REFUSED,
+            id="whitespace-between-brace-and-key",
+        ),
+        pytest.param(
+            _over_the_default_limit(' \n\t\r{"a": 1, '),
+            _REFUSED,
+            id="whitespace-before-brace",
+        ),
+        pytest.param(
+            b"{ \n " + b"x" * _OVER_THE_DEFAULT_LIMIT + b"}",
+            {},
+            id="brace-whitespace-then-non-key-text",
+        ),
+        pytest.param(
+            b"{ }" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            _REFUSED,
+            id="brace-whitespace-close-brace",
+        ),
+        pytest.param(
+            b"{}" + b"x" * _OVER_THE_DEFAULT_LIMIT,
+            _REFUSED,
+            id="empty-object-then-trailing-bytes",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbf" + _over_the_default_limit('{"a": 1, '),
+            _REFUSED,
+            id="utf-8-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16-le"),
+            _REFUSED,
+            id="utf-16-le-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16-be"),
+            _REFUSED,
+            id="utf-16-be-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-16"),
+            _REFUSED,
+            id="utf-16-le-with-bom",
+        ),
+        pytest.param(
+            b"\xfe\xff" + _over_the_default_limit('{"a": 1, ', "utf-16-be"),
+            _REFUSED,
+            id="utf-16-be-with-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-32-le"),
+            _REFUSED,
+            id="utf-32-le-without-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit('{"a": 1, ', "utf-32"),
+            _REFUSED,
+            id="utf-32-with-bom",
+        ),
+        pytest.param(
+            _over_the_default_limit(f'{" " * (_CHUNK + 10)}{{"a": 1, '),
+            _REFUSED,
+            id="whitespace-longer-than-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(f'{_BOUNDARY_PADDING}{{"a": 1, '),
+            _REFUSED,
+            id="brace-last-byte-of-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(
+                f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '
+            ),
+            _REFUSED,
+            id="whitespace-run-after-brace-spans-a-chunk",
+        ),
+        pytest.param(
+            _over_the_default_limit(
+                f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"
+            ),
+            _REFUSED,
+            id="utf-16-brace-last-code-unit-of-a-chunk",
+        ),
+        pytest.param(
+            _BOUNDARY_PADDING.encode() + b"{\x08" + _BINARY_TAIL,
+            {},
+            id="brace-last-byte-of-a-chunk-then-control-byte",
+        ),
+    ],
+)
+async def test_sign_in_over_the_default_repair_limit_refuses_only_what_json_loads_could_read_as_an_object(
+    body: bytes, expected: Mapping[str, object] | str
+) -> None:
+    assert len(body) > 1024 * 1024
+    assert _stable(
+        await _signed_in(_request_with(body, "application/x-protobuf"))
+    ) == _stable(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/x-protobuf",
+        "application/protobuf",
+        "Multipart/Form-Data; boundary=x",
+    ],
+)
+async def test_large_binary_body_starting_like_a_json_object_is_not_refused(
+    content_type: str,
+) -> None:
+    body: Final = b"\x0a\x7b" + _BINARY_TAIL
+    request: Final = _request_with(body, content_type)
+    assert await read_request_body(request) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        pytest.param(
+            b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"
+        ),
+        pytest.param(
+            b'{"a": NaN, "pad": "' + b"x" * 80 + b'"}',
+            {"a": float("nan"), "pad": "x" * 80},
+            id="nan-at-the-limit",
+        ),
+    ],
+)
+async def test_body_at_the_repair_limit_takes_the_json_read(
+    body: bytes, expected: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        http_parsing_utils,
+        "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
+        len(body) / (1024 * 1024),
+    )
+    assert _stable(
+        await _signed_in(_request_with(body, "application/x-protobuf"))
+    ) == _stable(expected)
+
+    monkeypatch.setattr(
+        http_parsing_utils,
+        "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
+        (len(body) - 1) / (1024 * 1024),
+    )
+    over_by_one: Final = await _signed_in(_request_with(body, "application/x-protobuf"))
+    assert over_by_one == (_REFUSED if body.startswith(b'{"') else {})

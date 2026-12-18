@@ -1,14 +1,22 @@
+import json
+import logging
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from uuid import NAMESPACE_OID, uuid5
 
-_SPEND_LOGS_BLOCK: Final = re.compile(r"model\s+LiteLLM_SpendLogs\s*\{(.*?)\n\s*\}", re.DOTALL)
+_SPEND_LOGS_BLOCK: Final = re.compile(r"^[ \t]*model\s+LiteLLM_SpendLogs\s*\{(.*?)\n\s*\}", re.MULTILINE | re.DOTALL)
 _SCALAR_FIELD: Final = re.compile(r"^\s*(\w+)\s+(String|Int|Float|DateTime|Boolean)(\?)?(?=\s|$)", re.MULTILINE)
+_DATETIME_TEXT: Final = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:(?:[0-5][0-9]|60)(?:\.[0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 _MODULE_SCHEMA_PATH: Final = Path(__file__).resolve().parent.parent / "schema.prisma"
 _APP_SCHEMA_PATH: Final = Path("/app/schema.prisma")
 _EPOCH_UTC: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -69,10 +77,10 @@ def _schema_candidates() -> tuple[Path, ...]:
     )
 
 
-def _spend_log_scalar_columns(schema_path: Path) -> Mapping[str, tuple[str, bool]]:
+def _spend_log_scalar_columns(schema_path: Path) -> Mapping[str, tuple[str, bool]] | None:
     block: Final = _SPEND_LOGS_BLOCK.search(schema_path.read_text(encoding="utf-8"))
     if block is None:
-        raise RuntimeError(f"model LiteLLM_SpendLogs not found in {schema_path}")
+        return None
     return MappingProxyType(
         {field.group(1): (field.group(2), field.group(3) == "?") for field in _SCALAR_FIELD.finditer(block.group(1))}
     )
@@ -84,24 +92,60 @@ def load_spend_log_scalar_columns(
     paths: Final = _schema_candidates() if candidates is None else candidates
     for path in paths:
         try:
-            if path.is_file():
-                return _spend_log_scalar_columns(path)
+            if path.is_file() and (columns := _spend_log_scalar_columns(path)) is not None:
+                return columns
         except OSError:
             continue
+    logging.getLogger(__name__).warning("No LiteLLM_SpendLogs schema found; using fallback spend-log columns")
     return FALLBACK_SPEND_LOG_COLUMNS
 
 
 _SPEND_LOG_COLUMNS: Final = load_spend_log_scalar_columns()
 
 
+def _matches_scalar_type(value: object, column_type: str, optional: bool, containers_only: bool) -> bool:
+    if containers_only:
+        return not _is_container(value)
+    if value is None:
+        return optional
+    if isinstance(value, bool):
+        return column_type == "Boolean"
+    if column_type == "Int":
+        return isinstance(value, (int, float)) and -(1 << 31) <= value < (1 << 31)
+    if column_type == "Float":
+        return isfinite(value) if isinstance(value, float) else isinstance(value, int) and -(2**63) <= value < 2**63
+    if column_type != "DateTime":
+        return column_type == "String" and isinstance(value, str)
+    if isinstance(value, datetime):
+        return True
+    if not isinstance(value, str) or _DATETIME_TEXT.fullmatch(value) is None:
+        return False
+    try:
+        datetime.fromisoformat(value[:16])
+    except ValueError:
+        return False
+    return True
+
+
+def _as_text(value: object) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
 def _is_container(value: object) -> bool:
     return not isinstance(value, _STRING_OR_BYTES) and isinstance(value, _CONTAINER_TYPES)
 
 
-def conform_spend_log_columns(row: Mapping[str, object]) -> Mapping[str, object]:
+def _canonical_row_text(row: Mapping[str, object]) -> str:
+    """Text that is the same before and after a Redis round trip; JSON turns every key into a string first."""
+    return json.dumps(json.loads(json.dumps(dict(row), default=_as_text)), sort_keys=True)
+
+
+def conform_spend_log_columns(row: Mapping[str, object], *, containers_only: bool = False) -> Mapping[str, object]:
     replacements: Final = {
         column: None if optional else _EMPTY_BY_TYPE[column_type]
         for column, (column_type, optional) in _SPEND_LOG_COLUMNS.items()
-        if _is_container(row.get(column))
+        if column in row and not _matches_scalar_type(row[column], column_type, optional, containers_only)
     }
+    if not containers_only and "request_id" in replacements:
+        replacements["request_id"] = f"recovered-{uuid5(NAMESPACE_OID, _canonical_row_text(row))}"
     return {**row, **replacements} if replacements else row

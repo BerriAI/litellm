@@ -1,7 +1,8 @@
 import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 
@@ -210,7 +211,7 @@ def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _Unenc
     return _ParsedJsonObject(parsed)
 
 
-_JSON_WHITESPACE_BYTES: Final = b" \t\r\n"
+_WITHOUT_JSON_WHITESPACE: Final = str.maketrans("", "", " \t\r\n")
 
 
 def _json_wire_layout(body: bytes) -> tuple[int, str]:
@@ -227,23 +228,17 @@ def _json_wire_layout(body: bytes) -> tuple[int, str]:
     return 0, json.detect_encoding(body[:4])
 
 
-def _first_non_whitespace_char(chunk: bytes, encoding: str) -> str | None:
-    if encoding == "utf-8":
-        stripped_bytes: Final = chunk.lstrip(_JSON_WHITESPACE_BYTES)
-        return chr(stripped_bytes[0]) if stripped_bytes else None
-    stripped_text: Final = chunk.decode(encoding, errors="replace").lstrip(" \t\r\n")
-    return stripped_text[0] if stripped_text else None
+def _non_whitespace_chars(body: bytes) -> Iterator[str]:
+    bom_len, encoding = _json_wire_layout(body)
+    chunk_size: Final = 4096
+    for offset in range(bom_len, len(body), chunk_size):
+        text: Final = body[offset : offset + chunk_size].decode(encoding, errors="replace")
+        yield from text.translate(_WITHOUT_JSON_WHITESPACE)
 
 
 def _starts_like_json_object(body: bytes) -> bool:
-    bom_len, encoding = _json_wire_layout(body)
-    chunk_size: Final = 4096
-    non_empty: Final = (
-        first
-        for offset in range(bom_len, len(body), chunk_size)
-        if (first := _first_non_whitespace_char(body[offset : offset + chunk_size], encoding)) is not None
-    )
-    return next(non_empty, None) == "{"
+    """True iff ``json.loads`` could accept the body as an object: whitespace, ``{``, whitespace, then ``"`` or ``}``."""
+    return "".join(islice(_non_whitespace_chars(body), 2)) in ('{"', "{}")
 
 
 def _over_repair_limit(body: bytes) -> bool:
@@ -294,7 +289,7 @@ def _parse_binary_body(body: bytes) -> dict:
             return parsed
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, e))
+            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
     return {}
 
 

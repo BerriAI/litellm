@@ -533,3 +533,4 @@ async def test_oauth2_token_cache_disables_redirects_on_token_post():
 
     assert token == "tok-123"
     assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
