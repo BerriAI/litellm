@@ -617,9 +617,12 @@ def startup_catalog(monkeypatch: pytest.MonkeyPatch, peers: StartupPeers, count:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("listeners", [0, 1, 2])
-async def test_default_legacy_startup_waits_for_each_supported_catalog(
-    monkeypatch: pytest.MonkeyPatch, listeners: int
+@pytest.mark.parametrize(
+    ("listeners", "count", "shared"),
+    [(0, 2, False), (1, 2, False), (2, 2, False), (0, 4, True), (1, 2, True), (2, 2, True), (4, 4, True)],
+)
+async def test_legacy_startup_waits_for_each_supported_catalog(
+    monkeypatch: pytest.MonkeyPatch, listeners: int, count: int, shared: bool
 ) -> None:
     from collections import Counter
     from itertools import product
@@ -627,7 +630,7 @@ async def test_default_legacy_startup_waits_for_each_supported_catalog(
     import anyio
 
     peers: Final = StartupPeers(listeners)
-    initial: Final = startup_catalog(monkeypatch, peers, 2)
+    initial: Final = startup_catalog(monkeypatch, peers, count)
 
     async def authorize() -> OperationContext:
         return initial
@@ -638,7 +641,7 @@ async def test_default_legacy_startup_waits_for_each_supported_catalog(
     service: Final = subscriptions.GatewaySubscriptions()
     auth: Final = subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice")
     async with service.initializing(ctx), anyio.create_task_group() as group:
-        group.start_soon(service.legacy_session, ctx, auth)
+        group.start_soon(service.legacy_session, ctx, auth, subscriptions.StartupCatalog() if shared else None)
         with anyio.fail_after(10):
             if listeners:
                 await peers.arrived.wait()
@@ -648,10 +651,12 @@ async def test_default_legacy_startup_waits_for_each_supported_catalog(
                 peers.release.set()
                 await waiter
             await service.wait_initialized(ctx)
-        assert len(peers.peer.authorizations("initialize")) >= 2
-        pairs: Final = product(("p0.example.com", "p1.example.com"), ("tools/list", "prompts/list", "resources/list"))
+        assert len(peers.peer.authorizations("initialize")) >= count
+        pairs: Final = product(
+            (f"p{i}.example.com" for i in range(count)), ("tools/list", "prompts/list", "resources/list")
+        )
         reads: Final = Counter(peers.reads.get_nowait() for _ in range(peers.reads.qsize()))
-        assert reads == {pair: 2 * listeners for pair in pairs if listeners}
+        assert reads == {pair: (2 if shared else 2 * listeners) for pair in pairs if listeners}
         group.cancel_scope.cancel()
 
 
