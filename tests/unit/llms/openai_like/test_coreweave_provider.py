@@ -50,13 +50,15 @@ def test_coreweave_accepts_fallback_credentials_and_explicit_overrides(monkeypat
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_coreweave_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize("model", [_ROUTE, "coreweave/Qwen/Qwen4-35B-A3B", "wandb/Qwen/Qwen4-35B-A3B"])
+def test_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx.MockRouter, model: str) -> None:
+    model_id: Final = model.split("/", 1)[1]
     route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
         json={
             "id": "chatcmpl_test",
             "object": "chat.completion",
             "created": 1,
-            "model": _MODEL,
+            "model": model_id,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
             "usage": {
                 "prompt_tokens": 10,
@@ -67,17 +69,17 @@ def test_coreweave_chat_preserves_model_namespace_and_bills_cached_input(respx_m
         }
     )
     response: Final = litellm.completion(
-        model=_ROUTE, messages=[{"role": "user", "content": "Hi"}], api_key="explicit", max_completion_tokens=64
+        model=model, messages=[{"role": "user", "content": "Hi"}], api_key="explicit", max_completion_tokens=64
     )
 
     request: Final = route.calls.last.request
     assert json.loads(request.content) == {
-        "model": _MODEL,
+        "model": model_id,
         "messages": [{"role": "user", "content": "Hi"}],
         "max_tokens": 64,
     }
     assert request.headers["authorization"].split() == ["Bearer", "explicit"]
-    row: Final = litellm.model_cost[_ROUTE]
+    row: Final = litellm.model_cost[model]
     expected: Final = (
         6 * row["input_cost_per_token"] + 4 * row["cache_read_input_token_cost"] + 2 * row["output_cost_per_token"]
     )
