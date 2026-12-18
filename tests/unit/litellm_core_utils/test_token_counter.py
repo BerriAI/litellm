@@ -2557,6 +2557,23 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+@pytest.mark.parametrize("refusal", ["I cannot help with that request.", ""])
+def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str) -> None:
+    def history(part: Mapping[str, object]) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [part]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+
+    as_refusal: Final = history({"type": "refusal", "refusal": refusal})
+    as_text: Final = token_counter_new(model="gpt-4o", messages=history({"type": "text", "text": refusal}))
+
+    assert token_counter_new(model="gpt-4o", messages=as_refusal) == as_text
+    assert messages_reach_token_count(model="gpt-4o", messages=as_refusal, threshold=as_text)
+    assert not messages_reach_token_count(model="gpt-4o", messages=as_refusal, threshold=as_text + 1)
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, naming the type, so a

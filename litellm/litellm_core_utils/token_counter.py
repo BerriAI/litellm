@@ -2549,6 +2549,7 @@ def _count_anthropic_content(
 _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
     {
         "text": "text",
+        "refusal": "refusal",
         "thinking": "thinking",
         "redacted_thinking": "thinking",
         "compaction": "content",
