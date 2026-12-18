@@ -78,9 +78,9 @@ async def asystemone(
     safety_identifier: str | None = None,
     audio: DecisionsAudioClips | None = None,
     videos: DecisionsVideoClips | None = None,
-    documents: DecisionsDocumentInputs | None = None,
     images: DecisionsImages | None = None,
     assets: DecisionsAssetEntries | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,  # kwargs-ok: litellm_params forwarded by @client
 ) -> DecisionsResponse:
     call: Final = await asyncio.to_thread(
@@ -119,9 +119,9 @@ def systemone(
     safety_identifier: str | None = None,
     audio: DecisionsAudioClips | None = None,
     videos: DecisionsVideoClips | None = None,
-    documents: DecisionsDocumentInputs | None = None,
     images: DecisionsImages | None = None,
     assets: DecisionsAssetEntries | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,  # kwargs-ok: litellm_params forwarded by @client
 ) -> DecisionsResponse:
     call: Final = _prepare_systemone_call(

@@ -141,9 +141,9 @@ async def adecisions(
     extra_headers: Mapping[str, str] | None = None,
     audio: DecisionsAudioClips | None = None,
     videos: DecisionsVideoClips | None = None,
-    documents: DecisionsDocumentInputs | None = None,
     prompt_cache_key: str | None = None,
     prompt_cache_options: DecisionsPromptCacheOptions | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,
 ) -> OpenAIDecisionResponse | DecisionsResponse:
     call: Final = await asyncio.to_thread(
@@ -182,9 +182,9 @@ def decisions(
     extra_headers: Mapping[str, str] | None = None,
     audio: DecisionsAudioClips | None = None,
     videos: DecisionsVideoClips | None = None,
-    documents: DecisionsDocumentInputs | None = None,
     prompt_cache_key: str | None = None,
     prompt_cache_options: DecisionsPromptCacheOptions | None = None,
+    documents: DecisionsDocumentInputs | None = None,
     **kwargs: object,
 ) -> OpenAIDecisionResponse | DecisionsResponse:
     call: Final = _prepare_decisions_call(

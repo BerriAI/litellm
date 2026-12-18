@@ -470,17 +470,20 @@ def deployment_refuses_media(
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
     canonical_model: Final = provider_config.canonical_model(model)
     deployment: Final = _DeploymentCapabilities.model_validate(model_info)
+    takes_audio: Final = audio and _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_videos: Final = videos and _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment)
     takes_pdf: Final = _takes_pdf(provider_config, canonical_model, custom_llm_provider, deployment)
     if drops_params and decision_input is not None:
         headers: Final = decisions_outbound_headers(call_kwargs.get("extra_headers"), custom_llm_provider, call_kwargs)
         return _leaves_no_input(
             _with_images_surely_kept(
                 _supported_input(decision_input, provider_config, headers, supports_pdf=takes_pdf), provider_config
-            )
+            ),
+            has_top_level_media=takes_audio or takes_videos or (documents and takes_pdf),
         )
     return (
-        (audio and not _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment))
-        or (videos and not _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment))
+        (audio and not takes_audio)
+        or (videos and not takes_videos)
         or ((documents or file_input) and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
     )
@@ -666,8 +669,10 @@ def _without_unsupported_params(
     )
 
 
-def _leaves_no_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> bool:
-    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages
+def _leaves_no_input(
+    decision_input: DecisionsIRState | DecisionsIRMessages, *, has_top_level_media: bool = False
+) -> bool:
+    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages and not has_top_level_media
 
 
 def _without_malformed_images(
@@ -677,7 +682,9 @@ def _without_malformed_images(
     if not malformed:
         return ir_request
     well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
-    if not drops_params or _leaves_no_input(well_formed.input):
+    if not drops_params or _leaves_no_input(
+        well_formed.input, has_top_level_media=bool(well_formed.audio or well_formed.videos or well_formed.documents)
+    ):
         return _MalformedImages(count=malformed)
     return well_formed
 
@@ -696,7 +703,9 @@ def _provider_ir_request(
     if not _drops_params(kwargs):
         return _UnsupportedParams(names=unsupported)
     supported: Final = _without_unsupported_params(ir_request, provider_config, headers, support)
-    if _leaves_no_input(supported.input):
+    if _leaves_no_input(
+        supported.input, has_top_level_media=bool(supported.audio or supported.videos or supported.documents)
+    ):
         return _NothingLeftAfterDrop(names=unsupported, missing="input to decide on")
     if not supported.questions:
         return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")

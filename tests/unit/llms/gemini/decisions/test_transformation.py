@@ -377,7 +377,10 @@ def test_message_captions_keep_their_position_next_to_each_image() -> None:
         ("systemone", {"state": "cracked mug", "questions": {"damaged": {"type": "noul", "instructions": "Damaged?"}}}),
         (
             "decisions",
-            {"input": "cracked mug", "questions": [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}]},
+            {
+                "input": "cracked mug",
+                "questions": [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}],
+            },
         ),
     ],
     ids=("systemone", "decisions"),
@@ -546,9 +549,7 @@ def test_router_media_filter_recognizes_input_file_and_documents() -> None:
         is False
     )
     assert (
-        deployment_refuses_media(
-            "gpt-6-luna", "openai", {}, {}, audio=False, videos=False, decision_input=parsed_input
-        )
+        deployment_refuses_media("gpt-6-luna", "openai", {}, {}, audio=False, videos=False, decision_input=parsed_input)
         is True
     )
     assert (
@@ -575,3 +576,60 @@ def test_router_media_filter_recognizes_input_file_and_documents() -> None:
         )
         is True
     )
+
+
+def test_drop_params_keeps_request_when_supported_pdf_documents_survive() -> None:
+    from litellm.decisions.call import deployment_refuses_media, prepare_call, routed_decision_input
+    from litellm.decisions.call import OpenAIDecisionRequestFields
+
+    json_only_input: Final = [{"role": "user", "content": [{"type": "input_json", "data": {"amount": 42}}]}]
+    parsed_input: Final = routed_decision_input(json_only_input)
+    assert parsed_input is not None
+    assert (
+        deployment_refuses_media(
+            "gemini-decision-2",
+            "gemini",
+            {},
+            {"drop_params": True},
+            audio=False,
+            videos=False,
+            documents=True,
+            decision_input=parsed_input,
+        )
+        is False
+    )
+
+    prepared: Final = prepare_call(
+        model="gemini/gemini-decision-2",
+        fields=OpenAIDecisionRequestFields(
+            input=json_only_input,
+            questions=[{"type": "predicate", "name": "ok", "instructions": "Valid?"}],
+            documents=["data:application/pdf;base64,JVBERi0="],
+        ),
+        safety_identifier=None,
+        api_key="test-key",
+        api_base=None,
+        timeout=None,
+        custom_llm_provider=None,
+        extra_headers=None,
+        kwargs={"drop_params": True},
+    )
+    transformed: Final = prepared.provider_config.transform_decisions_request(
+        prepared.model, prepared.ir_request, prepared.custom_llm_provider
+    )
+    assert isinstance(transformed, Mapping)
+    assert transformed["input"] == ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},)
+
+
+def test_public_sdk_functions_append_documents_after_existing_parameters() -> None:
+    import inspect
+
+    from litellm.decisions.main import adecisions, decisions
+    from litellm.systemone.main import asystemone, systemone
+
+    for fn in (systemone, asystemone):
+        params = list(inspect.signature(fn).parameters)
+        assert params.index("assets") < params.index("documents"), params
+    for fn in (decisions, adecisions):
+        params = list(inspect.signature(fn).parameters)
+        assert params.index("prompt_cache_options") < params.index("documents"), params
