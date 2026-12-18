@@ -114,13 +114,22 @@ def build_web_search_call(
     )
 
 
+_REQUEST_INPUT_ITEMS: Final = TypeAdapter(list[object])
+
+
 def _requested_web_search_action(request_input: object, call_id: str) -> Action | None:
-    items: Final = request_input if isinstance(request_input, Sequence) and not isinstance(request_input, str) else ()
+    try:
+        items: Final = _REQUEST_INPUT_ITEMS.validate_python(request_input)
+    except ValidationError:
+        return None
     for item in items:
-        if isinstance(item, Mapping) and item.get("type") == "web_search_call" and item.get("id") == call_id:
-            try:
-                return ResponseFunctionWebSearch.model_validate(item).action
-            except ValidationError:
+        match item:
+            case {"type": "web_search_call", "id": str() as item_id} if item_id == call_id:
+                try:
+                    return ResponseFunctionWebSearch.model_validate(item).action
+                except ValidationError:
+                    continue
+            case _:
                 continue
     return None
 
