@@ -19,7 +19,10 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.common_utils import (
+    converted_system_turn_separated_from_neighbours,
+    system_without_claude_code_billing_header,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
@@ -43,6 +46,7 @@ from litellm.llms.anthropic.messages.utils import (
     unset_reasoning_effort,
 )
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_capability_model,
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
@@ -197,6 +201,8 @@ from litellm.llms.anthropic.messages.context_management import (
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     convert_mid_conversation_system_turns,
     is_system_role_message,
+    system_role_message_as_user,
+    system_turns_after_tool_results,
 )
 from litellm.llms.anthropic.messages.native.utils import (
     anthropic_refusal_stop_details,
@@ -281,6 +287,23 @@ def target_supports_mid_conversation_system(model: str | None, custom_llm_provid
     if not model:
         return False
     return supports_mid_conversation_system(model=model, custom_llm_provider=custom_llm_provider)
+
+
+def _merges_adjacent_user_turns(model: str | None, custom_llm_provider: str | None) -> bool:
+    return bool(model) and custom_llm_provider == "bedrock" and BedrockModelInfo.get_bedrock_route(model) == "converse"
+
+
+def _converted_mid_conversation_system_turns(
+    messages: Sequence[Mapping[str, object]], model: str | None, custom_llm_provider: str | None
+) -> tuple[Mapping[str, object], ...]:
+    if not _merges_adjacent_user_turns(model, custom_llm_provider):
+        return convert_mid_conversation_system_turns(messages)
+    return tuple(
+        converted_system_turn_separated_from_neighbours(system_role_message_as_user(m))
+        if is_system_role_message(m)
+        else m
+        for m in system_turns_after_tool_results(messages)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -684,7 +707,10 @@ class LiteLLMAnthropicMessagesAdapter:
         ordered_messages: Final = (
             replayable_messages
             if keeps_midturn_system
-            else (*replayable_messages[:leading_count], *convert_mid_conversation_system_turns(trailing_messages))
+            else (
+                *replayable_messages[:leading_count],
+                *_converted_mid_conversation_system_turns(trailing_messages, model, custom_llm_provider),
+            )
         )
         for m in ordered_messages:
             user_message: ChatCompletionUserMessage | None = None

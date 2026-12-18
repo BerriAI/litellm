@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_file_ids_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    CONVERTED_SYSTEM_NOTE,
     anthropic_tool_search_result,
     find_anthropic_server_tool_result,
     message_field,
@@ -3581,3 +3582,43 @@ def supports_per_turn_effort(model: str, custom_llm_provider: str, litellm_param
             return declared
         case _:
             return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_effort", custom_llm_provider)
+
+
+def _text_of(block: object) -> str | None:
+    return string_field(block, "text") if message_field(block, "type") == "text" else None
+
+
+def _with_text(block: object, text: str) -> object:
+    fields: Final = validated_object_mapping(block)
+    return block if fields is None else {**fields, "text": text}
+
+
+def _with_blank_line_after_last_text(blocks: Sequence[object]) -> tuple[object, ...]:
+    last_sent: Final = max(
+        (index for index, block in enumerate(blocks) if (_text_of(block) or "").strip()), default=None
+    )
+    if last_sent is None:
+        return tuple(blocks)
+    return (
+        *blocks[:last_sent],
+        _with_text(blocks[last_sent], f"{_text_of(blocks[last_sent])}\n\n"),
+        *blocks[last_sent + 1 :],
+    )
+
+
+def converted_system_turn_separated_from_neighbours(turn: Mapping[str, object]) -> Mapping[str, object]:
+    """Blank lines around the operator note and after the system text of a converted system turn.
+
+    The target merges the turn into the user turns next to it, and without them the model reads
+    the user's text, the note, and the system text as one run-on string.
+    """
+    blocks: Final = parts_of(turn.get("content"))
+    if turn.get("role") != "user" or not blocks or _text_of(blocks[0]) != CONVERTED_SYSTEM_NOTE:
+        return turn
+    return {
+        **turn,
+        "content": [
+            _with_text(blocks[0], f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n"),
+            *_with_blank_line_after_last_text(blocks[1:]),
+        ],
+    }

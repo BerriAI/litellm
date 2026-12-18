@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict
 # tests are executed from any working directory.
 import litellm
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -1520,8 +1523,11 @@ def test_chat_unflagged_model_converts_mid_conversation_system_instead_of_hoisti
     assert result["system"] == [{"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral"}}]
     assert [m["role"] for m in result["messages"]] == ["user", "assistant", "user", "assistant", "user"]
     texts = [b["text"] for b in result["messages"][2]["content"] if b.get("type") == "text"]
-    assert texts[0] == "Second question"
-    assert texts[-1] == "<system-reminder>Answer with exactly one word.</system-reminder>"
+    assert texts == [
+        "Second question",
+        f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n",
+        "<system-reminder>Answer with exactly one word.</system-reminder>\n\n",
+    ]
 
 
 def test_chat_flagged_model_keeps_mid_conversation_system_role_in_place(local_model_cost_map):

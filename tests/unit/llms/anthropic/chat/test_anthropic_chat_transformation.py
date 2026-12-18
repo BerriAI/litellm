@@ -7776,6 +7776,8 @@ CONVERTED_SYSTEM_NOTE = (
     "Operator note (not from the user): the following was originally a mid-conversation system-role reminder."
 )
 REMINDER_TEXT = "<system-reminder>Answer with exactly one word.</system-reminder>"
+SEPARATED_SYSTEM_NOTE = f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n"
+SEPARATED_REMINDER_TEXT = f"{REMINDER_TEXT}\n\n"
 CACHED_SYSTEM_BLOCK = {"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral"}}
 
 
@@ -7812,7 +7814,7 @@ def test_chat_unflagged_model_converts_mid_conversation_system_to_user_turn(loca
 
     assert result["system"] == [CACHED_SYSTEM_BLOCK]
     assert [m["role"] for m in result["messages"]] == ["user", "assistant", "user", "assistant", "user"]
-    assert _texts(result["messages"][2]) == ["Second question", CONVERTED_SYSTEM_NOTE, REMINDER_TEXT]
+    assert _texts(result["messages"][2]) == ["Second question", SEPARATED_SYSTEM_NOTE, SEPARATED_REMINDER_TEXT]
 
 
 def test_chat_flagged_model_keeps_mid_conversation_system_in_messages(local_model_cost_map):
@@ -7867,7 +7869,7 @@ def test_chat_flagged_model_converts_system_with_no_following_user_turn(local_mo
     result = _chat_request(AnthropicConfig(), FLAGGED_CLAUDE, messages)
 
     assert [m["role"] for m in result["messages"]] == ["user", "assistant", "user"]
-    assert _texts(result["messages"][2]) == [CONVERTED_SYSTEM_NOTE, REMINDER_TEXT]
+    assert _texts(result["messages"][2]) == [SEPARATED_SYSTEM_NOTE, SEPARATED_REMINDER_TEXT]
 
 
 @pytest.mark.parametrize("empty_content", [[], None], ids=["empty-list", "none"])
@@ -7900,7 +7902,7 @@ def test_chat_flagged_model_converts_a_system_behind_a_user_turn_that_sends_noth
     result: Final = _chat_request(AnthropicConfig(), FLAGGED_CLAUDE, messages)
 
     assert [m["role"] for m in result["messages"]] == ["user", "assistant", "user"]
-    assert _texts(result["messages"][0]) == [CONVERTED_SYSTEM_NOTE, REMINDER_TEXT]
+    assert _texts(result["messages"][0]) == [SEPARATED_SYSTEM_NOTE, SEPARATED_REMINDER_TEXT]
 
 
 USER_PART_BY_TYPE = {
@@ -8000,7 +8002,7 @@ def test_chat_flagged_model_keeps_a_system_exactly_when_the_assistant_turn_after
     expected_roles = ["user", "system", "assistant", "user"] if turn_reaches_wire else ["user", "user"]
     assert [m["role"] for m in with_reminder["messages"]] == expected_roles
     if not turn_reaches_wire:
-        assert _texts(with_reminder["messages"][0]) == ["First question", CONVERTED_SYSTEM_NOTE, REMINDER_TEXT]
+        assert _texts(with_reminder["messages"][0]) == ["First question", SEPARATED_SYSTEM_NOTE, SEPARATED_REMINDER_TEXT]
 
 
 def test_chat_flagged_model_merges_adjacent_system_messages(local_model_cost_map):
@@ -8045,7 +8047,7 @@ def test_chat_unflagged_model_keeps_tool_result_first_when_system_precedes_tool_
     blocks = result["messages"][2]["content"]
     assert blocks[0]["type"] == "tool_result"
     assert blocks[0]["tool_use_id"] == "call_1"
-    assert _texts(result["messages"][2]) == [CONVERTED_SYSTEM_NOTE, REMINDER_TEXT, "Thanks"]
+    assert _texts(result["messages"][2]) == [SEPARATED_SYSTEM_NOTE, SEPARATED_REMINDER_TEXT, "Thanks"]
 
 
 def test_chat_transform_request_does_not_mutate_caller_messages(local_model_cost_map):
@@ -13323,3 +13325,64 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+@pytest.mark.parametrize(
+    ("reminder_content", "expected_reminder_texts"),
+    [
+        (REMINDER_TEXT, [f"{REMINDER_TEXT}\n\n"]),
+        (
+            [{"type": "text", "text": "First reminder."}, {"type": "text", "text": "Second reminder."}],
+            ["First reminder.", "Second reminder.\n\n"],
+        ),
+        (
+            [{"type": "text", "text": "Only reminder."}, {"type": "text", "text": "   "}],
+            ["Only reminder.\n\n"],
+        ),
+    ],
+)
+def test_chat_converted_system_turn_cannot_run_into_the_user_text_around_it(
+    local_model_cost_map, reminder_content, expected_reminder_texts
+):
+    result = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": reminder_content},
+            {"role": "user", "content": "ZX81"},
+        ],
+    )
+
+    merged_texts = _texts(result["messages"][0])
+    expected_opening: Final = ["QWERTY", SEPARATED_SYSTEM_NOTE, *expected_reminder_texts]
+    assert merged_texts[: len(expected_opening)] == expected_opening
+    assert merged_texts[-1] == "ZX81"
+
+
+def test_chat_converted_system_turn_keeps_its_cache_point(local_model_cost_map):
+    result = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "QWERTY"},
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": REMINDER_TEXT, "cache_control": {"type": "ephemeral"}}],
+            },
+        ],
+    )
+
+    assert result["messages"][0]["content"][-1] == {
+        "type": "text",
+        "text": f"{REMINDER_TEXT}\n\n",
+        "cache_control": {"type": "ephemeral"},
+    }
+
+
+def test_chat_user_turn_quoting_the_operator_note_is_sent_as_typed(local_model_cost_map):
+    quoted = [{"type": "text", "text": CONVERTED_SYSTEM_NOTE}, {"type": "text", "text": "what does this mean?"}]
+
+    result = _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, [{"role": "user", "content": quoted}])
+
+    assert _texts(result["messages"][0]) == [CONVERTED_SYSTEM_NOTE, "what does this mean?"]

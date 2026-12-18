@@ -160,6 +160,7 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    converted_system_turn_separated_from_neighbours,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
@@ -220,6 +221,20 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+
+
+def _with_converted_system_turns_separated(
+    placed: Sequence[AllMessageValues], *, sent: Sequence[AllMessageValues]
+) -> tuple[AllMessageValues, ...]:
+    sent_ids: Final = frozenset(map(id, sent))
+    return tuple(
+        message
+        if id(message) in sent_ids
+        else cast(  # cast-ok: only the text of a converted user turn changes
+            AllMessageValues, converted_system_turn_separated_from_neighbours(message)
+        )
+        for message in placed
+    )
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -2932,11 +2947,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if len(anthropic_system_message_list) > 0:
             optional_params["system"] = anthropic_system_message_list
         try:
-            conversation: Final = place_mid_conversation_system(
-                later_messages,
-                supports_mid_conversation_system=supports_mid_conversation_system(
-                    model=model, custom_llm_provider=self.custom_llm_provider
+            conversation: Final = _with_converted_system_turns_separated(
+                place_mid_conversation_system(
+                    later_messages,
+                    supports_mid_conversation_system=supports_mid_conversation_system(
+                        model=model, custom_llm_provider=self.custom_llm_provider
+                    ),
                 ),
+                sent=later_messages,
             )
         except TypeError as error:
             field_error: Final = non_string_message_field_error(messages, error)

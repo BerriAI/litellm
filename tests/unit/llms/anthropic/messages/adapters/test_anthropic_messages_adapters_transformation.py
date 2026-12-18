@@ -7637,3 +7637,59 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+_CONVERSE_CLAUDE = "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("system_content", "expected_system_texts"),
+    [
+        ("Use the corrected result.", ["Use the corrected result.\n\n"]),
+        (
+            [{"type": "text", "text": "First correction."}, {"type": "text", "text": "Second correction."}],
+            ["First correction.", "Second correction.\n\n"],
+        ),
+        (
+            [{"type": "text", "text": "Only correction."}, {"type": "text", "text": "   "}],
+            ["Only correction.\n\n", "   "],
+        ),
+    ],
+)
+def test_midturn_system_converted_for_bedrock_converse_cannot_run_into_the_user_turns_it_merges_with(
+    system_content, expected_system_texts
+):
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": "ZX81"},
+        ],
+        model=_CONVERSE_CLAUDE,
+        custom_llm_provider="bedrock",
+    )
+
+    assert [block["text"] for block in result[1]["content"]] == [
+        f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n",
+        *expected_system_texts,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gpt-4o", "openai"), ("gemini/gemini-2.5-flash", "gemini"), (_CONVERSE_CLAUDE, None)],
+)
+def test_midturn_system_converted_for_other_targets_is_sent_as_before(model, custom_llm_provider):
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": "Use the corrected result."},
+        ],
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert result[1]["content"] == [
+        {"type": "text", "text": CONVERTED_SYSTEM_NOTE},
+        {"type": "text", "text": "Use the corrected result."},
+    ]
