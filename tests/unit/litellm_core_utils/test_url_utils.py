@@ -922,6 +922,35 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
     assert [req.extensions.get("sni_hostname") for req in captured] == ["cdn.example", "cdn.example"]
 
 
+@pytest.mark.parametrize("ssl_verify", [True, False])
+def test_sync_pdf_probe_preserves_the_hostname_for_validated_urls(
+    monkeypatch: pytest.MonkeyPatch, mock_dns_public: None, ssl_verify: bool
+) -> None:
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.litellm_core_utils.prompt_templates import image_handling
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(litellm, "ssl_verify", ssl_verify)
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+    monkeypatch.setattr(image_handling, "pdf_probe_verdicts", InMemoryCache())
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(206, content=b"%PDF-1.5", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        assert image_handling.serves_pdf("https://docs.example/report.pdf")
+
+    assert len(captured) == 1
+    assert captured[0].headers["range"] == "bytes=0-1023"
+    assert captured[0].headers["host"] == "docs.example"
+    assert captured[0].extensions.get("sni_hostname") == (None if ssl_verify else "docs.example")
+
+
 def test_sni_hop_options_skips_sni_when_client_uses_https_proxy() -> None:
     with httpx.Client(proxy="https://proxy.example:8443") as proxied:
         extensions, rewritten = url_utils._sni_hop_options(
