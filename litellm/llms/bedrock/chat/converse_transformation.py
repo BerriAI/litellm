@@ -168,7 +168,7 @@ from litellm.utils import (
     token_counter,
 )
 
-from ..application_inference_profile import found_claude_profile_model
+from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -2916,10 +2916,9 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
         missing_thinking_betas: Final = (
-            tuple(beta for beta in thinking_betas if beta not in client_beta_list)
-            if base_model.startswith("anthropic")
-            else ()
+            tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )
         anthropic_beta_list: Final = [*client_beta_list, *eager_beta, *missing_thinking_betas]
 
@@ -3032,8 +3031,11 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        if anthropic_beta_list and base_model.startswith("anthropic"):
-            additional_request_params["anthropic_beta"] = anthropic_beta_list
+        sent_betas: Final = (
+            anthropic_beta_list if base_model.startswith("anthropic") else list(thinking_betas) if fronts_claude else []
+        )
+        if sent_betas:
+            additional_request_params["anthropic_beta"] = sent_betas
 
         return bedrock_tools, anthropic_beta_list
 

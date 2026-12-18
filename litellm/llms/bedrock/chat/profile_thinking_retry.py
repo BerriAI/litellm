@@ -123,8 +123,10 @@ def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: s
         return _with_adaptive_thinking(ctx.optional_params_for_model_info(model_info), ctx)
 
     params: Final = remap(deployment_model_info(ctx.litellm_params))
+    found_base_model: Final = {} if claude_model is None else {"base_model": claude_model}
     return replace(
         ctx,
+        litellm_params={**ctx.litellm_params, **found_base_model},
         optional_params=dict(params),
         unnarrowed_optional_params=dict(params),
         optional_params_for_model_info=remap,
@@ -138,9 +140,12 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     effort: Final = _output_config_effort(ctx.request_params.get("reasoning_effort"))
     output_config: Final = as_str_mapping(params.get("output_config")) or {}
     drop_params: Final = drops_unsupported_params(ctx.litellm_params.get("drop_params"))
+    effort_display: Final = (
+        {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
+    )
     return {
         **params,
-        "thinking": adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params),
+        "thinking": {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
 

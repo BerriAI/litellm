@@ -20,6 +20,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
 
 ACCOUNT: Final = "123456789012"
 REGION: Final = "us-east-1"
@@ -50,6 +51,13 @@ BUDGET_THINKING_REJECTION: Final = (
     r'{"message":"The model returned the following errors: \"thinking.type.enabled\" is not supported for this '
     r'model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}'
 )
+WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
 NATIVE_OUTPUT_REJECTION: Final = b'{"message":"compilation exceeded limits: Schema is too complex"}'
 JSON_SCHEMA_RESPONSE_FORMAT: Final = {
     "type": "json_schema",
@@ -239,6 +247,10 @@ def _adaptive(effort: str | None) -> Mapping[str, object]:
     return {"thinking": {"type": "adaptive"}, **({"output_config": {"effort": effort}} if effort else {})}
 
 
+def _summarized(effort: str) -> Mapping[str, object]:
+    return {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": effort}}
+
+
 def _warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(
         record.getMessage()
@@ -315,7 +327,7 @@ def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_with_
     ("thinking_params", "retried_fields"),
     [
         *(
-            pytest.param({"reasoning_effort": effort}, _adaptive(output_effort), id=effort)
+            pytest.param({"reasoning_effort": effort}, _summarized(output_effort), id=effort)
             for effort, output_effort in (
                 ("minimal", "low"),
                 ("low", "low"),
@@ -336,7 +348,7 @@ def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_with_
         ),
         pytest.param(
             {"reasoning_effort": "high", "output_config": {"effort": "low"}},
-            _adaptive("low"),
+            _summarized("low"),
             id="caller_output_config_effort_wins",
         ),
     ],
@@ -374,6 +386,45 @@ def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: re
     assert _thinking_of(retry) == {"type": "adaptive", "display": "summarized", "block_binding": block_binding}
 
 
+@pytest.mark.parametrize("lookup_answer", [_control_plane, _deny], ids=["found", "denied"])
+def test_retry_on_a_rejecting_profile_sends_the_beta_its_block_binding_needs(
+    router: respx.MockRouter, lookup_answer: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    bedrock: Final = _bedrock(router, lookup_answer)
+    thinking: Final = {"type": "enabled", "budget_tokens": 2048, "block_binding": {"prefix_mismatch_behavior": "error"}}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking})
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"thinking": thinking})
+
+    first, retry, named = bedrock.bodies()
+    named_betas: Final = _model_fields(named).get("anthropic_beta")
+    assert isinstance(named_betas, list) and ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in named_betas
+    assert "anthropic_beta" not in _model_fields(first)
+    assert _model_fields(retry).get("anthropic_beta") == named_betas
+    assert bedrock.statuses() == (400, 200, 200)
+    if lookup_answer is _control_plane:
+        assert retry == named
+
+
+@pytest.mark.parametrize(
+    "tool_params",
+    [
+        pytest.param({"tools": [WEATHER_TOOL], "parallel_tool_calls": False}, id="parallel_tool_calls_off"),
+        pytest.param({"tools": [{**WEATHER_TOOL, "eager_input_streaming": True}]}, id="eager_input_streaming"),
+    ],
+)
+def test_retry_as_the_found_model_sends_the_tool_settings_the_named_model_gets(
+    router: respx.MockRouter, tool_params: Mapping[str, object]
+) -> None:
+    bedrock: Final = _bedrock(router)
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"reasoning_effort": "high", **tool_params})
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"reasoning_effort": "high", **tool_params})
+
+    _, retry, named = bedrock.bodies()
+    assert retry == named
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_denied_lookup_warns_once_while_later_requests_go_straight_to_adaptive_thinking(
     router: respx.MockRouter, caplog: pytest.LogCaptureFixture, asynchronous: bool
@@ -388,7 +439,7 @@ def test_denied_lookup_warns_once_while_later_requests_go_straight_to_adaptive_t
 
     assert answers == ("hi", "hi", "hi")
     assert bedrock.statuses() == (400, 200, 200, 200)
-    assert tuple(_model_fields(body) for body in bedrock.bodies()[1:]) == tuple(_adaptive("high") for _ in range(3))
+    assert tuple(_model_fields(body) for body in bedrock.bodies()[1:]) == tuple(_summarized("high") for _ in range(3))
     (warning,) = _warnings(caplog)
     assert HAIKU_PROFILE_ARN in warning
     assert "HTTP 403" in warning
@@ -416,7 +467,7 @@ def test_lookup_that_finds_no_claude_model_retries_with_adaptive_thinking(
     )
 
     _, retry = bedrock.bodies()
-    assert _model_fields(retry) == _adaptive("high")
+    assert _model_fields(retry) == _summarized("high")
     assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (400, 200), 1)
 
 
@@ -449,7 +500,7 @@ def test_deployment_on_its_own_runtime_endpoint_retries_with_adaptive_thinking_a
     )
 
     _, retry = bedrock.bodies()
-    assert _model_fields(retry) == _adaptive("high")
+    assert _model_fields(retry) == _summarized("high")
     assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (400, 200), 0)
 
 
@@ -762,7 +813,7 @@ def test_role_session_tagged_from_the_request_metadata_looks_up_with_its_own_cre
 
     _, denied_retry, permitted, named = bedrock.bodies()
     assert answers == ("hi", "hi")
-    assert _model_fields(denied_retry) == _adaptive("high")
+    assert _model_fields(denied_retry) == _summarized("high")
     assert permitted == named
     assert [
         call.request.headers["authorization"].partition("Credential=")[2].partition("/")[0]
@@ -793,7 +844,7 @@ def test_responses_api_reasoning_effort_carries_into_the_retry(
     assert _thinking_of(first) == {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}
     assert bedrock.statuses() == (400, 200, 200)
     if denied:
-        assert _model_fields(retry) == _adaptive("low")
+        assert _model_fields(retry) == _model_fields(named)
     else:
         assert retry == named
 
