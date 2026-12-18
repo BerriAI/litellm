@@ -45,3 +45,43 @@ The same model list can be used in a proxy YAML configuration, with token values
 This route rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. It only sends its token to Anthropic's official HTTPS Messages endpoint. Explicitly passed OAuth tokens take precedence over the subscription environment variable. Ordinary `anthropic/` deployments retain their existing authentication and pricing behavior
 
 Included subscription requests have no per-token API cost in LiteLLM. This is marginal token accounting, not an assertion that the subscription itself is free. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
+
+## Claude Code through the gateway
+
+For an actual Claude Code client, forward its client headers and keep the gateway model name equal to the model you select in Claude Code
+
+```yaml
+model_list:
+  - model_name: claude-sonnet-5-5
+    litellm_params:
+      model: claude_subscription/claude-sonnet-5-5
+      api_key: os.environ/CLAUDE_SUBSCRIPTION_PRIMARY
+      order: 1
+  - model_name: claude-sonnet-5-5
+    litellm_params:
+      model: claude_subscription/claude-sonnet-5-5
+      api_key: os.environ/CLAUDE_SUBSCRIPTION_SECONDARY
+      order: 2
+router_settings:
+  num_retries: 2
+  allowed_fails: 0
+  cooldown_time: 60
+  retry_after: 0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  forward_client_headers_to_llm_api: true
+```
+
+Start the proxy with that configuration, then start Claude Code against it
+
+```bash
+litellm --config config.yaml --host 127.0.0.1 --port 4000
+ANTHROPIC_API_KEY= \
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000 \
+ANTHROPIC_AUTH_TOKEN="$LITELLM_MASTER_KEY" \
+claude --model claude-sonnet-5-5
+```
+
+The gateway key authenticates Claude Code to LiteLLM. Each deployment's OAuth token authenticates LiteLLM to Anthropic. Only the configured subscription accounts can receive upstream requests
+
+Live validation used the official Claude Code client through the Messages endpoint. The same accounts rejected plain OAuth API probes with HTTP 429 while accepting the actual client. Protocol compatibility does not establish that an arbitrary third-party client is eligible for subscription inference
