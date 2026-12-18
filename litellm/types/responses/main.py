@@ -114,6 +114,39 @@ def build_web_search_call(
     )
 
 
+def prior_web_search_calls(request_input: object) -> dict[str, ResponseFunctionWebSearch]:
+    if not isinstance(request_input, Sequence) or isinstance(request_input, (str, bytes)):
+        return {}
+    calls: Final[dict[str, ResponseFunctionWebSearch]] = {}
+    for item in request_input:
+        if not isinstance(item, Mapping) or item.get("type") != "web_search_call":
+            continue
+        try:
+            parsed: Final = ResponseFunctionWebSearch.model_validate(item)
+        except ValidationError:
+            continue
+        calls[parsed.id] = parsed
+    return calls
+
+
+def with_prior_web_search_action(
+    call: ResponseFunctionWebSearch,
+    prior_calls: Mapping[str, ResponseFunctionWebSearch],
+) -> ResponseFunctionWebSearch:
+    prior: Final = prior_calls.get(call.id)
+    if prior is None:
+        return call
+    match call.action, prior.action:
+        case ActionSearch(query=""), ActionSearch(query=str() as query, queries=queries) if query:
+            return call.model_copy(
+                update={"action": call.action.model_copy(update={"query": query, "queries": list(queries or (query,))})}
+            )
+        case ActionOpenPage(url=None), ActionOpenPage(url=str() as url) if url:
+            return call.model_copy(update={"action": call.action.model_copy(update={"url": url})})
+        case _:
+            return call
+
+
 def web_search_call_tool_id(call_id: str) -> str | None:
     tool_id: Final = call_id.removeprefix(WEB_SEARCH_CALL_ID_PREFIX)
     return None if tool_id == call_id else tool_id

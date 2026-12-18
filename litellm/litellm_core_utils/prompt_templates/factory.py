@@ -2461,6 +2461,40 @@ def _paused_turn_replay(
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
+def _deferred_server_tool_results(
+    provider_specific_fields: Mapping[str, object],
+    emitted_tool_invokes: Sequence[object],
+    answered_tool_ids: Container[str],
+    existing_blocks: Sequence[object] = (),
+) -> tuple[dict[str, object], ...]:
+    emitted_ids: Final = frozenset(
+        tool_use_id
+        for block in (*emitted_tool_invokes, *existing_blocks)
+        if isinstance(block, Mapping)
+        and _is_server_tool_result(block)
+        and isinstance((tool_use_id := block.get("tool_use_id")), str)
+    )
+    raw_results: Final = provider_specific_fields.get("web_search_results")
+    if not isinstance(raw_results, Sequence) or isinstance(raw_results, (str, bytes)):
+        return ()
+    deferred: Final[list[dict[str, object]]] = []
+    seen: Final[set[str]] = set(emitted_ids)
+    for item in raw_results:
+        fields: Final = as_str_mapping(item)
+        if fields is None or not _is_server_tool_result(fields):
+            continue
+        tool_use_id: object = fields.get("tool_use_id")
+        if (
+            isinstance(tool_use_id, str)
+            and tool_use_id
+            and tool_use_id not in seen
+            and tool_use_id not in answered_tool_ids
+        ):
+            seen.add(tool_use_id)
+            deferred.append(dict(fields))
+    return tuple(deferred)
+
+
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
 _NO_SPLIT_TOOL_USE_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({})
 
@@ -3841,11 +3875,21 @@ def anthropic_messages_pt(
                 tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
             )
 
+            deferred_server_results: Final = _deferred_server_tool_results(
+                _provider_specific_fields,
+                replayed_tool_invokes,
+                client_answered_tool_ids,
+                existing_blocks=assistant_content_block.get("content")
+                if isinstance(assistant_content_block.get("content"), list)
+                else (),
+            )
+
             if (
                 thinking_blocks is not None
                 and _has_server_tool_calls
                 and isinstance(assistant_content_block.get("content", None), (str, type(None)))
             ):
+                assistant_content.extend(deferred_server_results)
                 # INTERLEAVED MODE: When we have both thinking blocks and server
                 # tool calls (e.g. web search), Anthropic's original response
                 # interleaves them: [thinking_1, server_tool_use_1, result_1,
@@ -3956,6 +4000,7 @@ def anthropic_messages_pt(
 
                 if not _content_is_list:  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(replayed_thinking_blocks)
+                    assistant_content.extend(deferred_server_results)
                 if _content_is_list and _content_list is not None:
                     for m in _with_missing_thinking_blocks(_content_list, replayed_thinking_blocks):
                         if not isinstance(m, dict):
@@ -3984,6 +4029,7 @@ def anthropic_messages_pt(
                         # Pass through as-is since these are Anthropic-native content types
                         elif m.get("type", "") == "server_tool_use" or m.get("type", "").endswith("_tool_result"):
                             assistant_content.append(m)
+                    assistant_content.extend(deferred_server_results)
                 elif (
                     "content" in assistant_content_block
                     and isinstance(assistant_content_block["content"], str)

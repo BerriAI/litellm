@@ -587,6 +587,9 @@ def _validated_defer_loading(value: object) -> bool:
         raise ValueError("defer_loading must be a boolean") from exc
 
 
+_HOSTED_WEB_TOOL_RESULTS: Final = {f"{tool_name}_tool_result": tool_name for tool_name in HOSTED_WEB_TOOL_NAMES}
+
+
 def _hosted_web_tool_use(block: object) -> tuple[str, str, object] | None:
     match block:
         case {
@@ -596,6 +599,16 @@ def _hosted_web_tool_use(block: object) -> tuple[str, str, object] | None:
             "input": object() as tool_input,
         } if name in HOSTED_WEB_TOOL_NAMES:
             return call_id, name, tool_input
+        case _:
+            return None
+
+
+def _hosted_web_tool_result(block: object) -> tuple[str, str] | None:
+    match block:
+        case {"type": str() as result_type, "tool_use_id": str() as call_id} if (
+            call_id and (tool_name := _HOSTED_WEB_TOOL_RESULTS.get(result_type)) is not None
+        ):
+            return call_id, tool_name
         case _:
             return None
 
@@ -3551,15 +3564,35 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         completion_response: Mapping[str, object],
     ) -> list[ResponseFunctionWebSearch]:
         blocks: Final = _CONTENT_BLOCKS_ADAPTER.validate_python(completion_response.get("content") or ())
+        validated_results: Final = _RESPONSE_BLOCKS.validate_python(web_search_results)
         results_by_call: Final = {
             (tool_use_id, result.get("type")): result
-            for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
+            for result in validated_results
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
-        return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
-        ]
+        calls: Final[list[ResponseFunctionWebSearch]] = []
+        seen_ids: Final[set[str]] = set()
+        for block in blocks:
+            if (tool_use := _hosted_web_tool_use(block)) is not None:
+                call_id, tool_name, tool_input = tool_use
+                seen_ids.add(call_id)
+                calls.append(
+                    _hosted_web_call(
+                        call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                    )
+                )
+            elif (tool_result := _hosted_web_tool_result(block)) is not None:
+                call_id, tool_name = tool_result
+                if call_id not in seen_ids:
+                    seen_ids.add(call_id)
+                    calls.append(_hosted_web_call(call_id, tool_name, {}, block))
+        for result in validated_results:
+            if (tool_result := _hosted_web_tool_result(result)) is not None:
+                call_id, tool_name = tool_result
+                if call_id not in seen_ids:
+                    seen_ids.add(call_id)
+                    calls.append(_hosted_web_call(call_id, tool_name, {}, result))
+        return calls
 
     def _build_provider_specific_fields(
         self,

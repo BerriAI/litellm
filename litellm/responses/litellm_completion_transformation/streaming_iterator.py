@@ -95,7 +95,11 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation
+from litellm.types.responses.main import (
+    GenericResponseOutputItemContentAnnotation,
+    prior_web_search_calls,
+    with_prior_web_search_action,
+)
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -297,6 +301,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._web_search_calls: dict[str, object] = {}  # mutable-ok: latest call by provider id
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
+        self._prior_web_search_calls: Final = prior_web_search_calls(request_input)
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
@@ -769,11 +774,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _web_search_events(self, call_id: str, web_search_call: object) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
         from openai.types.responses import ResponseFunctionWebSearch
 
-        item: Final = (
+        raw_item: Final = (
             web_search_call
             if isinstance(web_search_call, ResponseFunctionWebSearch)
             else ResponseFunctionWebSearch.model_validate(web_search_call)
         )
+        item: Final = with_prior_web_search_action(raw_item, self._prior_web_search_calls)
         output_index: Final = self._get_or_assign_tool_output_index(call_id)
         progress_events: Final = (
             _WEB_SEARCH_PROGRESS_EVENTS[:1] if item.status == "in_progress" else _WEB_SEARCH_PROGRESS_EVENTS

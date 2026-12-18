@@ -174,6 +174,8 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
+    prior_web_search_calls,
+    with_prior_web_search_action,
 )
 from litellm.types.utils import (
     ChatCompletionAnnotation,
@@ -811,6 +813,16 @@ def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in input_item.items() if key != "encrypted_content"}
+
+
+def _resolved_web_search_call_ids(input_items: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    return frozenset(
+        item_id
+        for item in input_items
+        if item.get("type") == "web_search_call"
+        and item.get("status") != "in_progress"
+        and isinstance((item_id := item.get("id")), str)
+    )
 
 
 def _without_paused_turn_thinking(input_items: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
@@ -2183,7 +2195,10 @@ class LiteLLMCompletionResponsesConfig:
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
-            for _input in _without_paused_turn_thinking(input):
+            filtered_input: Final = _without_paused_turn_thinking(input)
+            resolved_web_search_ids: Final = _resolved_web_search_call_ids(filtered_input)
+            for _input in filtered_input:
+                input_item_id: object = _input.get("id")
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -2193,6 +2208,9 @@ class LiteLLMCompletionResponsesConfig:
                         member_chat_names=member_chat_names,
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
+                        allow_pending_claude_search=(
+                            not isinstance(input_item_id, str) or input_item_id not in resolved_web_search_ids
+                        ),
                     )
                 )
 
@@ -2837,6 +2855,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        allow_pending_claude_search: bool = True,
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -2870,7 +2889,9 @@ class LiteLLMCompletionResponsesConfig:
                     )
                 ]
             hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
-            pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
+            pending_server_tool_call: Final = (
+                _pending_claude_server_tool_call(search) if allow_pending_claude_search else None
+            )
             if pending_server_tool_call is None:
                 return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
             return [
@@ -4175,7 +4196,9 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
         )
         responses_output.extend(
-            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
+            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(
+                chat_completion_response, choices, request_input
+            )
         )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
@@ -4219,7 +4242,9 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _unclaimed_web_search_calls(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices]
+        chat_completion_response: ModelResponse,
+        choices: Sequence[Choices],
+        request_input: str | ResponseInputParam | None = None,
     ) -> tuple[ResponseFunctionWebSearch, ...]:
         claimed_call_ids: Final = frozenset(
             tool_call.id
@@ -4230,7 +4255,12 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        return tuple(call for call_id, call in web_search_calls.items() if call_id not in claimed_call_ids)
+        prior_calls: Final = prior_web_search_calls(request_input)
+        return tuple(
+            with_prior_web_search_action(call, prior_calls)
+            for call_id, call in web_search_calls.items()
+            if call_id not in claimed_call_ids
+        )
 
     @staticmethod
     def _server_tool_call_ids(choices: Sequence[Choices]) -> frozenset[str]:
