@@ -13908,7 +13908,10 @@
     "logoSelector": {
       "label": "Logo",
       "tooltipLabel": "About the logo",
-      "tooltip": "Select a well-known logo or paste a URL to any image. The logo is shown on the admin and chat pages.",
+      "tooltip": "Choose a logo, upload a PNG, JPEG, or WebP up to 2 MB, or paste an image URL. The logo appears on the admin and chat pages.",
+      "upload": "Upload image",
+      "uploaded": "Uploaded image",
+      "uploadError": "Couldn’t load this image. Choose a PNG, JPEG, or WebP up to 2 MB.",
       "selectedLabel": "Selected",
       "customUrlPlaceholder": "Or paste a custom logo URL..."
     },

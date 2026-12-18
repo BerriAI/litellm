@@ -228,6 +228,7 @@ from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, v
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
+    CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
     ModelInfo,
     ModelResponseStream,
@@ -4480,6 +4481,13 @@ def _complete_sagemaker(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 _ADDITIONAL_DROP_PARAMS_ADAPTER: Final = TypeAdapter(list[str])
+_CUSTOM_PRICING_KWARGS_KEYS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) - {
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "cost_per_second",
+}
 
 
 def _requested_additional_drop_params(ctx: CompletionDispatchContext) -> object:
@@ -6862,6 +6870,7 @@ def completion(
                         "thought_signature_in_tool_call_id",
                         "responses_api_version",
                         "allowed_openai_params",
+                        *_CUSTOM_PRICING_KWARGS_KEYS,
                     )
                     if key in kwargs
                 },
