@@ -208,7 +208,7 @@ async def test_opted_in_email_reaches_recipients_across_pages(monkeypatch: pytes
     assert tuple(call.kwargs["to_addrs"] for call in sends) == ("first@example.com", "second@example.com")
     for call in sends:
         message: Final = call.kwargs["msg"]
-        assert message["Subject"] == "New alerts"
+        assert message["Subject"] == "New performance alerts"
         assert f"{BASE_URL}/ui/alerts?alert=1" in message.get_payload(0).get_payload(decode=True).decode()
         assert message["Message-ID"]
     assert sends[0].kwargs["msg"]["Message-ID"] != sends[1].kwargs["msg"]["Message-ID"]
@@ -223,7 +223,7 @@ def test_each_summary_names_its_group_and_describes_a_prompt_cache_alert() -> No
         created_at=datetime(2026, 1, 9, tzinfo=timezone.utc),
         misses=3,
     )
-    assert slack_text((summary(1),), BASE_URL).startswith("New alerts\n")
+    assert slack_text((summary(1),), BASE_URL).startswith("New performance alerts\n")
     assert slack_text((summary(1),), BASE_URL, "service").startswith("New service alerts\n")
     spend: Final = slack_text((cache,), BASE_URL, "spend")
     assert spend.startswith("New spend alerts\n")

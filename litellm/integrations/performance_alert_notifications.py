@@ -36,7 +36,7 @@ class _Delivery(BaseModel):
 
 
 SUMMARY_TITLES: Final[Mapping[AlertSummaryGroup, str]] = MappingProxyType(
-    {"all": "New alerts", "service": "New service alerts", "spend": "New spend alerts"}
+    {"all": "New performance alerts", "service": "New service alerts", "spend": "New spend alerts"}
 )
 
 
