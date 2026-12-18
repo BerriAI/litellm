@@ -183,18 +183,19 @@ def get_modified_max_tokens(
 def resize_image_high_res(
     width: int,
     height: int,
+    *,
+    upscale_short_side: bool = False,
 ) -> tuple[int, int]:
     # Maximum dimensions for high res mode
     max_short_side: Final = MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES
     max_long_side: Final = MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES
 
-    # Return early if no resizing is needed
-    if width <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES and height <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES:
-        return width, height
-
-    # Determine the longer and shorter sides
     longer_side: Final = max(width, height)
     shorter_side: Final = min(width, height)
+
+    fits_without_resizing: Final = shorter_side <= max_short_side and longer_side <= max_long_side
+    if longer_side <= max_short_side or (fits_without_resizing and not upscale_short_side):
+        return width, height
 
     # Calculate the aspect ratio
     aspect_ratio: Final = longer_side / shorter_side
@@ -382,6 +383,8 @@ def calculate_img_tokens(
     mode: Literal["low", "high", "auto"] = "auto",
     base_tokens: int = 85,  # openai default - https://openai.com/pricing
     use_default_image_token_count: bool = False,
+    *,
+    upscale_short_side: bool = True,
 ):
     """
     Calculate the number of tokens for an image.
@@ -392,6 +395,7 @@ def calculate_img_tokens(
             URLs and unreadable images keep the base estimate without network I/O.
         base_tokens (int): The base number of tokens for an image.
         use_default_image_token_count (bool): When True, will NOT make a GET request to the image URL and instead return the default image dimensions.
+        upscale_short_side (bool): When False, an image within the high detail limits keeps its own size.
 
     Returns:
         int: The number of tokens for the image.
@@ -407,7 +411,9 @@ def calculate_img_tokens(
     if dimensions is None:
         return base_tokens
     width, height = dimensions
-    resized_width, resized_height = resize_image_high_res(width=width, height=height)
+    resized_width, resized_height = resize_image_high_res(
+        width=width, height=height, upscale_short_side=upscale_short_side
+    )
     tiles_needed_high_res = calculate_tiles_needed(resized_width=resized_width, resized_height=resized_height)
     tile_tokens: Final = (base_tokens * 2) * tiles_needed_high_res
     total_tokens: Final = base_tokens + tile_tokens
@@ -434,6 +440,7 @@ _TILE_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
         "o3": (75, 150),
     }
 )
+_NATIVE_SIZE_TILE_FAMILIES: Final = frozenset({"gpt-4o", "gpt-4.1"})
 _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
     {
         "gpt-6-astra": 1.2,
@@ -692,6 +699,10 @@ def _image_model_family(model: str) -> str | None:
         if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
         else _provider_image_family(model)
     )
+
+
+def _bills_small_images_at_native_size(models: Sequence[str]) -> bool:
+    return bool(models) and all(_image_model_family(model) in _NATIVE_SIZE_TILE_FAMILIES for model in models)
 
 
 def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> int:
@@ -1908,6 +1919,8 @@ def _count_image_tokens(
     image_url: object,
     use_default_image_token_count: bool,
     media_models: Sequence[str] = (),
+    *,
+    upscale_short_side: bool = True,
 ) -> int:
     """
     Count tokens for an image_url content block.
@@ -1916,6 +1929,7 @@ def _count_image_tokens(
         image_url: The image URL data - can be a string URL or dict with 'url' and 'detail'
         use_default_image_token_count: Whether to use default image token counts
         media_models: Models whose image policy sizes a detail "original" image; other models read it as "auto"
+        upscale_short_side: When False, an image within the high detail limits keeps its own size
 
     Returns:
         int: Number of tokens for the image
@@ -1938,6 +1952,7 @@ def _count_image_tokens(
             data=url,
             mode="auto" if detail == "original" else detail,
             use_default_image_token_count=use_default_image_token_count,
+            upscale_short_side=upscale_short_side,
         )
     elif isinstance(image_url, str):
         if not image_url.strip():
@@ -1946,6 +1961,7 @@ def _count_image_tokens(
             data=image_url,
             mode="auto",
             use_default_image_token_count=use_default_image_token_count,
+            upscale_short_side=upscale_short_side,
         )
     else:
         raise ValueError(f"Invalid image_url type: {type(image_url).__name__}. Expected str or dict with 'url' field.")
@@ -2706,7 +2722,12 @@ def _count_content_list(
                     num_tokens += count_function(block_text)
             elif c["type"] == "image_url":
                 image_url = c.get("image_url")
-                num_tokens += _count_image_tokens(image_url, use_default_image_token_count, media_models)
+                num_tokens += _count_image_tokens(
+                    image_url,
+                    use_default_image_token_count,
+                    media_models,
+                    upscale_short_side=not _bills_small_images_at_native_size(media_models),
+                )
             elif c["type"] == "image":
                 num_tokens += calculate_img_tokens(
                     data=_anthropic_image_source_data(c["source"]),
