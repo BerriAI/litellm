@@ -111,6 +111,7 @@ class _ScanContext:
 
     surface: str
     direction: str
+    request_in_flight: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +463,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 messages=messages,
                 request_data=data,
                 user_api_key_dict=user_api_key_dict,
+                request_in_flight=True,
             )
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -856,6 +858,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         user_api_key_dict: UserAPIKeyAuth,
         direction: str = "input",
         response_obj: object = None,
+        request_in_flight: bool = False,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
         payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
@@ -878,7 +881,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=_ScanContext(surface="chat", direction=direction, request_in_flight=request_in_flight),
             start_time=start_time,
             response_obj=response_obj,
         )
@@ -1175,7 +1178,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         elif action == _ACTION_REDACT:
             verbose_proxy_logger.warning(
                 "Cisco AI Defense guardrail (%s): redact requested but the "
-                "masked result does not map one to one onto the request, "
+                "masked result cannot be written back onto the request, "
                 "falling through to on_flagged_action=%s",
                 context.surface,
                 self.on_flagged_action,
@@ -1525,7 +1528,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict)
+            return not context.request_in_flight and self._redact_chat_input(request_data, verdict)
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
@@ -1568,29 +1571,57 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Write each masked message back onto the request text it was built from.
 
         Roles, tool calls, tool call ids and every non-text field stay as sent. A
-        reply that does not line up one to one with the inspected messages, or
-        that masks text the request cannot carry back (tool call arguments),
-        returns False so the caller falls back to ``on_flagged_action``.
+        reply that does not line up one to one with the inspected messages, that
+        changes text outside the masks, or that masks text the request cannot
+        carry back (tool call arguments), returns False so the caller falls back
+        to ``on_flagged_action``.
         """
         if self._carries_json_part(request_data.get("input")):
             return False
         inspected: Final = self._inspected_messages(request_data)
-        masked: Final = verdict.masked_messages or self._sole_masked_message(inspected, verdict.sanitized_text)
-        if masked is None:
-            return False
-        edits: Final = self._mask_edits(inspected, masked, verdict.mask_spans)
+        edits: Final = (
+            self._mask_edits(inspected, verdict.masked_messages, verdict.mask_spans)
+            if verdict.masked_messages
+            else self._sanitized_text_edits(inspected, verdict.sanitized_text, verdict.mask_spans)
+        )
         if not edits:
             return False
         request_data.update(self._apply_slot_edits(request_data, edits))
         return True
 
-    @staticmethod
-    def _sole_masked_message(
-        inspected: Sequence[_InspectedMessage], sanitized_text: str | None
-    ) -> tuple[_MaskedMessage, ...] | None:
-        if sanitized_text is None or len(inspected) != 1:
+    @classmethod
+    def _sanitized_text_edits(
+        cls, inspected: Sequence[_InspectedMessage], sanitized_text: str | None, spans: Sequence[_MaskSpan]
+    ) -> tuple[_SlotEdit, ...] | None:
+        """Apply a lone ``sanitized_text`` to the one inspected message it is a masked form of."""
+        if sanitized_text is None:
             return None
-        return (_MaskedMessage(role=inspected[0].role, content=sanitized_text),)
+        target: Final = cls._sanitized_text_target(inspected, sanitized_text, spans)
+        if target is None:
+            return None
+        sent: Final = inspected[target]
+        return cls._message_mask_edits(
+            sent, _MaskedMessage(role=sent.role, content=sanitized_text), cls._spans_for(spans, target)
+        )
+
+    @classmethod
+    def _sanitized_text_target(
+        cls, inspected: Sequence[_InspectedMessage], sanitized_text: str, spans: Sequence[_MaskSpan]
+    ) -> int | None:
+        """The message every reported span points at, else the only message the text is a masked form of."""
+        if not spans and len(inspected) == 1:
+            return 0
+        indexes: Final = (
+            frozenset(span.message_index for span in spans)
+            if spans
+            else frozenset(
+                index
+                for index, sent in enumerate(inspected)
+                if cls._is_token_substitution(sent.content, sanitized_text)
+            )
+        )
+        target: Final = min(indexes, default=None)
+        return target if len(indexes) == 1 and target is not None and target < len(inspected) else None
 
     @classmethod
     def _mask_edits(
@@ -1602,7 +1633,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if len(masked) != len(inspected):
             return None
         per_message: Final = tuple(
-            cls._message_mask_edits(sent, masked[index], tuple(span for span in spans if span.message_index == index))
+            cls._message_mask_edits(sent, masked[index], cls._spans_for(spans, index))
             for index, sent in enumerate(inspected)
         )
         mapped: Final = tuple(edits for edits in per_message if edits is not None)
@@ -1610,19 +1641,49 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return None
         return tuple(chain.from_iterable(mapped))
 
+    @staticmethod
+    def _spans_for(spans: Sequence[_MaskSpan], message_index: int) -> tuple[_MaskSpan, ...] | None:
+        """This message's spans, or None when the reply reported no spans at all."""
+        return tuple(span for span in spans if span.message_index == message_index) if spans else None
+
     @classmethod
     def _message_mask_edits(
-        cls, sent: _InspectedMessage, masked: _MaskedMessage, spans: Sequence[_MaskSpan]
+        cls, sent: _InspectedMessage, masked: _MaskedMessage, spans: Sequence[_MaskSpan] | None
     ) -> tuple[_SlotEdit, ...] | None:
+        """Turn one masked message into slot edits.
+
+        When the reply reports spans, every mask must sit on this message's spans
+        and the text around the masks must match exactly, as Cisco's own gateway
+        plugin checks it. A reply without any spans can only replace a message
+        sent as one piece of text.
+        """
         if masked.role != sent.role:
             return None
         if masked.content == sent.content:
             return ()
-        if len(sent.slots) == 1:
-            location: Final = sent.slots[0].location
+        if spans is None:
+            location: Final = sent.slots[0].location if len(sent.slots) == 1 else None
             return None if location is None else (_SlotEdit(location=location, text=masked.content),)
         regions: Final = cls._align_masks(sent.content, masked.content, spans)
         return None if regions is None else cls._slot_mask_edits(sent.slots, regions)
+
+    @staticmethod
+    def _is_token_substitution(sent: str, masked: str) -> bool:
+        literals: Final = _MASK_TOKEN.split(masked)
+        if len(literals) == 1:
+            return False
+        first, *middle, last = literals
+        limit: Final = len(sent) - len(last)
+        if limit < len(first) or not sent.startswith(first) or not sent.endswith(last):
+            return False
+
+        def advance(cursor: int | None, literal: str) -> int | None:
+            if cursor is None:
+                return None
+            found = sent.find(literal, cursor, limit)
+            return None if found < 0 else found + len(literal)
+
+        return reduce(advance, middle, len(first)) is not None
 
     @staticmethod
     def _align_masks(sent: str, masked: str, spans: Sequence[_MaskSpan]) -> tuple[_MaskRegion, ...] | None:
@@ -1630,8 +1691,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
         A mask starts at a reported span start, ends at a reported span end and
         becomes one ``[TOKEN]``. Spans that were detected but left unmasked are
-        skipped, so this searches depth first over (sent, masked) positions and
-        never revisits one.
+        skipped, so this searches depth first over (sent, masked) positions,
+        holding only the current path and never revisiting a position.
         """
         starts: Final = sorted({span.start for span in spans})
         ends: Final = sorted({span.end for span in spans})
@@ -1639,29 +1700,38 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return None
 
         def steps(i: int, j: int) -> Iterator[tuple[int, int, _MaskRegion]]:
-            for start in starts[bisect_left(starts, i) :]:
+            for start_index in range(bisect_left(starts, i), len(starts)):
+                start = starts[start_index]
                 literal_end = j + start - i
                 if masked[j:literal_end] != sent[i:start]:
                     return
                 token = _MASK_TOKEN.match(masked, literal_end)
                 if token is None:
                     continue
-                for end in ends[bisect_right(ends, start) :]:
+                for end_index in range(bisect_right(ends, start), len(ends)):
+                    end = ends[end_index]
                     yield end, token.end(), _MaskRegion(start=start, end=end, token=token.group())
 
+        def finished(i: int, j: int) -> bool:
+            return len(sent) - i == len(masked) - j and sent[i:] == masked[j:]
+
+        root: Final = steps(0, 0)
         visited: Final = set[tuple[int, int]]()
-        pending: Final = [(0, 0, tuple[_MaskRegion, ...]())]
-        while pending:
-            i, j, regions = pending.pop()
-            if sent[i:] == masked[j:]:
-                return regions
-            if (i, j) in visited:
+        path: Final = list[tuple[_MaskRegion, Iterator[tuple[int, int, _MaskRegion]]]]()
+        while True:
+            step = next(path[-1][1] if path else root, None)
+            if step is None and not path:
+                return None
+            if step is None:
+                path.pop()
                 continue
-            visited.add((i, j))
-            pending.extend(
-                (next_i, next_j, (*regions, region)) for next_i, next_j, region in reversed(tuple(steps(i, j)))
-            )
-        return None
+            next_i, next_j, region = step
+            if finished(next_i, next_j):
+                return (*(taken for taken, _ in path), region)
+            if (next_i, next_j) in visited:
+                continue
+            visited.add((next_i, next_j))
+            path.append((region, steps(next_i, next_j)))
 
     @staticmethod
     def _slot_mask_edits(slots: Sequence[_TextSlot], regions: Sequence[_MaskRegion]) -> tuple[_SlotEdit, ...] | None:
