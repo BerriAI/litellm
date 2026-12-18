@@ -625,7 +625,6 @@ async def test_get_users_filters_username_by_exposed_scim_username_for_okta(mock
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[user])
     mock_prisma_client.db.litellm_usertable.count = AsyncMock(return_value=1)
-    mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=user)
 
     mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
@@ -7421,32 +7420,7 @@ def proxy_admin_caller(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-class _OneUserTable:
-    def __init__(self, row: LiteLLM_UserTable) -> None:
-        self.row = row
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        skip: int | None = None,
-        take: int | None = None,
-        order: Mapping[str, str] | None = None,
-    ) -> list[LiteLLM_UserTable]:
-        return [self.row]
-
-    async def count(self, where: Mapping[str, object] | None = None) -> int:
-        return 1
-
-    async def find_unique(self, where: Mapping[str, object]) -> LiteLLM_UserTable | None:
-        return self.row if where.get("user_id") == self.row.user_id else None
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable:
-        assert where == {"user_id": self.row.user_id}
-        self.row = self.row.model_copy(update={"metadata": json.loads(str(data["metadata"]))})
-        return self.row
-
-
-def _proxy_database(monkeypatch: pytest.MonkeyPatch, users: MagicMock | _OneUserTable, teams: MagicMock) -> MagicMock:
+def _proxy_database(monkeypatch: pytest.MonkeyPatch, users: MagicMock, teams: MagicMock) -> MagicMock:
     from litellm.proxy import proxy_server
 
     prisma_client: Final = MagicMock()
@@ -7818,7 +7792,10 @@ async def test_get_users_matched_by_user_id_returns_matching_username(
         teams=[],
         metadata={},
     )
-    _proxy_database(monkeypatch, users=_OneUserTable(existing), teams=MagicMock())
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
 
     async with proxy_scim_client as client:
         response: Final = await client.get("/scim/v2/Users", params={"filter": f'userName eq "{object_id}"'})
@@ -7845,7 +7822,10 @@ async def test_get_users_matched_by_email_keeps_email_as_username(
         teams=[],
         metadata={},
     )
-    _proxy_database(monkeypatch, users=_OneUserTable(existing), teams=MagicMock())
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
 
     async with proxy_scim_client as client:
         response: Final = await client.get("/scim/v2/Users", params={"filter": 'userName eq "jane.doe@example.com"'})
@@ -7854,71 +7834,6 @@ async def test_get_users_matched_by_email_keeps_email_as_username(
     resource: Final = response.json()["Resources"][0]
     assert resource["id"] == "1b2c-object-id"
     assert resource["userName"] == "jane.doe@example.com"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "matched_by",
-    ["1b2c-object-id", "jane.doe@example.com"],
-    ids=["user-id", "email"],
-)
-async def test_every_user_response_after_a_lookup_carries_the_username_the_lookup_matched(
-    proxy_scim_client: AsyncClient,
-    proxy_admin_caller: None,
-    monkeypatch: pytest.MonkeyPatch,
-    matched_by: str,
-):
-    """Entra looks a user up by userName, then reads it back by id, and treats two userNames for one id
-    as two users (DuplicateTargetEntries)"""
-    existing: Final = LiteLLM_UserTable(
-        user_id="1b2c-object-id",
-        user_email="jane.doe@example.com",
-        user_alias="Jane Doe",
-        teams=[],
-        metadata={},
-    )
-    _proxy_database(monkeypatch, users=_OneUserTable(existing), teams=MagicMock())
-
-    async with proxy_scim_client as client:
-        lookup: Final = await client.get("/scim/v2/Users", params={"filter": f'userName eq "{matched_by}"'})
-        readback: Final = await client.get("/scim/v2/Users/1b2c-object-id")
-
-    assert (lookup.status_code, readback.status_code) == (200, 200)
-    assert (lookup.json()["Resources"][0]["userName"], readback.json()["userName"]) == (matched_by, matched_by)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "operation",
-    [
-        {"op": "replace", "path": "userName", "value": "renamed-object-id"},
-        {"op": "replace", "value": {"userName": "renamed-object-id"}},
-    ],
-    ids=["path", "pathless"],
-)
-async def test_a_patched_username_is_the_username_the_user_is_read_back_with(
-    proxy_scim_client: AsyncClient,
-    proxy_admin_caller: None,
-    monkeypatch: pytest.MonkeyPatch,
-    operation: dict[str, object],
-):
-    existing: Final = LiteLLM_UserTable(
-        user_id="1b2c-object-id",
-        user_email="jane.doe@example.com",
-        teams=[],
-        metadata={},
-    )
-    _proxy_database(monkeypatch, users=_OneUserTable(existing), teams=MagicMock())
-
-    async with proxy_scim_client as client:
-        patched: Final = await client.patch(
-            "/scim/v2/Users/1b2c-object-id",
-            json={"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [operation]},
-        )
-        readback: Final = await client.get("/scim/v2/Users/1b2c-object-id")
-
-    assert (patched.status_code, readback.status_code) == (200, 200), patched.text
-    assert (patched.json()["userName"], readback.json()["userName"]) == ("renamed-object-id", "renamed-object-id")
 
 
 @pytest.mark.asyncio

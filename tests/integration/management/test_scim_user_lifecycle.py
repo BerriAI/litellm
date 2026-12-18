@@ -1,12 +1,16 @@
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, Scenario, object_value, string_value
+import yaml
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, object_value, string_value
 from integration._support.database import read_rows
+from integration._support.process import graceful_stop_seconds, owned_proxy_process
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 SCIM_HEADERS: Final = {"Content-Type": "application/scim+json"}
@@ -719,7 +723,19 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
         ), absent_text
 
 
-def test_entra_reads_users_back_with_the_username_it_matched_or_created(gateway: Gateway) -> None:
+@pytest.fixture(scope="module")
+def scim_persistence_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("scim-persistence")
+    config: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    path: Final = directory / "scim-persistence.yaml"
+    path.write_text(yaml.safe_dump({**config, "scim_settings": {"persist_user_name": True}}))
+    with owned_proxy_process(session_gateway, directory, {}, config=path, workers=2) as owned:
+        yield owned.gateway
+
+
+@pytest.mark.timeout(int(2 * graceful_stop_seconds() + 120))
+def test_entra_reads_users_back_with_the_username_it_matched_or_created(scim_persistence_gateway: Gateway) -> None:
+    gateway: Final = scim_persistence_gateway
     with gateway.scenario() as scenario:
         suffix: Final = uuid.uuid4().hex
         signed_in: Final = scenario.user(user_email=f"signed-in-{suffix}@example.com", user_role="internal_user")
@@ -755,6 +771,24 @@ def test_entra_reads_users_back_with_the_username_it_matched_or_created(gateway:
             read_back(signed_in),
             read_back(provisioned),
         ) == ([signed_in], provisioned, signed_in, provisioned), (lookup.text, created.text)
+
+        for user_id in (signed_in, provisioned):
+            edited = _scim_request(
+                gateway,
+                "PATCH",
+                f"/scim/v2/Users/{user_id}",
+                {
+                    "schemas": [SCIM_PATCH_OP_SCHEMA],
+                    "Operations": [{"op": "Replace", "path": "name.familyName", "value": "Updated"}],
+                },
+            )
+            assert edited.status_code == 200, edited.text
+            assert ScimUserResponse.model_validate(edited.json()).userName == user_id
+            confirmed = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_id}")
+            assert confirmed.status_code == 200, confirmed.text
+            current = ScimUserResponse.model_validate(confirmed.json())
+            assert current.name is not None and current.name.familyName == "Updated"
+            assert current.userName == current.id == user_id
 
 
 @pytest.mark.parametrize(

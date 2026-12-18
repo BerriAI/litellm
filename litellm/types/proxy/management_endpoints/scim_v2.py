@@ -70,6 +70,11 @@ class LiteLLM_UserScimMetadata(LiteLLMBaseModel):
 
     givenName: str | None = None
     familyName: str | None = None
+
+
+class ScimMetadataWithUserName(LiteLLM_UserScimMetadata):
+    model_config = ConfigDict(frozen=True)
+
     userName: str | None = None
 
 
