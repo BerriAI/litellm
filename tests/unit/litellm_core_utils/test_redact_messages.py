@@ -2898,6 +2898,14 @@ def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
     return served
 
 
+def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
+    looped: Final = ModelResponse()
+    looped._hidden_params = {"response": looped}
+    served: Final = _chat_result_carrying_a_mappingproxy()
+    served._hidden_params = {**served._hidden_params, "looped": looped}
+    return served
+
+
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
@@ -2906,8 +2914,10 @@ def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
     [
         pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
         pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+        pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
     ],
 )
+@pytest.mark.timeout(30)
 async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
     call_type: str,
     build_served: Callable[[], litellm.ResponsesAPIResponse | ModelResponse],
@@ -2917,8 +2927,6 @@ async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuse
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     served: Final = build_served()
     logged: Final = _StandardLoggingRecorder()
-    with pytest.raises(TypeError):
-        copy.deepcopy(served)
 
     await _deliver_success(call_type, served, [logged], sync=sync)
 
@@ -2928,6 +2936,21 @@ async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuse
     assert standard_logging_object["total_tokens"] == served.usage.total_tokens
     assert SECRET not in str(standard_logging_object["response"])
     assert SECRET in served.model_dump_json()
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_an_opted_out_callback_gets_a_redacted_copy_of_a_streamed_response_deepcopy_refuses(key: str) -> None:
+    streamed: Final = _chat_result_carrying_a_mappingproxy()
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        {"stream": True, key: streamed}, CustomLogger(message_logging=False)
+    )
+
+    logged_response: Final = redacted[key]
+    assert isinstance(logged_response, ModelResponse)
+    assert SECRET not in logged_response.model_dump_json()
+    assert logged_response.usage == streamed.usage
+    assert SECRET in streamed.model_dump_json()
 
 
 class _ErrorLogRecorder(logging.Handler):

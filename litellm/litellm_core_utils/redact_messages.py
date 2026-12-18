@@ -14,6 +14,7 @@ import json
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import accumulate, chain, repeat, takewhile
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -251,8 +252,6 @@ _Copied = TypeVar("_Copied")
 
 
 def _logged_copy(value: _Copied) -> _Copied:
-    """Shares only the leaves deepcopy refuses (a lazy pydantic iterator, a mappingproxy), so such a response still
-    reaches the spend writer and redaction never edits the served one."""
     try:
         return copy.deepcopy(value)
     except _COPY_REFUSALS:
@@ -281,18 +280,24 @@ def _is_copyable(leaf: object) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class _CopyWalk:
+    frontier: tuple[object, ...]
+    seen: frozenset[int]
+
+
+def _next_copy_walk(walk: _CopyWalk, _: object) -> _CopyWalk:
+    children: Final = chain.from_iterable(_children(node) for node in walk.frontier)
+    fresh: Final = tuple({id(child): child for child in children if id(child) not in walk.seen}.values())
+    return _CopyWalk(frontier=fresh, seen=walk.seen | frozenset(id(child) for child in fresh))
+
+
 def _uncopyable_leaves(value: object) -> Iterator[object]:
-    seen: Final[set[int]] = set()  # mutable-ok: cycle guard, recursive_detector bans recursion here
-    pending: Final[deque[object]] = deque([value])  # mutable-ok: walk queue
-    while pending:
-        node = pending.popleft()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        if children := _children(node):
-            pending.extend(children)
-        elif not _is_copyable(node):
-            yield node
+    walks: Final = accumulate(
+        repeat(None), _next_copy_walk, initial=_CopyWalk(frontier=(value,), seen=frozenset({id(value)}))
+    )
+    nodes: Final = chain.from_iterable(walk.frontier for walk in takewhile(lambda walk: bool(walk.frontier), walks))
+    return (node for node in nodes if not _children(node) and not _is_copyable(node))
 
 
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
