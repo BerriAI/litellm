@@ -4510,25 +4510,32 @@ _BEDROCK_REGION_PREFIXES: Final = (
 )
 
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
+    {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
+)
 
 
 def _builtin_cost_map() -> dict[str, Mapping[str, object]]:
     return cast(dict[str, Mapping[str, object]], litellm.model_cost)
 
 
-def _without_synthesized_costs(
+def _without_synthesized_fields(
     model_info: Mapping[str, object], key: str, value: Mapping[str, object]
 ) -> Mapping[str, object]:
     """``_get_model_info_helper`` synthesizes ``input_cost_per_token`` / ``output_cost_per_token`` = 0 when the raw
     entry has neither (#30198). Persisting those zeros would turn a name-priced entry into a free one and make
-    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration."""
+    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration.
+
+    It also derives the native structured output flags from the row's other flags. Persisting the derived values
+    would rewrite the flags Bedrock batch reads from the row, so the row keeps the ones it was given."""
     builtin_cost_map: Final = _builtin_cost_map()
     raw_fields: Final = frozenset(builtin_cost_map.get(str(model_info["key"]), builtin_cost_map.get(key, {})))
     return MappingProxyType(
         {
             name: field_value
             for name, field_value in model_info.items()
-            if name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value
+            if name not in _DERIVED_NATIVE_OUTPUT_FIELDS
+            and (name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value)
         }
     )
 
@@ -4871,7 +4878,7 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     ):
         return Landing(
             key=builtin_model_info["key"],
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
+            base=dict(_without_synthesized_fields(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)

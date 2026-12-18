@@ -1352,6 +1352,39 @@ def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -
         _restore_model_cost_entries(model_keys)
 
 
+def test_a_bedrock_deployment_leaves_the_batch_native_output_choice_of_its_model_as_the_map_set_it() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_batch_record_takes_native_output
+
+    profile: Final = "us.anthropic.claude-batch-isolation-check"
+    backend_model: Final = f"bedrock/{profile}"
+    response_format: Final = {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("batch-isolation-id", profile, backend_model)
+    }
+    litellm.model_cost[profile] = {
+        "litellm_provider": "bedrock",
+        "mode": "chat",
+        "supports_native_structured_output": False,
+        "supports_bedrock_native_structured_output_by_default_v2": True,
+    }
+    publish(litellm.model_cost)
+    try:
+        before_router: Final = bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format)
+        Router(
+            model_list=[
+                {
+                    "model_name": "batch-isolation",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "batch-isolation-id"},
+                },
+            ],
+        )
+
+        assert bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format) is before_router
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def test_an_anthropic_native_output_opt_out_still_reaches_its_own_calls() -> None:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
