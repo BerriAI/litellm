@@ -6,12 +6,20 @@ Unlike Gemini models which use Google's token counting API, partner models use
 their respective publisher-specific count-tokens endpoints.
 """
 
-from collections.abc import Mapping, Sequence
+import asyncio
+import hashlib
+import itertools
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
-from pydantic import JsonValue, TypeAdapter
+import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, filter_and_transform_beta_headers
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     drops_unsupported_params,
@@ -34,7 +42,8 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase, credential_cache_identity
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexPartnerProvider
 
 _COUNT_TOKENS_PUBLISHERS: Final = (
     ("claude", "anthropic"),
@@ -47,6 +56,19 @@ _REQUEST_MESSAGES: Final = TypeAdapter(Sequence[object])
 _JSON_LIST: Final = TypeAdapter(list[JsonValue])
 _CONTEXT_MANAGEMENT: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _DECODED_JSON: Final = TypeAdapter(object)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_INPUT_TOKENS: Final = TypeAdapter(int)
+
+_SERVER_TOOL_TYPE_PREFIX: Final = "web_search_"
+_STAND_IN_NAME_PREFIX: Final = "litellm_stand_in_"
+_PROBE_ANCHOR_NAME: Final = "litellm_probe_anchor"
+_VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
+_OVERHEAD_PROBE_MESSAGES: Final = ({"role": "user", "content": "hi"},)
+_NO_TOOL_CHOICE: Final = MappingProxyType({"type": "none"})
+_SERVER_TOOL_OVERHEAD_TTL_SECONDS: Final = 24 * 60 * 60
+_PROBE_REFUSAL_TTL_SECONDS: Final = 5 * 60
+_RETRYABLE_CLIENT_ERROR_STATUSES: Final = frozenset({401, 408, 429})
+_COUNT_TOKENS_TIMEOUT_SECONDS: Final = 30.0
 
 
 def count_tokens_request_body(
@@ -102,8 +124,12 @@ def count_tokens_publisher(model: str) -> str | None:
     return next((publisher for marker, publisher in _COUNT_TOKENS_PUBLISHERS if marker in model), None)
 
 
+def _authorization(access_token: str) -> Mapping[str, str]:
+    return {"Authorization": f"Bearer {access_token}"}
+
+
 def count_tokens_headers(access_token: str, request_data: Mapping[str, object]) -> Mapping[str, str]:
-    authorization: Final = {"Authorization": f"Bearer {access_token}"}
+    authorization: Final = _authorization(access_token)
     betas: Final = (
         *count_tokens_feature_betas(
             "vertex_ai", request_data, _REQUEST_MESSAGES.validate_python(request_data["messages"])
@@ -117,6 +143,315 @@ def count_tokens_headers(access_token: str, request_data: Mapping[str, object]) 
         ),
     )
     return {**authorization, "anthropic-beta": ",".join(betas)} if betas else authorization
+
+
+class ServerToolOverheads(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: object) -> None: ...
+
+
+_SERVER_TOOL_OVERHEADS: Final[ServerToolOverheads] = InMemoryCache(default_ttl=_SERVER_TOOL_OVERHEAD_TTL_SECONDS)
+_SERVER_TOOL_PROBES: Final[ServerToolOverheads] = InMemoryCache(default_ttl=_PROBE_REFUSAL_TTL_SECONDS)
+
+
+class JsonPoster(Protocol):
+    async def post(self, url: str, *, json: object, headers: Mapping[str, str], timeout: float) -> httpx.Response: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CountTokensEndpoints:
+    count_url: str
+    inference_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerTool:
+    type: str
+    name: str
+    deferred: bool
+    index: int
+
+    @property
+    def stand_in_name(self) -> str:
+        return f"{_STAND_IN_NAME_PREFIX}{self.name}"
+
+    @property
+    def stand_in(self) -> Mapping[str, object]:
+        return _client_tool(self.stand_in_name, self.deferred)
+
+    @property
+    def probed(self) -> Mapping[str, object]:
+        return {"type": self.type, "name": self.name, **_defer_loading(self.deferred)}
+
+    def probe_tools(self, measured: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        return (
+            *(_client_tool(f"{_PROBE_ANCHOR_NAME}_{position}", deferred=False) for position in range(self.index)),
+            measured,
+            _client_tool(_PROBE_ANCHOR_NAME, deferred=False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerToolCost:
+    overhead: int
+    stand_in_name_cost: int
+
+    def input_tokens(self, forced: bool) -> int:
+        return self.overhead - self.stand_in_name_cost if forced else self.overhead
+
+
+def _is_lasting_refusal(error: BaseException) -> bool:
+    return (
+        isinstance(error, httpx.HTTPStatusError)
+        and 400 <= error.response.status_code < 500
+        and error.response.status_code not in _RETRYABLE_CLIENT_ERROR_STATUSES
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerToolCostProbe:
+    task: asyncio.Task[_ServerToolCost]
+    started_at: float
+
+    def reusable(self, now: float) -> bool:
+        if not self.task.done():
+            return self.task.get_loop() is asyncio.get_running_loop()
+        if self.task.cancelled():
+            return False
+        error: Final = self.task.exception()
+        return error is None or (_is_lasting_refusal(error) and now - self.started_at < _PROBE_REFUSAL_TTL_SECONDS)
+
+
+class _CountTokensResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+
+
+class _InferenceUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+
+
+class _InferenceResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    usage: _InferenceUsage
+
+
+def _defer_loading(deferred: bool) -> Mapping[str, bool]:
+    return {"defer_loading": True} if deferred else {}
+
+
+def _client_tool(name: str, deferred: bool) -> Mapping[str, object]:
+    return {"name": name, "input_schema": {"type": "object"}, **_defer_loading(deferred)}
+
+
+def _server_tool(index: int, tool: object) -> _ServerTool | None:
+    if not isinstance(tool, dict):
+        return None
+    fields: Final = _JSON_OBJECT.validate_python(tool)
+    tool_type: Final = fields.get("type")
+    name: Final = fields.get("name")
+    if isinstance(tool_type, str) and isinstance(name, str) and tool_type.startswith(_SERVER_TOOL_TYPE_PREFIX):
+        return _ServerTool(type=tool_type, name=name, deferred=fields.get("defer_loading") is True, index=index)
+    return None
+
+
+def _stand_in_or_tool(index: int, tool: object) -> object:
+    server_tool: Final = _server_tool(index, tool)
+    return tool if server_tool is None else server_tool.stand_in
+
+
+def _forced_tool_name(tool_choice: object) -> object:
+    if not isinstance(tool_choice, dict):
+        return None
+    fields: Final = _JSON_OBJECT.validate_python(tool_choice)
+    return fields.get("name") if fields.get("type") == "tool" else None
+
+
+def _tool_choice_with_stand_in(tool_choice: object, server_tools: Sequence[_ServerTool]) -> object:
+    forced_name: Final = _forced_tool_name(tool_choice)
+    chosen: Final = next((tool for tool in server_tools if tool.name == forced_name), None)
+    return (
+        tool_choice if chosen is None else {**_JSON_OBJECT.validate_python(tool_choice), "name": chosen.stand_in_name}
+    )
+
+
+def _with_hoisted_defer_loading(request_data: Mapping[str, object], model: str) -> Mapping[str, object]:
+    tools: Final = request_data.get("tools")
+    if not isinstance(tools, list) or not is_claude_model_target("vertex_ai", model):
+        return request_data
+    return {
+        **request_data,
+        "tools": tools_without_custom_field(
+            OBJECT_LIST_ADAPTER.validate_python(tools), hoist_defer_loading=True, drop_custom=False
+        ),
+    }
+
+
+def _with_server_tool_stand_ins(
+    request_data: Mapping[str, object],
+) -> tuple[Mapping[str, object], tuple[_ServerTool, ...]]:
+    tools: Final = request_data.get("tools")
+    if not isinstance(tools, list):
+        return request_data, ()
+    tool_list: Final = OBJECT_LIST_ADAPTER.validate_python(tools)
+    server_tools: Final = tuple(tool for tool in itertools.starmap(_server_tool, enumerate(tool_list)) if tool)
+    if not server_tools:
+        return request_data, ()
+    return (
+        {
+            **request_data,
+            "tools": list(itertools.starmap(_stand_in_or_tool, enumerate(tool_list))),
+            **(
+                {"tool_choice": _tool_choice_with_stand_in(request_data["tool_choice"], server_tools)}
+                if "tool_choice" in request_data
+                else {}
+            ),
+        },
+        server_tools,
+    )
+
+
+async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]) -> object:
+    response: Final = await client.post(url, json=dict(body), headers=headers, timeout=_COUNT_TOKENS_TIMEOUT_SECONDS)
+    return _DECODED_JSON.validate_python(response.json())
+
+
+def _count_probe(model: str, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {
+        "model": model,
+        "messages": list(_OVERHEAD_PROBE_MESSAGES),
+        "tools": list(tools),
+        "tool_choice": dict(_NO_TOOL_CHOICE),
+    }
+
+
+async def _probed_input_tokens(
+    client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]
+) -> int:
+    return _CountTokensResponse.model_validate(await _posted_json(client, url, headers, body)).input_tokens
+
+
+async def _measured_server_tool_cost(
+    client: JsonPoster,
+    endpoints: CountTokensEndpoints,
+    headers: Mapping[str, str],
+    model: str,
+    tool: _ServerTool,
+) -> _ServerToolCost:
+    billed: Final = await _posted_json(
+        client,
+        endpoints.inference_url,
+        headers,
+        {
+            "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
+            "messages": list(_OVERHEAD_PROBE_MESSAGES),
+            "tools": list(tool.probe_tools(tool.probed)),
+            "tool_choice": dict(_NO_TOOL_CHOICE),
+            "max_tokens": 1,
+        },
+    )
+    stand_in_count, loaded_stand_in_count, loaded_same_name_count = await asyncio.gather(
+        _probed_input_tokens(
+            client, endpoints.count_url, headers, _count_probe(model, tool.probe_tools(tool.stand_in))
+        ),
+        _probed_input_tokens(
+            client,
+            endpoints.count_url,
+            headers,
+            _count_probe(model, tool.probe_tools(_client_tool(tool.stand_in_name, deferred=False))),
+        ),
+        _probed_input_tokens(
+            client,
+            endpoints.count_url,
+            headers,
+            _count_probe(model, tool.probe_tools(_client_tool(tool.name, deferred=False))),
+        ),
+    )
+    return _ServerToolCost(
+        overhead=_InferenceResponse.model_validate(billed).usage.input_tokens - stand_in_count,
+        stand_in_name_cost=loaded_stand_in_count - loaded_same_name_count,
+    )
+
+
+async def _server_tool_cost(
+    client: JsonPoster,
+    endpoints: CountTokensEndpoints,
+    access_token: str,
+    credentials: VERTEX_CREDENTIALS_TYPES | None,
+    model: str,
+    tool: _ServerTool,
+    overheads: ServerToolOverheads,
+    probes: ServerToolOverheads,
+    now: float,
+) -> _ServerToolCost:
+    measured_key: Final = f"{endpoints.count_url}|{endpoints.inference_url}|{tool.type}|{tool.name}|{tool.deferred}"
+    measured: Final = overheads.get_cache(measured_key)
+    if isinstance(measured, _ServerToolCost):
+        return measured
+    credential: Final = hashlib.sha256((credential_cache_identity(credentials) or "").encode()).hexdigest()
+    probe_key: Final = f"{measured_key}|{tool.index}|{credential}"
+    cached: Final = probes.get_cache(probe_key)
+    probe: Final = (
+        cached
+        if isinstance(cached, _ServerToolCostProbe) and cached.reusable(now)
+        else _ServerToolCostProbe(
+            asyncio.create_task(
+                _measured_server_tool_cost(client, endpoints, _authorization(access_token), model, tool)
+            ),
+            started_at=now,
+        )
+    )
+    if probe is not cached:
+        probes.set_cache(probe_key, probe)
+    cost: Final = await asyncio.shield(probe.task)
+    overheads.set_cache(measured_key, cost)
+    return cost
+
+
+async def count_input_tokens(
+    client: JsonPoster,
+    endpoints: CountTokensEndpoints,
+    access_token: str,
+    credentials: VERTEX_CREDENTIALS_TYPES | None,
+    request_data: Mapping[str, object],
+    model: str,
+    drop_params: object,
+    server_tool_overheads: ServerToolOverheads = _SERVER_TOOL_OVERHEADS,
+    server_tool_probes: ServerToolOverheads = _SERVER_TOOL_PROBES,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    counted_request, server_tools = _with_server_tool_stand_ins(_with_hoisted_defer_loading(request_data, model))
+    counted: Final = await _posted_json(
+        client,
+        endpoints.count_url,
+        count_tokens_headers(access_token, request_data),
+        count_tokens_request_body(counted_request, model, drop_params),
+    )
+    costs: Final = await asyncio.gather(
+        *(
+            _server_tool_cost(
+                client,
+                endpoints,
+                access_token,
+                credentials,
+                model,
+                tool,
+                server_tool_overheads,
+                server_tool_probes,
+                clock(),
+            )
+            for tool in server_tools
+        )
+    )
+    forced_name: Final = _forced_tool_name(request_data.get("tool_choice"))
+    return _INPUT_TOKENS.validate_python(decoded_json_object(counted).get("input_tokens", 0)) + sum(
+        cost.input_tokens(forced=tool.name == forced_name) for tool, cost in zip(server_tools, costs, strict=True)
+    )
 
 
 class VertexAIPartnerModelsTokenCounter(VertexBase):
@@ -258,33 +593,26 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
 
         if request_data.get("context_management") is not None:
             await aload_beta_headers_config()
-        headers: Final = dict(count_tokens_headers(access_token, request_data))
 
-        # Get async HTTP client
         from litellm import LlmProviders
 
-        async_client: Final = get_async_httpx_client(llm_provider=LlmProviders.VERTEX_AI)
-
-        # Make the request
-        # Note: Partner models (especially Claude) accept Anthropic Messages API format directly
-        response: Final = await async_client.post(
-            endpoint_url,
-            headers=headers,
-            json=dict(count_tokens_request_body(request_data, model, litellm_params.get("drop_params"))),
-            timeout=30.0,
+        input_tokens: Final = await count_input_tokens(
+            client=get_async_httpx_client(llm_provider=LlmProviders.VERTEX_AI),
+            endpoints=CountTokensEndpoints(
+                count_url=endpoint_url,
+                inference_url=self.create_vertex_url(
+                    vertex_location=self.get_vertex_region(vertex_location_raw, model),
+                    vertex_project=project_id,
+                    partner=VertexPartnerProvider.claude,
+                    stream=False,
+                    model=model,
+                    api_base=litellm_params.get("api_base"),
+                ),
+            ),
+            access_token=access_token,
+            credentials=vertex_credentials,
+            request_data=request_data,
+            model=model,
+            drop_params=litellm_params.get("drop_params"),
         )
-
-        # Check for errors
-        if response.status_code != 200:
-            error_text: Final = response.text
-            raise ValueError(f"Token counting request failed with status {response.status_code}: {error_text}")
-
-        # Parse response
-        result: Final = decoded_json_object(_DECODED_JSON.validate_python(response.json()))
-
-        # Return token count
-        # Vertex AI Anthropic returns: {"input_tokens": 123}
-        return {
-            "input_tokens": result.get("input_tokens", 0),
-            "tokenizer_used": "vertex_ai_partner_models",
-        }
+        return {"input_tokens": input_tokens, "tokenizer_used": "vertex_ai_partner_models"}
