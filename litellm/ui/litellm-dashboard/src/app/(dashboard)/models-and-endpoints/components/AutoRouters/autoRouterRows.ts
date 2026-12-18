@@ -98,6 +98,14 @@ const PRESENTERS: Record<AutoRouterKind, (config: Record<string, unknown>) => Pr
       ),
     ),
   }),
+  emissary: (config) => ({
+    typeLabel: productNames.emissary,
+    targets: dedupe(
+      (Array.isArray(config.models) ? config.models : [])
+        .map((mapping) => asRecord(mapping).model_group)
+        .filter((group): group is string => typeof group === "string" && group.length > 0),
+    ),
+  }),
   complexity: (config) => ({
     typeLabel: complexityTypeLabel(config),
     targets: dedupe(Object.values(asRecord(config.tiers)).flatMap(normalizeTierModels)),
@@ -143,7 +151,9 @@ export const toAutoRouterRow = (
     editBlockedReason,
     createdAt: info.created_at ?? undefined,
     defaultModel:
-      strategy.kind === "switchyard" ? null : (params[strategy.defaultModelKey] as string | null | undefined) ?? null,
+      strategy.kind === "switchyard" || strategy.kind === "emissary"
+        ? null
+        : (params[strategy.defaultModelKey] as string | null | undefined) ?? null,
     deployment,
     ...PRESENTERS[strategy.kind](asRecord(params[strategy.configKey])),
   };

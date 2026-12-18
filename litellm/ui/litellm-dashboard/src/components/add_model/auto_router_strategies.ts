@@ -13,11 +13,12 @@
  * prefixes are matched first, and only a bare `auto_router/<name>` is the semantic router.
  */
 
-export type AutoRouterKind = "complexity" | "adaptive" | "quality" | "semantic" | "switchyard";
+export type AutoRouterKind = "complexity" | "adaptive" | "quality" | "semantic" | "switchyard" | "emissary";
 
 export interface AutoRouterParams {
   model?: string | null;
   switchyard_router_config?: unknown;
+  emissary_router_config?: unknown;
   complexity_router_config?: unknown;
   complexity_router_default_model?: string | null;
   auto_router_config?: unknown;
@@ -76,6 +77,14 @@ export const AUTO_ROUTER_STRATEGIES: readonly AutoRouterStrategy[] = [
     defaultModelKey: "quality_router_default_model",
     hasEditor: false,
     matches: (p) => startsWith(p, "auto_router/quality_router"),
+  },
+  {
+    kind: "emissary",
+    label: "Emissary",
+    configKey: "emissary_router_config",
+    defaultModelKey: "emissary_router_config",
+    hasEditor: true,
+    matches: (params) => startsWith(params, "auto_router/emissary"),
   },
   {
     kind: "semantic",

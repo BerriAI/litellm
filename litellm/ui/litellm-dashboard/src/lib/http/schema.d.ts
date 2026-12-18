@@ -1674,6 +1674,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auto_router/emissary/router_models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Emissary Router Models
+         * @description List Emissary's router models, with a suggested LiteLLM model group for each Emissary model label.
+         *
+         *     Requires a proxy admin. Pass `model_id` to use a saved Emissary auto router's stored key and base, or
+         *     `api_key` and `api_base` to try new ones. A missing base falls back to EMISSARY_API_BASE, and a missing key
+         *     to EMISSARY_API_KEY only when no base is given. The key is never returned. A label gets a suggestion only when exactly one model
+         *     group, auto routers aside, serves one of the provider models Emissary lists for it.
+         */
+        post: operations["emissary_router_models_auto_router_emissary_router_models_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auto_router/session": {
         parameters: {
             query?: never;
@@ -36708,6 +36733,65 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** EmissaryLoggedCandidate */
+        EmissaryLoggedCandidate: {
+            /** Confidence */
+            confidence: number | null;
+            /** Effort */
+            effort: string | null;
+            /** Label */
+            label: string;
+            /** Model Group */
+            model_group: string;
+        };
+        /**
+         * EmissaryRouterModelsRequest
+         * @description Where to list Emissary router models from: a saved Emissary auto router, or a key and base to try.
+         */
+        EmissaryRouterModelsRequest: {
+            /**
+             * Api Base
+             * @description Emissary API base. Falls back to EMISSARY_API_BASE
+             */
+            api_base?: string | null;
+            /**
+             * Api Key
+             * @description Emissary API key. Falls back to EMISSARY_API_KEY only when api_base is not set
+             */
+            api_key?: string | null;
+            /**
+             * Model Id
+             * @description A saved Emissary auto router whose stored key and base to use. Cannot be combined with api_key or api_base
+             */
+            model_id?: string | null;
+        };
+        /**
+         * EmissaryRouterModelsResponse
+         * @description Emissary's router models, with a suggested LiteLLM model group for each Emissary model label.
+         */
+        EmissaryRouterModelsResponse: {
+            /**
+             * Default
+             * @description The router model Emissary recommends
+             */
+            default: string | null;
+            /**
+             * Router Models
+             * @description Emissary's router models, as Emissary sent them
+             */
+            router_models: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Suggested Mapping
+             * @description Router model id to {Emissary label: LiteLLM model group}, for labels that exactly one model group serves
+             */
+            suggested_mapping: {
+                [key: string]: {
+                    [key: string]: string;
+                };
+            };
+        };
         /** EndpointProvider */
         EndpointProvider: {
             /** Display Name */
@@ -40439,6 +40523,10 @@ export interface components {
             default_api_key_tpm_limit?: number | null;
             /** Drop Params */
             drop_params?: boolean | string | null;
+            /** Emissary Router Config */
+            emissary_router_config?: {
+                [key: string]: unknown;
+            } | null;
             /** Explicit Cache Read Input Token Cost */
             explicit_cache_read_input_token_cost?: number | null;
             /** Fedramp Uplift Multiplier */
@@ -53040,6 +53128,25 @@ export interface components {
             context_escalation_original_tier?: string;
             /** Conversation Continuing */
             conversation_continuing?: boolean;
+            /** Emissary Attempt */
+            emissary_attempt?: number;
+            /** Emissary Candidates */
+            emissary_candidates?: components["schemas"]["EmissaryLoggedCandidate"][];
+            /** Emissary Decision Id */
+            emissary_decision_id?: string;
+            /** Emissary Error Status */
+            emissary_error_status?: number;
+            /**
+             * Emissary Fallback Reason
+             * @enum {string}
+             */
+            emissary_fallback_reason?: "timeout" | "connection_error" | "http_5xx" | "unauthorized" | "invalid_router_config" | "invalid_response" | "circuit_open" | "no_mapped_candidate" | "unsupported_request_type" | "decided_upstream";
+            /** Emissary Reason */
+            emissary_reason?: string;
+            /** Emissary Router Model */
+            emissary_router_model?: string;
+            /** Emissary Warnings */
+            emissary_warnings?: string[];
             /** Escalated */
             escalated?: boolean;
             /** Escalation Keyword */
@@ -53065,7 +53172,7 @@ export interface components {
              * Router Type
              * @enum {string}
              */
-            router_type?: "complexity" | "adaptive" | "quality" | "semantic" | "switchyard";
+            router_type?: "complexity" | "adaptive" | "quality" | "semantic" | "switchyard" | "emissary";
             /** Savings Baseline Deployment Id */
             savings_baseline_deployment_id?: string;
             /** Savings Baseline Model */
@@ -58655,6 +58762,10 @@ export interface components {
             default_api_key_tpm_limit?: number | null;
             /** Drop Params */
             drop_params?: boolean | string | null;
+            /** Emissary Router Config */
+            emissary_router_config?: {
+                [key: string]: unknown;
+            } | null;
             /** Explicit Cache Read Input Token Cost */
             explicit_cache_read_input_token_cost?: number | null;
             /** Fedramp Uplift Multiplier */
@@ -61787,6 +61898,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AutoRouterClassifierDefaultPromptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    emissary_router_models_auto_router_emissary_router_models_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmissaryRouterModelsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmissaryRouterModelsResponse"];
                 };
             };
             /** @description Validation Error */

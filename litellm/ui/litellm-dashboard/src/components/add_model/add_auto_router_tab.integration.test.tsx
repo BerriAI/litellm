@@ -20,14 +20,25 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AddAutoRouterTab from "./add_auto_router_tab";
 import { toast } from "@/lib/toast";
-import { handleAddAutoRouterSubmit, handleAddSwitchyardSubmit } from "./handle_add_auto_router_submit";
+import {
+  handleAddAutoRouterSubmit,
+  handleAddEmissarySubmit,
+  handleAddSwitchyardSubmit,
+} from "./handle_add_auto_router_submit";
 import { getMissingTiersError } from "./build_complexity_router_config";
 import { getSubmitBlockedReason } from "./add_auto_router_tab";
 import { buildModelAvailability } from "@/lib/autorouter_presets";
-import { apiClient, modelCostMap, modelCreateCall, testAutoRouterRouting } from "../networking";
+import {
+  apiClient,
+  emissaryRouterModelsCall,
+  modelCostMap,
+  modelCreateCall,
+  testAutoRouterRouting,
+} from "../networking";
 import { ModelGroup } from "@/components/llm_calls/fetch_models";
 import { AutoRouterPreset, getRequiredModelsInPreset } from "@/lib/autorouter_presets";
 import { BUNDLED_PRESETS, LOADED_PRESETS_QUERY, useAutoRouterPresets } from "../../../tests/mocks/autoRouterPresets";
+import { EMISSARY_ROUTER_MODELS_RESPONSE } from "../../../tests/mocks/emissaryRouterModels";
 vi.mock(
   "@/app/(dashboard)/hooks/autoRouter/useComplexityScorerDefaults",
   async () => await import("../../../tests/mocks/complexityScorerDefaults"),
@@ -129,6 +140,7 @@ vi.mock("../networking", () => ({
   modelCostMap: vi.fn().mockResolvedValue({}),
   modelCreateCall: vi.fn().mockResolvedValue({}),
   modelAvailableCall: vi.fn().mockResolvedValue({ data: [] }),
+  emissaryRouterModelsCall: vi.fn(),
   testAutoRouterRouting: vi.fn(),
   validateAutoRouterConfig,
   getRouterSettingsCall,
@@ -147,6 +159,7 @@ vi.mock("@/app/(dashboard)/hooks/models/useModels", async (importOriginal) => {
 vi.mock("./handle_add_auto_router_submit", () => ({
   handleAddAutoRouterSubmit: vi.fn(),
   handleAddSwitchyardSubmit: vi.fn(),
+  handleAddEmissarySubmit: vi.fn(),
 }));
 
 // Kept real by default so the "mandatory field" test still sees genuine tier validation; one
@@ -260,6 +273,100 @@ describe("AddAutoRouterTab", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add Auto Router" }));
     await waitFor(() => expect(handleAddSwitchyardSubmit).toHaveBeenCalledOnce());
     expect(vi.mocked(handleAddSwitchyardSubmit).mock.calls[0][0].toolSemanticsError).toBeNull();
+  });
+
+  it("creates an Emissary router from the loaded router models through the same form", async () => {
+    mockFetchAvailableModels.mockResolvedValue(
+      ["claude-opus", "sonnet-prod", "claude-haiku", "auto_router/other"].map((model_group) => ({
+        model_group,
+        mode: "chat",
+      })),
+    );
+    vi.mocked(emissaryRouterModelsCall).mockResolvedValue(EMISSARY_ROUTER_MODELS_RESPONSE);
+    const actualSubmit = await vi.importActual<typeof import("./handle_add_auto_router_submit")>(
+      "./handle_add_auto_router_submit",
+    );
+    vi.mocked(handleAddEmissarySubmit).mockImplementationOnce(actualSubmit.handleAddEmissarySubmit);
+    const user = userEvent.setup();
+    renderWithProviders(<Harness />);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Emissary", exact: true }));
+    expect(screen.getByTestId("auto-router-test-connect-btn")).not.toBeVisible();
+    fireEvent.change(screen.getByLabelText(/Auto Router Name/), { target: { value: "emissary-coding" } });
+    fireEvent.change(screen.getByLabelText("Emissary key"), { target: { value: "k" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load router models" }));
+
+    expect(await screen.findByRole("combobox", { name: "Router model" })).toHaveTextContent("Coding Router v4");
+    expect(emissaryRouterModelsCall).toHaveBeenCalledExactlyOnceWith("token", { api_key: "k" });
+    expect(screen.getByRole("combobox", { name: "Preset" })).toHaveTextContent("Balanced");
+    expect(screen.getByRole("combobox", { name: "Model group for claude-opus-5.5" })).toHaveTextContent("claude-opus");
+    expect(screen.getByRole("combobox", { name: "Model group for claude-sonnet-5.5" })).toHaveTextContent(
+      "sonnet-prod",
+    );
+    expect(screen.getAllByRole("img", { name: "Suggested" })).toHaveLength(2);
+    expect(screen.getByRole("checkbox", { name: "Effort routing for claude-haiku-5.5" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("checkbox", { name: "Effort routing for claude-opus-5.5" })).toBeChecked();
+
+    await user.click(screen.getByRole("combobox", { name: "Model group for claude-haiku-5.5" }));
+    expect(await screen.findByRole("option", { name: "Not routed" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "auto_router/other" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "emissary-coding" })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await chooseSelectOption(
+      user,
+      screen.getByRole("combobox", { name: "Model group for claude-haiku-5.5" }),
+      "claude-haiku",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add Auto Router" }));
+
+    await waitFor(() => expect(modelCreateCall).toHaveBeenCalledOnce());
+    expect(modelCreateCall).toHaveBeenCalledWith("token", {
+      model_name: "emissary-coding",
+      litellm_params: {
+        model: "auto_router/emissary",
+        api_key: "k",
+        emissary_router_config: {
+          router_model: "emissary-model-router-shared-v4",
+          models: [
+            { label: "claude-opus-5.5", model_group: "claude-opus", effort_routing: true },
+            { label: "claude-sonnet-5.5", model_group: "sonnet-prod", effort_routing: true },
+            { label: "claude-haiku-5.5", model_group: "claude-haiku", effort_routing: false },
+          ],
+          default: "claude-opus-5.5",
+          confidence: 0.7,
+          is_zdr: true,
+          timeout_ms: 3000,
+          circuit_breaker_enabled: true,
+          circuit_breaker_cooldown_seconds: 30,
+        },
+      },
+      model_info: {},
+    });
+    expect(handleAddAutoRouterSubmit).not.toHaveBeenCalled();
+    expect(handleAddSwitchyardSubmit).not.toHaveBeenCalled();
+  });
+
+  it("asks for an Emissary key before loading from a custom API base, and shows the proxy's refusal", async () => {
+    renderWithProviders(<Harness />);
+    fireEvent.click(screen.getByRole("radio", { name: "Emissary", exact: true }));
+    fireEvent.change(screen.getByLabelText("API base (advanced)"), {
+      target: { value: "https://emissary.internal" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load router models" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter an Emissary key to use a custom API base");
+    expect(emissaryRouterModelsCall).not.toHaveBeenCalled();
+
+    vi.mocked(emissaryRouterModelsCall).mockRejectedValue(new Error("Emissary rejected the API key"));
+    fireEvent.change(screen.getByLabelText("Emissary key"), { target: { value: "k" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load router models" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Emissary rejected the API key"));
+    expect(emissaryRouterModelsCall).toHaveBeenCalledWith("token", {
+      api_key: "k",
+      api_base: "https://emissary.internal",
+    });
   });
 
   it("creates the goal-selected latest OpenAI pair using its Bedrock deployment aliases", async () => {

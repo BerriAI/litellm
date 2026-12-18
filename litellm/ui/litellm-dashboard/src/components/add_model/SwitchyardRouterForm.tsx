@@ -18,6 +18,8 @@ import {
 import { useTranslation } from "react-i18next";
 import { switchyardEditDefaults, toSwitchyardEditPayload } from "./switchyard-edit/mapper";
 import { switchyardEditSchema } from "./switchyard-edit/schema";
+import type { VendorCard } from "./AutoRouterClassifierTabs";
+import { productNames } from "@/i18n/untranslated/productNames";
 
 interface FieldsProps {
   accessToken: string;
@@ -61,6 +63,7 @@ interface StageSeed {
 }
 
 export function useSwitchyardOption(accessToken: string, routerName: string, enabled: boolean) {
+  const { t } = useTranslation();
   const [selected, setSelected] = useState(false);
   const [config, setConfig] = useState(emptySwitchyardConfig);
   const [toolSemanticsError, setToolSemanticsError] = useState<string | null>(null);
@@ -79,11 +82,17 @@ export function useSwitchyardOption(accessToken: string, routerName: string, ena
   return {
     selected,
     deselect: () => setSelected(false),
-    option: (seed: StageSeed) =>
+    option: (seed: StageSeed, deselectOthers: () => void): VendorCard | undefined =>
       enabled
         ? {
+            value: "switchyard",
+            label: productNames.switchyard,
+            description: t("addModel.autoRouterClassifierTabs.families.switchyardDescription"),
             selected,
-            onSelect: () => select(seed),
+            onSelect: () => {
+              deselectOthers();
+              select(seed);
+            },
             fields: (
               <SwitchyardModelFields
                 accessToken={accessToken}

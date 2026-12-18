@@ -5,8 +5,10 @@ import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useMod
 import {
   type AddAutoRouterValues,
   handleAddAutoRouterSubmit,
+  handleAddEmissarySubmit,
   handleAddSwitchyardSubmit,
 } from "./handle_add_auto_router_submit";
+import { emptyEmissaryConfig } from "./emissary_config";
 import { emptySwitchyardConfig } from "./switchyard_config";
 
 const { modelCreateCall } = vi.hoisted(() => ({ modelCreateCall: vi.fn() }));
@@ -31,6 +33,20 @@ const SWITCHYARD_DRAFT = {
   name: " switchyard-router ",
   config: { ...emptySwitchyardConfig(), models: { capable: "large", efficient: "small" } },
   toolSemanticsError: null,
+  modelInfo: {},
+};
+
+const EMISSARY_DRAFT = {
+  name: "emissary-coding",
+  config: {
+    ...emptyEmissaryConfig(),
+    router_model: "emissary-model-router-shared-v4",
+    models: [{ label: "claude-opus-5.5", model_group: "claude-opus", effort_routing: true }],
+    default: "claude-opus-5.5",
+    confidence: 0.7,
+  },
+  apiKey: "k",
+  apiBase: "",
   modelInfo: {},
 };
 
@@ -86,6 +102,26 @@ const submitters: {
       },
     },
   },
+  {
+    kind: "emissary",
+    submit: (onCreated) => handleAddEmissarySubmit(EMISSARY_DRAFT, "token", vi.fn(), onCreated),
+    expected: {
+      model_name: "emissary-coding",
+      litellm_params: {
+        model: "auto_router/emissary",
+        emissary_router_config: {
+          models: [{ label: "claude-opus-5.5", model_group: "claude-opus", effort_routing: true }],
+        },
+      },
+      model_info: {
+        id: "created-1",
+        db_model: true,
+        created_at: "2026-12-02T04:00:00.000Z",
+        created_by: "admin-user",
+        team_id: null,
+      },
+    },
+  },
 ];
 
 describe.each(submitters)("$kind auto router create", ({ submit, expected }) => {
@@ -120,5 +156,50 @@ describe.each(submitters)("$kind auto router create", ({ submit, expected }) => 
 
     expect(modelCreateCall).toHaveBeenCalledOnce();
     expect(onCreated).not.toHaveBeenCalled();
+  });
+});
+
+describe("Emissary auto router create", () => {
+  beforeEach(() => {
+    modelCreateCall.mockReset();
+  });
+
+  it("creates the router with the typed key and resets the form", async () => {
+    modelCreateCall.mockResolvedValue(storedRow("emissary-coding"));
+    const resetForm = vi.fn();
+
+    await handleAddEmissarySubmit({ ...EMISSARY_DRAFT, modelInfo: { team_id: "team-1" } }, "token", resetForm, vi.fn());
+
+    expect(modelCreateCall).toHaveBeenCalledExactlyOnceWith("token", {
+      model_name: "emissary-coding",
+      litellm_params: {
+        model: "auto_router/emissary",
+        api_key: "k",
+        emissary_router_config: {
+          router_model: "emissary-model-router-shared-v4",
+          models: [{ label: "claude-opus-5.5", model_group: "claude-opus", effort_routing: true }],
+          default: "claude-opus-5.5",
+          confidence: 0.7,
+          is_zdr: true,
+          timeout_ms: 3000,
+          circuit_breaker_enabled: true,
+          circuit_breaker_cooldown_seconds: 30,
+        },
+      },
+      model_info: { team_id: "team-1" },
+    });
+    expect(resetForm).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["a custom API base without a key", { apiKey: "", apiBase: "https://emissary.internal" }],
+    ["an incomplete mapping", { config: emptyEmissaryConfig() }],
+  ])("refuses %s before calling the proxy", async (_case, change) => {
+    const resetForm = vi.fn();
+
+    await handleAddEmissarySubmit({ ...EMISSARY_DRAFT, ...change }, "token", resetForm, vi.fn());
+
+    expect(modelCreateCall).not.toHaveBeenCalled();
+    expect(resetForm).not.toHaveBeenCalled();
   });
 });
