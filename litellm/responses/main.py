@@ -77,7 +77,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.bedrock.common_utils import BedrockError, is_bedrock_service_tier_rejection
+from litellm.llms.bedrock.common_utils import BedrockError, params_bedrock_rejected
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
@@ -1810,22 +1810,28 @@ def _responses_try_dispatch_emulated_file_search(
 _ResponsesAnswer: TypeAlias = "ResponsesAPIResponse | BaseResponsesAPIStreamingIterator | Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]"
 
 
-def _answered_without_a_rejected_bedrock_service_tier(
+def _answered_without_the_params_bedrock_rejects(
     attempt: Callable[[dict[str, object]], _ResponsesAnswer],  # mutable-ok: the handler's params
     request_params: dict[str, object],  # mutable-ok: the handler's params
     logging: LiteLLMLoggingObj,
     *,
     model: str,
-    drops_rejected_tier: bool,
+    drops_rejected_params: bool,
 ) -> _ResponsesAnswer:
-    tier: Final = request_params.get("service_tier")
-    if not isinstance(tier, str) or not drops_rejected_tier:
+    if not drops_rejected_params:
         return attempt(request_params)
 
-    def retry() -> _ResponsesAnswer:
-        verbose_logger.warning("Bedrock rejected service_tier=%r for %s. Retrying without it.", tier, model)
-        logging.record_dropped_service_tier()
-        return attempt(without(request_params, "service_tier"))
+    def retry(error: BedrockError) -> _ResponsesAnswer:
+        rejected: Final = params_bedrock_rejected(error, request_params)
+        if not rejected:
+            raise error
+        verbose_logger.warning(
+            "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], request_params.get(rejected[0]), model
+        )
+        logging.record_dropped_params(rejected)
+        return _answered_without_the_params_bedrock_rejects(
+            attempt, without(request_params, *rejected), logging, model=model, drops_rejected_params=True
+        )
 
     async def awaited(
         initial: Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator],
@@ -1833,17 +1839,13 @@ def _answered_without_a_rejected_bedrock_service_tier(
         try:
             return await initial
         except BedrockError as error:
-            if not is_bedrock_service_tier_rejection(error, tier):
-                raise
-        retried: Final = retry()
+            retried: Final = retry(error)
         return await retried if isinstance(retried, Coroutine) else retried
 
     try:
         initial: Final = attempt(request_params)
     except BedrockError as error:
-        if not is_bedrock_service_tier_rejection(error, tier):
-            raise
-        return retry()
+        return retry(error)
     return awaited(initial) if isinstance(initial, Coroutine) else initial
 
 
@@ -2259,12 +2261,12 @@ def responses(
                 shared_session=shared_session_of(kwargs.get("shared_session")),
             )
 
-        response = _answered_without_a_rejected_bedrock_service_tier(
+        response = _answered_without_the_params_bedrock_rejects(
             attempt,
             responses_api_request_params,
             litellm_logging_obj,
             model=model,
-            drops_rejected_tier=custom_llm_provider == "bedrock" and drops_unsupported_params(request_drop_params),
+            drops_rejected_params=custom_llm_provider == "bedrock" and drops_unsupported_params(request_drop_params),
         )
 
         # Update the responses_api_response_id with the model_id

@@ -2145,10 +2145,13 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["litellm_params"] = self.litellm_params
 
     def record_dropped_service_tier(self) -> None:
+        self.record_dropped_params(("service_tier", "serviceTier"))
+
+    def record_dropped_params(self, names: Iterable[str]) -> None:
         params: Final[object] = getattr(self, "optional_params", None)
         if is_str_keyed_dict(params):
-            params.pop("service_tier", None)
-            params.pop("serviceTier", None)
+            for name in names:
+                params.pop(name, None)
 
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")

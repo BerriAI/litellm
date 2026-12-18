@@ -1809,6 +1809,28 @@ def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
     return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
 
 
+def is_bedrock_top_p_rejection(error: BedrockError) -> bool:
+    if error.status_code != 400 or error.status_code_is_synthesized:
+        return False
+    body: Final = loads_json_object(error.message)
+    if body is None:
+        return False
+    if body.get("message") == "This model doesn't support the topP field. Remove topP and try again.":
+        return True
+    nested: Final = as_str_mapping(body.get("error"))
+    return nested is not None and nested.get("param") == "top_p"
+
+
+def params_bedrock_rejected(error: BedrockError, params: Mapping[str, object]) -> tuple[str, ...]:
+    converse_tier: Final = as_str_mapping(params.get("serviceTier"))
+    tier: Final = converse_tier.get("type") if converse_tier is not None else params.get("service_tier")
+    if isinstance(tier, str) and is_bedrock_service_tier_rejection(error, tier):
+        return ("service_tier", "serviceTier")
+    if ("top_p" in params or "topP" in params) and is_bedrock_top_p_rejection(error):
+        return ("top_p", "topP")
+    return ()
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."

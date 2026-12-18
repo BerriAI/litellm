@@ -1060,3 +1060,139 @@ def test_drop_params_retries_a_responses_call_without_the_service_tier_bedrock_r
     route: Final = _bedrock_responses_route_rejecting_service_tier(respx_mock)
     _pinned_responses_router().responses(model="pinned", input="Look up blue.", service_tier="flex", drop_params=True)
     assert ["service_tier" in json.loads(call.request.content) for call in route.calls] == [True, False]
+
+
+_TOP_P_REJECTION: Final = {
+    "error": {
+        "message": "Invalid value: 0.5. This model accepts 'top_p' only with the value 0.95.",
+        "type": "invalid_request_error",
+        "param": "top_p",
+        "code": "invalid_value",
+    }
+}
+
+
+def _bedrock_responses_route_rejecting_top_p_and_service_tier(respx_mock: respx.MockRouter) -> respx.Route:
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        if "service_tier" in body:
+            return httpx.Response(400, json=_TIER_REJECTION)
+        if "top_p" in body:
+            return httpx.Response(400, json=_TOP_P_REJECTION)
+        return httpx.Response(200, json=_COMPLETED_RESPONSE)
+
+    return respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").mock(
+        side_effect=answer
+    )
+
+
+def test_drop_params_retries_a_pinned_responses_deployment_without_the_top_p_bedrock_rejects(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = _bedrock_responses_route_rejecting_top_p_and_service_tier(respx_mock)
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        drop_params=True,
+    )
+    assert [
+        (body.get("top_p"), body.get("max_output_tokens"))
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ] == [(0.5, 64), (None, 64)]
+
+
+def test_drop_params_drops_each_param_bedrock_rejects_in_turn_on_a_pinned_responses_deployment(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = _bedrock_responses_route_rejecting_top_p_and_service_tier(respx_mock)
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        service_tier="flex",
+        drop_params=True,
+    )
+    assert [
+        (body.get("service_tier"), body.get("top_p"), body.get("max_output_tokens"))
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ] == [("flex", 0.5, 64), (None, 0.5, 64), (None, None, 64)]
+
+
+def test_a_rejected_top_p_fails_a_pinned_responses_call_that_does_not_drop_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = _bedrock_responses_route_rejecting_top_p_and_service_tier(respx_mock)
+    with pytest.raises(litellm.BadRequestError):
+        _pinned_responses_router().completion(
+            model="pinned", messages=[{"role": "user", "content": "Look up blue."}], top_p=0.5
+        )
+    assert route.call_count == 1
+
+
+_CONVERSE_ANSWER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "Blue."}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
+}
+
+
+def _mode_only_responses_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/us.moonshotai.kimi-k3.1",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                },
+                "model_info": {"mode": "responses"},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+def _converse_route_rejecting_top_p(respx_mock: respx.MockRouter) -> respx.Route:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if "topP" in json.loads(request.content).get("inferenceConfig", {}):
+            return httpx.Response(
+                400, json={"message": "This model doesn't support the topP field. Remove topP and try again."}
+            )
+        return httpx.Response(200, json=_CONVERSE_ANSWER)
+
+    return respx_mock.post(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.moonshotai.kimi-k3.1/converse"
+    ).mock(side_effect=answer)
+
+
+def test_drop_params_retries_a_mode_responses_deployment_served_by_converse_without_the_top_p_bedrock_rejects(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    route: Final = _converse_route_rejecting_top_p(respx_mock)
+    _mode_only_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        drop_params=True,
+    )
+    assert [json.loads(call.request.content)["inferenceConfig"] for call in route.calls] == [
+        {"maxTokens": 64, "topP": 0.5},
+        {"maxTokens": 64},
+    ]
+    assert recorder.failures == []
+
+
+def test_a_rejected_top_p_fails_a_converse_call_that_does_not_drop_params(respx_mock: respx.MockRouter) -> None:
+    route: Final = _converse_route_rejecting_top_p(respx_mock)
+    with pytest.raises(litellm.BadRequestError):
+        _mode_only_responses_router().completion(
+            model="pinned", messages=[{"role": "user", "content": "Look up blue."}], top_p=0.5
+        )
+    assert route.call_count == 1
