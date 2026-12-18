@@ -535,6 +535,8 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "chat",
             "audio_transcription",
             "audio_speech",
+            "video_generation",
+            "3d_generation",
             "responses",
             "decisions",
             "extraction",
@@ -4913,6 +4915,7 @@ class LlmProviders(str, Enum):
     TOPAZ = "topaz"
     SAP_GENERATIVE_AI_HUB = "sap"
     ASSEMBLYAI = "assemblyai"
+    TRIPO = "tripo"
     AZURE_SPEECH = "azure_speech"
     CHARITY_ENGINE = "charity_engine"
     GITHUB_COPILOT = "github_copilot"

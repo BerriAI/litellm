@@ -720,6 +720,7 @@ scaledown_models: Final[Set[str]] = set()  # Price reloads update this registry 
 sambanova_embedding_models: Set[str] = set()
 novita_models: Set[str] = set()
 assemblyai_models: Set[str] = set()
+tripo_models: Final[set[str]] = set()  # mutable-ok: filled from the cost map at import time
 snowflake_models: Set[str] = set()
 gradient_ai_models: Set[str] = set()
 llama_models: Set[str] = set()
@@ -914,6 +915,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "nebius-embedding-models": nebius_embedding_models,
             "aiml": aiml_models,
             "assemblyai": assemblyai_models,
+            "tripo": tripo_models,
             "jina_ai": jina_ai_models,
             "snowflake": snowflake_models,
             "gradient_ai": gradient_ai_models,
@@ -1260,6 +1262,7 @@ def _known_models() -> frozenset[str]:
         | azure_text_models
         | novita_models
         | assemblyai_models
+        | tripo_models
         | jina_ai_models
         | snowflake_models
         | gradient_ai_models
@@ -1409,6 +1412,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "nebius": nebius_models | nebius_embedding_models,
         "aiml": aiml_models,
         "assemblyai": assemblyai_models,
+        "tripo": tripo_models,
         "jina_ai": jina_ai_models,
         "snowflake": snowflake_models,
         "gradient_ai": gradient_ai_models,

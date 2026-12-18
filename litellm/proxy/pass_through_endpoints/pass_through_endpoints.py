@@ -168,9 +168,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayable_raised_headers,
     under_caller_headers,
 )
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
+from litellm.proxy.common_utils.tripo_error_payload import is_builtin_tripo_request
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -248,6 +250,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -1140,6 +1143,7 @@ def _build_passthrough_failure_request_payload(
     url: httpx.URL | None = None,
     upstream_model: str | None = None,
     builtin_provider_route: bool = False,
+    logged_model: str | None = None,
 ) -> dict[str, object]:
     """Build the ``request_data`` dict passed to ``post_call_failure_hook``.
 
@@ -1155,6 +1159,8 @@ def _build_passthrough_failure_request_payload(
     ``builtin_provider_route`` lets a Gemini or Vertex URL name the failure's
     model and provider. A user-defined route never gets that, since its URL
     names an upstream model rather than a LiteLLM-managed one.
+    ``logged_model`` is the model the route logs the request under, used
+    when the upstream reports none.
     """
     request_payload: Final = dict(cast(Mapping[str, object], parsed_body or {}))  # cast-ok: json body
     if kwargs:
@@ -1179,8 +1185,9 @@ def _build_passthrough_failure_request_payload(
     if upstream_usage is not None:
         request_payload["response_cost"] = upstream_usage.response_cost or 0.0
         request_payload["combined_usage_object"] = Usage(total_tokens=upstream_usage.total_tokens or 0)
-    if upstream_model is not None:
-        request_payload["model"] = upstream_model
+    reported_or_logged_model: Final = upstream_model or logged_model
+    if reported_or_logged_model is not None:
+        request_payload["model"] = reported_or_logged_model
     return request_payload
 
 
@@ -1762,6 +1769,70 @@ def _prepare_passthrough_client_body(
     )
 
 
+def _tripo_rate_limit_with_caller_headers(
+    request: Request, exc: Exception, caller_headers: Mapping[str, str]
+) -> ProxyRateLimitError | None:
+    if not isinstance(exc, ProxyRateLimitError) or not is_builtin_tripo_request(request):
+        return None
+    return ProxyRateLimitError(
+        detail=exc.detail,
+        headers=under_caller_headers(relayable_raised_headers(exc), caller_headers),
+        category=exc.category,
+        rate_limit_type=exc.rate_limit_type,
+        model=exc.model,
+        llm_provider=exc.llm_provider,
+        descriptor_key=exc.descriptor_key,
+    )
+
+
+def _access_model_field(access_model: str | None) -> Mapping[str, str]:
+    return {} if access_model is None else {"model": access_model}
+
+
+def _with_access_model(body: Mapping[str, object], access_model: str | None) -> Mapping[str, object]:
+    return {**body, **_access_model_field(access_model)}
+
+
+async def _pre_call_hooked_body(
+    proxy_logging_obj: "ProxyLogging",
+    request: Request,
+    body: dict[str, object],  # mutable-ok: pre-call hooks write into the dict the failure callbacks read
+    client_body: Mapping[str, object],
+    access_model: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    endpoint_type: EndpointType,
+    llm_router: litellm.Router | None,
+) -> Mapping[str, object]:
+    body.update(_access_model_field(access_model))
+    hooked: Final = TypeAdapter(Mapping[str, object]).validate_python(
+        await proxy_logging_obj.pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            data=body,
+            call_type="pass_through_endpoint",
+            endpoint_type=endpoint_type,
+        )
+    )
+    _check_customer_passthrough_model_access(request, hooked, user_api_key_dict, llm_router)
+    if access_model is None:
+        return hooked
+    return {
+        key: client_body["model"] if key == "model" else value
+        for key, value in hooked.items()
+        if key != "model" or "model" in client_body
+    }
+
+
+def _passthrough_model(logged_model: str | None, parsed_body: Mapping[str, object] | None) -> str:
+    body_model: Final = parsed_body.get("model") if parsed_body is not None else None
+    return logged_model or (str(body_model) if body_model else "unknown")
+
+
+def _passthrough_streams(parsed_body: Mapping[str, object], stream: bool | None, body_controls_stream: bool) -> bool:
+    if body_controls_stream and "stream" in parsed_body:
+        return bool(parsed_body["stream"])
+    return bool(stream)
+
+
 class _ResponseHeadersHook(Protocol):
     async def post_call_response_headers_hook(
         self,
@@ -1869,7 +1940,10 @@ async def pass_through_request(
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
+    body_controls_stream: bool = True,
+    logged_model: str | None = None,
     follow_redirects: bool | None = None,
+    access_model: str | None = None,
     strip_litellm_params: bool = True,
 ) -> Response:
     """
@@ -1900,7 +1974,11 @@ async def pass_through_request(
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
+        body_controls_stream: Let a JSON body's stream field override the stream argument
+        logged_model: Model the request is logged and billed under, in place of the body's model
         follow_redirects: Override the HTTP client's redirect behavior
+        access_model: Model the customer model checks, pre-call hooks and rate limits read in place of the body's
+            model, which is still forwarded as the client sent it
         strip_litellm_params: Remove body keys named like LiteLLM params from the upstream request, else send
             the client's own values for them
     """
@@ -1985,7 +2063,9 @@ async def pass_through_request(
         )
         _parsed_body = dict(client_body.body)
 
-        customer_request: Final = await _customer_passthrough_request_auth(request, client_body.body, user_api_key_dict)
+        customer_request: Final = await _customer_passthrough_request_auth(
+            request, _with_access_model(client_body.body, access_model), user_api_key_dict
+        )
         user_api_key_dict = customer_request.auth  # rebind-ok: customer scopes stay request-local
 
         ### COLLECT GUARDRAILS FOR PASSTHROUGH ENDPOINT ###
@@ -2006,7 +2086,7 @@ async def pass_through_request(
         ## LOGGING OBJECT ## - initialize before pre_call_hook so guardrails can access it
         # Surface the requested model (when the body carries one) so logging/spans
         # read e.g. ``chat gpt-4o`` instead of ``chat unknown``.
-        passthrough_model: Final = (_parsed_body.get("model") if isinstance(_parsed_body, dict) else None) or "unknown"
+        passthrough_model: Final = _passthrough_model(logged_model, _parsed_body)
         start_time: Final = datetime.now()
         team_callbacks: Final = resolve_team_callback_wiring(
             user_api_key_dict=user_api_key_dict,
@@ -2035,15 +2115,11 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
-        is_streaming_pass_through: Final = bool(
-            HttpPassThroughEndpointHelpers._update_stream_param_based_on_request_body(
-                parsed_body=_parsed_body,
-                stream=stream,
-            )
-        )
         typed_body: Final[Mapping[str, object]] = cast(Mapping[str, object], _parsed_body)  # cast-ok: json
         guardrail_body: Final = guardrail_request_data_with_streaming(
-            typed_body, is_streaming=is_streaming_pass_through
+            typed_body,
+            is_streaming=_passthrough_streams(typed_body, stream, body_controls_stream),
+            body_stream_ignored=not body_controls_stream,
         )
         _parsed_body = guardrail_body
 
@@ -2055,14 +2131,17 @@ async def pass_through_request(
         stamp_request_team_id(guardrail_body, user_api_key_dict.team_id)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
-        )
-        _check_customer_passthrough_model_access(
-            request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
+        _parsed_body = dict(
+            await _pre_call_hooked_body(
+                proxy_logging_obj,
+                request,
+                cast(dict[str, object], _parsed_body),  # cast-ok: the guarded JSON body
+                client_body.body,
+                access_model,
+                user_api_key_dict,
+                endpoint_type,
+                llm_router,
+            )
         )
         if custom_llm_provider in ("laya", "bespoke"):
             hook_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
@@ -2294,9 +2373,10 @@ async def pass_through_request(
                 "headers": redact_credential_headers(outbound_headers),
             },
         )
-        stream = HttpPassThroughEndpointHelpers.update_stream_param_based_on_request_body(
-            parsed_body=_parsed_body or {},
-            stream=stream,
+        response_streams: Final = _passthrough_streams(
+            cast(Mapping[str, object], _parsed_body or {}),  # cast-ok: the hooked JSON body
+            stream,
+            body_controls_stream,
         )
         forwarded_json_body: Final = _forwarded_json_body(upstream_body, request.method, request_sent_body(request))
         await pass_through_endpoint_logging.settle_background_response_before_delete(
@@ -2309,7 +2389,7 @@ async def pass_through_request(
             outbound_headers,
         )
 
-        if stream:
+        if response_streams:
             logging_obj.stream = True
             logging_obj.model_call_details["stream"] = True
 
@@ -2345,7 +2425,7 @@ async def pass_through_request(
                 )
 
                 response = await _send_with_redirect_check(  # rebind-ok: pre-existing rebinding on a changed line
-                    async_client, req, stream=stream, validate_redirects=validate_redirects
+                    async_client, req, stream=True, validate_redirects=validate_redirects
                 )
 
             upstream_usage = apply_upstream_reported_usage(
@@ -2363,6 +2443,7 @@ async def pass_through_request(
                 user_api_key_dict=user_api_key_dict,
                 request_payload=_build_passthrough_failure_request_payload(
                     parsed_body=_parsed_body,
+                    logged_model=logged_model,
                     kwargs=kwargs,
                     logging_obj=logging_obj,
                     custom_llm_provider=custom_llm_provider,
@@ -2405,6 +2486,7 @@ async def pass_through_request(
                             user_api_key_dict=user_api_key_dict,
                             request_payload=_build_passthrough_failure_request_payload(
                                 parsed_body=_parsed_body,
+                                logged_model=logged_model,
                                 kwargs=kwargs,
                                 logging_obj=logging_obj,
                                 custom_llm_provider=custom_llm_provider,
@@ -2462,6 +2544,7 @@ async def pass_through_request(
                 _RELAY_METADATA.validate_python(
                     _build_passthrough_failure_request_payload(
                         parsed_body=_parsed_body,
+                        logged_model=logged_model,
                         kwargs=kwargs,
                         logging_obj=logging_obj,
                         custom_llm_provider=custom_llm_provider,
@@ -2484,6 +2567,7 @@ async def pass_through_request(
                 user_api_key_dict=user_api_key_dict,
                 request_payload=_build_passthrough_failure_request_payload(
                     parsed_body=_parsed_body,
+                    logged_model=logged_model,
                     kwargs=kwargs,
                     logging_obj=logging_obj,
                     custom_llm_provider=custom_llm_provider,
@@ -2526,6 +2610,7 @@ async def pass_through_request(
                             user_api_key_dict=user_api_key_dict,
                             request_payload=_build_passthrough_failure_request_payload(
                                 parsed_body=_parsed_body,
+                                logged_model=logged_model,
                                 kwargs=kwargs,
                                 logging_obj=logging_obj,
                                 custom_llm_provider=custom_llm_provider,
@@ -2589,6 +2674,7 @@ async def pass_through_request(
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
+            logged_model=logged_model,
             kwargs=kwargs,
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
@@ -2778,6 +2864,7 @@ async def pass_through_request(
                 original_exception=e,
                 request_data=_build_passthrough_failure_request_payload(
                     parsed_body=e.request_data,
+                    logged_model=logged_model,
                     kwargs={"call_type": CallTypes.pass_through.value, "litellm_call_id": litellm_call_id},
                     logging_obj=None,
                     custom_llm_provider=custom_llm_provider,
@@ -2828,6 +2915,7 @@ async def pass_through_request(
         #########################################################
         request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
+            logged_model=logged_model,
             kwargs=kwargs,
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
@@ -2849,6 +2937,9 @@ async def pass_through_request(
 
         if isinstance(e, ProxyException):
             raise
+        tripo_rate_limit: Final = _tripo_rate_limit_with_caller_headers(request, e, custom_headers)
+        if tripo_rate_limit is not None:
+            raise tripo_rate_limit from e
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(getattr(e, "detail", str(e)))),

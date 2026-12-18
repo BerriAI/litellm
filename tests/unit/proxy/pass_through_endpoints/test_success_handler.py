@@ -714,6 +714,46 @@ def test_openai_http_passthrough_bodies_are_left_to_the_http_handlers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,url,response_body",
+    [
+        ("GET", "https://openapi.tripo3d.ai/v3/tasks/t1", {"code": 0, "data": {"task_id": "t1", "status": "running"}}),
+        ("GET", "https://openapi.tripo3d.com/v3/user/balance", {"code": 0, "data": {"balance": 10}}),
+    ],
+)
+async def test_tripo_reads_write_no_spend_row(
+    method: str, url: str, response_body: dict[str, object]
+) -> None:
+    start_time: Final = datetime(2026, 1, 15, 12, 0, 0)
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=start_time,
+        litellm_call_id="tripo-no-task",
+        function_id="tripo-no-task",
+    )
+    log_dispatch: Final = AsyncMock()
+
+    await PassThroughEndpointLogging(log_dispatch=log_dispatch).pass_through_async_success_handler(
+        httpx_response=httpx.Response(200, json=response_body, request=httpx.Request(method, url)),
+        response_body=response_body,
+        logging_obj=logging_obj,
+        url_route=url,
+        result=json.dumps(response_body),
+        start_time=start_time,
+        end_time=start_time,
+        cache_hit=False,
+        request_body={},
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url=url, request_body={}, request_method=method),
+        custom_llm_provider="tripo",
+    )
+
+    log_dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_mode", ["once", "twice", "scope", "none"])
 @pytest.mark.parametrize("cancel_phase", ["allocation", "lock"])
 async def test_completed_passthrough_cancellation_preserves_accounting(
