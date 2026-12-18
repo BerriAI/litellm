@@ -6158,3 +6158,37 @@ def test_an_earlier_timed_out_attempt_on_a_ptu_deployment_is_not_billed_from_the
 
     assert [attempt.attempted_retries for attempt in attempts] == [0]
     assert attempts[0].response_cost == 0.0
+
+
+@pytest.mark.parametrize("price_source", ("litellm_params", "model_info"))
+def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_source: str) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "openai/a-model-with-no-cost-map-row"
+    deployment_id: Final = f"removed-price-deployment-{price_source}"
+
+    def deployment(**prices: float) -> Deployment:
+        return Deployment(
+            model_name="removed-price",
+            litellm_params=LiteLLM_Params(model=model, **(prices if price_source == "litellm_params" else {})),
+            model_info=ModelInfo(id=deployment_id, **(prices if price_source == "model_info" else {})),
+        )
+
+    def billed() -> float:
+        return completion_cost(
+            model=model,
+            completion_response=ModelResponse(
+                model=model, usage=Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+            ),
+            custom_llm_provider="openai",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+
+    router: Final = Router(model_list=[deployment(output_cost_per_token=0.02).to_json(exclude_none=True)])
+    with_the_output_price: Final = billed()
+    router.upsert_deployment(deployment(input_cost_per_token=0.01))
+
+    assert with_the_output_price == pytest.approx(3 * 0.02)
+    assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"
