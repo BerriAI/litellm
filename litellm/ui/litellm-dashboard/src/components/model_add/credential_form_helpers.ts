@@ -34,13 +34,16 @@ export type CredentialSubmission = {
 };
 
 export const buildCredential = (submission: CredentialSubmission, credentialValues: Record<string, unknown>) => ({
-  credential_name: submission.credential_name.trim(),
+  credential_name: submission.credential_name,
   ...(submission.display_name !== undefined ? { display_name: submission.display_name } : {}),
   credential_values: credentialValues,
   credential_info: {
     custom_llm_provider: submission.custom_llm_provider,
   },
 });
+
+export const buildNewCredential = (submission: CredentialSubmission) =>
+  buildCredential({ ...submission, credential_name: submission.credential_name.trim() }, submission.credential_values);
 
 export const displayNameChange = (
   value: unknown,
