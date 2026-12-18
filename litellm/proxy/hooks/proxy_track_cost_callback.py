@@ -688,9 +688,7 @@ def _failure_spend_request(
                 },
                 billable_entries,
             ),
-            "litellm_metadata": _with_guardrail_information(
-                _str_keyed_fields(params.get("litellm_metadata")), billable_entries
-            ),
+            **_billed_litellm_metadata_update(params.get("litellm_metadata") or None, billable_entries),
         },
         "metadata": existing,
         "model": request_data["model"] if "model" in request_data else params.get("model") or "",

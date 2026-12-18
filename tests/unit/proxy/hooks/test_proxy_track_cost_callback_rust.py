@@ -283,6 +283,11 @@ def _retry_only_failure() -> Mapping[str, object]:
         pytest.param(_recovered_stream_failure(), (0.125,), id="recovered-stream"),
         pytest.param(_retry_only_failure(), (0.0, 0.25), id="retry-only"),
         pytest.param(_guardrail_only_failure(cost_in_spend=True), (0.3,), id="guardrail-only"),
+        pytest.param(
+            {**_guardrail_only_failure(cost_in_spend=True), "litellm_params": {"litellm_metadata": {}}},
+            (0.3,),
+            id="guardrail-only-empty",
+        ),
         pytest.param(_guardrail_only_failure(cost_in_spend=False), (0.0,), id="report-only-guardrail"),
         pytest.param({"combined_usage_object": _FAILED_ATTEMPT_USAGE, "response_cost": 0.0}, (0.0,), id="no-cost"),
     ],
