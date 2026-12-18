@@ -45,7 +45,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm._internal_context import current_request_parent_otel_span
 from litellm.proxy import utils as proxy_utils
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, REDACTED_HEADER_VALUE
 from litellm.proxy.common_utils.user_api_key_cache import (
     NO_TEAM_MEMBERSHIP_SENTINEL,
     UserApiKeyCache,
@@ -12555,6 +12555,69 @@ async def test_exhausted_cached_key_is_only_refused_before_the_body_where_a_mete
         )
 
     assert (outcome[0] is None, getattr(outcome[0], "code", None) == "429") == (not refused, refused)
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_upload_chunk_reaches_failure_callbacks_without_the_callers_key() -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "-".join(("sk", "upload", "caller"))
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gemini-3-pro", "messages": []},
+        "acompletion",
+    )
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), rpm_limit=1),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    async def receive() -> dict[str, object]:
+        raise AssertionError("the upload chunk was read before the request was refused")
+
+    chunk: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/upload/v1beta/files",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"upload_id=u1&upload_protocol=resumable&key={api_key}".encode(),
+            "headers": [(b"content-length", b"8388608"), (b"x-goog-upload-command", b"upload")],
+        },
+        receive=receive,
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        pytest.raises(ProxyException) as refusal,
+    ):
+        await _reject_from_headers_before_reading_body(
+            request=chunk,
+            api_key=f"Bearer {api_key}",
+            custom_litellm_key_header=None,
+            route="/gemini/upload/v1beta/files",
+        )
+
+    logged: Final = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
+    logged_urls: Final = (
+        logged["request_data"]["proxy_server_request"]["url"],
+        logged["logging_safe_proxy_server_request"]["url"],
+    )
+    assert refusal.value.code == "429"
+    assert all(api_key not in url for url in logged_urls)
+    assert {httpx.URL(url).params["key"] for url in logged_urls} == {REDACTED_HEADER_VALUE}
 
 
 @pytest.mark.asyncio

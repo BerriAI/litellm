@@ -438,7 +438,7 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
-def decoded_json_object(body: bytes) -> Mapping[str, object] | None:
+def json_object_from_bytes(body: bytes) -> Mapping[str, object] | None:
     try:
         return _decode_json_object(body)
     except (ValueError, ValidationError):
@@ -449,7 +449,7 @@ def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
     raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
     if not isinstance(raw, bytes) or not raw:
         return None
-    return decoded_json_object(raw)
+    return json_object_from_bytes(raw)
 
 
 def route_takes_form_json_part(route: str) -> bool:

@@ -66,7 +66,6 @@ from litellm.constants import (
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
-    REDACTED_HEADER_VALUE,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     WEBSOCKET_CLOSE_REASON_MAX_BYTES,
@@ -184,6 +183,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    logging_safe_request_url,
     matches_proxy_key_header,
     passthrough_request_headers,
     redact_credential_headers,
@@ -976,7 +976,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
-                    "url": _logged_request_url(request),
+                    "url": logging_safe_request_url(request),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
                     "headers": redact_credential_headers(request.headers),
@@ -1458,12 +1458,6 @@ def _filtered_upstream_request(
 ) -> tuple[dict[str, str], Mapping[str, object] | None]:  # mutable-ok: the relay helpers take a dict of headers
     filtered_headers, filtered_body = upstream_request_filter(headers, body, litellm_params)
     return dict(filtered_headers), filtered_body
-
-
-def _logged_request_url(request: Request) -> str:
-    if "key" not in request.query_params:
-        return str(request.url)
-    return str(request.url.include_query_params(key=REDACTED_HEADER_VALUE))
 
 
 def _raw_pass_through_body(request: Request) -> str | bytes | None:

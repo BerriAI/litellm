@@ -151,11 +151,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    decoded_json_object,
     get_form_data,
     get_request_body,
     is_json_content_type,
     is_opaque_pass_through_request,
+    json_object_from_bytes,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -670,6 +670,15 @@ def _gemini_upload_request_headers(headers: Mapping[str, str]) -> Mapping[str, s
     )
 
 
+def _gemini_upload_start_metadata(headers: Mapping[str, str], body: bytes) -> Mapping[str, object]:
+    commands: Final = frozenset(
+        command.strip() for command in headers.get("x-goog-upload-command", "").lower().split(",")
+    )
+    if "start" not in commands:
+        return {}
+    return json_object_from_bytes(body) or {}
+
+
 def _proxied_gemini_upload_url(
     upstream_url: str, upstream_base: httpx.URL, proxy_base: httpx.URL, caller_key: str | None
 ) -> str:
@@ -857,7 +866,7 @@ async def gemini_proxy_route(
     if is_upload:
         upload_body: Final = await request.body()
         setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, upload_body)
-        safe_set_request_parsed_body(request, decoded_json_object(upload_body) or {})
+        safe_set_request_parsed_body(request, _gemini_upload_start_metadata(request.headers, upload_body))
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(

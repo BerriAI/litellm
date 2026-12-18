@@ -774,13 +774,22 @@ def _upload_request_recorder() -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("body", "hook_sees"),
+    ("command", "body", "hook_sees"),
     [
-        (json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(), {"file": {"display_name": "batch.jsonl"}}),
-        (_TWO_LINE_JSONL, {}),
+        (
+            b"start",
+            json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(),
+            {"file": {"display_name": "batch.jsonl"}},
+        ),
+        (b"start", b"", {}),
+        (b"start", _TWO_LINE_JSONL, {}),
+        (b"upload, finalize", json.dumps({"pricing_currency": "EUR", "request": {}}).encode(), {}),
+        (None, json.dumps({"pricing_currency": "EUR", "request": {}}).encode(), {}),
+        (b"upload, finalize", _TWO_LINE_JSONL, {}),
     ],
 )
-async def test_gemini_upload_shows_hooks_a_json_body_and_forwards_the_exact_bytes(
+async def test_gemini_upload_shows_hooks_only_the_start_metadata_and_forwards_the_exact_bytes(
+    command: bytes | None,
     body: bytes,
     hook_sees: Mapping[str, object],
     respx_mock: "respx.MockRouter",
@@ -797,18 +806,20 @@ async def test_gemini_upload_shows_hooks_a_json_body_and_forwards_the_exact_byte
         return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
     )
 
+    command_header: Final = ((b"x-goog-upload-command", command),) if command else ()
     response: Final = await _call_gemini_pass_through(
         "POST",
         "upload/v1beta/files",
         body=body,
-        headers=((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS),
+        headers=((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS, *command_header),
     )
 
     assert response.status_code == 200
     assert upstream.calls[0].request.content == body
-    assert [{name: seen.get(name) for name in ("file", "key", "request")} for seen in recorder.hook_bodies] == [
-        {name: hook_sees.get(name) for name in ("file", "key", "request")}
-    ]
+    assert [
+        {name: seen.get(name) for name in ("file", "key", "request", "pricing_currency")}
+        for seen in recorder.hook_bodies
+    ] == [{name: hook_sees.get(name) for name in ("file", "key", "request", "pricing_currency")}]
 
 
 @pytest.mark.asyncio
