@@ -992,18 +992,31 @@ mod tests {
         .into())
     }
 
+    const CLAIMS_NEW: &str = r#"{"sub": "u1", "dept": "new"}"#;
+    const DEFAULTS_TO_NEW: &str = r#"{"sub": "u1"}"#;
+
     #[rstest]
-    #[case::no_team(TeamRead::Unreadable, &[], unreadable_claim_denied(), &[])]
+    #[case::no_team(CLAIMS_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
     #[case::one_team(
-        TeamRead::Unreadable, &["home"], Ok(Some("home")),
+        CLAIMS_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
         &["team home upsert", "membership u1 home", "add_member u1 home"]
     )]
-    #[case::two_teams(TeamRead::Unreadable, &["home", "other"], unreadable_claim_denied(), &[])]
-    #[case::only_team_gone(TeamRead::Unreadable, &["gone"], unreadable_claim_denied(), &["team gone upsert"])]
-    #[case::absent_claim_without_a_team(TeamRead::Absent, &[], Ok(None), &[])]
+    #[case::two_teams(CLAIMS_NEW, TeamRead::Unreadable, true, &["home", "other"], unreadable_claim_denied(), &[])]
+    #[case::only_team_gone(
+        CLAIMS_NEW, TeamRead::Unreadable, true, &["gone"], unreadable_claim_denied(), &["team gone upsert"]
+    )]
+    #[case::absent_claim_without_a_team(CLAIMS_NEW, TeamRead::Absent, true, &[], Ok(None), &[])]
+    #[case::unreadable_claim_without_upsert(CLAIMS_NEW, TeamRead::Unreadable, false, &[], Ok(None), &[])]
+    #[case::default_team_without_a_team(DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
+    #[case::default_team_with_one_team(
+        DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
+        &["team home upsert", "membership u1 home", "add_member u1 home"]
+    )]
     #[tokio::test]
     async fn team_claim_fallback_runs_a_claimed_team_it_cannot_create_only_on_the_users_own_team(
+        #[case] token: &str,
         #[case] claimed: TeamRead<String>,
+        #[case] team_id_upsert: bool,
         #[case] user_teams: &[&str],
         #[case] expected: Result<Option<&str>, Error>,
         #[case] fallback_calls: &[&str],
@@ -1015,22 +1028,28 @@ mod tests {
                 ("other", team("other")),
             ]),
             users: HashMap::from([("u1", user("u1", "internal_user", user_teams))]),
-            ..host(json!({"sub": "u1", "dept": "new"}))
+            ..host(serde_json::from_str(token).unwrap())
         };
         let settings = settings(JwtAuthSettings {
             team_id_jwt_field: Some("dept".into()),
+            team_id_default: Some("new".to_owned()),
             team_claim_fallback: true,
             ..config()
         });
         let provisioning = Some(Provisioning {
             user_id_upsert: true,
-            team_id_upsert: true,
+            team_id_upsert,
         });
         let identity = authorize_with(&host, request(CHAT), &settings, provisioning).await;
         assert_eq!(team_id_of(&identity), expected.as_ref().map(|team| *team));
+        let claim_read = if team_id_upsert {
+            "team new upsert"
+        } else {
+            "team new"
+        };
         let claim_calls = [
             "managed_agent",
-            "team new upsert",
+            claim_read,
             "team new",
             "resolve_user u1 team=- upsert",
         ];
