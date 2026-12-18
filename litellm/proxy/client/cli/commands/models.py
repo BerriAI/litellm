@@ -1,18 +1,20 @@
 # stdlib imports
+import inspect
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
 import rich
 import yaml
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -23,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.types.router import updateLiteLLMParams
 
 # local imports
 from ... import Client
@@ -339,13 +342,55 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
         rich.print(table)
 
 
+def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | None:
+    kinds: Final = [kind for kind in get_args(annotation) if kind is not type(None)]
+    return kinds[0] if len(kinds) == 1 and kinds[0] in (int, float, bool) else None
+
+
+_CHAT_PARAMS: Final = {
+    name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
+    if (kind := _scalar_type(parameter.annotation)) is not None
+    else None
+    for name, parameter in inspect.signature(litellm.completion).parameters.items()
+}
+_INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
+_DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
+_PARAM_HELP: Final = (
+    "Model parameters in key=value format (can be specified multiple times). "
+    "A number or true/false is sent as that type unless the parameter takes text. "
+    "Digits with a leading zero, like 0042, stay text, "
+    """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
+)
+
+
+def _typed_param_value(name: str, value: str) -> str | int | float | bool:
+    """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
+    if len(value) > 1 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    if name in updateLiteLLMParams.model_fields:
+        return value
+    if name not in _CHAT_PARAMS:
+        if value in ("true", "false"):
+            return value == "true"
+        if _INTEGER.fullmatch(value):
+            return int(value)
+        return float(value) if _DECIMAL.fullmatch(value) else value
+    adapter: Final = _CHAT_PARAMS[name]
+    if adapter is None:
+        return value
+    try:
+        return adapter.validate_python(value)
+    except ValidationError:
+        raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
+
+
 @models.command("update")
 @click.argument("model-id")
 @click.option(
     "--param",
     "-p",
     multiple=True,
-    help="Model parameters in key=value format (can be specified multiple times)",
+    help=_PARAM_HELP,
 )
 @click.option(
     "--info",
@@ -356,9 +401,12 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    # Convert parameters from key=value format to dict
-    model_params: Final = dict(p.split("=", 1) for p in param)
+    model_params: Final = {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+
+    info_id: Final = (model_info or {}).get("id")
+    if info_id is not None and info_id != model_id:
+        raise click.UsageError(f"--info id={info_id} does not match MODEL_ID {model_id}")
 
     client: Final = create_client(ctx)
     result: Final = client.models.update(
