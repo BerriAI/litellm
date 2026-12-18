@@ -12,7 +12,10 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import AIRCAPS_DEFAULT_API_BASE
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import transcription_stream_requested
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -27,11 +30,38 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import FileTypes, TranscriptionResponse, TranscriptionUsageDurationObject
 
-_NOT_FORM_FIELDS: Final = frozenset({"model", "file", "extra_body"})
+_UNSUPPORTED_OPENAI_PARAMS: Final = (
+    "stream",
+    "languages",
+    "keywords",
+    "prompt",
+    "temperature",
+    "chunking_strategy",
+    "include",
+    "known_speaker_names",
+    "known_speaker_references",
+)
+_FORM_FIELDS: Final = frozenset(
+    (
+        "language",
+        "response_format",
+        "timestamp_granularities",
+        "keyterms",
+        "diarize",
+        "smart_format",
+        "large_meeting",
+        "accurate_timestamping",
+        "alignment_mode",
+        "url",
+        "source_url",
+        "audio_url",
+    )
+)
+_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _LIST_FIELD_NAMES: Final = {"timestamp_granularities": "timestamp_granularities[]"}
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
 _STRING_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
-_RESPONSE_FIELDS_SET_BY_NAME: Final = frozenset({"text", "usage", "languages"})
+_VERBOSE_RESPONSE_FIELDS: Final = ("task", "language", "duration", "segments", "words")
 
 
 class AirCapsAudioTranscriptionError(BaseLLMException):
@@ -74,6 +104,17 @@ def _form_value(value: object) -> str | list[str]:  # mutable-ok: httpx sends a 
     return str(value)
 
 
+def _is_requested(name: str, value: object) -> bool:
+    """`stream=False` asks for what AirCaps AI already returns: one complete transcript."""
+    return transcription_stream_requested(value) if name == "stream" else value is not None
+
+
+def _unsupported_openai_params(params: Mapping[str, object]) -> tuple[str, ...]:
+    """OpenAI transcription options AirCaps AI has no equivalent for. The shared parameter check lets some of them
+    through to every provider, so they are refused here by name. Only `_FORM_FIELDS` are ever sent."""
+    return tuple(name for name in _UNSUPPORTED_OPENAI_PARAMS if _is_requested(name, params.get(name)))
+
+
 def _upstream_response_format(requested: object) -> object:
     """`text` is asked for as `json`, which carries the same transcript plus the billed `usage`. The proxy still
     answers a `text` request with the plain transcript."""
@@ -98,10 +139,21 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: base class signature returns dict
         supported_params: Final = self.get_supported_openai_params(model)
-        return {
+        mapped: Final = {
             **optional_params,
             **{k: v for k, v in non_default_params.items() if k in supported_params},
         }
+        response_format: Final = mapped.get("response_format")
+        if response_format is None or response_format in _RESPONSE_FORMATS:
+            return mapped
+        if drop_params or litellm.drop_params is True:
+            return {k: v for k, v in mapped.items() if k != "response_format"}
+        raise UnsupportedParamsError(
+            message=f"AirCaps AI does not support response_format={response_format!r}. Supported values: "
+            f"{', '.join(_RESPONSE_FORMATS)}. To drop it from the call, set `litellm.drop_params = True`.",
+            llm_provider=self.custom_llm_provider,
+            model=model,
+        )
 
     def get_complete_url(
         self,
@@ -141,19 +193,31 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
-        processed_audio: Final = process_audio_file(audio_file)
         extra_body: Final = optional_params.get("extra_body")
-        params: Final[Mapping[str, object]] = {
+        requested: Final[Mapping[str, object]] = {
             **(_STRING_OBJECT_DICT.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
             **optional_params,
-            "response_format": _upstream_response_format(optional_params.get("response_format")),
+        }
+        unsupported: Final = _unsupported_openai_params(requested)
+        if unsupported and not drops_unsupported_params(litellm_params.get("drop_params")):
+            names: Final = ", ".join(f"`{name}`" for name in unsupported)
+            raise UnsupportedParamsError(
+                message=f"Setting {names} is not supported by aircaps. To drop it from the call, set "
+                "`litellm.drop_params = True`.",
+                llm_provider=self.custom_llm_provider,
+                model=model,
+            )
+        processed_audio: Final = process_audio_file(audio_file)
+        params: Final[Mapping[str, object]] = {
+            **requested,
+            "response_format": _upstream_response_format(requested.get("response_format")),
         }
         form_data: Final[dict[str, str | list[str]]] = {  # mutable-ok: httpx multipart takes a dict of fields
             "model": model,
             **{
                 _LIST_FIELD_NAMES.get(k, k): _form_value(v)
                 for k, v in params.items()
-                if v is not None and k not in _NOT_FORM_FIELDS
+                if v is not None and k in _FORM_FIELDS
             },
         }
         files: Final = {
@@ -182,7 +246,7 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             text=payload.text,
             usage=payload.usage,
             languages=None,
-            **{k: v for k, v in body.items() if k not in _RESPONSE_FIELDS_SET_BY_NAME},
+            **{k: body[k] for k in _VERBOSE_RESPONSE_FIELDS if k in body},
         )
 
     def get_error_class(

@@ -134,9 +134,7 @@ def test_spend_is_the_billed_seconds_times_the_model_rate_in_every_format(
         json=VERBOSE_RESPONSE if requested_format == "verbose_json" else JSON_RESPONSE
     )
 
-    response: Final = litellm.transcription(
-        model="aircaps/a5s-async-v1", file=AUDIO, response_format=requested_format
-    )
+    response: Final = litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, response_format=requested_format)
 
     assert _form_fields(route.calls.last.request).get("response_format") == sent_format
     cost: Final = litellm.completion_cost(
@@ -218,13 +216,158 @@ async def test_missing_api_key_is_an_authentication_error(monkeypatch: pytest.Mo
         await litellm.atranscription(model="aircaps/a5s-async-v1", file=AUDIO)
 
 
-@pytest.mark.parametrize("param", ["prompt", "temperature"])
-def test_openai_params_aircaps_ignores_are_refused_by_name(
+UNSUPPORTED_OPENAI_PARAMS: Final = {
+    "prompt": "names: Dana",
+    "temperature": 0,
+    "stream": True,
+    "languages": ["en", "es"],
+    "keywords": ["LiteLLM"],
+    "include": ["logprobs"],
+    "chunking_strategy": "auto",
+    "known_speaker_names": ["Dana"],
+    "known_speaker_references": ["data:audio/wav;base64,UklGRg=="],
+}
+
+
+@pytest.mark.parametrize("param", sorted(UNSUPPORTED_OPENAI_PARAMS))
+def test_openai_params_aircaps_does_not_have_are_refused_by_name(
     aircaps_env: None, respx_mock: respx.MockRouter, param: str
 ) -> None:
     route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match=param):
-        litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, **{param: 0})
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"`{param}`"):
+        litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, **{param: UNSUPPORTED_OPENAI_PARAMS[param]})
 
     assert not route.called
+
+
+@pytest.mark.parametrize("param", sorted(UNSUPPORTED_OPENAI_PARAMS))
+def test_openai_params_aircaps_does_not_have_are_refused_in_extra_body_too(
+    aircaps_env: None, respx_mock: respx.MockRouter, param: str
+) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"`{param}`"):
+        litellm.transcription(
+            model="aircaps/a5s-async-v1", file=AUDIO, extra_body={param: UNSUPPORTED_OPENAI_PARAMS[param]}
+        )
+
+    assert not route.called
+
+
+def test_every_unsupported_openai_param_in_one_call_is_named(aircaps_env: None, respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as refusal:
+        litellm.transcription(
+            model="aircaps/a5s-async-v1", file=AUDIO, stream=True, languages=["en"], keywords=["LiteLLM"]
+        )
+
+    assert "`stream`, `languages`, `keywords`" in str(refusal.value)
+
+
+@pytest.mark.parametrize("drop_globally", [False, True])
+def test_drop_params_keeps_every_unsupported_openai_param_out_of_the_request(
+    aircaps_env: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, drop_globally: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_globally)
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    response: Final = litellm.transcription(
+        model="aircaps/a5s-async-v1",
+        file=AUDIO,
+        language="es",
+        keyterms=["LiteLLM"],
+        extra_body={"keywords": ["LiteLLM"], "prompt": "names: Dana"},
+        **UNSUPPORTED_OPENAI_PARAMS,
+        **({} if drop_globally else {"drop_params": True}),
+    )
+
+    assert _form_fields(route.calls.last.request) == {
+        "file": (AUDIO[1],),
+        "model": (b"a5s-async-v1",),
+        "language": (b"es",),
+        "keyterms": (b"LiteLLM",),
+    }
+    assert response.text == JSON_RESPONSE["text"]
+
+
+def test_stream_false_is_the_complete_transcript_aircaps_returns(
+    aircaps_env: None, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    response: Final = litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, stream=False)
+
+    assert _form_fields(route.calls.last.request) == {"file": (AUDIO[1],), "model": (b"a5s-async-v1",)}
+    assert response.text == JSON_RESPONSE["text"]
+
+
+def test_only_fields_aircaps_reads_are_sent(aircaps_env: None, respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    litellm.transcription(
+        model="aircaps/a5s-async-v1",
+        file=AUDIO,
+        smart_format=True,
+        extra_headers={"X-Trace": "abc"},
+        additional_drop_params=["keywords"],
+        keywords=["LiteLLM"],
+        organization="org-1",
+        seed=7,
+        aws_access_key_id="another-provider-credential",
+        extra_body={"alignment_mode": "speech", "azure_ad_token": "another-provider-credential"},
+    )
+
+    assert _form_fields(route.calls.last.request) == {
+        "file": (AUDIO[1],),
+        "model": (b"a5s-async-v1",),
+        "smart_format": (b"true",),
+        "alignment_mode": (b"speech",),
+    }
+
+
+@pytest.mark.parametrize("response_format", ["srt", "vtt", "diarized_json"])
+def test_a_response_format_aircaps_does_not_have_is_refused(
+    aircaps_env: None, respx_mock: respx.MockRouter, response_format: str
+) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=response_format):
+        litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, response_format=response_format)
+
+    assert not route.called
+
+
+def test_drop_params_drops_a_response_format_aircaps_does_not_have(
+    aircaps_env: None, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=JSON_RESPONSE)
+
+    response: Final = litellm.transcription(
+        model="aircaps/a5s-async-v1", file=AUDIO, response_format="srt", drop_params=True
+    )
+
+    assert _form_fields(route.calls.last.request) == {"file": (AUDIO[1],), "model": (b"a5s-async-v1",)}
+    assert response.text == JSON_RESPONSE["text"]
+
+
+def test_only_the_transcript_fields_of_the_response_are_returned(
+    aircaps_env: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(AIRCAPS_URL).respond(json={**VERBOSE_RESPONSE, "model": "other", "request_note": "internal"})
+
+    response: Final = litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, response_format="verbose_json")
+
+    assert response["segments"] == VERBOSE_RESPONSE["segments"]
+    assert response["language"] == VERBOSE_RESPONSE["language"]
+    assert "request_note" not in response.model_dump()
+    assert response.model_dump().get("model") != "other"
+
+
+def test_response_format_in_extra_body_reaches_aircaps(aircaps_env: None, respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(AIRCAPS_URL).respond(json=VERBOSE_RESPONSE)
+
+    litellm.transcription(model="aircaps/a5s-async-v1", file=AUDIO, extra_body={"response_format": "verbose_json"})
+
+    assert _form_fields(route.calls.last.request)["response_format"] == (b"verbose_json",)
