@@ -3091,7 +3091,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
         self._apply_output_config(
-            data=request_body, model=model, optional_params=optional_params, drop_params=drop_params
+            data=request_body,
+            model=self._effort_capability_model(model, litellm_params),
+            optional_params=optional_params,
+            drop_params=drop_params,
         )
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
@@ -3140,12 +3143,23 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         optional_params["output_config"] = sent  # rebind-ok: out-param store
         data["output_config"] = sent  # rebind-ok: out-param store
 
+    def _effort_capability_model(self, model: str, litellm_params: Mapping[str, object]) -> str:
+        match litellm_params.get("base_model"):
+            case str(base_model) if base_model:
+                return base_model.removeprefix(f"{self._resolved_provider}/")
+            case _:
+                return model
+
+    @staticmethod
+    def _may_drop_effort(model: str) -> bool:
+        return litellm.drop_params is True or AnthropicModelInfo.is_mapped_model(model)
+
     def _drops_unsupported_output_config(self, model: str, output_config: Mapping[str, object]) -> bool:
         if all(key == "format" for key in output_config):
             return False
         if self._model_supports_effort_param(model, self._resolved_provider):
             return False
-        return litellm.drop_params is True or AnthropicModelInfo.is_mapped_model(model)
+        return self._may_drop_effort(model)
 
     def _output_config_to_send(
         self, model: str, output_config: Mapping[str, object], drop_params: bool
@@ -3171,6 +3185,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 model=model,
                 llm_provider=self._resolved_provider,
             )
+        if not self._may_drop_effort(model):
+            return output_config
         litellm.verbose_logger.warning(DROP_UNSUPPORTED_EFFORT_WARNING, model, gate_error)
         return {key: value for key, value in output_config.items() if key != "effort"} or None
 

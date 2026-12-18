@@ -2418,15 +2418,18 @@ def test_anthropic_chat_request_drop_params_drops_an_effort_level_the_model_lack
 
 
 @pytest.mark.parametrize(
-    ("global_drop_params", "litellm_params", "sent"),
+    ("global_drop_params", "litellm_params", "effort", "sent"),
     [
-        pytest.param(False, {"drop_params": True}, {"effort": "high"}, id="call_drop_params_keeps_effort"),
-        pytest.param(True, {}, None, id="global_drop_params_drops_effort"),
+        pytest.param(False, {"drop_params": True}, "high", {"effort": "high"}, id="call_drop_params_keeps_effort"),
+        pytest.param(False, {"drop_params": True}, "xhigh", {"effort": "xhigh"}, id="call_drop_params_keeps_level"),
+        pytest.param(True, {}, "high", None, id="global_drop_params_drops_effort"),
+        pytest.param(True, {}, "xhigh", None, id="global_drop_params_drops_level"),
     ],
 )
 def test_anthropic_chat_request_drop_params_on_an_unmapped_model_name(
     global_drop_params: bool,
     litellm_params: dict[str, object],
+    effort: str,
     sent: dict[str, object] | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2435,8 +2438,39 @@ def test_anthropic_chat_request_drop_params_on_an_unmapped_model_name(
     result: Final = AnthropicConfig().transform_request(
         model="claude-sonnet-4-6-prod",
         messages=[{"role": "user", "content": "Hello"}],
-        optional_params={"output_config": {"effort": "high"}},
+        optional_params={"output_config": {"effort": effort}},
         litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("base_model", "output_config", "sent"),
+    [
+        pytest.param("claude-haiku-4-5", {"effort": "low"}, None, id="effort_dropped"),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"effort": "xhigh", "format": _OBJECT_OUTPUT_FORMAT},
+            {"format": _OBJECT_OUTPUT_FORMAT},
+            id="level_dropped",
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_reads_the_deployment_base_model(
+    base_model: str,
+    output_config: dict[str, object],
+    sent: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True, "base_model": base_model},
         headers={},
     )
 
