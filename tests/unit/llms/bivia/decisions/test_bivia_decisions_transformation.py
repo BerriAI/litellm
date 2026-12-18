@@ -264,6 +264,31 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
 
 
 @pytest.mark.parametrize(
+    "instructions",
+    ("Does the customer ask for a refund?", {"ask": "Does the customer ask for a refund?"}),
+    ids=("text_instructions", "json_instructions"),
+)
+def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions: str | dict[str, str]) -> None:
+    request = DecisionsIRRequest(
+        input=DecisionsIRState(state="Please refund my order."),
+        questions=(
+            DecisionsIRPredicateQuestion(
+                name="refund",
+                instructions=instructions,
+                criteria={"true": "Asks for money back", "false": "No refund ask"},
+            ),
+        ),
+    )
+
+    body = BiviaDecisionsConfig().transform_decisions_request(
+        model="dec-1", request=request, custom_llm_provider="bivia"
+    )
+
+    assert isinstance(body, Mapping)
+    assert body["questions"]["refund"]["instructions"] == instructions
+
+
+@pytest.mark.parametrize(
     ("raw_score", "probabilities", "expected_score"),
     (
         (0.75, {"0": 0.0, "1": 0.0, "2": 0.25, "3": 0.5, "4": 0.25}, 3.0),
