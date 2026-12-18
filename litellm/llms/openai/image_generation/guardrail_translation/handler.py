@@ -6,6 +6,7 @@ The handler processes the 'prompt' parameter for guardrails.
 """
 
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_proxy_logger
@@ -21,13 +22,17 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 
+def _role(message: AllMessageValues) -> str:
+    match dict(message).get("role"):
+        case Enum(value=str() as role) | (str() as role):
+            return role
+        case _:
+            return "user"
+
+
 def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
     texts: Final = map(convert_content_list_to_str, messages)
-    return [
-        {"role": str(dict(message).get("role", "user")), "content": text}
-        for message, text in zip(messages, texts)
-        if text
-    ]
+    return [{"role": _role(message), "content": text} for message, text in zip(messages, texts) if text]
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):

@@ -3,7 +3,8 @@ Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
 import json
-from collections.abc import Mapping
+from enum import Enum
+from collections.abc import Mapping, Sequence
 from typing import Final, List, Optional, Tuple
 
 import httpx
@@ -17,6 +18,7 @@ from litellm.llms.openai.image_generation.guardrail_translation.handler import (
     OpenAIImageGenerationHandler,
 )
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+from litellm.types.guardrails import Role
 from litellm.types.utils import CallTypes, ImageObject, ImageResponse, Message
 
 
@@ -361,8 +363,23 @@ async def test_image_prompt_from_hook_parts_is_masked_by_a_latest_user_message_b
     assert result["messages"] == [{"role": "user", "content": "a kite for {EMAIL}"}]
 
 
+class _HookRole(str, Enum):
+    SYSTEM = "system"
+    USER = "user"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"content": "a kite for jane@example.com"},
+        {"role": None, "content": "a kite for jane@example.com"},
+        {"role": _HookRole.USER, "content": "a kite for jane@example.com"},
+        {"role": Role.USER, "content": "a kite for jane@example.com"},
+    ],
+    ids=["no role", "None role", "str enum role", "enum role"],
+)
 @pytest.mark.asyncio
-async def test_a_hook_message_without_a_role_is_masked_as_the_user_prompt() -> None:
+async def test_a_hook_user_message_is_masked_whatever_shape_its_role_takes(message: dict[str, object]) -> None:
     guardrail: Final = BedrockGuardrail(
         guardrail_name="bedrock-pre",
         guardrailIdentifier="test-guardrail",
@@ -375,10 +392,33 @@ async def test_a_hook_message_without_a_role_is_masked_as_the_user_prompt() -> N
     )
 
     result: Final = await OpenAIImageGenerationHandler().process_input_messages(
-        {"prompt": "A kite", "messages": [{"content": "a kite for jane@example.com"}]}, guardrail
+        {"prompt": "A kite", "messages": [message]}, guardrail
     )
 
     assert result["prompt"] == "a kite for {EMAIL}"
+
+
+class _TranscriptGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: Mapping[str, Sequence[Mapping[str, str]]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [" ".join(f"{message['role']}: {message['content']}" for message in request_data["messages"])]}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_reads_each_hook_message_role_by_its_plain_name() -> None:
+    messages: Final = [
+        {"role": _HookRole.SYSTEM, "content": "a"},
+        {"role": Role.SYSTEM, "content": "b"},
+        {"role": None, "content": "c"},
+        {"content": "d"},
+    ]
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": messages}, _TranscriptGuardrail(guardrail_name="transcript")
+    )
+
+    assert result["prompt"] == "system: a system: b user: c user: d"
 
 
 def _bedrock_blocking_skulls(request: httpx.Request) -> httpx.Response:
