@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, groupby, takewhile
+from itertools import accumulate, chain, groupby, starmap, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -702,6 +702,41 @@ def _indexed_non_string_item_fields(
     for index, item in _read_positions(input, read_input):
         for field, value in _non_string_item_fields(item, convert_item):
             yield f"input[{index}].{field}", value
+
+
+class _InvalidWebSearchCall(BadRequestError):
+    pass
+
+
+def _invalid_web_search_call(exc: ValidationError, item_path: str = "") -> _InvalidWebSearchCall | None:
+    errors: Final = exc.errors(include_url=False, include_input=False)
+    if len(errors) == 1 and errors[0]["type"] == "missing" and errors[0]["loc"] == ("action",):
+        return None
+    paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
+    fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
+    return _InvalidWebSearchCall(
+        message=f"Invalid web_search_call input item. {'; '.join(fields)}",
+        model="",
+        llm_provider="",
+        body={"param": paths[0]},
+    )
+
+
+def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
+    if message_field(item, "type") != "web_search_call" or is_gemini_web_search_call(item):
+        return None
+    try:
+        ResponseFunctionWebSearch.model_validate(item)
+    except ValidationError as exc:
+        return _invalid_web_search_call(exc, f"input[{index}]")
+    return None
+
+
+def _first_invalid_web_search_call(
+    input: str | ResponseInputParam, read_input: str | ResponseInputParam
+) -> _InvalidWebSearchCall | None:
+    invalid_searches: Final = starmap(_invalid_web_search_call_at, _read_positions(parts_of(input), read_input))
+    return next(filter(None, invalid_searches), None)
 
 
 def _invalid_input_type(field_path: str, value: object) -> BadRequestError:
@@ -1942,6 +1977,11 @@ class LiteLLMCompletionResponsesConfig:
             if call_id_error is None:
                 raise
             raise call_id_error from error
+        except _InvalidWebSearchCall as error:
+            raise (
+                _first_invalid_web_search_call(dumped_input if caller_input is None else caller_input, read_input)
+                or error
+            ) from error
         messages.extend(converted)
         if route_fills_empty_user_turns is not None:
             messages.extend(
@@ -2854,9 +2894,9 @@ class LiteLLMCompletionResponsesConfig:
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:
-                errors: Final = exc.errors(include_url=False, include_input=False)
-                if len(errors) != 1 or errors[0]["type"] != "missing" or errors[0]["loc"] != ("action",):
-                    raise
+                invalid_search: Final = _invalid_web_search_call(exc)
+                if invalid_search is not None:
+                    raise invalid_search from exc
                 replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [
                     GenericChatCompletionMessage(
@@ -3142,7 +3182,12 @@ class LiteLLMCompletionResponsesConfig:
                 type=cast(Literal["function"], _tool_use_definition.get("type") or "function"),
                 function=ChatCompletionToolCallFunctionChunk(
                     name=function.get("name") or "",
-                    arguments=serialize_tool_call_arguments(function.get("arguments")),
+                    arguments=serialize_tool_call_arguments(
+                        function.get("arguments"),
+                        json.dumps({"content": ""})
+                        if tool_call_output.get("type") == "custom_tool_call_output"
+                        else "{}",
+                    ),
                 ),
                 index=0,
             )
@@ -3185,8 +3230,7 @@ class LiteLLMCompletionResponsesConfig:
             # redaction stores the bare sentinel (invalid JSON) in arguments
             raw_arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
         if not raw_arguments and function_call.get("type") == "custom_tool_call":
-            raw_input: Final = function_call.get("input") or ""
-            raw_arguments = json.dumps({"content": raw_input}) if raw_input else ""
+            raw_arguments = json.dumps({"content": function_call.get("input") or ""})
         raw_name: Final = function_call.get("name") or ""
         namespace: Final = function_call.get("namespace") or ""
         deferred_top_level: Final = namespace == raw_name and raw_name not in self_named_namespace_members
@@ -3194,7 +3238,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_call_id: Final = function_call.get("call_id") or function_call.get("id") or ""
         tool_call_function: Final = ChatCompletionToolCallFunctionChunk(
             name=member_name(namespace, raw_name) if qualify else member_chat_names.get(raw_name, raw_name),
-            arguments=serialize_tool_call_arguments(raw_arguments),
+            arguments=serialize_tool_call_arguments(raw_arguments, "{}"),
         )
         function_call_cache_control: Final = _input_item_cache_control(function_call)
         tool_call: Final = (
@@ -3816,7 +3860,7 @@ class LiteLLMCompletionResponsesConfig:
 
                     output_tool_call: ResponseFunctionToolCall = ResponseFunctionToolCall(
                         name=tool_name,
-                        arguments=tool_arguments,
+                        arguments=tool_arguments or "{}",
                         call_id=tool_id,
                         id=openai_shaped_tool_call_item_id("function_call", tool_id),
                         type="function_call",
