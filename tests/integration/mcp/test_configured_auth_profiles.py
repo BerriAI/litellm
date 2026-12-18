@@ -54,6 +54,8 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
         defaults: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
         config.write_text(defaults.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
         environment: Final = {"TEST_MACHINE_SECRET": "stub-machine", "TEST_INTERACTIVE_SECRET": "stub-interactive"}
+        with issuer.lock:
+            issuer.clients.update(dict.fromkeys(("reader", "writer", "ordinary"), environment["TEST_MACHINE_SECRET"]))
         with owned_proxy(gateway, directory, environment, config=config, workers=2) as active:
             yield active, peer, issuer
 
