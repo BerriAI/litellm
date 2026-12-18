@@ -272,10 +272,16 @@ def test_semantic_cache_key_isolates_tenants():
     assert key_a != key_team
 
 
-_VIRTUAL_KEY_STAMP: Final = {"user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
-_JWT_STAMP: Final = {"user_api_key": None, "user_api_key_user_id": "jwt-user", "user_api_key_team_id": "team-1"}
+_VIRTUAL_KEY_STAMP: Final = {"user_api_key_hash": "hash-B", "user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
+_JWT_STAMP: Final = {
+    "user_api_key_hash": None,
+    "user_api_key": None,
+    "user_api_key_user_id": "jwt-user",
+    "user_api_key_team_id": "team-1",
+}
 _FORGED_IDENTITY: Final = {"user_api_key": "hash-A", "user_api_key_team_id": "team-1"}
-_FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_IDENTITY, "litellm_metadata": _FORGED_IDENTITY}}
+_FORGED_STAMP: Final = {"user_api_key_hash": "hash-A", **_FORGED_IDENTITY}
+_FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_STAMP, "litellm_metadata": _FORGED_STAMP}}
 
 
 @pytest.mark.parametrize(
@@ -303,6 +309,33 @@ def test_semantic_cache_scope_comes_only_from_the_proxy_stamp(
 
     assert key({**forged, **stamped}) == own_key
     assert own_key != key({"metadata": _FORGED_IDENTITY})
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {"metadata": {"user_api_key": "tenant-1"}, "litellm_metadata": {"user_api_key": "tenant-2"}},
+            {"metadata": {"user_api_key": "tenant-1"}},
+            id="both-fields-set",
+        ),
+        pytest.param(
+            {"metadata": {"user_api_key_team_id": "team-x"}, "litellm_metadata": {"user_api_key": None}},
+            {"metadata": {"user_api_key_team_id": "team-x"}},
+            id="fields-split-across-both",
+        ),
+    ],
+)
+def test_semantic_cache_scope_without_a_proxy_stamp_reads_metadata_first_field_by_field(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
 
 
 _SEMANTICALLY_IDENTICAL_PROMPTS = (

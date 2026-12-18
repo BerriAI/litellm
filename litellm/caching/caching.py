@@ -758,6 +758,7 @@ class Cache:
         "user_api_key_org_id",
     )
     _SEMANTIC_CACHE_END_USER_SCOPE_FIELD: Final = "user_api_key_end_user_id"
+    _PROXY_IDENTITY_STAMP_FIELD: Final = "user_api_key_hash"
 
     def _is_semantic_cache(self) -> bool:
         return self.type in (
@@ -806,10 +807,12 @@ class Cache:
         metadata_sources: Final = tuple(
             cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
             for source in (kwargs, litellm_params)
-            for key in ("litellm_metadata", "metadata")
+            for key in ("metadata", "litellm_metadata")
         )
-        stamped_source: Final = next((source for source in metadata_sources if "user_api_key" in source), None)
-        scope_sources: Final = metadata_sources if stamped_source is None else (stamped_source,)
+        proxy_stamp: Final = next(
+            (source for source in metadata_sources if self._PROXY_IDENTITY_STAMP_FIELD in source), None
+        )
+        scope_sources: Final = metadata_sources if proxy_stamp is None else (proxy_stamp,)
         scope_values: Final = (
             (field, next((source[field] for source in scope_sources if source.get(field) is not None), None))
             for field in self._semantic_cache_scope_fields()
