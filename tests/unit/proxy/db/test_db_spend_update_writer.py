@@ -37,7 +37,10 @@ from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
+    request_uses_spend_logs_ledger,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
@@ -1441,6 +1444,30 @@ async def test_update_customer_hierarchy_db_enqueues_one_increment_per_level():
     assert aggregated["customer_member_list_transactions"] == {"member-1": 0.25}
     assert aggregated["customer_team_list_transactions"] == {"team-1": 0.25}
     assert aggregated["customer_org_list_transactions"] == {"org-1": 0.25}
+
+
+@pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
+def test_a_request_is_charged_to_its_customer_usage_attribution_unless_auth_stamped_an_organization(
+    bucket: str,
+) -> None:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.proxy.spend_tracking.customer_cost_margin import charged_customer_hierarchy
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
+
+    stamp: Final = CustomerUsageAttribution(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    ).model_dump_json()
+    request: Final = {"litellm_params": {bucket: {CUSTOMER_USAGE_METADATA_KEY: stamp}}}
+
+    assert charged_customer_hierarchy(request, None) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    )
+    stamped_by_auth: Final = CustomerHierarchyIds(customer_org_id="org-2")
+    assert charged_customer_hierarchy(request, stamped_by_auth) is stamped_by_auth
+    assert charged_customer_hierarchy(request, CustomerHierarchyIds(app_id="app")) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1", app_id="app"
+    )
+    assert charged_customer_hierarchy({"litellm_params": {bucket: {}}}, None) is None
 
 
 @pytest.mark.asyncio
@@ -6684,3 +6711,27 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
     assert await totals.read("hashed-key", "cc-session-1") is None
     assert await totals.read("hashed-key", "minted-1") is None
+
+
+_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
+_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
+
+
+@pytest.mark.parametrize(
+    ("settings", "charged", "ledger"),
+    [
+        ({}, None, False),
+        ({}, _APP_ONLY, False),
+        ({}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": False}, None, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": True}, None, True),
+        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
+    ],
+)
+def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
+) -> None:
+    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
+
+    assert request_uses_spend_logs_ledger(settings, charged) is ledger

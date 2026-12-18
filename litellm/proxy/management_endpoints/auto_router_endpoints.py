@@ -54,6 +54,7 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
     raise_auto_router_environment_reference_error,
     validate_member_auto_router_config,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.autorouter_session_repository import AutoRouterSessionRepository
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.daily_activity_sql import build_where_clause
@@ -522,6 +523,7 @@ async def _resolve_saved_routing_test(
 
 @router.post(
     "/auto_router/test_routing",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=AutoRouterRoutingTestResponse,
@@ -1042,6 +1044,7 @@ async def get_auto_router_benchmarks(
 
 @router.get(
     "/auto_router/session",
+    openapi_extra=route_category(RouteCategory.CALLER_KEY),
     tags=("auto router",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=AutoRouterSessionResponse,

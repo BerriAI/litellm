@@ -127,6 +127,7 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: 
 
 
 class UpdateKeyRequest(KeyRequestBase):
+    fleet_key_id: str | None = Field(default=None, min_length=1, exclude=True)
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     # Note: the defaults of all Params here MUST BE NONE
@@ -177,8 +178,8 @@ class UpdateKeyRequest(KeyRequestBase):
 
     @model_validator(mode="after")
     def validate_key_identifier(self) -> "UpdateKeyRequest":
-        if self.key is None and self.key_alias is None:
-            raise ValueError("either key or key_alias must be provided")
+        if self.key is None and self.key_alias is None and self.fleet_key_id is None:
+            raise ValueError("one of key, key_alias, or fleet_key_id must be provided")
         return self
 
 

@@ -74,6 +74,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
+    shares_entitlement_reads,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
@@ -1325,6 +1326,7 @@ def _release_proxy_tool_lookup(lookup: asyncio.Task[MCPTool | None]) -> None:
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def find_mcp_proxy_tool(
     tool_id: str,
     user_api_key_auth: UserAPIKeyAuth,
@@ -1885,6 +1887,7 @@ async def filter_tools_by_key_team_permissions(
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def _list_mcp_tools(
     user_api_key_auth: UserAPIKeyAuth | None = None,
     mcp_auth_header: str | None = None,

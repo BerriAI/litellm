@@ -6,9 +6,10 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import partial, reduce
+from itertools import chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -19,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -32,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_co
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
+    answered_tool_call_indexes,
     checked_gemini_video_part,
     convert_to_anthropic_image_obj,
     convert_to_gemini_tool_call_invoke,
@@ -56,6 +59,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
     string_field,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import invocation_with_half
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields
@@ -223,6 +227,7 @@ def vertex_supported_media_source(
         source,
         detail=None if in_tool_result else source.detail,
         video_metadata=None if in_tool_result else kept_video_metadata,
+        media_processing=None if in_tool_result else source.media_processing,
         document_metadata=None,
         spreadsheet_metadata=None,
         audio_metadata=None,
@@ -733,6 +738,7 @@ def encode_gemini_media_source(
     )
     return {
         **part,
+        **(PartType(media_processing=source.media_processing) if source.media_processing else PartType()),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,
@@ -906,6 +912,20 @@ def _collect_tool_call_thought_signatures(
     return frozenset(signatures)
 
 
+def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> Sequence[Mapping[str, object]]:
+    """Gemini streams a server-side tool call and its response as separate entries with one id, and a client
+    that collects the stream deltas sends both back, so join them into the single call Gemini expects."""
+    fields: Final = object_mapping(provider_specific_fields) or {}
+    halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
+    keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
+    return tuple(
+        reduce(
+            invocation_with_half, (half for key, half in zip(keys, halves, strict=True) if key == invocation_key), {}
+        )
+        for invocation_key in dict.fromkeys(keys)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TargetModel:
     model: str | None
@@ -1011,8 +1031,8 @@ def _assistant_text_thought_signature(
     own_image_signatures: frozenset[str],
     tool_call_signatures: frozenset[str],
 ) -> str | None:
-    first: Final = next((signature for signature in message_signatures if signature not in own_image_signatures), None)
-    return first if first is not None and first not in tool_call_signatures else None
+    claimed: Final = own_image_signatures | tool_call_signatures
+    return next((signature for signature in message_signatures if signature not in claimed), None)
 
 
 def _signed_assistant_images(
@@ -1257,6 +1277,40 @@ def _reject_an_unnamed_tool_result_with_a_non_string_id(messages: Sequence[objec
     raise MessageFieldError(fault.counted_in(messages))
 
 
+def _answered_call_indexes(
+    tool_results: Iterable[Mapping[str, object]], calling_message: Mapping[str, object] | None
+) -> Sequence[int | None]:
+    """Results whose id several calls share answer those calls in order.
+
+    A call sitting in the arrival slot of a result that names no call is left for the last of them.
+    """
+    tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
+        Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
+    )
+    candidates: Final = tuple(
+        answered_tool_call_indexes(result.get("tool_call_id"), tool_calls) for result in tool_results
+    )
+    unmatched_slots: Final = frozenset(slot for slot, indexes in enumerate(candidates) if not indexes)
+
+    def answer(answered: Sequence[int | None], indexes: Sequence[int]) -> Sequence[int | None]:
+        unanswered: Final = tuple(index for index in indexes if index not in answered)
+        preferred: Final = tuple(index for index in unanswered if index not in unmatched_slots)
+        return (*answered, next(iter(preferred or unanswered), None))
+
+    return reduce(answer, candidates, ())
+
+
+def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
+    """Gemini pairs id-less functionResponse parts with functionCall parts by position.
+
+    A result that names no unanswered call keeps the slot it arrived in, the rest fill the other slots in call order.
+    """
+    matched: Final = iter(
+        sorted(((index, parts) for index, parts in results if index is not None), key=lambda result: result[0])
+    )
+    return tuple(chain.from_iterable(parts if index is None else next(matched)[1] for index, parts in results))
+
+
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
@@ -1283,7 +1337,8 @@ def gemini_convert_messages_with_history(
     last_message_with_tool_calls = None
 
     msg_i = 0
-    tool_call_responses: list[PartType] = []
+    tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
+    run_call_indexes: Sequence[int | None] = ()
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1441,35 +1496,31 @@ def gemini_convert_messages_with_history(
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
-                _psf = assistant_msg.get("provider_specific_fields")
-                if isinstance(_psf, dict):
-                    _ss_invocations = _psf.get("server_side_tool_invocations")
-                    if isinstance(_ss_invocations, list):
-                        for invocation in _ss_invocations:
-                            # Re-inject toolCall part
-                            tc_part: dict[str, object] = {
-                                "toolCall": {
-                                    "toolType": invocation.get("tool_type"),
-                                    "id": invocation.get("id"),
-                                    "args": invocation.get("args"),
-                                }
-                            }
-                            if "thought_signature" in invocation:
-                                tc_part["thoughtSignature"] = invocation["thought_signature"]
-                            assistant_content.append(tc_part)
+                for invocation in _server_side_invocations_joined_by_id(assistant_msg.get("provider_specific_fields")):
+                    # Re-inject toolCall part
+                    tc_part: dict[str, object] = {
+                        "toolCall": {
+                            "toolType": invocation.get("tool_type"),
+                            "id": invocation.get("id"),
+                            "args": invocation.get("args"),
+                        }
+                    }
+                    if "thought_signature" in invocation:
+                        tc_part["thoughtSignature"] = invocation["thought_signature"]
+                    assistant_content.append(tc_part)
 
-                            # Re-inject toolResponse part if response is present
-                            if "response" in invocation:
-                                tr_dict: dict[str, object] = {
-                                    "id": invocation.get("id"),
-                                    "response": invocation.get("response"),
-                                }
-                                if invocation.get("tool_type"):
-                                    tr_dict["toolType"] = invocation["tool_type"]
-                                tr_part: dict[str, object] = {"toolResponse": tr_dict}
-                                if "response_thought_signature" in invocation:
-                                    tr_part["thoughtSignature"] = invocation["response_thought_signature"]
-                                assistant_content.append(tr_part)
+                    # Re-inject toolResponse part if response is present
+                    if "response" in invocation:
+                        tr_dict: dict[str, object] = {
+                            "id": invocation.get("id"),
+                            "response": invocation.get("response"),
+                        }
+                        if invocation.get("tool_type"):
+                            tr_dict["toolType"] = invocation["tool_type"]
+                        tr_part: dict[str, object] = {"toolResponse": tr_dict}
+                        if "response_thought_signature" in invocation:
+                            tr_part["thoughtSignature"] = invocation["response_thought_signature"]
+                        assistant_content.append(tr_part)
 
                 msg_i += 1
 
@@ -1480,6 +1531,12 @@ def gemini_convert_messages_with_history(
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
                 _reject_an_unnamed_tool_result_with_a_non_string_id(messages, msg_i)
+                if not tool_call_responses:
+                    run_call_indexes = _answered_call_indexes(
+                        takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
+                        last_message_with_tool_calls,
+                    )
+                answered_call_index = run_call_indexes[len(tool_call_responses)]
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
@@ -1490,24 +1547,21 @@ def gemini_convert_messages_with_history(
                     vertex_project=vertex_project,
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
+                    answered_call_index=answered_call_index,
                 )
+                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
                 msg_i += 1
-                # Handle both single part and list of parts (for Computer Use with images)
-                if isinstance(_part, list):
-                    tool_call_responses.extend(_part)
-                else:
-                    tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
-                    tool_call_responses = []
+                    contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
+                    tool_call_responses.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise Exception(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
 
         if len(contents) == 0:
             verbose_logger.warning("""

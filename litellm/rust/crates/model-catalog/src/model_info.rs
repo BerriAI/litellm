@@ -153,6 +153,7 @@ pub struct ModelInfoFields {
     pub supports_audio_output: Option<bool>,
     pub supports_pdf_input: Option<bool>,
     pub supports_embedding_image_input: Option<bool>,
+    pub supports_embedding_dimensions: Option<bool>,
     pub supports_native_streaming: Option<bool>,
     pub supports_native_structured_output: Option<bool>,
     pub supports_bedrock_native_structured_output: Option<bool>,

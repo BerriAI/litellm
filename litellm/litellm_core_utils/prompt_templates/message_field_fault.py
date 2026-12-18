@@ -7,6 +7,7 @@ from typing import Final
 from typing_extensions import Self
 
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -96,7 +97,8 @@ def _step_into(node: object, step: str | int) -> object:
     if node is _ABSENT:
         return _ABSENT
     if isinstance(step, str):
-        return message_field(node, step) if isinstance(node, Mapping) else getattr(node, step, _ABSENT)
+        mapping: Final = as_str_mapping(node)
+        return mapping.get(step) if mapping is not None else getattr(node, step, _ABSENT)
     parts: Final = parts_of(node)
     return parts[step] if step < len(parts) else _ABSENT
 
