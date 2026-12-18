@@ -1796,7 +1796,7 @@ _PASS_THROUGH_OUTPUT_TOKEN_FIELDS: Final = (
 _OutputCapSurface: TypeAlias = Literal[
     "completion", "responses", "messages", "generate_content", "pass_through", "uncapped"
 ]
-_INTERACTIONS_ROUTES: Final = frozenset({"/interactions", "/v1beta/interactions"})
+_INTERACTIONS_ROUTES: Final = frozenset({"/interactions", "/v1/interactions", "/v1beta/interactions"})
 _GENERATE_CONTENT_ROUTE_SUFFIXES: Final = (":generateContent", ":streamGenerateContent")
 
 
