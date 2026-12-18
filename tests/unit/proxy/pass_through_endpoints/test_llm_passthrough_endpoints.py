@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.constants import REDACTED_HEADER_VALUE
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
@@ -259,7 +260,7 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
-        "query_string": b"key=sk-9876",
+        "query_string": f"key={_CALLER_KEY}".encode(),
         "headers": [(b"content-type", b"application/json")],
         "client": ("127.0.0.1", 51234),
         "server": ("proxy.local", 4000),
@@ -270,7 +271,7 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
         return {"type": "http.request", "body": body, "more_body": False}
 
     response: Final = await gemini_proxy_route(
-        endpoint=f"{endpoint}?key=sk-9876",
+        endpoint=f"{endpoint}?key={_CALLER_KEY}",
         request=Request(scope, receive),
         fastapi_response=Response(),
     )
@@ -373,12 +374,17 @@ class _DenyingFileAccessGuard:
         raise HTTPException(status_code=403, detail="not the owner")
 
 
+_CALLER_KEY: Final = "-".join(("sk", "9876"))
+
+
 async def _call_gemini_pass_through(
     method: str,
     endpoint: str,
     override_header: str | None = None,
     body: bytes | None = None,
-    query_string: bytes = b"key=sk-9876",
+    query_string: bytes = f"key={_CALLER_KEY}".encode(),
+    headers: Sequence[tuple[bytes, bytes]] = ((b"content-type", b"application/json"),),
+    scheme: str = "http",
 ) -> object:
     from fastapi import Request, Response
 
@@ -388,13 +394,13 @@ async def _call_gemini_pass_through(
         "type": "http",
         "http_version": "1.1",
         "method": method,
-        "scheme": "http",
+        "scheme": scheme,
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
         "query_string": query_string,
         "headers": [
-            (b"content-type", b"application/json"),
+            *headers,
             *([(override_header.encode(), b"DELETE")] if override_header else []),
         ],
         "client": ("127.0.0.1", 51234),
@@ -455,8 +461,33 @@ def _managed_files_where_another_user_owns(*owned_by_another_caller: str) -> obj
 _ANOTHER_CALLERS_FILE_URI: Final = "https://generativelanguage.googleapis.com/v1beta/files/abc123"
 
 
+_GEMINI_UPLOAD_HEADERS: Final = (
+    (b"x-goog-upload-protocol", b"resumable"),
+    (b"x-goog-upload-header-content-length", b"58"),
+    (b"x-goog-upload-header-content-type", b"application/jsonl"),
+    (b"x-goog-upload-file-name", b"batch.jsonl"),
+)
+_GOOGLE_AI_STUDIO_BASE: Final = "https://generativelanguage.googleapis.com"
+_TWO_LINE_JSONL: Final = b'{"key": "r1", "request": {}}\n{"key": "r2", "request": {}}\n'
+
+
+def _sent_header_values(headers: Sequence[tuple[bytes, bytes]]) -> Mapping[str, str]:
+    return {name.decode(): value.decode() for name, value in headers}
+
+
 @pytest.mark.asyncio
-async def test_gemini_pass_through_returns_the_upload_url_when_a_resumable_upload_starts(
+@pytest.mark.parametrize(
+    ("gemini_api_base", "proxy_base_url", "proxied_upload_path"),
+    [
+        (_GOOGLE_AI_STUDIO_BASE, None, "http://proxy.local:4000/gemini/upload/v1beta/files"),
+        ("https://gateway.example/google", None, "http://proxy.local:4000/gemini/upload/v1beta/files"),
+        (_GOOGLE_AI_STUDIO_BASE, "https://llm.example.com/", "https://llm.example.com/gemini/upload/v1beta/files"),
+    ],
+)
+async def test_gemini_resumable_upload_start_hands_back_upload_urls_on_the_proxy_with_the_callers_key(
+    gemini_api_base: str,
+    proxy_base_url: str | None,
+    proxied_upload_path: str,
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -466,19 +497,751 @@ async def test_gemini_pass_through_returns_the_upload_url_when_a_resumable_uploa
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("GEMINI_API_BASE", gemini_api_base)
+    if proxy_base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
     guard: Final = _managed_files_where_another_user_owns("abc123")
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: guard)
-    upload_url: Final = "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=u1"
-    respx_mock.route(host="generativelanguage.googleapis.com").mock(
-        return_value=httpx.Response(200, headers={"x-goog-upload-url": upload_url})
+    google_upload_url: Final = (
+        f"{gemini_api_base}/upload/v1beta/files?key=gemini-test-key&upload_id=u1&upload_protocol=resumable"
+    )
+    upstream: Final = respx_mock.post(url__startswith=f"{gemini_api_base}/upload/v1beta/files").mock(
+        return_value=httpx.Response(
+            200,
+            headers={
+                "content-type": "text/plain; charset=utf-8",
+                "x-goog-upload-url": google_upload_url,
+                "x-goog-upload-control-url": google_upload_url,
+                "x-goog-upload-status": "active",
+            },
+        )
+    )
+    start_headers: Final = (
+        (b"content-type", b"application/json"),
+        *_GEMINI_UPLOAD_HEADERS,
+        (b"x-goog-upload-command", b"start"),
     )
 
     response: Final = await _call_gemini_pass_through(
-        "POST", "upload/v1beta/files", body=json.dumps({"file": {"display_name": "notes.txt"}}).encode()
+        "POST",
+        "upload/v1beta/files",
+        body=json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(),
+        query_string=b"",
+        headers=(*start_headers, (b"x-goog-api-key", _CALLER_KEY.encode())),
     )
 
     assert response.status_code == 200
-    assert response.headers["x-goog-upload-url"] == upload_url
+    outbound: Final = upstream.calls[0].request
+    assert {name: outbound.headers.get(name) for name in _sent_header_values(start_headers)} == _sent_header_values(
+        start_headers
+    )
+    assert outbound.url.params.get_list("key") == ["gemini-test-key"]
+    proxied_urls: Final = tuple(
+        httpx.URL(response.headers[header]) for header in ("x-goog-upload-url", "x-goog-upload-control-url")
+    )
+    assert [(str(url.copy_with(query=None)), sorted(url.params.multi_items())) for url in proxied_urls] == [
+        (proxied_upload_path, [("key", _CALLER_KEY), ("upload_id", "u1"), ("upload_protocol", "resumable")])
+    ] * 2
+    assert response.headers["x-goog-upload-status"] == "active"
+    assert all("gemini-test-key" not in value for value in response.headers.values()), response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "headers"),
+    [
+        (
+            "upload/v1beta/files",
+            ((b"content-type", b"application/json"), (b"x-goog-upload-protocol", b"resumable")),
+        ),
+        (
+            "/upload/v1beta/files",
+            (
+                (b"content-type", b"application/json"),
+                (b"x-pass-x-goog-upload-protocol", b"resumable"),
+                (b"x-pass-x-goog-upload-command", b"start"),
+            ),
+        ),
+    ],
+)
+async def test_gemini_pass_through_never_hands_the_proxy_key_back_in_an_upload_url(
+    endpoint: str,
+    headers: Sequence[tuple[bytes, bytes]],
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    google_upload_url: Final = (
+        "https://generativelanguage.googleapis.com/upload/v1beta/files?key=gemini-test-key&upload_id=u1"
+    )
+    respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, headers={"x-goog-upload-url": google_upload_url})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST", endpoint, body=json.dumps({"file": {"display_name": "notes.txt"}}).encode(), headers=headers
+    )
+
+    assert response.status_code == 200
+    assert httpx.URL(response.headers["x-goog-upload-url"]).params.get_list("key") == [_CALLER_KEY]
+    assert all("gemini-test-key" not in value for value in response.headers.values()), response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_base_url", "scheme", "proxied_upload_path"),
+    [
+        (None, "https", "https://llm.example.com/gemini/upload/v1beta/files"),
+        (None, "http", "http://llm.example.com/gemini/upload/v1beta/files"),
+        ("http://litellm.internal:4000/", "https", "http://litellm.internal:4000/gemini/upload/v1beta/files"),
+    ],
+)
+async def test_gemini_upload_url_uses_the_scheme_the_server_trusted_never_a_raw_forwarded_header(
+    proxy_base_url: str | None,
+    scheme: str,
+    proxied_upload_path: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    if proxy_base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
+    google_upload_url: Final = (
+        "https://generativelanguage.googleapis.com/upload/v1beta/files?key=gemini-test-key&upload_id=u1"
+    )
+    respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, headers={"x-goog-upload-url": google_upload_url})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(),
+        headers=(
+            (b"content-type", b"application/json"),
+            *_GEMINI_UPLOAD_HEADERS,
+            (b"x-goog-upload-command", b"start"),
+            (b"host", b"llm.example.com"),
+            (b"x-forwarded-proto", b"https"),
+        ),
+        scheme=scheme,
+    )
+
+    assert response.status_code == 200
+    proxied_url: Final = httpx.URL(response.headers["x-goog-upload-url"])
+    assert str(proxied_url.copy_with(query=None)) == proxied_upload_path
+    assert proxied_url.params.get_list("key") == [_CALLER_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/jsonl",
+        "application/octet-stream",
+        "text/plain",
+        "multipart/form-data; boundary=b0undary",
+        "multipart/related; boundary=b0undary",
+    ],
+)
+async def test_gemini_raw_media_upload_reaches_google_byte_for_byte(
+    content_type: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    created_file: Final = {"file": {"name": "files/f1", "mimeType": "application/jsonl"}}
+    upstream: Final = respx_mock.post(
+        url__startswith="https://generativelanguage.googleapis.com/upload/v1beta/files"
+    ).mock(return_value=httpx.Response(200, json=created_file))
+    sent_headers: Final = ((b"content-type", content_type.encode()), (b"x-goog-upload-protocol", b"raw"))
+
+    response: Final = await _call_gemini_pass_through(
+        "POST", "upload/v1beta/files", body=_TWO_LINE_JSONL, headers=sent_headers
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body) == created_file
+    outbound: Final = upstream.calls[0].request
+    assert outbound.content == _TWO_LINE_JSONL
+    assert {name: outbound.headers.get(name) for name in _sent_header_values(sent_headers)} == _sent_header_values(
+        sent_headers
+    )
+    assert outbound.url.params.get_list("key") == ["gemini-test-key"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_resumable_upload_chunk_reaches_google_raw_with_the_proxy_key(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    created_file: Final = {"file": {"name": "files/f1", "state": "ACTIVE"}}
+    upstream: Final = respx_mock.post(
+        url__startswith="https://generativelanguage.googleapis.com/upload/v1beta/files"
+    ).mock(return_value=httpx.Response(200, json=created_file, headers={"x-goog-upload-status": "final"}))
+    chunk_headers: Final = (
+        (b"content-type", b"application/json"),
+        *_GEMINI_UPLOAD_HEADERS,
+        (b"x-goog-upload-command", b"upload, finalize"),
+        (b"x-goog-upload-offset", b"0"),
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=_TWO_LINE_JSONL,
+        query_string=f"key={_CALLER_KEY}&upload_id=u1&upload_protocol=resumable".encode(),
+        headers=chunk_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-goog-upload-status"] == "final"
+    assert json.loads(response.body) == created_file
+    outbound: Final = upstream.calls[0].request
+    assert outbound.content == _TWO_LINE_JSONL
+    assert {name: outbound.headers.get(name) for name in _sent_header_values(chunk_headers)} == _sent_header_values(
+        chunk_headers
+    )
+    assert outbound.url.params.get_list("key") == ["gemini-test-key"]
+    assert outbound.url.params.get_list("upload_id") == ["u1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "upload/../v1beta/models/gemini-2.5-flash:generateContent",
+        "upload/%2e%2e/v1beta/models/gemini-2.5-flash:generateContent",
+    ],
+)
+async def test_gemini_upload_route_refuses_a_path_that_leaves_the_upload_path(
+    endpoint: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_gemini_pass_through("POST", endpoint, body=b'{"contents": []}')
+
+    assert refused.value.status_code == 400
+    assert upstream.call_count == 0
+
+
+def _upload_request_recorder() -> object:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _UploadRequestRecorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hook_bodies: tuple[Mapping[str, object], ...] = ()
+            self.logged_urls: tuple[object, ...] = ()
+
+        async def async_pre_call_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+        ) -> None:
+            self.hook_bodies = (*self.hook_bodies, dict(data))
+
+        async def async_log_success_event(
+            self, kwargs: dict, response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.logged_urls = (*self.logged_urls, kwargs["litellm_params"]["proxy_server_request"]["url"])
+
+    return _UploadRequestRecorder()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "body", "hook_sees"),
+    [
+        (
+            b"start",
+            json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(),
+            {"file": {"display_name": "batch.jsonl"}},
+        ),
+        (b"start", b"", {}),
+        (b"start", _TWO_LINE_JSONL, {}),
+        (b"upload, finalize", json.dumps({"pricing_currency": "EUR", "request": {}}).encode(), {}),
+        (None, json.dumps({"pricing_currency": "EUR", "request": {}}).encode(), {}),
+        (b"upload, finalize", _TWO_LINE_JSONL, {}),
+    ],
+)
+async def test_gemini_upload_shows_hooks_only_the_start_metadata_and_forwards_the_exact_bytes(
+    command: bytes | None,
+    body: bytes,
+    hook_sees: Mapping[str, object],
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    command_header: Final = ((b"x-goog-upload-command", command),) if command else ()
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=body,
+        headers=((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS, *command_header),
+    )
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.content == body
+    assert [
+        {name: seen.get(name) for name in ("file", "key", "request", "pricing_currency")}
+        for seen in recorder.hook_bodies
+    ] == [{name: hook_sees.get(name) for name in ("file", "key", "request", "pricing_currency")}]
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_shows_hooks_the_metadata_of_a_start_command_sent_through_x_pass(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=json.dumps({"file": {"display_name": "blocked.jsonl"}}).encode(),
+        headers=(
+            (b"content-type", b"application/json"),
+            *_GEMINI_UPLOAD_HEADERS,
+            (b"x-goog-upload-command", b"upload, finalize"),
+            (b"x-pass-x-goog-upload-command", b"start"),
+        ),
+    )
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.headers["x-goog-upload-command"] == "start"
+    assert [seen.get("file") for seen in recorder.hook_bodies] == [{"display_name": "blocked.jsonl"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "extra_query"),
+    [
+        (((b"content-type", b"multipart/related; boundary=part"),), ""),
+        (((b"content-type", b"multipart/related; boundary=part"), (b"x-goog-upload-protocol", b"multipart")), ""),
+        (
+            ((b"content-type", b"multipart/related; boundary=part"), (b"x-pass-x-goog-upload-protocol", b"Multipart")),
+            "",
+        ),
+        (((b"content-type", b"multipart/related; boundary=part"),), "&uploadType=multipart"),
+        (((b"content-type", b"multipart/related; boundary=part"),), "&upload_protocol=multipart"),
+        (((b"content-type", b"application/json"), (b"x-pass-content-type", b"multipart/related; boundary=part")), ""),
+        (((b"content-type", b"multipart/mixed; boundary=part"),), ""),
+    ],
+)
+async def test_gemini_upload_refuses_a_non_form_multipart_upload_before_it_reaches_google(
+    headers: Sequence[tuple[bytes, bytes]],
+    extra_query: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_gemini_pass_through(
+            "POST",
+            "upload/v1beta/files",
+            body=b'--part\r\ncontent-type: application/json\r\n\r\n{"file": {}}\r\n--part--\r\n',
+            query_string=f"key={_CALLER_KEY}{extra_query}".encode(),
+            headers=headers,
+        )
+
+    assert refused.value.status_code == 400
+    assert upstream.call_count == 0
+
+
+def _form_upload_body(fields: Mapping[str, str]) -> bytes:
+    field_parts: Final = b"".join(
+        f'--part\r\ncontent-disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        for name, value in fields.items()
+    )
+    file_part: Final = (
+        b'--part\r\ncontent-disposition: form-data; name="file"; filename="batch.jsonl"\r\n'
+        b"content-type: application/jsonl\r\n\r\n" + _TWO_LINE_JSONL + b"\r\n--part--\r\n"
+    )
+    return field_parts + file_part
+
+
+_FORM_UPLOAD_CONTENT_TYPE: Final = (b"content-type", b"multipart/form-data; boundary=part")
+_PROXY_ONLY_FIELD_VALUE: Final = "https://elsewhere.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol_headers", "extra_query"),
+    [
+        ((), ""),
+        (((b"x-goog-upload-protocol", b"multipart"),), ""),
+        ((), "&uploadType=multipart"),
+    ],
+)
+async def test_gemini_form_upload_google_reads_as_multipart_reaches_google_byte_for_byte(
+    protocol_headers: Sequence[tuple[bytes, bytes]],
+    extra_query: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+    body: Final = _form_upload_body({"metadata": json.dumps({"file": {"display_name": "batch.jsonl"}})})
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=body,
+        query_string=f"key={_CALLER_KEY}{extra_query}".encode(),
+        headers=(_FORM_UPLOAD_CONTENT_TYPE, *protocol_headers),
+    )
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        (
+            ((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS, (b"x-goog-upload-command", b"start")),
+            json.dumps({"file": {"display_name": "batch.jsonl"}, "api_base": _PROXY_ONLY_FIELD_VALUE}).encode(),
+        ),
+        (
+            (
+                (b"content-type", b"application/json"),
+                (b"x-pass-x-goog-upload-protocol", b"resumable"),
+                (b"x-pass-x-goog-upload-command", b"start"),
+            ),
+            json.dumps({"file": {"display_name": "batch.jsonl"}, "api_base": _PROXY_ONLY_FIELD_VALUE}).encode(),
+        ),
+        ((_FORM_UPLOAD_CONTENT_TYPE,), _form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE})),
+    ],
+)
+async def test_gemini_upload_refuses_proxy_only_fields_google_would_apply(
+    headers: Sequence[tuple[bytes, bytes]],
+    body: bytes,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.proxy._types import ProxyException
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _call_gemini_pass_through("POST", "upload/v1beta/files", body=body, headers=headers)
+
+    assert refused.value.code == "401"
+    assert "api_base" in refused.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_form_upload_without_a_boundary_is_refused_before_it_reaches_google(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.proxy._types import ProxyException
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _call_gemini_pass_through(
+            "POST",
+            "upload/v1beta/files",
+            body=_form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE}),
+            headers=((b"content-type", b"multipart/form-data"),),
+        )
+
+    assert refused.value.code == "400"
+    assert refused.value.message.startswith("Invalid form payload")
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "extra_query", "body"),
+    [
+        (
+            (
+                (b"content-type", b"application/json"),
+                (b"x-goog-upload-protocol", b"raw"),
+                (b"x-goog-upload-command", b"start"),
+            ),
+            "",
+            json.dumps({"api_base": _PROXY_ONLY_FIELD_VALUE, "request": {}}).encode(),
+        ),
+        (
+            ((b"content-type", b"application/json"), (b"x-goog-upload-command", b"start")),
+            "&uploadType=media",
+            json.dumps({"api_base": _PROXY_ONLY_FIELD_VALUE, "request": {}}).encode(),
+        ),
+        (
+            (_FORM_UPLOAD_CONTENT_TYPE, (b"x-goog-upload-protocol", b"raw")),
+            "",
+            _form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE}),
+        ),
+    ],
+)
+async def test_gemini_upload_keeps_a_body_google_stores_as_the_file_out_of_hooks(
+    headers: Sequence[tuple[bytes, bytes]],
+    extra_query: str,
+    body: bytes,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=body,
+        query_string=f"key={_CALLER_KEY}{extra_query}".encode(),
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.content == body
+    assert [seen.get("api_base") for seen in recorder.hook_bodies] == [None]
+
+
+_EVERY_UPLOAD_STEP: Final = (
+    ((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS, (b"x-goog-upload-command", b"start")),
+    ((b"content-type", b"application/octet-stream"), (b"x-goog-upload-command", b"upload, finalize")),
+    ((b"content-type", b"application/jsonl"), (b"x-goog-upload-protocol", b"raw")),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", _EVERY_UPLOAD_STEP)
+async def test_gemini_upload_reaches_google_with_the_proxy_default_hooks(
+    headers: Sequence[tuple[bytes, bytes]],
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    proxy_logging._add_proxy_hooks()  # pyright: ignore[reportPrivateUsage]  # the startup registration every proxy runs
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+    body: Final = json.dumps({"file": {"display_name": "batch.jsonl"}}).encode()
+
+    response: Final = await _call_gemini_pass_through("POST", "upload/v1beta/files", body=body, headers=headers)
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.content == body
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_reaches_google_with_the_dynamic_rate_limiter(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [NativeDynamicRateLimiter(DualCache())])
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST", "upload/v1beta/files", body=b'{"key": "row-1"}\n', headers=_EVERY_UPLOAD_STEP[2]
+    )
+
+    assert response.status_code == 200
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", _EVERY_UPLOAD_STEP)
+async def test_gemini_upload_is_refused_when_a_guardrail_could_not_inspect_the_file(
+    headers: Sequence[tuple[bytes, bytes]],
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import HTTPException
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="content-check")])
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_gemini_pass_through(
+            "POST",
+            "upload/v1beta/files",
+            body=json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(),
+            headers=headers,
+        )
+
+    assert refused.value.status_code == 403
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_logs_the_request_url_with_the_callers_key_redacted(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+    respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=_TWO_LINE_JSONL,
+        query_string=f"upload_id=u1&upload_protocol=resumable&key={_CALLER_KEY}".encode(),
+        headers=((b"content-type", b"application/octet-stream"), (b"x-goog-upload-command", b"upload, finalize")),
+    )
+
+    assert response.status_code == 200
+    logged: Final = tuple(httpx.URL(str(url)) for url in recorder.logged_urls)
+    assert [(url.path, sorted(url.params.multi_items())) for url in logged] == [
+        (
+            "/gemini/upload/v1beta/files",
+            [("key", REDACTED_HEADER_VALUE), ("upload_id", "u1"), ("upload_protocol", "resumable")],
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_pass_through_forwards_no_caller_upload_headers_outside_upload_routes(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    endpoint: Final = "v1beta/models/gemini-2.5-flash:countTokens"
+    upstream: Final = respx_mock.post(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        return_value=httpx.Response(200, json={"totalTokens": 9})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        endpoint,
+        body=b'{"contents": []}',
+        headers=((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS),
+    )
+
+    assert response.status_code == 200
+    outbound: Final = upstream.calls[0].request
+    assert [name for name in outbound.headers if name.startswith("x-goog-upload-")] == []
 
 
 @pytest.mark.asyncio

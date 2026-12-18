@@ -1,7 +1,7 @@
 import json
 import re
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from types import MappingProxyType, UnionType
@@ -24,7 +24,8 @@ from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, HTTPConnection
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
@@ -34,6 +35,7 @@ from litellm.constants import (
     AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
+    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
@@ -573,14 +575,18 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def json_object_from_bytes(body: bytes) -> Mapping[str, object] | None:
+    try:
+        return _decode_json_object(body)
+    except (ValueError, ValidationError):
+        return None
+
+
 def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
     raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
     if not isinstance(raw, bytes) or not raw:
         return None
-    try:
-        return _decode_json_object(raw)
-    except (ValueError, ValidationError):
-        return None
+    return json_object_from_bytes(raw)
 
 
 def route_takes_form_json_part(route: str) -> bool:
@@ -689,6 +695,23 @@ def _check_json_repair_size(body: bytes, e: Exception) -> None:
             param="request_body",
             code=status.HTTP_400_BAD_REQUEST,
         )
+
+
+async def _single_chunk(body: bytes) -> AsyncGenerator[bytes, None]:
+    yield body
+
+
+async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[str, object]:
+    try:
+        form: Final = await MultiPartParser(Headers({"content-type": content_type}), _single_chunk(body)).parse()
+    except MultiPartException as e:
+        raise _invalid_form_payload(e.message) from e
+    try:
+        return MappingProxyType(
+            {field: _parse_form_field(field, value) for field, value in form.items() if isinstance(value, str)}
+        )
+    finally:
+        await form.close()
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
@@ -821,7 +844,13 @@ _read_request_body: Final = read_request_body
 
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
-    if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
+    if route.startswith(
+        (
+            f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/",
+            f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/",
+            f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/",
+        )
+    ):
         return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (
