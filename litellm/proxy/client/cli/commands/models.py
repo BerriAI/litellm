@@ -353,12 +353,13 @@ _CHAT_PARAMS: Final = {
     else None
     for name, parameter in inspect.signature(litellm.completion).parameters.items()
 }
-_INTEGER: Final = re.compile(r"-?\d+")
-_DECIMAL: Final = re.compile(r"-?\d+\.\d+")
+_INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
+_DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
-    "A number or true/false is sent as that type unless the parameter takes text, "
-    """and a value in JSON quotes, like -p guardrailVersion='"1"', is always sent as text"""
+    "A number or true/false is sent as that type unless the parameter takes text. "
+    "Digits with a leading zero, like 0042, stay text, "
+    """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
 )
 
 
