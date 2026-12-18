@@ -1017,25 +1017,26 @@ def _accessible_provider_credentials(
     access_groups: Final = registry.access_groups()
 
     # The key's effective allowlist (sentinels and access groups already
-    # expanded by get_key_models) wins when set; otherwise the team's allowlist
-    # applies. The all-proxy-models sentinel isn't expanded by
-    # get_complete_model_list, so normalize it to an empty allowlist, which
-    # defers to the team-scoped proxy model list. A team or key with a
-    # restricted allowlist (e.g. anthropic only) therefore never resolves
-    # another provider's key.
+    # expanded by get_key_models), narrowed to what the team still allows, wins
+    # when set; otherwise the team's allowlist applies. The all-proxy-models
+    # sentinel isn't expanded by get_complete_model_list, so normalize it to an
+    # empty allowlist, which defers to the team-scoped proxy model list. A team
+    # or key with a restricted allowlist (e.g. anthropic only) therefore never
+    # resolves another provider's key.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
+    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
+    team_narrows_key: Final = bool(key_allowlist) and bool(team_models) and not grants_all_models
     effective_team_models: Final = (
-        []
-        if grants_all_models or not team_models
-        else get_team_models(
+        get_team_models(
             team_models=team_models,
             proxy_model_list=proxy_model_list,
             model_access_groups=access_groups,
             include_model_access_groups=True,
         )
+        if team_narrows_key
+        else ([] if grants_all_models else team_models)
     )
 
-    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
     granted_models: Final = get_complete_model_list(
         key_models=key_allowlist,
         team_models=effective_team_models,

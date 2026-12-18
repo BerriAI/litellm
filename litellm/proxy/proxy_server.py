@@ -17843,8 +17843,13 @@ async def _fetch_team_access_group_models(
             "access_group_id",
             access_group_ids,
         )
-    except (PrismaError, AttributeError, RuntimeError, ValueError, TypeError) as e:
-        verbose_proxy_logger.debug("Error querying access groups for team %s: %s", team_id, e)
+    except PrismaError as e:
+        verbose_proxy_logger.warning(
+            "Could not read access groups %s for team %s, so their models are left out of its model info: %s",
+            access_group_ids,
+            team_id,
+            e,
+        )
         return ()
     return tuple(chain.from_iterable(row.access_model_names for row in access_group_rows if row.access_model_names))
 

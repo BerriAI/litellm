@@ -7,10 +7,13 @@ looking up deployments — matching the behavior of the auth path in
 auth_checks.py:model_in_access_group().
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from prisma.errors import PrismaError
 
+from litellm._logging import verbose_proxy_logger
 
 from litellm.proxy.proxy_server import _filter_models_by_team_id
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -275,3 +278,38 @@ async def test_filter_resolves_unified_access_group_ids():
     )
 
     assert [m["model_name"] for m in result] == ["model-B"]
+
+
+@pytest.mark.asyncio
+async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_read(caplog):
+    model_a = _make_model("model-A", "id-a")
+    model_b = _make_model("model-B", "id-b")
+    all_models = [model_a, model_b]
+
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {}
+    mock_router.get_model_list = MagicMock(
+        side_effect=lambda model_name=None, team_id=None: [m for m in all_models if m["model_name"] == model_name]
+    )
+
+    team_db = _make_team(models=["model-A"])
+    team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
+
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=PrismaError("database unavailable"))
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        result = await _filter_models_by_team_id(
+            all_models=all_models,
+            team_id="team_alpha",
+            prisma_client=mock_prisma,
+            llm_router=mock_router,
+        )
+
+    assert [m["model_name"] for m in result] == ["model-A"]
+    assert any(
+        record.levelno == logging.WARNING and "team_alpha" in record.getMessage() and "ag-1" in record.getMessage()
+        for record in caplog.records
+    )

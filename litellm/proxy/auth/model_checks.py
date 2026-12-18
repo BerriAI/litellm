@@ -323,6 +323,7 @@ def _intersect_key_and_team_models(
     return_wildcard_routes: bool | None = False,
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
+    model_access_groups: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
     if (
         SpecialModelNames.all_proxy_models.value in team_models
@@ -420,10 +421,31 @@ def _intersect_key_and_team_models(
             for candidate in (*direct_candidates, *owning_names)
         )
 
+    deployed_model_names: Final = frozenset(proxy_model_list)
+
+    def _key_access_group_reaches_team(model: str) -> bool:
+        members: Final = () if model in deployed_model_names else (model_access_groups or {}).get(model, ())
+        return any(_allowed_by_team(member) for member in members)
+
+    expanded_key_model_set: Final = frozenset(expanded_key_models)
+
+    def _allowed_by_key(model: str) -> bool:
+        return model in expanded_key_model_set or (
+            bool(key_wildcard_patterns)
+            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
+        )
+
     keep_wildcards: Final = bool(return_wildcard_routes)
     keep_unexpanded_wildcards: Final = keep_wildcards and not expand_wildcard_routes
     from_key: Final = tuple(
-        model for model in expanded_key_models if ("*" not in model or keep_wildcards) and _allowed_by_team(model)
+        model
+        for model in expanded_key_models
+        if ("*" not in model or keep_wildcards) and (_allowed_by_team(model) or _key_access_group_reaches_team(model))
+    )
+    team_router_aliases: Final = tuple(
+        model
+        for model in effective_team_models
+        if (target := _resolve_router_alias(model, llm_router)) != model and _allowed_by_key(target)
     )
     from_team: Final = (
         tuple(
@@ -447,7 +469,7 @@ def _intersect_key_and_team_models(
         else ()
     )
 
-    return tuple(dict.fromkeys((*from_key, *from_team, *from_proxy)))
+    return tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases, *from_proxy)))
 
 
 def get_complete_model_list(
@@ -493,6 +515,7 @@ def get_complete_model_list(
                 return_wildcard_routes=return_wildcard_routes,
                 team_id=team_id,
                 expand_wildcard_routes=expand_wildcard_routes,
+                model_access_groups=model_access_groups,
             )
         )
     elif key_models:

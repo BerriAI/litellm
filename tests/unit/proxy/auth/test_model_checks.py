@@ -3329,7 +3329,18 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
         return_wildcard_routes=False,
         llm_router=router,
     )
-    assert team_has_alias == []
+    assert team_has_alias == ["legacy"]
+
+    team_alias_target_not_on_key: Final = get_complete_model_list(
+        key_models=["other-model"],
+        team_models=["legacy"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert team_alias_target_not_on_key == []
 
     disjoint: Final = get_complete_model_list(
         key_models=["legacy"],
@@ -3341,6 +3352,47 @@ def test_get_complete_model_list_preserves_router_model_group_alias_across_key_t
         llm_router=router,
     )
     assert disjoint == []
+
+
+@pytest.mark.parametrize(
+    ("team_models", "only_model_access_groups", "expected"),
+    [
+        (["probe-l4"], False, ["l4grp", "probe-l4"]),
+        (["probe-l4"], True, ["l4grp"]),
+        (["model-B"], False, []),
+        (["model-B"], True, []),
+    ],
+)
+def test_get_complete_model_list_keeps_a_key_access_group_name_while_the_team_allows_a_member(
+    team_models: list[str],
+    only_model_access_groups: bool,
+    expected: list[str],
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_key_models
+
+    access_groups: Final = {"l4grp": ["probe-l4"]}
+    proxy_models: Final = ["probe-l4", "model-B"]
+    key_models: Final = get_key_models(
+        user_api_key_dict=UserAPIKeyAuth(models=["l4grp"]),
+        proxy_model_list=proxy_models,
+        model_access_groups=access_groups,
+        include_model_access_groups=True,
+    )
+
+    listed: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=proxy_models,
+        user_model=None,
+        infer_model_from_keys=False,
+        model_access_groups=access_groups,
+        include_model_access_groups=True,
+        only_model_access_groups=only_model_access_groups,
+        expand_wildcard_routes=False,
+    )
+
+    assert listed == expected
 
 
 def test_accessible_provider_credentials_and_nested_access_groups_expand_once() -> None:
