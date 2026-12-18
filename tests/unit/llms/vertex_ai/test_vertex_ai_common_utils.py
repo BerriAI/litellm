@@ -20,12 +20,14 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
+    GeminiRowFlag,
     VertexAITokenCounter,
     _fix_enum_types,
     build_json_schema,
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
     enums_fit,
@@ -651,6 +653,89 @@ def test_supports_response_json_schema(model: str, expected: bool):
     """Test supports_response_json_schema correctly detects Gemini 2.0+ model names"""
 
     assert supports_response_json_schema(model) == expected
+
+
+_GEMINI_ROW_FLAGS: Final = (
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_supports_integer_enums",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("model", ["gemini-flash-custom", "gemini-3-custom"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_wins_over_what_the_model_name_implies(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, model: str, row_value: bool
+) -> None:
+    from_name: Final = gemini_row_flag(model, key)
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+
+    assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    from_name: Final = gemini_row_flag(alias, key)
+    row: Final = AliasedCostEntry({key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
+    monkeypatch: pytest.MonkeyPatch, row_value: bool
+) -> None:
+    model, key = "gemini-custom-flash", "gemini_uses_thinking_level"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {key: not row_value})
+
+    assert (
+        gemini_row_flag(model, key, custom_llm_provider="opencode_go"),
+        gemini_row_flag(model, key, custom_llm_provider="gemini"),
+        gemini_row_flag(model, key, custom_llm_provider="vertex_ai_beta"),
+    ) == (row_value, row_value, not row_value)
+
+
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    "uses_thinking_level, expected",
+    [
+        (True, {"thinkingLevel": "low", "includeThoughts": True}),
+        (False, {"thinkingBudget": 1024, "includeThoughts": True}),
+    ],
+)
+def test_reasoning_effort_is_sent_in_the_thinking_shape_the_called_provider_row_declares(
+    monkeypatch: pytest.MonkeyPatch, route: str, uses_thinking_level: bool, expected: Mapping[str, object]
+) -> None:
+    from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-flash-custom" if uses_thinking_level else "gemini-3-custom"
+    other_route: Final = "gemini" if route == "vertex_ai" else "vertex_ai"
+    monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+    monkeypatch.setitem(
+        litellm.model_cost, f"{other_route}/{model}", {"gemini_uses_thinking_level": not uses_thinking_level}
+    )
+    config: Final = VertexGeminiConfig() if route == "vertex_ai" else GoogleAIStudioGeminiConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "low"}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert optional_params["thinkingConfig"] == expected
 
 
 def test_set_schema_property_ordering_with_excessive_nesting():
@@ -3234,6 +3319,18 @@ async def test_vertex_ai_token_counter_routes_like_generate_content(
     assert (None if result is None else result.total_tokens) == vertex_counted_tokens
 
 
+def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
 
 @pytest.mark.timeout(10)
 def test_const_and_enum_walks_end_on_a_schema_that_contains_itself() -> None:
@@ -3267,3 +3364,17 @@ def test_enum_budget_answers_fast_when_one_huge_enum_value_repeats_across_branch
     huge: Final = "x" * (8 * 1024 * 1024)
 
     assert enums_fit({"anyOf": [{"type": "string", "enum": [huge]} for _ in range(20_000)]}) is False
+
+
+def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
