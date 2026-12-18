@@ -7171,6 +7171,7 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
                 ],
             },
             "input": [{"content": "private user prompt"}],
+            "request": json.dumps({"instructions": "secret system instruction", "content": "encoded user text"}),
         },
     }
     monkeypatch.setattr(
@@ -7197,6 +7198,8 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert "198.51.100.8" not in str(events[2][0])
     assert events[3] == 42
     assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "secret system instruction" not in str(provider_fields["request"])
+    assert "encoded user text" not in str(provider_fields["request"])
 
 
 def test_scrub_raw_model_from_error_information_scrubs_nested_provider_specific_fields() -> None:

@@ -1512,10 +1512,13 @@ def sanitize_error_information_for_spend_logs(
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
-            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+            from litellm.litellm_core_utils.provider_error_fields import (
+                PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+                redact_prompt_fields_from_provider_error,
+            )
 
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
-                _OBJECT_MAPPING.validate_python(provider_fields),
+                _OBJECT_MAPPING.validate_python(redact_prompt_fields_from_provider_error(provider_fields)),
                 _redact_prompt_leaks_in_error_string,
                 redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
             )
