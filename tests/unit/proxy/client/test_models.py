@@ -635,7 +635,7 @@ def test_update_without_model_info(client):
     assert request.json == {"litellm_params": model_params, "model_info": {"id": model_id}}
 
 
-@pytest.mark.parametrize("model_info", [None, {"tier": "paid"}, {"id": "other-model", "tier": "paid"}])
+@pytest.mark.parametrize("model_info", [None, {"tier": "paid"}, {"id": "model-123", "tier": "paid"}])
 def test_update_sends_model_id_where_the_proxy_reads_it(client, model_info):
     """POST /model/update picks its target from model_info.id, so model_id has to land there"""
     request = client.update(
@@ -761,3 +761,14 @@ def test_list_gives_up_at_the_timeout_instead_of_hanging(hanging_server):
         client.list()
 
     assert time.monotonic() - started < 10
+
+
+def test_update_rejects_model_info_id_for_another_model(client):
+    """A model_info id naming a different model must not silently pick or lose the update target"""
+    with pytest.raises(ValueError, match="other-model"):
+        client.update(
+            model_id="model-123",
+            model_params={"model": "openai/gpt-4"},
+            model_info={"id": "other-model"},
+            return_request=True,
+        )

@@ -457,3 +457,10 @@ def test_format_cost_per_1k_tokens(input_val, expected):
     if actual != expected:
         print(f"input: {input_val}, expected: {expected}, actual: {actual}")
     assert actual == expected
+
+
+def test_models_update_refuses_info_id_for_another_model(cli_runner):
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", "model=openai/gpt-4", "-i", "id=other-model"])
+
+    assert result.exit_code == 2, result.output
+    assert "model_info id 'other-model' does not match model_id 'model-123'" in result.output

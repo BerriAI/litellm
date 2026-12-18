@@ -361,11 +361,14 @@ def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
     client: Final = create_client(ctx)
-    result: Final = client.models.update(
-        model_id=model_id,
-        model_params=model_params,
-        model_info=model_info,
-    )
+    try:
+        result: Final = client.models.update(
+            model_id=model_id,
+            model_params=model_params,
+            model_info=model_info,
+        )
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
     rich.print_json(data=result)
 
 
