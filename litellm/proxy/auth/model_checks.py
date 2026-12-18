@@ -252,23 +252,31 @@ def get_key_models(
 _ACCESS_GROUPS: Final = TypeAdapter(list[object])
 
 
-def _configured_name_groups(deployment: object, team_id: str) -> tuple[tuple[str, str], ...]:
-    if not is_str_keyed_mapping(deployment) or _deployment_team_id(deployment) != team_id:
+def _configured_name_groups(
+    deployment: object, team_id: str, team_only_names: frozenset[str]
+) -> tuple[tuple[str, str], ...]:
+    if not is_str_keyed_mapping(deployment):
+        return ()
+    name: Final = deployment.get("model_name")
+    if not isinstance(name, str) or name not in team_only_names or _deployment_team_id(deployment) != team_id:
         return ()
     if _model_info_field(deployment, "team_public_model_name"):
         return ()
-    name: Final = deployment.get("model_name")
     groups: Final = _model_info_field(deployment, "access_groups")
-    if not isinstance(name, str) or not isinstance(groups, list):
+    if not isinstance(groups, list):
         return ()
     return tuple((name, group) for group in _ACCESS_GROUPS.validate_python(groups) if isinstance(group, str))
 
 
-def _team_configured_name_groups(deployments: Iterable[object], team_id: str | None) -> frozenset[tuple[str, str]]:
-    if team_id is None:
+def _team_configured_name_groups(
+    deployments: Iterable[object], team_id: str | None, team_only_names: frozenset[str]
+) -> frozenset[tuple[str, str]]:
+    if team_id is None or not team_only_names:
         return frozenset()
     return frozenset(
-        itertools.chain.from_iterable(_configured_name_groups(deployment, team_id) for deployment in deployments)
+        itertools.chain.from_iterable(
+            _configured_name_groups(deployment, team_id, team_only_names) for deployment in deployments
+        )
     )
 
 
@@ -283,7 +291,9 @@ def team_visible_model_access_groups(
     shared_names: Final = frozenset(registry.names())
     own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
-    own_configured_names: Final = _team_configured_name_groups(registry.all(), team_id)
+    access_groups: Final = registry.access_groups()
+    team_only_names: Final = frozenset(itertools.chain.from_iterable(access_groups.values())) - shared_names
+    own_configured_names: Final = _team_configured_name_groups(registry.all(), team_id, team_only_names)
     return {
         group: list(
             dict.fromkeys(
@@ -297,7 +307,7 @@ def team_visible_model_access_groups(
                 )
             )
         )
-        for group, members in registry.access_groups().items()
+        for group, members in access_groups.items()
     }
 
 
