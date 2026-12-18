@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 from urllib.parse import unquote
 
-from openai.types.batch import Errors
+from openai.types.batch import BatchRequestCounts, Errors
 from openai.types.batch_error import BatchError
 from pydantic import TypeAdapter, ValidationError
 
@@ -252,6 +252,8 @@ class VertexAIBatchTransformation:
     def transform_vertex_ai_batch_response_to_openai_batch_response(
         cls, response: VertexBatchPredictionResponse
     ) -> LiteLLMBatch:
+        status: Final = cls._get_batch_job_status_from_vertex_ai_batch_response(response)
+        end_time: Final = cls._get_vertex_batch_time(response.get("endTime"))
         return LiteLLMBatch(
             id=cls.get_batch_id_from_vertex_ai_batch_response(response),
             completion_window="24h",
@@ -259,11 +261,35 @@ class VertexAIBatchTransformation:
             endpoint="",
             input_file_id=cls._get_input_file_id_from_vertex_ai_batch_response(response),
             object="batch",
-            status=cls._get_batch_job_status_from_vertex_ai_batch_response(response),
+            status=status,
             error_file_id=None,  # Vertex AI doesn't seem to have a direct equivalent
             output_file_id=cls._get_output_file_id_from_vertex_ai_batch_response(response),
             errors=cls._get_errors_from_vertex_ai_batch_response(response),
+            in_progress_at=cls._get_vertex_batch_time(response.get("startTime")),
+            completed_at=end_time if status == "completed" else None,
+            failed_at=end_time if status == "failed" else None,
+            cancelled_at=end_time if status == "cancelled" else None,
+            expired_at=end_time if status == "expired" else None,
+            request_counts=cls._get_request_counts_from_vertex_ai_batch_response(response),
         )
+
+    @classmethod
+    def _get_vertex_batch_time(cls, vertex_datetime: str | None) -> int | None:
+        if not vertex_datetime:
+            return None
+        return convert_vertex_datetime_to_openai_datetime(vertex_datetime=vertex_datetime)
+
+    @classmethod
+    def _get_request_counts_from_vertex_ai_batch_response(
+        cls, response: VertexBatchPredictionResponse
+    ) -> BatchRequestCounts | None:
+        completion_stats: Final = response.get("completionStats")
+        if completion_stats is None:
+            return None
+        successful: Final = _int_field(completion_stats, "successfulCount")
+        failed: Final = _int_field(completion_stats, "failedCount")
+        incomplete: Final = _int_field(completion_stats, "incompleteCount")
+        return BatchRequestCounts(completed=successful, failed=failed, total=successful + failed + incomplete)
 
     @classmethod
     def _get_errors_from_vertex_ai_batch_response(cls, response: VertexBatchPredictionResponse) -> Errors | None:
