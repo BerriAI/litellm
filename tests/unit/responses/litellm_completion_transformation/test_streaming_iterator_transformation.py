@@ -2825,9 +2825,9 @@ async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: 
 
 
 @pytest.mark.asyncio
-async def test_async_bridge_finishes_the_chat_stream_without_rebuilding_it_on_the_event_loop() -> None:
+async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop() -> None:
     import sys
-    from threading import Event
+    import threading
     from types import FrameType
 
     from litellm.types.llms.openai import ResponseCompletedEvent
@@ -2866,17 +2866,20 @@ async def test_async_bridge_finishes_the_chat_stream_without_rebuilding_it_on_th
         responses_api_request={},
         custom_llm_provider="anthropic",
     )
-    built_on_loop: Final = Event()
+    building_threads: Final[list[int]] = []
 
     def observe(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
-            built_on_loop.set()
+            building_threads.append(threading.get_ident())
 
     previous: Final = sys.getprofile()
+    previous_for_new_threads: Final = threading.getprofile()
     sys.setprofile(observe)
+    threading.setprofile(observe)
     try:
         events: Final = [event async for event in stream]
     finally:
+        threading.setprofile(previous_for_new_threads)
         sys.setprofile(previous)
 
     completed: Final = events[-1]
@@ -2884,7 +2887,8 @@ async def test_async_bridge_finishes_the_chat_stream_without_rebuilding_it_on_th
     assert completed.response.output_text == "Thursday"
     assert completed.response.usage is not None
     assert (completed.response.usage.input_tokens, completed.response.usage.output_tokens) == (12, 2)
-    assert not built_on_loop.is_set(), "the bridge rebuilt the finished chat stream on the event loop"
+    assert len(building_threads) == 1, f"the finished chat stream was built {len(building_threads)} times"
+    assert building_threads[0] != threading.get_ident(), "the chat stream was built on the event loop"
 
 
 class _UpstreamReleasedAfterSuccessLog(ModelResponseListIterator):
