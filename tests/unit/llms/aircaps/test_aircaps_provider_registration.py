@@ -31,6 +31,7 @@ def test_every_priced_aircaps_model_is_a_transcription_model(local_model_cost_ma
         name: row for name, row in litellm.model_cost.items() if row.get("litellm_provider") == "aircaps"
     }
 
+    assert "aircaps/a5s-async-v1" in aircaps_rows
     assert set(litellm.models_by_provider["aircaps"]) == set(aircaps_rows)
     assert all(row["mode"] == "audio_transcription" for row in aircaps_rows.values())
     assert all(row["input_cost_per_second"] > 0 for row in aircaps_rows.values())

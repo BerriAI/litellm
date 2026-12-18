@@ -12,8 +12,11 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import AIRCAPS_DEFAULT_API_BASE
-from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.audio_utils.transcription_streaming import transcription_stream_requested
+from litellm.exceptions import AuthenticationError, BadRequestError, UnsupportedParamsError
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
+    transcription_stream_flag,
+    transcription_stream_unset,
+)
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -30,7 +33,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import FileTypes, TranscriptionResponse, TranscriptionUsageDurationObject
 
-_UNSUPPORTED_OPENAI_PARAMS: Final = (
+_UNSUPPORTED_PARAMS: Final = (
     "stream",
     "languages",
     "keywords",
@@ -40,6 +43,11 @@ _UNSUPPORTED_OPENAI_PARAMS: Final = (
     "include",
     "known_speaker_names",
     "known_speaker_references",
+    "url",
+    "source_url",
+    "audio_url",
+    "accurate_timestamping",
+    "alignment_mode",
 )
 _FORM_FIELDS: Final = frozenset(
     (
@@ -50,11 +58,6 @@ _FORM_FIELDS: Final = frozenset(
         "diarize",
         "smart_format",
         "large_meeting",
-        "accurate_timestamping",
-        "alignment_mode",
-        "url",
-        "source_url",
-        "audio_url",
     )
 )
 _RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
@@ -104,15 +107,33 @@ def _form_value(value: object) -> str | list[str]:  # mutable-ok: httpx sends a 
     return str(value)
 
 
+def _base_name(filename: object) -> str:
+    """The upload's file name without its folders, whichever separator they use."""
+    name: Final = filename.replace("\\", "/").rsplit("/", 1)[-1] if isinstance(filename, str) else ""
+    return name or "audio.wav"
+
+
 def _is_requested(name: str, value: object) -> bool:
-    """`stream=False` asks for what AirCaps AI already returns: one complete transcript."""
-    return transcription_stream_requested(value) if name == "stream" else value is not None
+    """An option set to `False` is not asked for: `stream=False` is the complete transcript AirCaps AI already
+    returns. Any other `stream` value, one that is not a boolean included, is a request AirCaps AI cannot honour."""
+    if name == "stream":
+        return not transcription_stream_unset(value) and transcription_stream_flag(value) is not False
+    return value is not None and value is not False
 
 
-def _unsupported_openai_params(params: Mapping[str, object]) -> tuple[str, ...]:
-    """OpenAI transcription options AirCaps AI has no equivalent for. The shared parameter check lets some of them
-    through to every provider, so they are refused here by name. Only `_FORM_FIELDS` are ever sent."""
-    return tuple(name for name in _UNSUPPORTED_OPENAI_PARAMS if _is_requested(name, params.get(name)))
+def _unsupported_params(params: Mapping[str, object]) -> tuple[str, ...]:
+    """Options a caller may expect to take effect that cannot, refused by name. Only `_FORM_FIELDS` are ever sent.
+
+    AirCaps AI has no equivalent for the OpenAI ones, and the shared parameter check lets some of them through to
+    every provider. The proxy passes a structured value as bracketed fields, such as `chunking_strategy[type]`.
+    LiteLLM always uploads the audio as `file`, which AirCaps AI refuses together with an audio URL. Accurate word
+    timestamps are billed at a rate LiteLLM cannot tell from the answer."""
+    requested: Final = frozenset(
+        base
+        for base, value in ((name.split("[", 1)[0], value) for name, value in params.items())
+        if _is_requested(base, value)
+    )
+    return tuple(name for name in _UNSUPPORTED_PARAMS if name in requested)
 
 
 def _upstream_response_format(requested: object) -> object:
@@ -139,21 +160,11 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: base class signature returns dict
         supported_params: Final = self.get_supported_openai_params(model)
-        mapped: Final = {
+        # Values are checked in `transform_audio_transcription_request`, which also sees `extra_body`.
+        return {
             **optional_params,
             **{k: v for k, v in non_default_params.items() if k in supported_params},
         }
-        response_format: Final = mapped.get("response_format")
-        if response_format is None or response_format in _RESPONSE_FORMATS:
-            return mapped
-        if drop_params or litellm.drop_params is True:
-            return {k: v for k, v in mapped.items() if k != "response_format"}
-        raise UnsupportedParamsError(
-            message=f"AirCaps AI does not support response_format={response_format!r}. Supported values: "
-            f"{', '.join(_RESPONSE_FORMATS)}. To drop it from the call, set `litellm.drop_params = True`.",
-            llm_provider=self.custom_llm_provider,
-            model=model,
-        )
 
     def get_complete_url(
         self,
@@ -178,13 +189,25 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     ) -> dict[str, object]:  # mutable-ok: base class signature returns dict
         resolved_key: Final = api_key or get_secret_str("AIRCAPS_API_KEY")
         if not resolved_key:
-            raise AirCapsAudioTranscriptionError(
+            raise AuthenticationError(
                 message="AirCaps AI API key not found. Pass `api_key=...` or set the AIRCAPS_API_KEY environment "
                 "variable.",
-                status_code=401,
-                headers={},
+                llm_provider=self.custom_llm_provider,
+                model=model,
             )
         return {**headers, "Authorization": f"Bearer {resolved_key}"}
+
+    def _extra_body_fields(self, model: str, extra_body: object) -> Mapping[str, object]:
+        if extra_body is None:
+            return {}
+        try:
+            return _STRING_OBJECT_DICT.validate_python(extra_body)
+        except ValidationError:
+            raise BadRequestError(
+                message="AirCaps AI `extra_body` must be an object whose keys are strings",
+                model=model,
+                llm_provider=self.custom_llm_provider,
+            ) from None
 
     def transform_audio_transcription_request(
         self,
@@ -193,12 +216,26 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
-        extra_body: Final = optional_params.get("extra_body")
+        # Every option is checked here, on the merged request: `extra_body` never passes through `map_openai_params`.
+        # `keyterms[]` is the same option as `keyterms`.
         requested: Final[Mapping[str, object]] = {
-            **(_STRING_OBJECT_DICT.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
-            **optional_params,
+            name.removesuffix("[]"): value
+            for name, value in {
+                **self._extra_body_fields(model, optional_params.get("extra_body")),
+                **optional_params,
+            }.items()
         }
-        unsupported: Final = _unsupported_openai_params(requested)
+        response_format: Final = requested.get("response_format")
+        if response_format is not None and response_format not in _RESPONSE_FORMATS:
+            # Refused under `drop_params` too: the caller, and the proxy, shape the answer by the format asked for.
+            raise UnsupportedParamsError(
+                message=f"AirCaps AI does not support response_format={response_format!r}. Supported values: "
+                f"{', '.join(_RESPONSE_FORMATS)}. `drop_params` does not drop it, because it decides the shape of "
+                "the answer.",
+                llm_provider=self.custom_llm_provider,
+                model=model,
+            )
+        unsupported: Final = _unsupported_params(requested)
         if unsupported and not drops_unsupported_params(litellm_params.get("drop_params")):
             names: Final = ", ".join(f"`{name}`" for name in unsupported)
             raise UnsupportedParamsError(
@@ -210,7 +247,7 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         processed_audio: Final = process_audio_file(audio_file)
         params: Final[Mapping[str, object]] = {
             **requested,
-            "response_format": _upstream_response_format(requested.get("response_format")),
+            "response_format": _upstream_response_format(response_format),
         }
         form_data: Final[dict[str, str | list[str]]] = {  # mutable-ok: httpx multipart takes a dict of fields
             "model": model,
@@ -222,7 +259,7 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         }
         files: Final = {
             "file": (
-                processed_audio.filename,
+                _base_name(processed_audio.filename),
                 processed_audio.file_content,
                 processed_audio.content_type,
             )
@@ -239,9 +276,9 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         except ValidationError:
             raise AirCapsAudioTranscriptionError(
                 message="AirCaps AI returned a transcription response LiteLLM could not read",
-                status_code=raw_response.status_code,
+                status_code=502,
                 headers=raw_response.headers,
-            )
+            ) from None
         return TranscriptionResponse(
             text=payload.text,
             usage=payload.usage,
