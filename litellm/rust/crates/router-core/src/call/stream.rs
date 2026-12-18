@@ -735,8 +735,9 @@ fn regular_fallback_available(
 /// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
 /// and a target is left that is not the bare name of a group already tried. A dict target that
 /// carries more than its `model` is its own attempt, so on the first hop it counts in the failed
-/// group too. A later hop does not know which dict targets were tried, so there a target counts
-/// only when it names a group other than the stream's own and the requested one.
+/// group too. A later hop does not know which dict targets were tried and the walk restarts
+/// from the head of the chain, so there the chain counts only when the target the walk would run
+/// next names a group other than the stream's own and the requested one.
 fn chain_is_runnable(
     snapshot: &RouterStateSnapshot,
     request: &RouterRequest,
@@ -754,18 +755,17 @@ fn chain_is_runnable(
         .routed
         .as_deref()
         .unwrap_or(&origin.target.group);
-    chain
+    let mut untried = chain
         .iter()
         .map(FallbackTarget::identity)
-        .any(|identity| match identity {
-            FallbackTarget::Name(name) if name == failed => false,
-            target => {
-                origin.depth == 0
-                    || target
-                        .model()
-                        .is_some_and(|model| model != origin.target.group && model != request.model)
-            }
-        })
+        .filter(|target| !matches!(target, FallbackTarget::Name(name) if name == failed));
+    if origin.depth == 0 {
+        return untried.next().is_some();
+    }
+    let tried = [origin.target.group.as_str(), request.model.as_str()];
+    untried
+        .find(|target| !matches!(target, FallbackTarget::Name(name) if tried.contains(&name.as_str())))
+        .is_some_and(|next| next.model().is_some_and(|model| !tried.contains(&model)))
 }
 
 /// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a

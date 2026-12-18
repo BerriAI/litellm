@@ -3641,6 +3641,16 @@ fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_w
     json!({"group": "primary", "depth": 1, "level": 1}),
     true
 )]
+#[case::a_dict_target_for_the_group_the_hop_ran_ahead_of_another_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    false
+)]
+#[case::another_group_after_the_bare_name_of_the_group_the_hop_ran(
+    json!({"context_window_fallbacks": [{"primary": ["primary", "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    true
+)]
 fn a_fallback_hop_stream_is_not_taken_over_again_by_a_dict_target_of_its_own_group(
     config: RouterConfig,
     #[case] settings: serde_json::Value,
