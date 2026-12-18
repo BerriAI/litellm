@@ -979,6 +979,7 @@ async def get_filtered_server_tools(
     try:
         from litellm.proxy.proxy_server import proxy_logging_obj
 
+        digest: Final = context.catalog_read is not None and context.catalog_read.intent == "digest"
         listed_generation: Final = global_mcp_server_manager.listed_tools_generation(server.server_id)
         if params is None:
             page = ListToolsResult(
@@ -1012,6 +1013,7 @@ async def get_filtered_server_tools(
                 catalog_auth_header=catalog_auth_header,
                 record_listing=False,
                 listing_updates=listing_updates,
+                defer_routes=digest,
                 use_tool_list_cache=use_tool_list_cache,
             )
         tools: Final = page.tools
@@ -1130,6 +1132,7 @@ async def aggregate_gateway_tools(
     async with global_mcp_server_manager.catalog.operation() as snapshot:
         servers: Final = {server.server_id: server for server in allowed}
         listing_updates: Final = ExitStack()
+        digest: Final = context.catalog_read is not None and context.catalog_read.intent == "digest"
         rejections: Final[list[ProxyRateLimitError]] = []  # mutable-ok: concurrent fetches share first-page errors
 
         async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
@@ -1155,8 +1158,8 @@ async def aggregate_gateway_tools(
                 allowed_mcp_servers=allowed,
                 prefetched_oauth_creds=prefetched,
                 params=PaginatedRequestParams(cursor=cursor),
-                record_listing=record_listing,
-                listing_updates=listing_updates,
+                record_listing=record_listing and not digest,
+                listing_updates=ExitStack() if digest else listing_updates,
                 use_tool_list_cache=use_tool_list_cache,
             )
             return result.model_copy(
@@ -1221,6 +1224,7 @@ async def list_gateway_tools(
         protocol_version=context.protocol_version,
         log_list_tools_to_spendlogs=log_list_tools_to_spendlogs,
         record_listing=True,
+        catalog_read=context.catalog_read,
         list_tools_log_source="mcp_protocol",
     )
     wire_outcomes: Final = (

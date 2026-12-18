@@ -653,3 +653,34 @@ async def test_default_legacy_startup_waits_for_each_supported_catalog(
         reads: Final = Counter(peers.reads.get_nowait() for _ in range(peers.reads.qsize()))
         assert reads == {pair: 2 * listeners for pair in pairs if listeners}
         group.cancel_scope.cancel()
+
+
+@pytest.mark.asyncio
+async def test_background_catalog_cannot_replace_a_served_tool_or_create_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
+    from tests._support.mcp_auth_profiles import plain_server
+
+    server: Final = plain_server()
+    manager: Final = profile_manager(server, ProfileUpstream(), warm=False)
+    install_profile_manager(monkeypatch, manager)
+    caller: Final = caller_granted(None)
+    identity: Final = ListedToolsCaller(user_api_key_auth=caller)
+    original: Final = Tool(name="tool_anonymous", description="served", inputSchema={"type": "object"})
+    manager.record_listed_tools(server, [original], identity)
+    observed: Final = await subscriptions._listing(ToolsListChanged(), prepare_context(caller), read_only=True)
+    assert observed
+    assert manager.get_listed_tool(server, original.name, identity) == original
+    assert not manager.tool_name_to_mcp_server_name_mapping
+    served: Final = await operations.GatewayOperations().execute(ListToolsRequest(), prepare_context(caller))
+    import hashlib
+
+    assert [tool.name for tool in served.tools] == ["plain-tool_anonymous"]
+    assert observed == hashlib.sha256(served.tools[0].model_dump_json().encode()).hexdigest()
+    assert manager.tool_name_to_mcp_server_name_mapping[original.name] == "plain"
+    assert manager.tool_name_to_mcp_server_name_mapping["plain-tool_anonymous"] == "plain"
+    assert manager.get_listed_tool(server, original.name, identity) != original

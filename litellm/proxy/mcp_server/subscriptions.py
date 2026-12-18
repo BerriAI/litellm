@@ -62,7 +62,7 @@ from litellm.proxy.mcp_server.catalog import (
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity as configuration_identity,  # pyright: ignore[reportPrivateUsage]  # reuse catalog-owned configuration identity without treating discovered metadata as configuration
 )
-from litellm.proxy.mcp_server.contracts import OperationContext
+from litellm.proxy.mcp_server.contracts import CatalogRead, OperationContext
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.types.mcp import MCP_LEGACY_VERSIONS
@@ -318,7 +318,7 @@ async def subscription_capabilities(context: OperationContext) -> tuple[frozense
     )
 
 
-async def _listing(event: ServerEvent, context: OperationContext) -> str | None:
+async def _listing(event: ServerEvent, context: OperationContext, *, read_only: bool = False) -> str | None:
     if isinstance(event, ResourceUpdated):
         return None
     operation: Final = (
@@ -328,6 +328,7 @@ async def _listing(event: ServerEvent, context: OperationContext) -> str | None:
         if isinstance(event, PromptsListChanged)
         else ListResourcesRequest()
     )
+    read: Final = replace(context, catalog_read=CatalogRead("digest")) if read_only else context
     gateway: Final = operations.GatewayOperations()
     digest: Final = hashlib.sha256()
     cursor: str | None = None  # rebind-ok: advance the signed gateway cursor for each catalog page
@@ -335,7 +336,7 @@ async def _listing(event: ServerEvent, context: OperationContext) -> str | None:
         for _ in range(MCP_TOOL_LISTING_MAX_PAGES):
             try:
                 result = await gateway.execute(
-                    operation.model_copy(update={"params": PaginatedRequestParams(cursor=cursor)}), context
+                    operation.model_copy(update={"params": PaginatedRequestParams(cursor=cursor)}), read
                 )
             except ToolListingFailedOutright:
                 return digest.hexdigest()
