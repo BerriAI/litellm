@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Final, SupportsIndex, cast
+from typing import Final, NoReturn, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -1270,6 +1270,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "gemini_supports_function_call_id": {"type": "boolean"},
+            "gemini_supports_penalty_parameters": {"type": "boolean"},
+            "gemini_uses_thinking_level": {"type": "boolean"},
+            "gemini_supports_integer_enums": {"type": "boolean"},
+            "gemini_requires_thought_signature": {"type": "boolean"},
+            "gemini_uses_v1alpha_api": {"type": "boolean"},
+            "gemini_supports_response_json_schema": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
@@ -1339,6 +1346,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
             "supports_stop_sequences": {"type": "boolean"},
+            "supports_max_completion_tokens": {"type": "boolean"},
+            "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
@@ -8135,6 +8144,86 @@ class TestIsVisionExplicitlyDisabled:
         assert is_vision_explicitly_disabled("anthropic/claude-sonnet-4-5") is False
 
 
+def _refuse_oauth_device_login(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from litellm.llms.chatgpt.chat.transformation import ChatGPTConfig
+    from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
+
+    logins_started: Final[list[str]] = []
+
+    def _login(provider: str) -> Callable[..., NoReturn]:
+        def _start(self: object, *args: object, **kwargs: object) -> NoReturn:
+            logins_started.append(provider)
+            raise RuntimeError("the OAuth device login must not start for a metadata lookup")
+
+        return _start
+
+    monkeypatch.setattr(ChatGPTConfig, "get_openai_compatible_provider_info", _login("chatgpt"))
+    monkeypatch.setattr(GithubCopilotConfig, "get_openai_compatible_provider_info", _login("github_copilot"))
+    return logins_started
+
+
+@pytest.mark.parametrize("model", ["chatgpt/gpt-5.5", "github_copilot/gpt-4o"])
+def test_validate_environment_answers_for_an_oauth_provider_without_starting_its_device_login(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logins_started: Final = _refuse_oauth_device_login(monkeypatch)
+
+    assert validate_environment(model=model) == {"keys_in_environment": True, "missing_keys": []}
+    assert logins_started == []
+
+
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+def test_get_max_tokens_reports_an_unmapped_oauth_provider_model_without_starting_its_device_login(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logins_started: Final = _refuse_oauth_device_login(monkeypatch)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{provider}/login-free-embedding-model",
+        {"litellm_provider": provider, "mode": "embedding"},
+    )
+
+    with pytest.raises(Exception, match="login-free-embedding-model isn't mapped yet"):
+        litellm.get_max_tokens(f"{provider}/login-free-embedding-model")
+    assert logins_started == []
+
+
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+@pytest.mark.parametrize("declared_in_row", [True, False])
+def test_supports_response_schema_reads_the_cost_map_for_an_oauth_provider_without_starting_its_device_login(
+    provider: str, declared_in_row: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logins_started: Final = _refuse_oauth_device_login(monkeypatch)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{provider}/login-free-schema-model",
+        {"litellm_provider": provider, "mode": "chat", "supports_response_schema": declared_in_row},
+    )
+
+    assert litellm.supports_response_schema(model=f"{provider}/login-free-schema-model") is declared_in_row
+    assert logins_started == []
+
+
+@pytest.mark.parametrize("model", ["chatgpt/gpt-5.5", "github_copilot/gpt-4o"])
+def test_model_name_lookups_strip_an_oauth_provider_prefix_without_starting_its_device_login(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.utils import get_potential_model_names, get_supported_regions
+
+    logins_started: Final = _refuse_oauth_device_login(monkeypatch)
+    provider, bare_model = model.split("/", 1)
+    monkeypatch.setattr(litellm, "custom_prompt_dict", {})
+
+    names: Final = get_potential_model_names(model=model, custom_llm_provider=None)
+    regions: Final = get_supported_regions(model=model)
+    litellm.register_prompt_template(model=model, roles={})
+
+    assert (names["split_model"], names["custom_llm_provider"]) == (bare_model, provider)
+    assert regions is None
+    assert set(litellm.custom_prompt_dict) == {model, bare_model}
+    assert logins_started == []
+
+
 class TestVerboseRequestLineRedaction:
     """`litellm.set_verbose = True` echoes the caller's kwargs back as a `litellm.completion(...)`
     line on stdout, so a credential kwarg lands in whatever collects stdout: a terminal, a
@@ -13939,3 +14028,45 @@ def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str
 
     assert len(tokens) == litellm.token_counter(model=model, text=text)
     assert litellm.decode(model=model, tokens=tokens) == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_best_effort_drops_unsupported_params_without_forwarding_the_flag(
+    use_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model: Final = "gpt-6.3-astra"
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json={"model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}]}
+    )
+    options: Final = dict(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        api_key="<API_KEY>",
+        temperature=0.3,
+        best_effort=True,
+    )
+
+    async def send(params: Mapping[str, object]) -> None:
+        if use_async:
+            await litellm.acompletion(**params)
+        else:
+            litellm.completion(**params)
+
+    await send(options)
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "temperature" not in body
+    assert "best_effort" not in body
+    assert "drop_params" not in body
+    with pytest.raises(litellm.UnsupportedParamsError):
+        await send({**options, "drop_params": False})
+
+
+def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "best_effort", True, raising=False)
+    assert litellm.drop_params is True
+    monkeypatch.setattr(litellm, "drop_params", False)
+    assert litellm.best_effort is False
