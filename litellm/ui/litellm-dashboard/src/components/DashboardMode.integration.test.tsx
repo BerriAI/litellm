@@ -507,10 +507,10 @@ describe("control plane dashboard mode", () => {
     );
     await signIn("usage");
 
-    await userEvent.click(screen.getByRole("tab", { name: "Provider Cost Reconciliation (Beta)" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Provider Cost Reconciliation Beta" }));
 
     expect(await screen.findByLabelText("First UTC day")).toBeVisible();
-    expect(screen.getByRole("tab", { name: "Provider Cost Reconciliation (Beta)" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Provider Cost Reconciliation Beta" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
