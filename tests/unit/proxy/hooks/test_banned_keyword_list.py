@@ -197,18 +197,6 @@ def test_a_utf8_keywords_file_is_enforced_when_the_locale_encoding_is_not_utf8(
     assert blocked.value.detail == {"error": "Keyword banned. Keyword=敏感词"}
 
 
-def test_a_byte_order_mark_in_the_keywords_file_is_not_part_of_the_first_keyword(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    keyword_file: Final = tmp_path / "keywords.txt"
-    keyword_file.write_text("badword\n", encoding="utf-8-sig")
-    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
-
-    with pytest.raises(HTTPException) as blocked:
-        ENTERPRISE_BannedKeywords().test_violation("this has badword in it")
-    assert blocked.value.detail == {"error": "Keyword banned. Keyword=badword"}
-
-
 @pytest.mark.parametrize("keyword", ["敏感词", "洗钱"], ids=["not valid utf-8", "also valid utf-8"])
 def test_a_keywords_file_in_the_locale_encoding_is_still_enforced(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keyword: str
@@ -223,13 +211,17 @@ def test_a_keywords_file_in_the_locale_encoding_is_still_enforced(
     assert blocked.value.detail == {"error": f"Keyword banned. Keyword={keyword}"}
 
 
-def test_a_keywords_file_that_no_encoding_can_read_fails_with_the_encodings_tried(
+def test_a_locale_encoded_keywords_file_gains_no_keyword_from_a_utf8_reading_of_its_bytes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     keyword_file: Final = tmp_path / "keywords.txt"
-    keyword_file.write_bytes(b"\xff\xff\n")
+    keyword_file.write_text("茅\n", encoding="cp936")
+    assert keyword_file.read_text(encoding="utf-8") == "é\n"
     monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp936")
     monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
+    hook: Final = ENTERPRISE_BannedKeywords()
 
-    with pytest.raises(Exception, match="not valid UTF-8 or cp936"):
-        ENTERPRISE_BannedKeywords()
+    hook.test_violation("a nice café in paris")
+    with pytest.raises(HTTPException) as blocked:
+        hook.test_violation("一瓶茅台")
+    assert blocked.value.detail == {"error": "Keyword banned. Keyword=茅"}

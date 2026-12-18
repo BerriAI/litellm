@@ -8,8 +8,7 @@
 
 
 import locale
-from itertools import chain
-from typing import Final, Literal
+from typing import Literal
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -23,26 +22,17 @@ from litellm._logging import verbose_proxy_logger
 from fastapi import HTTPException
 
 
-def _read_as(path: str, encoding: str) -> str | None:
+def _read_keyword_file(path: str) -> str:
+    """
+    The locale encoding goes first so every file that loaded before is read exactly as it was,
+    and UTF-8 only takes over for a file the locale encoding cannot decode.
+    """
     try:
-        with open(path, encoding=encoding) as file:
+        with open(path, encoding=locale.getpreferredencoding(False)) as file:
             return file.read()
     except UnicodeDecodeError:
-        return None
-
-
-def _read_keyword_file(path: str) -> list[str]:
-    """
-    The file has no declared encoding, and some byte sequences are valid in both UTF-8 and a legacy
-    code page, so every reading that decodes is enforced rather than guessing one and dropping the other.
-    """
-    locale_encoding: Final = locale.getpreferredencoding(False)
-    readings: Final = [
-        text for encoding in ("utf-8-sig", locale_encoding) if (text := _read_as(path, encoding)) is not None
-    ]
-    if not readings:
-        raise ValueError(f"the file is not valid UTF-8 or {locale_encoding}")
-    return list(dict.fromkeys(chain.from_iterable(text.split("\n") for text in readings)))
+        with open(path, encoding="utf-8-sig") as file:
+            return file.read()
 
 
 class ENTERPRISE_BannedKeywords(CustomLogger):
@@ -61,7 +51,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
         if isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
-                self.banned_keywords_list = _read_keyword_file(banned_keywords_list)
+                self.banned_keywords_list = _read_keyword_file(banned_keywords_list).split("\n")
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
