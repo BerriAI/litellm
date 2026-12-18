@@ -676,8 +676,10 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
 
 
 AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
-# TODO: drop once a live Azure gpt-5.3-codex deployment shows the data zone rows accept "none" and "xhigh"
-AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex"))
+# TODO: drop each row once a live Azure deployment of its model shows the data zone row takes its global row's efforts
+AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
+    ("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex", "azure/eu/gpt-5.2-pro", "azure/us/gpt-5.2-pro")
+)
 
 
 def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
