@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
 )
@@ -557,14 +558,17 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     @staticmethod
     def _without_litellm_reply_fields(message: AllMessageValues) -> AllMessageValues:
-        without_thinking_blocks: Final = (
-            message
-            if "thinking_blocks" not in message
-            else cast(  # cast-ok: same message dict without LiteLLM's Anthropic-only thinking_blocks field
-                AllMessageValues, {key: value for key, value in message.items() if key != "thinking_blocks"}
-            )
+        stripped: Final = strip_replayed_tool_call_response_only_fields(strip_litellm_response_only_fields(message))
+        return message if stripped == message else stripped
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """
+        A custom OpenAI-compatible endpoint can be another LiteLLM proxy, which needs a
+        replayed Claude turn's signed thinking_blocks, so only those routes keep them.
+        """
+        return custom_llm_provider == "custom_openai" or (
+            custom_llm_provider == "openai" and not self._targets_openai_hosted_endpoint(custom_llm_provider, api_base)
         )
-        return strip_replayed_tool_call_response_only_fields(without_thinking_blocks)
 
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
@@ -859,7 +863,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
         cleaned_messages: Final = (
             raw_transformed_messages
-            if self._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base)
+            if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
             else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
         )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
