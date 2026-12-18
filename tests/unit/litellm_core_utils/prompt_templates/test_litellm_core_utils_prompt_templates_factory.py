@@ -11426,7 +11426,9 @@ _LATE_SEARCH_RESULT: Final = {
 }
 
 
-def _search_beside_a_client_tool_then_a_turn_holding(search_results: Sequence[object]) -> list[dict[str, object]]:
+def _search_beside_a_client_tool_then_a_turn_holding(
+    search_results: Sequence[object], later_content: object
+) -> list[dict[str, object]]:
     return [
         {"role": "user", "content": "Search the rate and run both stages."},
         {
@@ -11448,7 +11450,7 @@ def _search_beside_a_client_tool_then_a_turn_holding(search_results: Sequence[ob
         {"role": "tool", "tool_call_id": "toolu_one", "content": "one"},
         {
             "role": "assistant",
-            "content": "Stage two.",
+            "content": later_content,
             "provider_specific_fields": {"web_search_results": list(search_results)},
         },
         {"role": "user", "content": "Summarize."},
@@ -11466,20 +11468,33 @@ def _assistant_blocks(messages: Sequence[Mapping[str, object]]) -> list[list[tup
     ]
 
 
+_LATE_RESULT_THEN_TEXT: Final = [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]
+
+
 @pytest.mark.parametrize(
-    ("search_results", "second_assistant_turn"),
+    ("search_results", "later_content", "second_assistant_turn"),
     [
-        ([_LATE_SEARCH_RESULT], [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]),
-        ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], [("text", "Stage two.")]),
-        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], [("text", "Stage two.")]),
+        ([_LATE_SEARCH_RESULT], "Stage two.", _LATE_RESULT_THEN_TEXT),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], "Stage two.", [("text", "Stage two.")]),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], "Stage two.", [("text", "Stage two.")]),
+        (
+            [_LATE_SEARCH_RESULT],
+            [_LATE_SEARCH_RESULT, {"type": "text", "text": "Stage two."}],
+            _LATE_RESULT_THEN_TEXT,
+        ),
     ],
-    ids=["answers_the_earlier_search", "has_no_search_to_answer", "has_a_malformed_tool_use_id"],
+    ids=[
+        "answers_the_earlier_search",
+        "has_no_search_to_answer",
+        "has_a_malformed_tool_use_id",
+        "already_answers_it_in_its_content",
+    ],
 )
 def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that_received_it(
-    search_results: Sequence[object], second_assistant_turn: list[tuple[str, str]]
+    search_results: Sequence[object], later_content: object, second_assistant_turn: list[tuple[str, str]]
 ) -> None:
     sent: Final = anthropic_messages_pt(
-        messages=_search_beside_a_client_tool_then_a_turn_holding(search_results),
+        messages=_search_beside_a_client_tool_then_a_turn_holding(search_results, later_content),
         model="claude-sonnet-5-5",
         llm_provider="anthropic",
     )

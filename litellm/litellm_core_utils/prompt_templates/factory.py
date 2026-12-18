@@ -4062,24 +4062,30 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
+        assistant_turn_blocks = tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_content)))
+        answered_in_turn = frozenset(
+            block.get("tool_use_id") for block in assistant_turn_blocks if _is_server_tool_result(block)
+        )
         late_server_tool_results = _results_of_earlier_server_tool_uses(
-            unanswered_server_tool_use_ids,
+            unanswered_server_tool_use_ids - answered_in_turn,
             tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
-            assistant_turn_content = [
-                *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
-                    "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
-                ),
-                *_without_repeated_thinking(assistant_content, _thinking_identity),
-            ]
-            new_messages.append({"role": "assistant", "content": assistant_turn_content})
+            new_messages.append(
+                {
+                    "role": "assistant",
+                    "content": [
+                        *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+                            "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
+                        ),
+                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                    ],
+                }
+            )
             unanswered_server_tool_use_ids.difference_update(
-                result.get("tool_use_id") for result in late_server_tool_results
+                answered_in_turn, (result.get("tool_use_id") for result in late_server_tool_results)
             )
-            unanswered_server_tool_use_ids.update(
-                _unrun_server_tool_use_ids(tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_turn_content))))
-            )
+            unanswered_server_tool_use_ids.update(_unrun_server_tool_use_ids(assistant_turn_blocks))
 
         ## MID-CONVERSATION SYSTEM MESSAGES (placement is the caller's job) ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "system":
