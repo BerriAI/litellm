@@ -3,16 +3,14 @@ import {
   EMPTY_DECISION_CATALOG,
   buildDecisionCatalog,
   buildDecisionGarden,
-  displayMode,
-  expandModeFilterValues,
   isDecisionMode,
   isDecisionSelection,
   parseProxyDecisionProviders,
 } from "./decisionModels";
 
 const COST_MAP = {
-  "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
-  "typesafe/jev-preview": { litellm_provider: "typesafe", mode: "evaluation" },
+  "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
+  "typesafe/jev-preview": { litellm_provider: "typesafe", mode: "decisions" },
   "cloudflare/clef": { litellm_provider: "cloudflare", mode: "decisions" },
   "gpt-6-luna": {
     litellm_provider: "openai",
@@ -20,38 +18,18 @@ const COST_MAP = {
     supported_endpoints: ["/v1/chat/completions", "/v1/decisions"],
   },
   "gpt-5.5": { litellm_provider: "openai", mode: "chat", supported_endpoints: ["/v1/chat/completions"] },
-  "perplexity/pplx-decider-v1-27b": { litellm_provider: "perplexity", mode: "evaluation" },
+  "perplexity/pplx-decider-v1-27b": { litellm_provider: "perplexity", mode: "decisions" },
   "perplexity/sonar-pro": { litellm_provider: "perplexity", mode: "chat" },
   "systemone-only": { litellm_provider: "somevendor", supported_endpoints: ["/v1/systemone"] },
   sample_spec: { max_tokens: "set to max_output_tokens if provider specifies it" },
 };
 
 describe("isDecisionMode", () => {
-  it("is true for both the decisions and evaluation modes", () => {
+  it("is true only for the decisions mode", () => {
     expect(isDecisionMode("decisions")).toBe(true);
-    expect(isDecisionMode("evaluation")).toBe(true);
     expect(isDecisionMode("chat")).toBe(false);
     expect(isDecisionMode(null)).toBe(false);
     expect(isDecisionMode(undefined)).toBe(false);
-  });
-});
-
-describe("displayMode", () => {
-  it("shows every decision mode spelling as decisions and leaves other modes alone", () => {
-    expect(displayMode("evaluation")).toBe("decisions");
-    expect(displayMode("decisions")).toBe("decisions");
-    expect(displayMode("chat")).toBe("chat");
-    expect(displayMode("embedding")).toBe("embedding");
-    expect(displayMode(null)).toBeUndefined();
-    expect(displayMode(undefined)).toBeUndefined();
-  });
-});
-
-describe("expandModeFilterValues", () => {
-  it("widens a decisions selection to every mode spelling the route stores", () => {
-    expect(expandModeFilterValues(["decisions"])).toEqual(["evaluation", "decisions"]);
-    expect(expandModeFilterValues(["chat", "decisions"])).toEqual(["chat", "evaluation", "decisions"]);
-    expect(expandModeFilterValues(["chat"])).toEqual(["chat"]);
   });
 });
 
@@ -72,10 +50,10 @@ describe("buildDecisionGarden", () => {
   it("puts self-hosted models that only serve their own route after every /v1/decisions model", () => {
     const rows = buildDecisionGarden(
       {
-        "aaa/self-hosted": { litellm_provider: "aaa", mode: "evaluation", supported_endpoints: ["/v1/systemone"] },
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
-        "typesafe/jev-preview": { litellm_provider: "typesafe", mode: "evaluation" },
-        "zzz/decider": { litellm_provider: "zzz", mode: "evaluation", supported_endpoints: ["/v1/decisions"] },
+        "aaa/self-hosted": { litellm_provider: "aaa", mode: "decisions", supported_endpoints: ["/v1/systemone"] },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
+        "typesafe/jev-preview": { litellm_provider: "typesafe", mode: "decisions" },
+        "zzz/decider": { litellm_provider: "zzz", mode: "decisions", supported_endpoints: ["/v1/decisions"] },
       },
       null,
     );
@@ -90,9 +68,9 @@ describe("buildDecisionGarden", () => {
   it("shows a provider's shortest model name first, so an alias outranks its long twin", () => {
     const rows = buildDecisionGarden(
       {
-        "cloudflare/@cf/cloudflare/clef": { litellm_provider: "cloudflare", mode: "evaluation" },
-        "cloudflare/clef": { litellm_provider: "cloudflare", mode: "evaluation" },
-        "databricks/ai_decide": { litellm_provider: "databricks", mode: "evaluation" },
+        "cloudflare/@cf/cloudflare/clef": { litellm_provider: "cloudflare", mode: "decisions" },
+        "cloudflare/clef": { litellm_provider: "cloudflare", mode: "decisions" },
+        "databricks/ai_decide": { litellm_provider: "databricks", mode: "decisions" },
       },
       null,
     );
@@ -113,10 +91,10 @@ describe("buildDecisionGarden", () => {
   it("reads a model as answering on /v1/decisions when this proxy serves its provider, whatever endpoints its row lists", () => {
     const rows = buildDecisionGarden(
       {
-        "aaa/self-hosted": { litellm_provider: "aaa", mode: "evaluation", supported_endpoints: ["/v1/systemone"] },
+        "aaa/self-hosted": { litellm_provider: "aaa", mode: "decisions", supported_endpoints: ["/v1/systemone"] },
         "typesafe/jev-systemone": {
           litellm_provider: "typesafe",
-          mode: "evaluation",
+          mode: "decisions",
           supported_endpoints: ["/v1/systemone"],
         },
       },
@@ -131,9 +109,9 @@ describe("buildDecisionGarden", () => {
   it("marks a model from a provider this proxy cannot serve on /v1/decisions as needing a newer LiteLLM, last", () => {
     const rows = buildDecisionGarden(
       {
-        "aaa/self-hosted": { litellm_provider: "aaa", mode: "evaluation", supported_endpoints: ["/v1/systemone"] },
-        "newvendor/decider": { litellm_provider: "newvendor", mode: "evaluation" },
-        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" },
+        "aaa/self-hosted": { litellm_provider: "aaa", mode: "decisions", supported_endpoints: ["/v1/systemone"] },
+        "newvendor/decider": { litellm_provider: "newvendor", mode: "decisions" },
+        "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
       },
       new Set(["typesafe"]),
     );
@@ -163,7 +141,7 @@ describe("parseProxyDecisionProviders", () => {
 describe("buildDecisionCatalog", () => {
   const catalog = buildDecisionCatalog(COST_MAP);
 
-  it("collects evaluation models and models that list a decision endpoint", () => {
+  it("collects decisions models and models that list a decision endpoint", () => {
     expect([...catalog.models].sort()).toEqual(
       [
         "cloudflare/clef",
@@ -190,7 +168,7 @@ describe("buildDecisionCatalog", () => {
   it("returns an empty catalog for a missing or malformed cost map", () => {
     expect(buildDecisionCatalog(undefined)).toEqual(EMPTY_DECISION_CATALOG);
     expect(buildDecisionCatalog("not a map")).toEqual(EMPTY_DECISION_CATALOG);
-    expect(buildDecisionCatalog({ broken: { mode: "evaluation" } })).toEqual(EMPTY_DECISION_CATALOG);
+    expect(buildDecisionCatalog({ broken: { mode: "decisions" } })).toEqual(EMPTY_DECISION_CATALOG);
   });
 });
 

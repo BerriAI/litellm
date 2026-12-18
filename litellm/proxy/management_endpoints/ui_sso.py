@@ -642,7 +642,8 @@ def build_cli_sso_attribution_metadata(
         if not _is_safe_cli_sso_scalar_claim_value(raw_value):
             continue
 
-        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=raw_value)
+        value = raw_value.replace("\x00", "") if isinstance(raw_value, str) else raw_value
+        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=value)
 
     return metadata
 
@@ -693,7 +694,7 @@ async def _persist_cli_sso_user_metadata(
         )
         await _user_meta_db(UserRepository(prisma_client)).update_many(
             where={"user_id": user_id},
-            data={"metadata": merged_metadata},
+            data={"metadata": json.dumps(merged_metadata)},
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
@@ -2152,6 +2153,17 @@ async def add_missing_team_member(
     if not missing_teams:
         return
     existing: Final = await existing_team_ids(missing_teams)
+    skipped_teams: Final = (
+        ()
+        if existing is None
+        else tuple(team_id for team_id in missing_teams if team_id not in existing and team_id != team_id_to_upsert)
+    )
+    if skipped_teams:
+        verbose_proxy_logger.warning(
+            "SSO login for user %s skipped IdP groups with no matching LiteLLM team: %s",
+            user_info.user_id,
+            skipped_teams,
+        )
     teams_to_add: Final = (
         missing_teams
         if existing is None

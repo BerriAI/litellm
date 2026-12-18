@@ -129,6 +129,10 @@ class AlertMonitoring(BaseModel):
 
     enabled: bool = Field(description="Whether performance monitoring is enabled. Defaults to true.")
     model_deprecations_enabled: bool = Field(default=True, description="Whether model deprecation alerts are enabled.")
+    prompt_cache_alerts_enabled: bool = Field(
+        default=False,
+        description="Whether prompt cache alerts are enabled. Defaults to general_settings.prompt_cache_alerts.",
+    )
     alerts_used: int = Field(ge=0, le=FREE_ALERT_LIMIT, description="Lifetime free allowance consumed, capped at five.")
     alert_limit: int | None = Field(description="Free allowance, or null for Enterprise.")
     disabled_by_config: bool = Field(description="Whether performance_alerts_enabled is false in proxy settings.")
@@ -153,6 +157,12 @@ class ModelDeprecationMonitoringUpdate(BaseModel):
     model_deprecations_enabled: bool = Field(strict=True, description="Enable or disable model deprecation alerts.")
 
 
+class PromptCacheMonitoringUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prompt_cache_alerts_enabled: bool = Field(strict=True, description="Enable or disable prompt cache alerts.")
+
+
 class AlertThresholdsUpdate(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -165,6 +175,7 @@ class AlertMonitoringStore(Protocol):
     async def monitoring(self) -> AlertMonitoring: ...
     async def set_enabled(self, enabled: bool) -> AlertMonitoring: ...
     async def set_model_deprecations_enabled(self, enabled: bool) -> AlertMonitoring: ...
+    async def set_prompt_cache_alerts_enabled(self, enabled: bool) -> AlertMonitoring: ...
     async def set_thresholds(self, thresholds: PerformanceAlertThresholds) -> AlertMonitoring: ...
 
 

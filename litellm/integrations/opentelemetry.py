@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 from collections import OrderedDict
@@ -30,7 +31,7 @@ from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
     OTELSemconvCategory,
     parse_semconv_opt_in,
 )
-from litellm.integrations.otel.mappers.utils import drop_none
+from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
@@ -38,6 +39,7 @@ from litellm.integrations.otel.model.semconv import LiteLLM, Metric
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     has_attributes,
@@ -1923,12 +1925,16 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         common_attrs = self._filter_metric_attributes(common_attrs)
 
+        usage_is_replayed: Final = is_unbilled_non_inference_call_from_params(
+            kwargs.get("call_type"), params, response_obj
+        )
+
         if self._operation_duration_histogram:
             self._operation_duration_histogram.record(duration_s, attributes=common_attrs)
             if (
                 self._token_usage_histogram
                 and response_obj
-                and not is_unbilled_non_inference_call_from_params(kwargs.get("call_type"), params, response_obj)
+                and not usage_is_replayed
                 and (usage := _response_field(response_obj, "usage"))
             ):
                 in_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "input"}
@@ -1941,7 +1947,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
         cost: Final = kwargs.get("response_cost")
-        if self._cost_histogram and cost:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)  # pyright: ignore[reportUnknownArgumentType]  # _record_metrics takes the untyped callback kwargs
+            or kwargs.get("response_price_is_known") is False  # pyright: ignore[reportUnknownMemberType]  # the untyped callback kwargs again
+        )
+        if self._cost_histogram and cost is not None and not cost_is_not_this_calls:
             self._cost_histogram.record(cost, attributes=common_attrs)
 
         # Record latency metrics (TTFT, TPOT, and Total Generation Time)
@@ -2575,6 +2586,23 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=traceback_text,
                 )
 
+            provider_specific_fields: Final = error_information.get("provider_specific_fields")
+            if provider_specific_fields:
+                from litellm.litellm_core_utils.provider_error_fields import (
+                    redact_prompt_fields_from_provider_error,
+                )
+
+                safe_provider_fields: Final = (
+                    provider_specific_fields
+                    if self._capture_in_span()
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                )
+                self.safe_set_attribute(
+                    span=span,
+                    key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS,
+                    value=json.dumps(safe_provider_fields, default=str),
+                )
+
         except Exception as e:
             verbose_logger.exception("OpenTelemetry: Error recording exception on span: %s", str(e))
             return None
@@ -3104,7 +3132,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     else:
                         parts.append({"type": "text", "content": str(part)})
 
-            transformed_msg = {"role": role, "parts": parts}
+            tool_call_parts = tuple(
+                OpenTelemetry._tool_call_part(tool_call) for tool_call in tool_calls_with_server_tool_calls(msg)
+            )
+
+            transformed_msg = {"role": role, "parts": [*parts, *tool_call_parts]}
             if json_contains(msg, "id"):
                 transformed_msg["id"] = subscript(msg, "id")
             if server_tool_calls := anthropic_server_tool_call_params(msg):
@@ -3116,6 +3148,19 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             transformed.append(transformed_msg)
 
         return transformed
+
+    @staticmethod
+    def _tool_call_part(tool_call: object) -> Mapping[str, object]:
+        fields: Final = require_attributes(tool_call, _SupportsGet, "get")
+        function: Final = fields.get("function")
+        target: Final = require_attributes(function or fields.get("custom") or {}, _SupportsGet, "get")
+        arguments: Final = target.get("arguments") if function else target.get("input")
+        return MessageToolCall(
+            id=as_str(fields.get("id")),
+            type=as_str(fields.get("type")) or "function",
+            name=as_str(target.get("name")),
+            arguments=arguments if isinstance(arguments, str) or arguments is None else safe_dumps(arguments),
+        ).to_semconv_part()
 
     def _transform_choices_to_otel_semantic_conventions(self, choices: Iterable[object]) -> list[dict]:
         """

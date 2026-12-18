@@ -133,8 +133,6 @@ def _normalize_stream_part(part: JsonValue) -> JsonValue:
             "logprobs": None,
             **part,
         }
-    if part.get("type") == "reasoning_text":
-        return {"reasoning": part.get("text", ""), **part}
     return part
 
 

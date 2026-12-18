@@ -153,6 +153,9 @@ class BaseRealtimeConfig(ABC):
     def forwards_prompt_variables(self) -> bool:
         return False
 
+    def cancels_responses_locally(self) -> bool:
+        return False
+
     def cancel_response_locally(
         self,
         realtime_response_transform_input: RealtimeResponseTransformInput,
