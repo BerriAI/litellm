@@ -227,7 +227,12 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import ModelInfoLookupMiss, get_utc_datetime, lookup_catalog_model_info
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    get_utc_datetime,
+    looks_up_model_info_at_runtime,
+    lookup_catalog_model_info,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1502,7 +1507,9 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
-def _catalog_cost_map_entry(model: str) -> Mapping[str, object]:
+def _cost_map_entry_without_asking_a_server(model: str) -> Mapping[str, object]:
+    if not looks_up_model_info_at_runtime(model, None):
+        return model_info_cost_map_entry(model)
     provider, _, _ = model.partition("/")
     found: Final[Iterator[Mapping[str, object]]] = (
         entry
@@ -3565,7 +3572,9 @@ async def add_new_model(
                 **_prices_typed_on_model_info(
                     new_model_info,
                     (
-                        _cost_map_entry(model_params, new_model_info, entry_for=_catalog_cost_map_entry),
+                        _cost_map_entry(
+                            model_params, new_model_info, entry_for=_cost_map_entry_without_asking_a_server
+                        ),
                         _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
                     ),
                     model_params.litellm_params.model_dump(exclude_none=True),
