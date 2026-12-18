@@ -382,7 +382,6 @@ class _PiiProcessor:
         return _with_json_values(text, tokens, values)
 
     async def json_or_text(self, text: str) -> str:
-        """A JSON object, array, or string processed as `json` does, and any other text, a lone number too, whole."""
         return await (self.json if _is_json_container_or_string(text) else self.text)(text)
 
 
@@ -406,7 +405,6 @@ def _is_json_scalar_or_cut_scalar(raw: str) -> bool:
 
 
 def _is_json_container_or_string(text: str) -> bool:
-    """Whether the text opens a JSON object or array, or is one whole JSON string a strict reader accepts."""
     content: Final = text.strip(_JSON_WHITESPACE)
     if not content.startswith('"'):
         return content.startswith(("{", "["))
@@ -1863,7 +1861,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
     def _pii_processor(
         self,
-        request_data: dict[str, object],  # mutable-ok: check_pii records its guardrail trace on the request dict
+        request_data: dict,  # mutable-ok: check_pii records its guardrail trace on the request dict
         mode: Literal["mask", "unmask"],
     ) -> _PiiProcessor:
         if mode == "mask":
@@ -2425,8 +2423,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self._callback_role == "restore"
             or (self._callback_role is None and not self.apply_to_output and pii_tokens)
         ):
-            unmasker: Final = self._pii_processor(request_data, "unmask")
-            return {**inputs, "texts": [await unmasker.json_or_text(text) for text in texts]}
+            reused: Final = _reused_pii_tokens(metadata)
+            return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {

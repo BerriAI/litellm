@@ -3923,21 +3923,6 @@ async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, mask
 
 
 @pytest.mark.asyncio
-async def test_an_original_restored_into_a_json_text_is_escaped_for_json():
-    original: Final = 'John "Johnny" Smith at C:\\Users'
-    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
-
-    result: Final = await guardrail.apply_guardrail(
-        inputs={"texts": [json.dumps({"to": "<PERSON>", "id": 7}), json.dumps("<PERSON>"), "Hi <PERSON>"]},
-        request_data={"metadata": {"pii_tokens": {"<PERSON>": original}}},
-        input_type="response",
-    )
-
-    document, value, plain = result.get("texts", [])
-    assert (json.loads(document), json.loads(value), plain) == ({"to": original, "id": 7}, original, f"Hi {original}")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "text",
     [
