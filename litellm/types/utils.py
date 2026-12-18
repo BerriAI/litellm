@@ -14,6 +14,7 @@ from typing import (
     Literal,
     TypeAlias,
     get_args,
+    overload,
 )
 from urllib.parse import urlsplit
 
@@ -178,7 +179,20 @@ class LiteLLMCommonStrings(Enum):
 
 
 def is_decisions_model_mode(mode: str | None) -> bool:
-    return mode in ("decisions", "evaluation")
+    return mode == "decisions"
+
+
+@overload
+def normalize_legacy_decisions_mode(mode: str) -> str: ...
+@overload
+def normalize_legacy_decisions_mode(mode: None) -> None: ...
+def normalize_legacy_decisions_mode(mode: str | None) -> str | None:
+    """Map the legacy "evaluation" spelling to "decisions".
+
+    Only health checks and the decisions media capability gate use this, so a proxy on a pinned
+    older cost map or an old deployment config keeps working. Everything else is decisions only.
+    """
+    return "decisions" if mode == "evaluation" else mode
 
 
 SupportedCacheControls: Final = ["ttl", "s-maxage", "no-cache", "no-store"]
@@ -523,7 +537,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "audio_speech",
             "responses",
             "decisions",
-            "evaluation",
             "extraction",
             "ocr",
             "realtime",
@@ -558,9 +571,11 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]
@@ -3717,6 +3732,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
@@ -4784,6 +4800,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"
