@@ -106,10 +106,16 @@ def advisor_cost(
 
 
 def subscription_cost_per_token(
-    model: str, usage: "Usage", service_tier: str | None, response: object | None
+    model: str,
+    usage: "Usage",
+    service_tier: str | None,
+    response: object | None,
+    response_headers: Mapping[str, object] | None,
 ) -> tuple[float, float]:
     """Account for paid overage or an operator's API-rate reporting preference."""
-    signals: Final = claude_subscription_usage({"custom_llm_provider": "claude_subscription"}, response)
+    signals: Final = claude_subscription_usage(
+        {"custom_llm_provider": "claude_subscription", "response_headers": response_headers}, response
+    )
     if litellm.price_subscriptions_at_api_rates or (signals is not None and signals["is_overage"]):
         return cost_per_token(model=model, usage=usage, service_tier=service_tier)
     return 0.0, 0.0

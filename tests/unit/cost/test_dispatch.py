@@ -17240,27 +17240,57 @@ def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> Non
 
 
 @pytest.mark.parametrize(
-    ("signals", "api_rates", "expected"),
+    ("signals", "api_rates", "billable"),
     (
-        ({"status": "allowed"}, False, (0.0, 0.0)),
-        ({"status": "allowed", "overage-status": "allowed"}, False, (0.0, 0.0)),
-        ({"overage-in-use": "true"}, False, (0.002, 0.001)),
-        ({"status": "rejected", "overage-status": "allowed_warning"}, False, (0.002, 0.001)),
-        ({"status": "allowed"}, True, (0.002, 0.001)),
+        ({}, False, False),
+        ({"status": "allowed"}, False, False),
+        ({"status": "allowed", "overage-status": "allowed"}, False, False),
+        ({"overage-in-use": "true"}, False, True),
+        ({"status": "rejected", "overage-status": "allowed_warning"}, False, True),
+        ({"status": "allowed"}, True, True),
     ),
 )
 def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
-    signals: Mapping[str, str], api_rates: bool, expected: tuple[float, float], monkeypatch: pytest.MonkeyPatch
+    signals: Mapping[str, str], api_rates: bool, billable: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
-    response: Final = litellm.ModelResponse(model="claude-sonnet-5-5")
-    response._hidden_params["additional_headers"] = {
-        f"llm_provider-anthropic-ratelimit-unified-{key}": value for key, value in signals.items()
-    }
+    model: Final = "claude-sonnet-5-5"
+    api_cost: Final = cost_per_token(
+        model=model, custom_llm_provider="anthropic", prompt_tokens=1000, completion_tokens=100
+    )
+    assert sum(api_cost) > 0
+    expected: Final = api_cost if billable else (0.0, 0.0)
+    headers: Final = {f"anthropic-ratelimit-unified-{key}": value for key, value in signals.items()}
+    response: Final = litellm.ModelResponse(model=model)
+    response._hidden_params["additional_headers"] = {f"llm_provider-{key}": value for key, value in headers.items()}
     assert cost_per_token(
-        model="claude_subscription/claude-sonnet-5-5",
+        model=f"claude_subscription/{model}",
         custom_llm_provider="claude_subscription",
         prompt_tokens=1000,
         completion_tokens=100,
         response=response,
     ) == pytest.approx(expected)
+
+    logger: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="subscription",
+        function_id="subscription",
+    )
+    logger.update_environment_variables(
+        model=model, optional_params={}, custom_llm_provider="claude_subscription", litellm_params={}
+    )
+    logger.model_call_details["response_headers"] = headers
+    body: Final = {
+        "id": "msg_subscription",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1000, "output_tokens": 100},
+    }
+    assert logger.response_cost_calculator(result=body) == pytest.approx(sum(expected))
