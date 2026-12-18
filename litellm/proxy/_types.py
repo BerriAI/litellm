@@ -45,7 +45,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.routing_common_utils import fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -4278,12 +4278,17 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
-def proxy_exception_status_code(message: str, code: str) -> str:
-    if carries_fallback_failure(message):
-        return code
+def _names_no_deployment(message: str) -> bool:
     # Litellm router.py returns "No healthy deployment available" when there are no deployments available
     # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    return "No healthy deployment available" in message or "No deployments available" in message
+
+
+def proxy_exception_status_code(message: str, code: str) -> str:
+    fallback_failure: Final = fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _names_no_deployment(fallback_failure) else code
+    if _names_no_deployment(message):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
