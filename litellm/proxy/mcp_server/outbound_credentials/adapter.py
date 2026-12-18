@@ -152,7 +152,7 @@ def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
 
 def _oauth_endpoint_trust(server: MCPServer, *configured_candidates: tuple[str, str | None]) -> OAuthEndpointTrust:
     from_config: Final = getattr(server, "oauth_endpoints_from_config", False) is True
-    admin_trusted: Final = getattr(server, "admin_trusted_oauth_urls", None) or {}
+    admin_trusted: Final[Mapping[str, str]] = getattr(server, "admin_trusted_oauth_urls", None) or {}
     configured: Final = tuple(
         url
         for field_name, url in configured_candidates

@@ -76,7 +76,7 @@ async def rerank(
         if (error := json_route_form_error(request)) is not None:
             raise error
         parsed: Final = JSON_OBJECT.validate_python(await read_request_body(request))
-        data = {**parsed, "litellm_call_id": litellm_call_id}
+        data = {**parsed, "litellm_call_id": litellm_call_id}  # rebind-ok: keep ID on error
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(

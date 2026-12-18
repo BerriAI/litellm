@@ -11,6 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
@@ -1026,6 +1027,30 @@ class AsyncHTTPHandler:
         self._client = client
         self._owns_client = False
 
+    @asynccontextmanager
+    async def isolated_transport(
+        self,
+        transport: httpx.AsyncBaseTransport,
+        *,
+        mounts: Mapping[str, httpx.AsyncBaseTransport | None] | None,
+        ssl_context: ssl.SSLContext,
+        http2: bool,
+        trust_env: bool,
+    ) -> AsyncIterator["AsyncHTTPHandler"]:
+        """Keep a request's validated destinations out of the shared connection pool."""
+        async with httpx.AsyncClient(
+            transport=transport,
+            mounts=mounts,
+            timeout=self.timeout,
+            verify=ssl_context,
+            headers=get_default_headers(),
+            cookies=blocked_cookie_jar(),
+            follow_redirects=False,
+            http2=http2,
+            trust_env=trust_env,
+        ) as client:
+            yield AsyncHTTPHandler(client=client, timeout=self.timeout)
+
     def create_client(
         self,
         timeout: float | httpx.Timeout | None,
@@ -1112,7 +1137,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1182,7 +1207,7 @@ class AsyncHTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response:
         """Omit params to preserve the URL's query string, including order and encoding."""
         request: Final = self.client.build_request(
@@ -1957,7 +1982,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT

@@ -12,7 +12,7 @@ import gzip
 import time
 from itertools import count
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -1013,10 +1013,15 @@ async def test_dashboard_uses_first_usable_issuer(config_only_mcp_manager_factor
         assert result.registration_url == (manual_registration or registration)
     assert result.token_url == origin + "/token"
     initial_requests: Final = ["/metadata", "/.well-known/oauth-authorization-server/first"]
-    if manual_registration or first == "valid_with_client":
-        dns.assert_not_called()
+    # Discovery checks the token and retained registration URLs before the
+    # configured override is applied. Only the selected issuer is contacted.
+    docs: Final = call("docs.example.com", 443, proto=6)
+    if manual_registration:
+        assert dns.call_args_list == [docs, docs, call("unavailable.example.com", 443, proto=6)]
+    elif first == "valid_with_client":
+        assert dns.call_args_list == [docs, docs, docs]
     elif first == "unused_registration":
-        dns.assert_called_once_with("identity.example.com", 80, proto=6)
+        assert dns.call_args_list == [docs, call("identity.example.com", 80, proto=6), docs]
     fallback_requests: Final = [
         "/.well-known/openid-configuration/first",
         "/first/.well-known/openid-configuration",

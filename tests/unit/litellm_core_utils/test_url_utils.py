@@ -1,10 +1,9 @@
 import asyncio
 import socket
 import threading
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
-from collections.abc import Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -888,6 +887,7 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
 ) -> None:
     from litellm.litellm_core_utils.prompt_templates.image_handling import (
         _AsyncBodyPrefixReader,
+        _BodyPrefixReader,
         _ImageBodyReader,
     )
 
@@ -908,14 +908,18 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as sync_client:
         sync_resp = url_utils.safe_get(_ImageBodyReader(sync_client, max_bytes=16), "https://cdn.example/a.png")
+        probe_resp = url_utils.safe_get(
+            _BodyPrefixReader(sync_client, deadline=float("inf")), "https://cdn.example/c.pdf"
+        )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as async_client:
         async_resp = await url_utils.async_safe_get(
             _AsyncBodyPrefixReader(async_client), "https://cdn.example/b.png", max_response_bytes=16
         )
 
     assert sync_resp.content == b"pngbytes"
+    assert probe_resp.content == b"pngbytes"
     assert async_resp.content == b"pngbytes"
-    assert [req.extensions.get("sni_hostname") for req in captured] == ["cdn.example", "cdn.example"]
+    assert [req.extensions.get("sni_hostname") for req in captured] == ["cdn.example"] * 3
 
 
 def test_sni_hop_options_skips_sni_when_client_uses_https_proxy() -> None:
@@ -1287,7 +1291,9 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
     assert ("authorization" in hop.headers) is caller_headers_kept
 
 
-@pytest.mark.parametrize(("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")])
+@pytest.mark.parametrize(
+    ("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")]
+)
 def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     monkeypatch: pytest.MonkeyPatch, force_ipv4: bool, pinned: str
 ) -> None:

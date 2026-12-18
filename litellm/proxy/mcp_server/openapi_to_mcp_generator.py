@@ -575,10 +575,10 @@ async def _connect_to_checked_address(request: httpx.Request) -> None:
     if checked_url == requested_url:
         return
     extensions, sni_rewritten = _sni_hop_options(_upstream_client(), requested_url, checked_url, request.extensions)
-    request.url = httpx.URL(checked_url)
+    request.url = httpx.URL(checked_url)  # rebind-ok: update HTTPX hop
     request.headers.update(_hop_headers({}, host, close_connection=sni_rewritten))
     if extensions is not None:
-        request.extensions = extensions
+        request.extensions = dict(extensions)  # rebind-ok: update HTTPX hop
     _pinned_hop.set((str(request.url), requested_url))
 
 
@@ -586,7 +586,7 @@ async def _restore_requested_url(response: httpx.Response) -> None:
     """Resolve redirects and report errors against the requested hostname rather than the checked address."""
     pinned: Final = _pinned_hop.get()
     if pinned is not None and str(response.request.url) == pinned[0]:
-        response.request.url = httpx.URL(pinned[1])
+        response.request.url = httpx.URL(pinned[1])  # rebind-ok: update HTTPX hop
 
 
 def _upstream_client() -> AsyncHTTPHandler:

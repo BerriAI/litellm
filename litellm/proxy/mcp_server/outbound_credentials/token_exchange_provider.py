@@ -9,6 +9,7 @@ call), so it needs no lazy wrapper.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -68,15 +69,15 @@ def _oauth_error_fields(response: httpx.Response) -> tuple[str | None, str | Non
 
 async def _post_exchange_endpoint(
     url: str,
-    form: dict[str, str],
-    client_auth_headers: dict[str, str],
+    form: Mapping[str, str],
+    client_auth_headers: Mapping[str, str],
     *,
     endpoint_trust: OAuthEndpointTrust | None = None,
 ) -> dict[str, object] | None:
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
     )
-    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid a cycle with the credential store
         post_mcp_oauth_endpoint,
         should_follow_mcp_oauth_redirects,
         validate_trusted_oauth_endpoint,
@@ -139,10 +140,10 @@ async def _post_exchange_endpoint(
 def build_token_exchanger() -> OboTokenExchanger:
     async def _trusted_post(
         url: str,
-        form: dict[str, str],
-        client_auth_headers: dict[str, str],
+        form: Mapping[str, str],
+        client_auth_headers: Mapping[str, str],
         endpoint_trust: OAuthEndpointTrust,
-    ) -> dict[str, object] | None:
+    ) -> Mapping[str, object] | None:
         return await _post_exchange_endpoint(url, form, client_auth_headers, endpoint_trust=endpoint_trust)
 
     return OboTokenExchanger(

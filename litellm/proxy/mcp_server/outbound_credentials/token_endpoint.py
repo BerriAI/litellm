@@ -248,7 +248,7 @@ def _cache_ttl_seconds(expires_in: int | None) -> int:
 
 async def _post_form(
     endpoint: str,
-    data: dict[str, str],
+    data: Mapping[str, str],
     *,
     endpoint_trust: OAuthEndpointTrust | None = None,
 ) -> object:
@@ -270,7 +270,7 @@ async def _post_form(
         configured_urls=trust.configured_urls,
     )
     client = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore[reportUnknownVariableType]  # litellm http handler is untyped
-    response = await post_mcp_oauth_endpoint(
+    response: Final = await post_mcp_oauth_endpoint(
         client,
         endpoint,
         pinned_ips=pinned_ips,

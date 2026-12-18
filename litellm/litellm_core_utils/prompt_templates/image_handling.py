@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, takewhile, tee
 from types import MappingProxyType
-from typing import Any, Final, TypeVar
+from typing import Final, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -320,11 +320,13 @@ class _BodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
             url,
             headers=headers,
+            extensions=extensions,
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
@@ -345,7 +347,7 @@ class _ImageBodyReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
@@ -372,7 +374,7 @@ class _AsyncBodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         async with self.client.stream(
             "GET",

@@ -23,9 +23,9 @@ import asyncio
 import os
 import socket
 from collections.abc import Mapping, Sequence
-from ipaddress import IPv6Address, ip_address, ip_network
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
-from typing import Any, Final, Protocol, TypeAlias
+from typing import Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
 import httpx
@@ -55,7 +55,7 @@ class _UrlFetcher(Protocol):
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -70,7 +70,7 @@ class _AsyncUrlFetcher(Protocol):
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -87,7 +87,7 @@ class _FetchOptions(TypedDict, total=False):
     follow_redirects: ReadOnly[bool]
     timeout: ReadOnly[float | httpx.Timeout | None]
     max_response_bytes: ReadOnly[int | None]
-    extensions: ReadOnly[dict[str, Any] | None]
+    extensions: ReadOnly[Mapping[str, object] | None]
 
 
 class _AsyncFetchOptions(_FetchOptions, total=False):
@@ -205,6 +205,14 @@ def ensure_api_route(api_base: str, route: str) -> str:
     return join_api_base(base, route)
 
 
+def _embedded_ipv4_or_self(ip: IPv6Address) -> IPv4Address | IPv6Address:
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in _NAT64_WELL_KNOWN_PREFIX:
+        return ip_address(ip.packed[-4:])
+    return ip
+
+
 def _is_blocked_ip(addr: str) -> bool:
     """Return True for any IP not safe to reach from a user-supplied URL.
 
@@ -214,14 +222,10 @@ def _is_blocked_ip(addr: str) -> bool:
     Unparseable addresses fail closed.
     """
     try:
-        ip = ip_address(addr)
+        parsed: Final = ip_address(addr)
     except ValueError:
         return True  # fail-closed: unparseable addresses are blocked
-    if ip.version == 6:
-        if ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        elif ip in _NAT64_WELL_KNOWN_PREFIX:
-            ip = ip_address(ip.packed[-4:])
+    ip: Final = _embedded_ipv4_or_self(parsed) if isinstance(parsed, IPv6Address) else parsed
     if not ip.is_global or ip.is_multicast or ip.is_reserved:
         return True
     return any(ip in net for net in _CLOUD_METADATA_EXCEPTIONS)
@@ -709,6 +713,10 @@ def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int
 _Origin: TypeAlias = tuple[str, str | None, int | None]
 
 
+def has_http_origin(url: str) -> bool:
+    return _origin_of(url) is not None
+
+
 def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
     """Origins a redirect from ``url`` stays on: its own, or the HTTPS upgrade of an HTTP origin."""
     origin: Final = _origin_of(url, allow_userinfo=True)
@@ -720,7 +728,9 @@ def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
 
 
 async def async_get_configured_url(
-    client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_AsyncFetchOptions]
+    client: _AsyncUrlFetcher,
+    url: str,
+    **kwargs: Unpack[_AsyncFetchOptions],  # kwargs-ok: forward only the fetch options supplied by the caller
 ) -> httpx.Response:
     """GET an operator-configured URL as typed, following redirects on its own origin the same way.
 
@@ -731,13 +741,14 @@ async def async_get_configured_url(
         return configured["response"]
     hop_options: Final[_AsyncFetchOptions] = {**kwargs, "follow_redirects": False}
     configured_origins: Final = origins_kept_by_redirect(url)
+    current = url  # rebind-ok: each redirect advances the current hop
     for _ in range(_MAX_REDIRECTS):
-        response = await client.get(url, **hop_options)
+        response = await client.get(current, **hop_options)
         if not response.is_redirect:
             return response
-        url = _extract_redirect_url(response, url)
-        if _origin_of(url, allow_userinfo=True) not in configured_origins:
-            return await async_safe_get(client, url, **kwargs)
+        current = _extract_redirect_url(response, current)
+        if _origin_of(current, allow_userinfo=True) not in configured_origins:
+            return await async_safe_get(client, current, **kwargs)
     raise SSRFError("Too many redirects")
 
 
@@ -841,26 +852,12 @@ async def async_safe_send(
     raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
 
 
-def _uses_https_proxy(client: object, target_url: str) -> bool:
-    raw: Final = getattr(client, "client", client)
-    if not isinstance(raw, (httpx.Client, httpx.AsyncClient)):
-        return False
-    transport: Final = raw._transport_for_url(httpx.URL(target_url))
-    pool: Final = getattr(transport, "_pool", None)
-    proxy_url: Final = getattr(pool, "_proxy_url", None)
-    return proxy_url is not None and getattr(proxy_url, "scheme", None) == b"https"
-
-
 def _sni_hop_options(
     client: object, original_url: str, validated_url: str, caller_extensions: Mapping[str, object] | None
 ) -> tuple[Mapping[str, object] | None, bool]:
     hostname: Final = urlsplit(original_url).hostname
     destination: Final = urlsplit(validated_url)
-    if (
-        destination.scheme == "https"
-        and hostname
-        and hostname != destination.hostname
-        and not _uses_https_proxy(client, validated_url)
-    ):
+    rewritten: Final = destination.scheme == "https" and hostname and hostname != destination.hostname
+    if rewritten and not _uses_https_proxy(client, validated_url):
         return {**(caller_extensions or {}), "sni_hostname": hostname}, True
     return (dict(caller_extensions) if caller_extensions else None), False

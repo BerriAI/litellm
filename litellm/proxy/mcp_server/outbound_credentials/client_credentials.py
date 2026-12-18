@@ -29,7 +29,7 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, Final, Literal
 from weakref import WeakValueDictionary
@@ -95,7 +95,7 @@ TokenEndpointOutcome = Annotated[
     Field(discriminator="tag"),
 ]
 
-M2MTokenEndpointPost = Callable[[str, "dict[str, str]", "dict[str, str]"], Awaitable[TokenEndpointOutcome]]
+M2MTokenEndpointPost = Callable[[str, Mapping[str, str], Mapping[str, str]], Awaitable[TokenEndpointOutcome]]
 
 
 _TOKEN_BODY_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
@@ -103,8 +103,8 @@ _TOKEN_BODY_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[st
 
 async def post_client_credentials_grant(
     url: str,
-    form: dict[str, str],
-    headers: dict[str, str],
+    form: Mapping[str, str],
+    headers: Mapping[str, str],
     *,
     endpoint_trust: OAuthEndpointTrust | None = None,
 ) -> TokenEndpointOutcome:
@@ -199,7 +199,7 @@ class _PreparedGrant:
 
     token_url: str
     form: dict[str, str]
-    headers: dict[str, str]
+    headers: Mapping[str, str]
     identity_key: str
     endpoint_trust: OAuthEndpointTrust = field(default_factory=OAuthEndpointTrust)
 

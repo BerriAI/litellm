@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, Protocol
 
 from typing_extensions import assert_never
@@ -239,7 +239,7 @@ class OboTokenExchanger:
         http_post: ExchangeHttpPost,
         *,
         trusted_http_post: Callable[
-            [str, dict[str, str], dict[str, str], OAuthEndpointTrust], Awaitable[dict[str, object] | None]
+            [str, Mapping[str, str], Mapping[str, str], OAuthEndpointTrust], Awaitable[Mapping[str, object] | None]
         ]
         | None = None,
         cache: TokenCacheBackend | None = None,
@@ -362,7 +362,7 @@ class OboTokenExchanger:
         """Drop the cached exchanged token so the next call re-exchanges (e.g. after an upstream 401)."""
         await self._cache.delete(_cache_key(subject_token, tenant_id, config), server.server_id)
 
-    def _token_from_body(self, body: dict[str, object]) -> OAuthToken | None:
+    def _token_from_body(self, body: Mapping[str, object]) -> OAuthToken | None:
         access_token: Final = body.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             return None

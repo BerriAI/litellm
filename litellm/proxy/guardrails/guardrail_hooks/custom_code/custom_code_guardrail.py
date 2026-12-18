@@ -45,7 +45,14 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, TypeAlias, cast
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Optional,
+    TypeAlias,
+    cast,  # noqa: TID251  # typed views of exact built-in containers
+)
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -272,16 +279,21 @@ def _write_back(root: object, origins: Mapping[int, object], snapshots: Mapping[
             continue
         seen.add(id(new))
         if isinstance(original, list) and isinstance(old, list) and isinstance(new, list):
-            pending.extend(value for value in new if id(value) in origins)
-            slots = zip(new, [*old, *[_NON_PLAIN] * len(new)], [*original, *[_NON_PLAIN] * len(new)])
+            items = cast(Sequence[object], new)  # cast-ok: list contents stay opaque
+            previous = cast(Sequence[object], old)  # cast-ok: list contents stay opaque
+            source = cast(Sequence[object], original)  # cast-ok: list contents stay opaque
+            pending.extend(value for value in items if id(value) in origins)
+            slots = zip(items, [*previous, *[_NON_PLAIN] * len(items)], [*source, *[_NON_PLAIN] * len(items)])
             resolved = [_resolve(value, was, current, origins) for value, was, current in slots]
-            if len(resolved) != len(original) or any(a is not b for a, b in zip(resolved, original)):
+            if len(resolved) != len(original) or any(a is not b for a, b in zip(resolved, source)):
                 original[:] = resolved
         elif isinstance(original, dict) and isinstance(old, dict) and isinstance(new, dict):
-            pending.extend(value for value in new.values() if id(value) in origins)
-            for key in old.keys() - new.keys():
+            updated = cast(Mapping[object, object], new)  # cast-ok: dict keys and values stay opaque
+            snapshot = cast(Mapping[object, object], old)  # cast-ok: dict keys and values stay opaque
+            pending.extend(value for value in updated.values() if id(value) in origins)
+            for key in snapshot.keys() - updated.keys():
                 original.pop(key, None)
-            for key, value in new.items():
+            for key, value in updated.items():
                 target = _resolve(value, old.get(key, _NON_PLAIN), original.get(key, _NON_PLAIN), origins)
                 if original.get(key, _NON_PLAIN) is not target:
                     original[key] = target
@@ -372,6 +384,7 @@ class CustomCodeGuardrail(CustomGuardrail):
             custom_code: The source code containing apply_guardrail function
             guardrail_name: Name of this guardrail instance
             execution_timeout: Wall-clock budget in seconds for one run of the code
+            full_request_metadata: Include the full request metadata in the guardrail input.
             **kwargs: Additional arguments passed to CustomGuardrail
         """
         if execution_timeout is not None and not execution_timeout > 0:

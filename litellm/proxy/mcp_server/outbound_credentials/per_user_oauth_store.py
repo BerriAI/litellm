@@ -109,15 +109,15 @@ async def _persist_credential(
 
 async def _post_token_endpoint(
     url: str,
-    form: dict[str, str],
-    headers: dict[str, str],
+    form: Mapping[str, str],
+    headers: Mapping[str, str],
     *,
     server: MCPServer | None = None,
 ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
     )
-    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid a cycle with the credential store
         post_mcp_oauth_endpoint,
         should_follow_mcp_oauth_redirects,
         validate_mcp_oauth_endpoint,
@@ -204,7 +204,8 @@ def _cred_error_detail(err: CredError) -> str:
         case "precondition_required":
             return err.precondition_required
         case "upstream_unavailable":
-            return err.upstream_unavailable
+            detail: Final = err.upstream_unavailable
+            return detail if isinstance(detail, str) else err.summary
         case _:
             return err.summary
 
@@ -281,7 +282,7 @@ def _build_per_user_oauth_token_store(
     backend, coordinator, uses_redis = _runtime_backend_and_coordinator()
 
     async def _post_for_server(
-        server: MCPServer, url: str, form: dict[str, str], headers: dict[str, str]
+        server: MCPServer, url: str, form: Mapping[str, str], headers: Mapping[str, str]
     ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
         return await _post_token_endpoint(url, form, headers, server=server)
 

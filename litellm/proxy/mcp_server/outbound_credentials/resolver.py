@@ -20,10 +20,11 @@ v2: no imports from v1.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Final
+from typing import Final, Protocol
 
 import httpx
 import httpx2
@@ -138,6 +139,12 @@ class _NullTokenExchanger:
         return None
 
 
+class _TokenFetcher(Protocol):
+    async def fetch(
+        self, endpoint: str, client_id: str, grant_params: Mapping[str, str], client_auth: ClientAuth, /
+    ) -> Result[ExchangedToken, CredError]: ...
+
+
 class UpstreamCredentialProvider:
     """Produces the one `httpx.Auth` for a `(subject, upstream)` pair, per declared mode.
 
@@ -158,7 +165,7 @@ class UpstreamCredentialProvider:
     ) -> None:
         self._oauth_token_store: ReactiveOAuthTokenStore = oauth_token_store or _NullOAuthTokenStore()
         self._token_exchanger: TokenExchanger = token_exchanger or _NullTokenExchanger()
-        self._token_endpoint: TokenEndpointClient = token_endpoint or TokenEndpointClient()
+        self._token_endpoint: _TokenFetcher = token_endpoint or TokenEndpointClient()
         self._exchanged_tokens: ExchangedTokenCache = exchanged_tokens or ExchangedTokenCache()
         self._client_credentials_source = client_credentials_source or ClientCredentialsTokenSource()
         self._sso_assertion_store: SSOAssertionStore = sso_assertion_store or default_sso_assertion_store()
