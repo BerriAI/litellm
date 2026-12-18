@@ -122,7 +122,7 @@ jobs:
             $IN_NETNS "$python" .github/scripts/run_merge_smoke.py verify-isolation &&
             $IN_NETNS "$python" .github/scripts/run_merge_smoke.py interpreter --expect "$1" &&
             $IN_NETNS "$python" .github/scripts/run_merge_smoke.py cli &&
-            $IN_NETNS "$python" -m pytest tests/unit/router_strategy/test_complexity_router.py::TestCustomDimensions tests/unit/test_uuid_helper.py -q &&
+            $IN_NETNS "$python" -m pytest tests/unit/router_strategy/test_complexity_router.py::TestCustomDimensions tests/unit/test_uuid_helper.py tests/unit/integrations/code_interpreter_interception tests/unit/sandbox -q &&
             $IN_NETNS "$python" .github/scripts/run_merge_smoke.py proxy-startup --diagnostics-dir "${RUNNER_TEMP}/smoke-diagnostics/py$1"
           }
           import_all_extras() {
