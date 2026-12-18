@@ -11,7 +11,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal
 
@@ -160,8 +160,8 @@ class BudgetManager:
         self._save_data_thread()  # [Non-Blocking] Update persistent storage without blocking execution
         return self.user_dict[user]
 
-    def projected_cost(self, model: str, messages: Sequence[AllMessageValues], user: str):
-        prompt_tokens: Final = _projected_prompt_tokens(model, messages)
+    def projected_cost(self, model: str, messages: Iterable[AllMessageValues], user: str):
+        prompt_tokens: Final = _projected_prompt_tokens(model, tuple(messages))
         prompt_cost, _ = litellm.cost_per_token(model=model, prompt_tokens=prompt_tokens, completion_tokens=0)
         current_cost: Final = self.user_dict[user].get("current_cost", 0)
         projected_cost: Final = prompt_cost + current_cost

@@ -156,3 +156,17 @@ def test_projected_cost_sizes_an_inline_image_that_shares_a_chat_with_a_remote_i
 
     assert large > small > _CURRENT_COST
     assert downloads == [], "a projection must not open a connection to the image host"
+
+
+def test_projected_cost_of_messages_from_a_generator_matches_the_same_messages_in_a_list(
+    manager: litellm.BudgetManager,
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": None, "tool_calls": _TOOL_CALLS},
+    ]
+    listed: Final = manager.projected_cost(model=_MODEL, messages=messages, user="reader")
+
+    generated: Final = manager.projected_cost(model=_MODEL, messages=(message for message in messages), user="reader")
+
+    assert generated == listed > _CURRENT_COST
