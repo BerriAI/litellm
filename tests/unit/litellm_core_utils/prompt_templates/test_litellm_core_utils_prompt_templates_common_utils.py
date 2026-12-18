@@ -1689,6 +1689,18 @@ def test_messages_with_tool_output_texts_rewrites_only_the_masked_fields_and_kee
     assert messages == original
 
 
+def test_messages_with_tool_output_texts_leaves_messages_alone_for_a_path_they_do_not_have() -> None:
+    messages: Final = [{"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"}]
+    past_the_end: Final = ToolOutputField(path=(3, "content"), text="ssn 078-05-1120")
+    into_a_string: Final = ToolOutputField(path=(0, "content", 0, "text"), text="ssn 078-05-1120")
+
+    rewritten: Final = messages_with_tool_output_texts(
+        messages, {past_the_end: "ssn [REDACTED]", into_a_string: "ssn [REDACTED]"}
+    )
+
+    assert rewritten == tuple(messages)
+
+
 def test_current_turn_tool_output_fields_read_every_search_result_and_document_text_the_model_sees() -> None:
     pdf_source: Final = {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}
     messages: Final = [
