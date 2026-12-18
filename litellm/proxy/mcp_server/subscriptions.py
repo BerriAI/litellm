@@ -1,6 +1,6 @@
 import asyncio
 import hashlib
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -47,6 +47,7 @@ from mcp.types import (
     UnsubscribeRequestParams,
 )
 
+from litellm._logging import verbose_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
 from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
@@ -413,6 +414,36 @@ def _validate_targets(targets: tuple[SubscriptionTarget, ...], requested: Subscr
         raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
 
 
+async def _start_relays(
+    group: TaskGroup,
+    relay: Callable[..., Coroutine[object, object, None]],
+    targets: tuple[SubscriptionTarget, ...],
+    startup: "StartupCatalog | None",
+) -> tuple[SubscriptionFilter, ...]:
+    if startup is None:
+        return tuple([SubscriptionFilter.model_validate(await group.start(relay, target)) for target in targets])
+
+    pending: Final = iter(targets)
+    active: Final = asyncio.Queue[SubscriptionFilter]()
+
+    async def worker() -> None:
+        for target in pending:
+            try:
+                if await target.client.subscription_auth_fingerprint() != target.credential:
+                    raise MCPError(code=-32001, message="Subscription credential changed")
+                active.put_nowait(SubscriptionFilter.model_validate(await group.start(relay, target)))
+            except Exception:  # noqa: BLE001  # an optional connection failure cannot cancel other listeners
+                verbose_logger.warning("Automatic MCP listener could not start")
+                continue
+
+    async with anyio.create_task_group() as workers:
+        for _ in range(min(4, len(targets))):
+            workers.start_soon(worker)
+    if active.empty():
+        raise MCPError(code=-32001, message="No automatic listener could start")
+    return tuple(active.get_nowait() for _ in range(active.qsize()))
+
+
 class StartupCatalog:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
@@ -738,9 +769,7 @@ class GatewaySubscriptions:
                 self._upstream_slots.release()
 
         async with _listener_admission(targets), anyio.create_task_group() as group:
-            honored: Final = tuple(
-                [SubscriptionFilter.model_validate(await group.start(relay, target)) for target in targets]
-            )
+            honored: Final = await _start_relays(group, relay, targets, startup)
             notifications: Final = SubscriptionFilter(
                 tools_list_changed=any(item.tools_list_changed for item in honored) or None,
                 prompts_list_changed=any(item.prompts_list_changed for item in honored) or None,
