@@ -792,6 +792,26 @@ async def test_a_routed_bedrock_deployment_sends_cache_points_when_register_mode
     assert b"cachePoint" in converse.calls.last.request.content
 
 
+def test_a_reasoning_signer_register_model_adds_after_a_request_applies_to_the_next_request(
+    local_model_cost_map: None,
+) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_converse_reasoning_target
+    from litellm.types.llms.bedrock import BedrockConverseReasoningSigner
+
+    model: Final = "us.openai.gpt-qa-registered-signer"
+    row: Final = {"litellm_provider": "bedrock_converse", "mode": "chat"}
+    before: Final = bedrock_converse_reasoning_target(model, None)
+    litellm.register_model({model: row})
+    unsigned: Final = bedrock_converse_reasoning_target(model, None)
+    litellm.register_model({model: {**row, "bedrock_converse_reasoning_signer": "oai"}})
+
+    assert (before, unsigned, bedrock_converse_reasoning_target(model, None)) == (
+        "other",
+        "other",
+        BedrockConverseReasoningSigner(name="oai"),
+    )
+
+
 class _ConverseSections(BaseModel):
     model_config = ConfigDict(frozen=True)
 
