@@ -16,6 +16,7 @@ use litellm_redis_store::{
     rate_limits::RateLimits,
     spend_counters::SpendCounters,
     system_clock,
+    transaction_buffer::TransactionBuffer,
 };
 use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
@@ -115,6 +116,7 @@ impl AppState {
                 &variables,
                 batch_write_at,
                 auth_cache.clone(),
+                config.general_settings.spend().unwrap_or_default(),
             ))
         });
         let flushes = FlushSupervisor::default();
@@ -151,6 +153,7 @@ impl AppState {
                 let requests = Arc::new(GatewayRequests::new());
                 let flush = gateway_requests_flush(
                     requests.clone(),
+                    spend_logs.buffered(),
                     GatewayRequestRepository::new(repositories.clone()),
                     batch_write_at,
                 );
@@ -267,17 +270,24 @@ impl AppState {
     }
 }
 
-/// `update_gateway_requests_job`: flushes `requests` through `repository` every batch write
-/// interval and once more on shutdown.
+/// `update_gateway_requests_job`: flushes `requests` every batch write interval and once more on
+/// shutdown, through `repository` or to the Redis lists of `buffered`.
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
+    buffered: Option<TransactionBuffer>,
     repository: GatewayRequestRepository,
     batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
     PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
-        async move { requests.flush(&repository).await }
+        let buffered = buffered.clone();
+        async move {
+            match buffered {
+                Some(buffer) => requests.flush_buffer(&buffer).await,
+                None => requests.flush(&repository).await,
+            }
+        }
     })
 }
 

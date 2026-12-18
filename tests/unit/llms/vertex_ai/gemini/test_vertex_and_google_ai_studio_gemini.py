@@ -10473,6 +10473,48 @@ def test_xhigh_reasoning_effort_maps_to_the_xhigh_thinking_level_for_a_model_tha
     assert result["thinkingConfig"] == {"thinkingLevel": "xhigh", "includeThoughts": True}
 
 
+@pytest.mark.parametrize("route", ["gemini", "vertex_ai"])
+def test_max_reasoning_effort_maps_to_the_max_thinking_level_for_a_model_whose_row_declares_it(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{route}/gemini-zeta-9-image",
+        {"litellm_provider": route, "supports_max_reasoning_effort": True},
+    )
+    monkeypatch.setattr(litellm, "vertex_language_models", ["gemini-zeta-9-image"])
+
+    result: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "max"},
+        optional_params={},
+        model="gemini-zeta-9-image",
+        drop_params=False,
+    )
+
+    assert result["thinkingConfig"] == {"thinkingLevel": "max", "includeThoughts": True}
+
+
+def test_max_reasoning_effort_is_a_400_for_a_gemini_model_that_only_declares_xhigh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-zeta-9-image",
+        {"litellm_provider": "gemini", "supports_xhigh_reasoning_effort": True},
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "max"},
+            optional_params={},
+            model="gemini-zeta-9-image",
+            drop_params=False,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "max" in str(exc_info.value)
+
+
 @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-3.8-flash", "gemini-3-pro-preview"])
 def test_xhigh_reasoning_effort_is_a_400_for_a_gemini_model_that_does_not_support_it(
     model: str, local_model_cost_map: None

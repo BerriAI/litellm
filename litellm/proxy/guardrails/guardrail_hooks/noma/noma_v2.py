@@ -193,7 +193,7 @@ class NomaV2Guardrail(CustomGuardrail):
             payload_request_data["litellm_logging_obj"] = (
                 {
                     key: value
-                    for key, value in model_call_details.items()
+                    for key, value in model_call_details.copy().items()
                     if key not in _LOGGING_KEYS_DUPLICATING_SCAN_INPUTS
                 }
                 if isinstance(model_call_details, dict)

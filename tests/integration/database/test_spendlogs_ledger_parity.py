@@ -2008,10 +2008,10 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
         await client.db.disconnect()
 
 
-@pytest.mark.parametrize("ledger_enabled,state,key_spend", [(False, "pending", 0.0), (True, "applied", 0.25)])
+@pytest.mark.parametrize("ledger_enabled", [False, True])
 @pytest.mark.asyncio
-async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_enabled(
-    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool, state: str, key_spend: float
+async def test_spend_flush_drains_deliveries_stored_by_this_process_even_after_disabling_the_ledger(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool
 ):
     from litellm.proxy.utils import ProxyUpdateSpend
 
@@ -2025,5 +2025,5 @@ async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_ena
         await writer.db_update_spend_transaction_handler(client, 0, proxy_server.proxy_logging_obj)
     with psycopg.connect(parity_database) as connection:
         deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()
-    assert deliveries == [(state,)]
-    assert _key_spend(parity_database) == (key_spend,)
+    assert deliveries == [("applied",)]
+    assert _key_spend(parity_database) == (0.25,)
