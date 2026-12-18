@@ -1,4 +1,8 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -252,6 +256,11 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -803,6 +812,27 @@ describe("UsagePage", () => {
     expect(screen.queryByText("909")).not.toBeInTheDocument();
     expect(screen.queryByText("425,151")).not.toBeInTheDocument();
     expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { reconciliation: true, promptCaching: true },
+    { reconciliation: false, promptCaching: false },
+    { reconciliation: true, promptCaching: false },
+    { reconciliation: false, promptCaching: true },
+  ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+    vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+    vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+    renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+    expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+      "aria-selected",
+      String(!reconciliation),
+    );
+    expect(screen.getByRole("tab", { name: "Errors" })).toBeInTheDocument();
+    expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+    expect(screen.queryAllByRole("tab", { name: /Provider Cost Reconciliation/ })).toHaveLength(reconciliation ? 1 : 0);
+    vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+    vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
   });
 
   it("should not request deployment-wide gateway counts for a non-admin", async () => {
