@@ -2619,13 +2619,19 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         json!([rsa_jwk("k", RSA_A_N)]),
         NOW - 700.0,
         json!([rsa_jwk("k2", RSA_B_N)]),
-        NOW - 100.0
+        Some(NOW - 100.0)
     )]
     #[case::the_own_copy_is_newer(
         json!([rsa_jwk("k2", RSA_B_N)]),
         NOW - 100.0,
         json!([rsa_jwk("k", RSA_A_N)]),
-        NOW - 700.0
+        Some(NOW - 700.0)
+    )]
+    #[case::the_shared_copy_borrows_the_own_copy_time(
+        json!([rsa_jwk("k2", RSA_B_N)]),
+        NOW - 100.0,
+        json!([rsa_jwk("k", RSA_A_N)]),
+        None
     )]
     #[tokio::test]
     async fn an_outage_serves_the_newer_of_the_own_and_the_shared_copy(
@@ -2633,16 +2639,16 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         #[case] own_keys: Value,
         #[case] own_written_at: f64,
         #[case] shared_keys: Value,
-        #[case] shared_written_at: f64,
+        #[case] shared_written_at: Option<f64>,
     ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
         let stale_key = format!("litellm_stale_{keys_key}");
         let written_at_key = format!("litellm_stale_written_at_{keys_key}");
         let host = ScriptedHost {
-            shared_cache: HashMap::from([
-                (stale_key.clone(), shared_keys),
-                (written_at_key.clone(), json!(shared_written_at)),
-            ]),
+            shared_cache: [(stale_key.clone(), shared_keys)]
+                .into_iter()
+                .chain(shared_written_at.map(|at| (written_at_key.clone(), json!(at))))
+                .collect(),
             ..with_cache(
                 host(&[]),
                 &[
