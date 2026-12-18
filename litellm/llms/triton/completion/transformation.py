@@ -4,11 +4,13 @@ Translates from OpenAI's `/v1/chat/completions` endpoint to Triton's `/generate`
 
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Headers, Response
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.constants import DEFAULT_MAX_TOKENS_FOR_TRITON
 from litellm.litellm_core_utils.core_helpers import as_object_list, joined, subscript
 from litellm.litellm_core_utils.prompt_templates.factory import prompt_factory
@@ -16,6 +18,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import (
     BaseConfig,
     BaseLLMException,
+    ChatCallTarget,
     LiteLLMLoggingObj,
 )
 from litellm.types.llms.openai import AllMessageValues
@@ -184,6 +187,9 @@ class TritonConfig(BaseConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(target, api_base=litellm.api_base or target.api_base)
 
 
 class TritonGenerateConfig(TritonConfig):
