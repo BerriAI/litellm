@@ -298,6 +298,7 @@ RequestFields: TypeAlias = SystemOneRequestFields | OpenAIDecisionRequestFields
 @dataclass(frozen=True, slots=True)
 class _UnsentGoogleFields:
     names: tuple[str, ...]
+    changed_by_hook: bool
 
 
 def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, object]:
@@ -324,9 +325,18 @@ def _google_request(
         and _sent_systemone_fields(sent) == carried.systemone_fields
     ):
         return carried.body
-    if carried.unsupported and not _drops_google_fields(kwargs):
-        return _UnsentGoogleFields(carried.unsupported)
+    if carried.unsupported and not _drops_params(kwargs):
+        return _UnsentGoogleFields(carried.unsupported, changed_by_hook=provider_config.takes_google_requests)
     return None
+
+
+def _unsent_reason(unsent: _UnsentGoogleFields, provider: str, model: str) -> str:
+    if unsent.changed_by_hook:
+        return (
+            f"A proxy hook changed this request, so the proxy has to translate it for {provider}, "
+            f"and the translation cannot carry {list(unsent.names)}, for model={model}."
+        )
+    return f"The proxy cannot send {list(unsent.names)} to {provider} for model={model}."
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -401,13 +411,6 @@ def _caller_drops_params(kwargs: Mapping[str, object]) -> bool:
 
 def _drops_params(kwargs: Mapping[str, object]) -> bool:
     return litellm.drop_params is True or _caller_drops_params(kwargs)
-
-
-def _drops_google_fields(kwargs: Mapping[str, object]) -> bool:
-    return (
-        litellm.drop_params is True
-        or normalize_drop_params(kwargs.get("drop_params"), best_effort=kwargs.get("best_effort")) is True
-    )
 
 
 def _request_safety_identifier(
@@ -918,7 +921,7 @@ def prepare_call(
     if isinstance(google_request, _UnsentGoogleFields):
         raise litellm.UnsupportedParamsError(
             message=(
-                f"The proxy cannot send {list(google_request.names)} to {provider} for model={model}. "
+                f"{_unsent_reason(google_request, provider, model)} "
                 "Remove them, or set `drop_params` or `best_effort` in the request, or for proxy:\n\n"
                 "`litellm_settings:\n drop_params: true`\n"
             ),

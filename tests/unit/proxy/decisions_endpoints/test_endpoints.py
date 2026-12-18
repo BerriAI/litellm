@@ -3397,7 +3397,12 @@ def test_a_google_block_other_providers_cannot_take_reaches_gemini_as_sent(
     assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], unsupported_block]
 
 
-_EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, *_GOOGLE_INPUT[1:])
+_PDF_BLOCK: Final = {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}
+_EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2])
+_EMAIL_QUESTIONS: Final[Mapping[str, object]] = {
+    **_GOOGLE_QUESTIONS,
+    "action": {**_GOOGLE_CHOICE_QUESTION, "instructions": [{"type": "text", "text": f"Reply to {_EMAIL_STATE}"}]},
+}
 
 
 @pytest.mark.parametrize(
@@ -3406,21 +3411,28 @@ _EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, *_GOOGLE_INPUT[1:
         (
             "billing@acme.example",
             {
-                "input": [{"type": "text", "text": f"{_MASKED_EMAIL_STATE}\n\n{_GOOGLE_INPUT[2]['text']}"}, _GOOGLE_INPUT[1]],
-                "questions": {**_GOOGLE_QUESTIONS, "action": _GOOGLE_CHOICE_QUESTION},
+                "input": [{"type": "text", "text": _MASKED_EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2]],
+                "questions": {
+                    **_GOOGLE_QUESTIONS,
+                    "action": {
+                        **_GOOGLE_CHOICE_QUESTION,
+                        "instructions": [{"type": "text", "text": f"Reply to {_MASKED_EMAIL_STATE}"}],
+                    },
+                },
             },
         ),
-        ("nobody@example.com", {"input": list(_EMAIL_INPUT), "questions": _GOOGLE_QUESTIONS}),
+        ("nobody@example.com", {"input": list(_EMAIL_INPUT), "questions": _EMAIL_QUESTIONS}),
     ),
-    ids=("state_masked", "state_untouched"),
+    ids=("masked", "untouched"),
 )
-def test_gemini_gets_the_translated_request_only_when_a_guardrail_changed_it(
+def test_a_guardrail_masks_the_google_request_gemini_gets_in_place(
     client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     guardrail_email: str,
     sent: Mapping[str, object],
 ) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker(guardrail_email)])
     _route_decider_to_gemini(monkeypatch)
     upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
@@ -3428,11 +3440,59 @@ def test_gemini_gets_the_translated_request_only_when_a_guardrail_changed_it(
     )
 
     response: Final = client.post(
-        "/v1beta/decisions", json={"model": "decider", "input": _EMAIL_INPUT, "questions": _GOOGLE_QUESTIONS}
+        "/v1beta/decisions", json={"model": "decider", "input": _EMAIL_INPUT, "questions": _EMAIL_QUESTIONS}
     )
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls[0].request.content) == {**sent, "model": "gemini-decision-2"}
+
+
+def test_a_guardrail_masks_the_google_request_before_it_is_translated_for_another_provider(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker("billing@acme.example")])
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_EMAIL_INPUT[0], _EMAIL_INPUT[3]], "questions": _EMAIL_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert (sent["state"], sent["questions"]["action"]["instructions"]) == (
+        f"{_MASKED_EMAIL_STATE}\n\n{_GOOGLE_INPUT[2]['text']}",
+        f"Reply to {_MASKED_EMAIL_STATE}",
+    )
+
+
+class _StateRewriter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        return {**data, "state": data["state"].upper()}
+
+
+def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for_a_gemini_only_block(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _PDF_BLOCK], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"].startswith(
+        "litellm.UnsupportedParamsError: A proxy hook changed this request, so the proxy has to translate it for gemini"
+    )
+    assert not upstream.called
 
 
 @_BLOCKS_ONLY_GEMINI_TAKES
