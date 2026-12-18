@@ -1517,6 +1517,29 @@ async def test_count_sends_the_persistent_reasoning_setup_messages_generation_se
             {"model": "astra", "input": [FIRST_QUESTION], "extra_body": {}},
             id="client-extra-body-replaces-the-deployments-null-reasoning",
         ),
+        pytest.param(
+            {},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning.experimental.persistent"})),
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION],
+                "reasoning": {"summary": "auto", **PERSISTENT_REASONING},
+                "tools": [{"type": "clock"}],
+                "additional_drop_params": ["reasoning.experimental.persistent"],
+            },
+            id="client-persistent-reasoning-dropped-below-the-experimental-field-by-the-request",
+        ),
+        pytest.param(
+            {"additional_drop_params": ["reasoning.experimental"]},
+            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning.experimental"})),
+            {
+                "model": "astra",
+                "input": [FIRST_QUESTION],
+                "reasoning": {"summary": "auto", **PERSISTENT_REASONING},
+                "tools": [{"type": "clock"}],
+            },
+            id="client-persistent-reasoning-dropped-below-the-reasoning-field-by-the-deployment",
+        ),
     ],
 )
 async def test_native_count_sends_the_persistent_reasoning_setup_responses_generation_sends(

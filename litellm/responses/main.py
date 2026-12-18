@@ -1003,7 +1003,7 @@ def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: 
 def _with_clock_in_sent_tools(
     params: Mapping[str, object], extra_body: Mapping[str, object] | None
 ) -> tuple[Mapping[str, object], Mapping[str, object] | None]:
-    if extra_body is None or "tools" not in extra_body:
+    if extra_body is None or extra_body.keys().isdisjoint(("tools", "tool_choice")):
         return with_hosted_clock(params), extra_body
     sent: Final = with_hosted_clock({**params, **extra_body})
     return params, {**extra_body, **{field: sent[field] for field in ("tools", "tool_choice") if field in sent}}

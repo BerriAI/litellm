@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     responses_reasoning_drops,
     with_deployment_persistent_reasoning,
     with_persistent_reasoning_requirements,
+    without_dropped_reasoning_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
@@ -168,13 +169,16 @@ def _persistent_reasoning_inference_sends(
 
 
 def _native_body_inference_sends(
-    body: Mapping[str, object], params: Mapping[str, object], model: str, drop_params: bool
+    body: Mapping[str, object], params: Mapping[str, object], model: str, policy: DropPolicy
 ) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(body.get("reasoning"))
-    kept: Final = None if requested is None else _reasoning_inference_keeps(requested, params, model, drop_params)
+    after_drops: Final = without_dropped_reasoning_fields(body, policy.additional_drop_params)
+    requested: Final = as_str_mapping(after_drops.get("reasoning"))
+    kept: Final = (
+        None if requested is None else _reasoning_inference_keeps(requested, params, model, policy.drop_params)
+    )
     if kept is None or kept is requested:
-        return body
-    rest: Final = {field: value for field, value in body.items() if field != "reasoning"}
+        return after_drops
+    rest: Final = {field: value for field, value in after_drops.items() if field != "reasoning"}
     sent: Final = {**rest, "reasoning": kept} if kept else rest
     tools: Final = as_object_list(sent.get("tools"))
     if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
@@ -541,7 +545,7 @@ class OpenAITokenCounter(BaseTokenCounter):
             return _count_error(model_to_use, request_model, resolved.message, resolved.status_code)
         generation_kwargs: Final = _generation_kwargs(deployment)
         native_body: Final = _native_body_inference_sends(
-            native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy.drop_params
+            native_count_request(request, model_to_use, policy), generation_kwargs, model_to_use, policy
         )
         persistent: Final = (
             None
