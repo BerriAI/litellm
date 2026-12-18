@@ -12841,7 +12841,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
@@ -14909,7 +14909,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
