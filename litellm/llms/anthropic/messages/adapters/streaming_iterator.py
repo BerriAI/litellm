@@ -301,6 +301,7 @@ class _CombinedChunkSplitter:
         self._unsigned_thinking = io.StringIO()
         self._unsigned_thinking_length = 0
         self._thinking_index: int | None = None
+        self._note_ends_the_text = False
         self._closed = False
 
     async def aclose(self) -> None:
@@ -587,6 +588,17 @@ class _CombinedChunkSplitter:
         }
         return note, remainder
 
+    def _separated_notes(self, pieces: "tuple[ModelResponseStream, ...]") -> "tuple[ModelResponseStream, ...]":
+        """A note right after another note joins its text block, so it starts on a new paragraph."""
+        carries_note: Final = len(pieces) == 2
+        follows_note: Final = carries_note and self._note_ends_the_text
+        shows_nothing_after: Final = not pieces[-1].choices or _is_blank_delta(pieces[-1])
+        self._note_ends_the_text = (carries_note or self._note_ends_the_text) and shows_nothing_after
+        if not follows_note:
+            return pieces
+        note, remainder = pieces
+        return self._with_note_text(note, f"\n\n{note.choices[0].delta.content}"), remainder
+
     @staticmethod
     def _with_note_text(chunk: "ModelResponseStream", text: str) -> "ModelResponseStream":
         choice: Final = chunk.choices[0]
@@ -619,7 +631,7 @@ class _CombinedChunkSplitter:
     def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
         if self._carries_only_unrenderable_reasoning_details(chunk):
             return ()
-        commentary_chunks: Final = self._split_commentary(chunk)
+        commentary_chunks: Final = self._separated_notes(self._split_commentary(chunk))
         combined_chunks: Final = itertools.chain.from_iterable(
             self._split(self._without_sibling_finish(piece)) for piece in commentary_chunks
         )

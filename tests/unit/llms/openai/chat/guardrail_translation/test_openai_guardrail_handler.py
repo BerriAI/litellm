@@ -5,6 +5,7 @@ Tests the handler's ability to process input/output for Chat Completions API
 with guardrail transformations, including tool calls.
 """
 
+import functools
 import json
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Final, Literal, Optional
@@ -2251,8 +2252,16 @@ class _RoleAndContentRows(CustomGuardrail):
         return {**inputs, "structured_messages": [{"role": row["role"], "content": row.get("content")} for row in rows]}
 
 
+class _TurnMessage(Message):
+    turn_id: str
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("make_noted", [Message, Delta])
+@pytest.mark.parametrize(
+    "make_noted",
+    [Message, Delta, functools.partial(_TurnMessage, turn_id="turn-7")],
+    ids=["message", "delta", "message-subclass-with-a-required-field"],
+)
 async def test_rebuilt_rows_leave_the_callers_noted_message_fields_readable(
     make_noted: Callable[..., Message | Delta],
 ) -> None:

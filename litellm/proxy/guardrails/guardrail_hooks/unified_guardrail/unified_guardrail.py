@@ -374,7 +374,9 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
 def _unsent_note(scanned: str, sent: str) -> str:
     if scanned == sent:
         return ""
-    return scanned.removeprefix(f"{sent}\n\n") if sent else scanned
+    paragraphs: Final = scanned.split("\n\n")
+    sent_count: Final = len(sent.split("\n\n")) if sent else 0
+    return "\n\n".join(paragraphs[sent_count:]) if len(paragraphs) > sent_count else scanned
 
 
 def _release_scanned_notes(item: object, scanned: Sequence[object], sent: Sequence[object]) -> None:

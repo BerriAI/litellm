@@ -3146,12 +3146,15 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
 
     def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
         """Notes are held until the answer starts, a tool call starts, or the response ends, since only
-        then is it known whether they are ``commentary`` or content, and go out in front of what follows."""
+        then is it known whether they are ``commentary`` or content, and go out in front of what follows.
+        A note after the answer started can only be ``commentary``, so it goes out when its item ends,
+        never on the terminal chunk, whose usage makes the stream log a copy a guardrail's rewrite misses."""
         choice: Final = translated.choices[0]
         terminal: Final = _responses_event_type(chunk) in ("response.completed", "response.incomplete")
         failed: Final = _responses_event_type(chunk) in ("response.failed", "error")
         starts_tool_call: Final = bool(choice.delta.tool_calls) and not self._answer_streamed
-        if not (terminal or failed or choice.delta.content or starts_tool_call):
+        ends_note_after_answer: Final = self._answer_streamed and _is_message_item_done(chunk)
+        if not (terminal or failed or choice.delta.content or starts_tool_call or ends_note_after_answer):
             return translated
         return self._with_held_notes(translated, terminal_event=chunk if terminal else None)
 

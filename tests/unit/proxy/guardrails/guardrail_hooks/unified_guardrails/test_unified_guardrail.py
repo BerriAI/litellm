@@ -2576,6 +2576,11 @@ class _NewestMarkerMaskingGuardrail(_NewestMarkerGuardrail):
         return text.replace("BLOCKME", "[masked]")
 
 
+class _NewestMarkerTaggingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {text}"
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3140,8 +3145,14 @@ class TestStreamingScanDedup:
             (_NewestMarkerGuardrail, "Fetching BLOCKME now.", None, "[withheld]"),
             (_NewestMarkerGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
             (_NewestMarkerMaskingGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\nStill [masked]."),
+            (_NewestMarkerTaggingGuardrail, "Fetching now.", "Still fetching.", "[reviewed] Fetching now.\n\nStill fetching."),
         ],
-        ids=["note-before-the-answer", "note-after-the-answer-started", "word-masked-in-a-later-note"],
+        ids=[
+            "note-before-the-answer",
+            "note-after-the-answer-started",
+            "word-masked-in-a-later-note",
+            "sent-note-rewritten-again-by-a-later-scan",
+        ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
         self,

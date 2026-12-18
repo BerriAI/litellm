@@ -21,9 +21,11 @@ into an open ``thinking`` block, crashing Anthropic SDK clients (Claude Code)
 with "Content block is not a text block".
 """
 
+import itertools
 import json
 import time
 from dataclasses import dataclass
+from operator import itemgetter
 from types import MappingProxyType
 from typing import AsyncIterator, Final, List, Mapping, Optional, Sequence, Tuple
 from unittest.mock import MagicMock
@@ -42,6 +44,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
+    ModelResponseStream,
     PromptTokensDetailsWrapper,
     StreamingChoices,
     Usage,
@@ -1899,4 +1902,45 @@ def test_a_held_progress_note_streams_a_word_at_a_time_so_a_sampled_guardrail_ca
     events: Final = list(AnthropicStreamWrapper(completion_stream=iter((first, finish)), model="gpt-6.2-sol"))
 
     assert tuple(_text_deltas(events))[:5] == ("Checking ", "the ", "weather ", "in ", "Paris.")
+    _assert_deltas_match_their_block_type(events)
+
+
+def _noted_chunk(content: str, note: str) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[StreamingChoices(delta=Delta(content=content, provider_specific_fields={"commentary": note}))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "blocks"),
+    [
+        (
+            (
+                ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Sunny."))]),
+                _noted_chunk("", "Still checking."),
+                _noted_chunk("", "Almost done."),
+            ),
+            ("Sunny.", "Still checking.\n\nAlmost done."),
+        ),
+        (
+            (_noted_chunk("Sunny.", "Still checking."), _noted_chunk("", "Almost done.")),
+            ("Still checking.", "Sunny.", "Almost done."),
+        ),
+    ],
+    ids=["note-after-a-note", "note-after-the-answer"],
+)
+def test_a_note_right_after_another_note_starts_a_new_paragraph_of_its_text_block(
+    chunks: tuple[ModelResponseStream, ...], blocks: tuple[str, ...]
+) -> None:
+    finish: Final = ModelResponseStream(choices=[StreamingChoices(finish_reason="stop", delta=Delta())])
+
+    events: Final = list(AnthropicStreamWrapper(completion_stream=iter((*chunks, finish)), model="gpt-6.2-sol"))
+
+    text_events: Final = [
+        event for event in events if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta"
+    ]
+    assert tuple(
+        "".join(event["delta"]["text"] for event in block)
+        for _, block in itertools.groupby(text_events, key=itemgetter("index"))
+    ) == blocks
     _assert_deltas_match_their_block_type(events)

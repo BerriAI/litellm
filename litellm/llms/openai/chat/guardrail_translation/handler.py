@@ -1687,7 +1687,22 @@ def _drop_key(message: Mapping[str, object], key: str) -> None:
 
 @cache
 def _blank_keys(model: type[BaseModel]) -> frozenset[str]:
-    return frozenset(model().model_dump())
+    base, dump = next(_blank_dumps(model))
+    return frozenset(dump) | (model.model_fields.keys() - base.model_fields.keys())
+
+
+def _blank_dumps(model: type[BaseModel]) -> Iterator[tuple[type[BaseModel], Mapping[str, object]]]:
+    for base in model.__mro__:
+        if issubclass(base, BaseModel):
+            yield from _blank_dump(base)
+
+
+def _blank_dump(model: type[BaseModel]) -> Iterator[tuple[type[BaseModel], Mapping[str, object]]]:
+    try:
+        dump: Final = model().model_dump()
+    except ValidationError:
+        return
+    yield model, dump
 
 
 def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
