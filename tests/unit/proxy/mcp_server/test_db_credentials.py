@@ -2313,7 +2313,7 @@ async def test_silent_refresh_preserves_omitted_scope_but_accepts_explicit_grant
 
 @pytest.mark.asyncio
 async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monkeypatch):
-    import litellm.proxy.mcp_server.db as db_mod
+    import litellm.proxy._experimental.mcp_server.db as db_mod
 
     mock_client = AsyncMock()
     monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: mock_client)
@@ -2329,3 +2329,4 @@ async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monke
 
     _, captured = await _run_refresh(monkeypatch, _refresh_server())
     assert captured["follow_redirects"] is False
+

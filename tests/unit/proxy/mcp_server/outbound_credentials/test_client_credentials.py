@@ -5,6 +5,9 @@ rotation-aware cache keying, expires_in-driven expiry, error classification, and
 401 -> discard -> refetch -> retry-once recovery in ``ClientCredentialsBearerAuth``.
 """
 
+import socket
+from unittest.mock import patch
+
 import httpx
 import httpx2
 import pytest
@@ -17,6 +20,7 @@ from litellm.proxy.mcp_server.outbound_credentials.client_credentials import (
     TokenEndpointOutcome,
     TokenEndpointSuccess,
     TokenEndpointUnreachable,
+    post_client_credentials_grant,
 )
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
 from litellm.proxy.mcp_server.outbound_credentials.types import (
@@ -568,22 +572,28 @@ def test_subscription_identity_requires_managed_grant_metadata():
 
 
 @pytest.mark.asyncio
-async def test_post_client_credentials_grant_blocks_ssrf_and_disables_redirects(monkeypatch):
-    from unittest.mock import AsyncMock, MagicMock
+@pytest.mark.parametrize("dns_error", [socket.gaierror(socket.EAI_AGAIN, "test DNS timeout"), None])
+async def test_client_credentials_lookup_failure_is_unreachable(dns_error: socket.gaierror | None) -> None:
+    with patch("socket.getaddrinfo", side_effect=dns_error, return_value=[]):
+        result = await post_client_credentials_grant("https://token.test/token", {}, {})
+
+    assert isinstance(result, TokenEndpointUnreachable)
+
+
+@pytest.mark.asyncio
+async def test_post_client_credentials_grant_rejects_unconfigured_local_urls_and_disables_redirects(monkeypatch):
+    from unittest.mock import AsyncMock
 
     from litellm.llms.custom_httpx import http_handler
     from litellm.proxy._experimental.mcp_server.outbound_credentials.client_credentials import (
-        TokenEndpointSuccess,
-        TokenEndpointUnreachable,
-        post_client_credentials_grant,
+        TokenEndpointRefused,
     )
 
     mock_client = AsyncMock()
     monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **kwargs: mock_client)
 
-    blocked = await post_client_credentials_grant("http://169.254.169.254/latest/meta-data/", {}, {})
-    assert isinstance(blocked, TokenEndpointUnreachable)
-    assert blocked.detail == "SSRFError"
+    blocked = await post_client_credentials_grant("http://127.0.0.1:9/token", {}, {})
+    assert blocked == TokenEndpointRefused()
     mock_client.post.assert_not_called()
 
     ok_resp = httpx.Response(200, content=b'{"access_token":"cc-tok","expires_in":60}')
@@ -593,3 +603,76 @@ async def test_post_client_credentials_grant_blocks_ssrf_and_disables_redirects(
     assert isinstance(allowed, TokenEndpointSuccess)
     assert allowed.body == {"access_token": "cc-tok", "expires_in": 60}
     assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_client_credentials_source_honors_origin_and_config_trust(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.adapter import to_server_spec
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.client_credentials import (
+        ClientCredentialsTokenSource,
+    )
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error, Ok
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.types import ClientCredentialsConfig
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    mock_client = AsyncMock()
+    mock_client.post.return_value = httpx.Response(200, content=b'{"access_token":"priv-cc","expires_in":60}')
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **kwargs: mock_client)
+
+    def _run_server(
+        *,
+        token_url: str,
+        oauth_endpoints_from_config: bool = False,
+        configured_token_url: str | None = None,
+    ):
+        server = MCPServer(
+            server_id="srv-cc",
+            name="srv-cc",
+            url="http://127.0.0.1:9100/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="client_credentials",
+            client_id="cid",
+            client_secret="csec",
+            token_url=token_url,
+            configured_token_url=configured_token_url,
+            oauth_endpoints_from_config=oauth_endpoints_from_config,
+        )
+        spec = to_server_spec(server)
+        assert spec is not None and isinstance(spec.config, ClientCredentialsConfig)
+        return ClientCredentialsTokenSource().get(spec.server_id, spec.config)
+
+    # 1. Same-origin private endpoint without explicit config is blocked
+    res = await _run_server(
+        token_url="http://127.0.0.1:9100/oauth/token",
+    )
+    assert isinstance(res, Error)
+    mock_client.post.assert_not_called()
+
+    # 2. Exact YAML-configured private endpoint on another host allowed
+    mock_client.post.reset_mock()
+    res = await _run_server(
+        token_url="http://127.0.0.1:9200/oauth/token",
+        oauth_endpoints_from_config=True,
+        configured_token_url="http://127.0.0.1:9200/oauth/token",
+    )
+    assert isinstance(res, Ok) and res.ok.access_token == "priv-cc"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+    # 3. Unapproved different-port private endpoint blocked
+    mock_client.post.reset_mock()
+    res = await _run_server(
+        token_url="http://127.0.0.1:9999/oauth/token",
+    )
+    assert isinstance(res, Error)
+    mock_client.post.assert_not_called()
+
+    # 4. Unadmitted server (no registered origin, not from config) blocked
+    mock_client.post.reset_mock()
+    res = await _run_server(token_url="http://127.0.0.1:9100/oauth/token")
+    assert isinstance(res, Error)
+    mock_client.post.assert_not_called()

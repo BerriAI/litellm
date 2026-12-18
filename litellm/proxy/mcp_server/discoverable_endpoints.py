@@ -31,7 +31,7 @@ from typing_extensions import Buffer
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get, unpackable_mapping
-from litellm.litellm_core_utils.url_utils import SSRFError
+from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -122,7 +122,9 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_request_base_url,
     needs_cimd_discovery,
     oauth_client_registration_matches,
+    post_mcp_oauth_endpoint,
     resolve_upstream_resource,
+    should_follow_mcp_oauth_redirects,
     validate_mcp_oauth_endpoint,
     validate_trusted_redirect_uri,
     well_known_root_suffix,
@@ -1494,7 +1496,7 @@ async def exchange_token_with_server(
         )
 
     try:
-        await validate_mcp_oauth_endpoint(token_url, resolved_server, "token")
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, resolved_server, "token")
     except SSRFError as exc:
         verbose_logger.warning(
             "Blocked OAuth token endpoint URL for server %s: %s",
@@ -1508,11 +1510,13 @@ async def exchange_token_with_server(
 
     async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
     try:
-        response: Final = await async_client.post(
+        response: Final = await post_mcp_oauth_endpoint(
+            async_client,
             token_url,
+            pinned_ips=pinned_ips,
             headers={"Accept": "application/json", **token_request.headers},
             data=token_data,
-            follow_redirects=False,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -2098,7 +2102,7 @@ async def _post_dcr_registration(
     """POST an RFC 7591 registration to the upstream and return its response, relaying a classified
     upstream rejection instead of a generic 500 and failing loud on an absent response."""
     try:
-        await validate_mcp_oauth_endpoint(registration_url, server, "registration")
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(registration_url, server, "registration")
     except SSRFError as exc:
         verbose_logger.warning(
             "Blocked OAuth registration endpoint URL for server %s: %s",
@@ -2116,11 +2120,13 @@ async def _post_dcr_registration(
     }
     async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Register)
     try:
-        response: Final = await async_client.post(
+        response: Final = await post_mcp_oauth_endpoint(
+            async_client,
             registration_url,
+            pinned_ips=pinned_ips,
             headers=headers,
             json=register_data,
-            follow_redirects=False,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -3006,7 +3012,8 @@ async def fetch_upstream_oauth_protected_resource(
         network_errors: Final[list[Exception]] = []
         for candidate in candidates:
             try:
-                response = await async_client.get(
+                response = await async_get_configured_url(
+                    async_client,
                     candidate,
                     headers={"Accept": "application/json"},
                 )
@@ -3049,9 +3056,9 @@ async def fetch_upstream_oauth_protected_resource(
 
 
 def is_network_error(exc: Exception) -> bool:
-    """True for transport-layer failures (connection refused, DNS, TLS, timeout)
-    as opposed to HTTP protocol errors (4xx/5xx with a valid response)."""
-    return isinstance(exc, httpx.TransportError)
+    """True for transport-layer failures (connection refused, DNS, TLS, timeout) and refused
+    redirect targets, as opposed to HTTP protocol errors (4xx/5xx with a valid response)."""
+    return isinstance(exc, (httpx.TransportError, SSRFError))
 
 
 @public_catalog_operation

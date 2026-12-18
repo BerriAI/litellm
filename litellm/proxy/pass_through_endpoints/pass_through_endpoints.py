@@ -167,9 +167,9 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     check_customer_request_model_access,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
-    prepare_custom_guardrail_billing,
     redact_credential_headers,
     resolve_customer_request_usage,
+    prepare_custom_guardrail_billing,
     strip_client_guardrail_information,
 )
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
@@ -252,16 +252,6 @@ def _request_body_fields(parsed: object) -> Mapping[str, object]:
     return fields
 
 
-async def _read_adapter_body(request: Request) -> Mapping[str, object]:
-    if parses_request_body_like_route():
-        return JSON_OBJECT.validate_python(await read_request_body(request))
-    body_str: Final = (await request.body()).decode()
-    try:
-        return _request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str)))
-    except (ValueError, SyntaxError, TypeError):
-        return _request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str)))
-
-
 class _RegisteredPassThroughRoute(TypedDict):
     endpoint_id: ReadOnly[str]
     path: ReadOnly[str | None]
@@ -334,6 +324,16 @@ class _AdapterCompletionRouter(Protocol):
     def aadapter_completion(self) -> Callable[..., Coroutine[object, object, object]]: ...
 
 
+async def _adapter_request_fields(request: Request, litellm_call_id: str) -> Mapping[str, object]:
+    if parses_request_body_like_route():
+        return {**JSON_OBJECT.validate_python(await _read_request_body(request)), "litellm_call_id": litellm_call_id}
+    body_str: Final = (await request.body()).decode()
+    try:
+        return {**_request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str))), "litellm_call_id": litellm_call_id}
+    except (ValueError, SyntaxError, TypeError):
+        return {**_request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str))), "litellm_call_id": litellm_call_id}
+
+
 async def chat_completion_pass_through_endpoint(
     fastapi_response: Response,
     request: Request,
@@ -357,7 +357,7 @@ async def chat_completion_pass_through_endpoint(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        data = {**await _read_adapter_body(request), **data}
+        data = dict(await _adapter_request_fields(request, litellm_call_id))  # rebind-ok: the one request dict
 
         data["adapter_id"] = adapter_id
 
@@ -1824,6 +1824,7 @@ async def pass_through_request(
         _parsed_body["litellm_logging_obj"] = logging_obj
 
         from litellm.proxy.proxy_server import general_settings_view
+
         if general_settings_view().get("bill_all_guardrail_entries_on_failure") is True:
             prepare_custom_guardrail_billing(cast(dict[str, object], _parsed_body))  # cast-ok: json body
         is_streaming_pass_through: Final = bool(

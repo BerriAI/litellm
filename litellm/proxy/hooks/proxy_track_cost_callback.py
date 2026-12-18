@@ -271,16 +271,6 @@ def _guardrail_info_lifted_from_litellm_metadata(
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
-def _failure_guardrail_metadata_update(
-    metadata: Mapping[str, object], litellm_metadata: Mapping[str, object]
-) -> Mapping[str, object]:
-    secondary_info: Final = _guardrail_info_lifted_from_litellm_metadata(
-        litellm_metadata,
-        guardrail_info_already_set=_GUARDRAIL_INFORMATION_KEY in metadata,
-    )
-    return {"metadata": {**metadata, **secondary_info}} if secondary_info else {}
-
-
 def _billable_guardrail_entries(fields: Mapping[str, object], include_custom: bool) -> tuple[Mapping[str, object], ...]:
     allow_custom: Final = include_custom and is_custom_guardrail_billing_prepared(fields)
     for bucket in ("metadata", "litellm_metadata"):
@@ -302,18 +292,14 @@ def _with_guardrail_information(
     return {**others, _GUARDRAIL_INFORMATION_KEY: list(entries)} if entries else others
 
 
-def _billed_litellm_metadata_update(
-    metadata: object, entries: tuple[Mapping[str, object], ...]
-) -> Mapping[str, object]:
-    if not is_str_keyed_mapping(metadata):
-        return {}
-    return {"litellm_metadata": _with_guardrail_information(metadata, entries)}
-
-
 def _bills_all_guardrail_entries_on_failure() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
     return general_settings_view().get("bill_all_guardrail_entries_on_failure") is True
+
+
+def billable_failure_guardrails(request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return _billable_guardrail_entries(request, include_custom=_bills_all_guardrail_entries_on_failure())
 
 
 def failure_row_response_cost(
@@ -330,8 +316,6 @@ def failure_row_response_cost(
     )
     finalized_failure: Final = _str_keyed_fields(request_data.get("standard_logging_object"))
     finalized_amount: Final = finalized_failure.get("response_cost")
-    if finalized_failure.get("cost_finalized") is True and isinstance(finalized_amount, (int, float)):
-        return float(finalized_amount)
     entries: Final = (
         _billable_guardrail_entries(
             request_data,
@@ -340,7 +324,11 @@ def failure_row_response_cost(
         if billable_entries is None
         else billable_entries
     )
-    return recovered_stream_cost + guardrail_information_cost(entries)
+    return (
+        float(finalized_amount)
+        if finalized_failure.get("cost_finalized") is True and isinstance(finalized_amount, (int, float))
+        else recovered_stream_cost + guardrail_information_cost(entries)
+    )
 
 
 def _redaction_opt_in_lifted_from_litellm_metadata(
@@ -523,8 +511,10 @@ def _failure_route_is_trackable(request_route: str | None, request_fields: Mappi
     )
 
 
-def _failure_billed_the_provider(request_data: Mapping[str, object]) -> bool:
-    return failure_row_response_cost(request_data) > 0 or any(
+def _failure_billed_the_provider(
+    request_data: Mapping[str, object], billable_entries: tuple[Mapping[str, object], ...] | None
+) -> bool:
+    return failure_row_response_cost(request_data, billable_entries=billable_entries) > 0 or any(
         attempt.response_cost > 0 for attempt in _billed_failed_attempts(request_data)
     )
 
@@ -534,6 +524,8 @@ def tracks_failure_spend(
     original_exception: Exception,
     user_api_key_dict: UserAPIKeyAuth,
     completed_cost: bool,
+    *,
+    billable_entries: tuple[Mapping[str, object], ...] | None = None,
 ) -> bool:
     if is_authentication_failure(original_exception):
         return False
@@ -546,7 +538,7 @@ def tracks_failure_spend(
     if (
         ProxyDBLogger._should_track_errors_in_db() is False  # pyright: ignore[reportPrivateUsage]  # the failure writer's own setting read
         and not completed_cost
-        and not _failure_billed_the_provider(request_data)
+        and not _failure_billed_the_provider(request_data, billable_entries)
     ):
         return False
     if ProxyDBLogger._skips_pre_routing_rejections() and is_pre_routing_rejection(  # pyright: ignore[reportPrivateUsage]  # the failure writer's own setting read
@@ -622,8 +614,10 @@ def _failure_spend_request(
                 },
                 billable_entries,
             ),
-            "litellm_metadata": _with_guardrail_information(
-                _str_keyed_fields(params.get("litellm_metadata")), billable_entries
+            **(
+                {"litellm_metadata": _with_guardrail_information(params_litellm_metadata, billable_entries)}
+                if is_str_keyed_mapping(params_litellm_metadata := params.get("litellm_metadata"))
+                else {}
             ),
         },
         "metadata": existing,
@@ -655,8 +649,9 @@ def failure_spend_rows(
     original_exception: Exception,
     user_api_key_dict: UserAPIKeyAuth,
     traceback_str: str | None,
+    *,
+    billable_entries: tuple[Mapping[str, object], ...],
 ) -> tuple[Mapping[str, object], ...]:
-    billable_entries: Final = _billable_guardrail_entries(request_data, _bills_all_guardrail_entries_on_failure())
     built: Final = _failure_spend_request(
         request_data,
         _failure_metadata(user_api_key_dict, original_exception, traceback_str),
@@ -667,7 +662,7 @@ def failure_spend_rows(
         row
         for _, row in _failure_spend_rows(
             built,
-            failure_row_response_cost(built, billable_entries=billable_entries),
+            failure_row_response_cost(request_data, billable_entries=billable_entries),
             _failure_spend_snapshot(built.get("standard_logging_object"), billable_entries),
             _proxy_deployment,
         )
@@ -754,11 +749,16 @@ class _ProxyDBLogger(CustomLogger):
 
         request_route: Final = user_api_key_dict.request_route
         request_fields: Final = _str_keyed_fields(request_data)
+        billable_entries: Final = _billable_guardrail_entries(
+            request_fields,
+            include_custom=_bills_all_guardrail_entries_on_failure(),
+        )
         if not tracks_failure_spend(
             request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
             original_exception,
             user_api_key_dict,
             completed_cost,
+            billable_entries=billable_entries,
         ):
             return
 
@@ -789,12 +789,6 @@ class _ProxyDBLogger(CustomLogger):
 
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_fields, request_route)
 
-        fields: Final = _str_keyed_fields(request_data)  # pyright: ignore[reportUnknownArgumentType]  # untyped hook input
-        billable_entries: Final = _billable_guardrail_entries(
-            fields,
-            include_custom=_bills_all_guardrail_entries_on_failure(),
-        )
-
         existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
         existing_metadata.update(
             {
@@ -803,6 +797,8 @@ class _ProxyDBLogger(CustomLogger):
                 **_metadata,
             }
         )
+
+        litellm_metadata: Final = _str_keyed_fields(request_fields.get("litellm_metadata"))
 
         if "litellm_params" not in request_data:
             request_data["litellm_params"] = {}
@@ -816,9 +812,12 @@ class _ProxyDBLogger(CustomLogger):
 
         # Other failure callbacks consume the full verdict list. Mirror it into
         # a plain bucket so this copy never acquires custom billing provenance.
-        request_data.update(
-            _failure_guardrail_metadata_update(existing_metadata, _str_keyed_fields(fields.get("litellm_metadata")))
-        )
+        secondary_info: Final = litellm_metadata.get(_GUARDRAIL_INFORMATION_KEY)
+        if secondary_info is not None and _GUARDRAIL_INFORMATION_KEY not in existing_metadata:
+            request_data["metadata"] = {  # rebind-ok: publish the full verdict list to the next failure callback
+                **existing_metadata,
+                _GUARDRAIL_INFORMATION_KEY: secondary_info,
+            }
 
         request_data["litellm_params"]["proxy_server_request"] = (
             request_data.get("proxy_server_request") or existing_litellm_params.get("proxy_server_request") or {}
@@ -827,16 +826,16 @@ class _ProxyDBLogger(CustomLogger):
             {
                 **_str_keyed_fields(existing_metadata),
                 **_redaction_opt_in_lifted_from_litellm_metadata(
-                    _str_keyed_fields(fields.get("litellm_metadata")), caller_set_headers="headers" in existing_metadata
+                    litellm_metadata, caller_set_headers="headers" in existing_metadata
                 ),
             },
             billable_entries,
         )
-        request_data["litellm_params"].update(
-            _billed_litellm_metadata_update(
-                _str_keyed_fields(fields.get("litellm_params")).get("litellm_metadata"), billable_entries
+        existing_litellm_params_lm: Final = _str_keyed_fields(request_fields.get("litellm_params")).get("litellm_metadata")
+        if is_str_keyed_mapping(existing_litellm_params_lm):
+            request_data["litellm_params"]["litellm_metadata"] = (  # rebind-ok: persist billed entries
+                _with_guardrail_information(existing_litellm_params_lm, billable_entries)
             )
-        )
 
         # Preserve model name and custom_llm_provider
         if "model" not in request_data:

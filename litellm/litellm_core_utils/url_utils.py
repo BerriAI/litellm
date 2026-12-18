@@ -24,7 +24,7 @@ import socket
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_address, ip_network
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias
+from typing import Any, Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
 import httpx
@@ -54,6 +54,7 @@ class _UrlFetcher(Protocol):
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -68,6 +69,7 @@ class _AsyncUrlFetcher(Protocol):
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: dict[str, Any] | None = None,
     ) -> httpx.Response: ...
 
 
@@ -84,6 +86,7 @@ class _FetchOptions(TypedDict, total=False):
     follow_redirects: ReadOnly[bool]
     timeout: ReadOnly[float | httpx.Timeout | None]
     max_response_bytes: ReadOnly[int | None]
+    extensions: ReadOnly[dict[str, Any] | None]
 
 
 class _AsyncFetchOptions(_FetchOptions, total=False):
@@ -410,7 +413,9 @@ def validate_url(url: str) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
-    ssl_verify: Final = getattr(litellm, "ssl_verify", True)
+    from litellm.llms.custom_httpx.http_handler import get_ssl_verify  # noqa: PLC0415
+
+    ssl_verify: Final = get_ssl_verify()
     if parsed.scheme == "https" and ssl_verify is not False:
         return url, host_header
 
@@ -519,12 +524,15 @@ def safe_get(client: _UrlFetcher, url: str, **kwargs: Unpack[_FetchOptions]) -> 
     fetcher_view: Final[_FetcherView] = {"fetcher": client}
     fetcher: Final = fetcher_view["fetcher"]
     caller_headers: Final = kwargs.get("headers", {})
+    caller_extensions: Final = kwargs.get("extensions")
     for _ in range(_MAX_REDIRECTS):
         validated_url, original_host = validate_url(url)
+        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
         hop_options: _FetchOptions = {
             **kwargs,
-            "headers": {**caller_headers, "Host": original_host},
+            "headers": dict(_hop_headers(caller_headers, original_host, close_connection=sni_rewritten)),
             "follow_redirects": False,
+            "extensions": dict(hop_extensions) if hop_extensions is not None else None,
         }
         response = fetcher.get(validated_url, **hop_options)
         if not response.is_redirect:
@@ -547,12 +555,15 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
     fetcher_view: Final[_AsyncFetcherView] = {"fetcher": client}
     fetcher: Final = fetcher_view["fetcher"]
     caller_headers: Final = kwargs.get("headers", {})
+    caller_extensions: Final = kwargs.get("extensions")
     for _ in range(_MAX_REDIRECTS):
         validated_url, original_host = await asyncio.to_thread(validate_url, url)
+        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
         hop_options: _AsyncFetchOptions = {
             **kwargs,
-            "headers": {**caller_headers, "Host": original_host},
+            "headers": dict(_hop_headers(caller_headers, original_host, close_connection=sni_rewritten)),
             "follow_redirects": False,
+            "extensions": dict(hop_extensions) if hop_extensions is not None else None,
         }
         response = await fetcher.get(validated_url, **hop_options)
         if not response.is_redirect:
@@ -623,6 +634,38 @@ def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int
     if not allow_userinfo and parsed.userinfo:
         return None
     return parsed.scheme, host, parsed.port if parsed.port is not None else _DEFAULT_PORTS[parsed.scheme]
+
+
+def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
+    """Origins a redirect from ``url`` stays on: its own, or the HTTPS upgrade of an HTTP origin."""
+    origin: Final = _origin_of(url, allow_userinfo=True)
+    if origin is None:
+        return frozenset()
+    if origin[0] != "http":
+        return frozenset({origin})
+    return frozenset({origin, ("https", origin[1], 443 if origin[2] == 80 else origin[2])})
+
+
+async def async_get_configured_url(
+    client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_AsyncFetchOptions]
+) -> httpx.Response:
+    """GET an operator-configured URL as typed, following redirects on its own origin the same way.
+
+    A redirect that leaves the configured origin continues through ``async_safe_get``.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        configured: Final[_ResponseView] = {"response": await client.get(url, **kwargs)}
+        return configured["response"]
+    hop_options: Final[_AsyncFetchOptions] = {**kwargs, "follow_redirects": False}
+    configured_origins: Final = origins_kept_by_redirect(url)
+    for _ in range(_MAX_REDIRECTS):
+        response = await client.get(url, **hop_options)
+        if not response.is_redirect:
+            return response
+        url = _extract_redirect_url(response, url)
+        if _origin_of(url, allow_userinfo=True) not in configured_origins:
+            return await async_safe_get(client, url, **kwargs)
+    raise SSRFError("Too many redirects")
 
 
 _Origin: TypeAlias = tuple[str, str | None, int | None]
@@ -727,11 +770,26 @@ async def async_safe_send(
     raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
 
 
+def _uses_https_proxy(client: object, target_url: str) -> bool:
+    raw: Final = getattr(client, "client", client)
+    if not isinstance(raw, (httpx.Client, httpx.AsyncClient)):
+        return False
+    transport: Final = raw._transport_for_url(httpx.URL(target_url))
+    pool: Final = getattr(transport, "_pool", None)
+    proxy_url: Final = getattr(pool, "_proxy_url", None)
+    return proxy_url is not None and getattr(proxy_url, "scheme", None) == b"https"
+
+
 def _sni_hop_options(
     client: object, original_url: str, validated_url: str, caller_extensions: Mapping[str, object] | None
 ) -> tuple[Mapping[str, object] | None, bool]:
     hostname: Final = urlsplit(original_url).hostname
     destination: Final = urlsplit(validated_url)
-    if destination.scheme == "https" and hostname and hostname != destination.hostname:
+    if (
+        destination.scheme == "https"
+        and hostname
+        and hostname != destination.hostname
+        and not _uses_https_proxy(client, validated_url)
+    ):
         return {**(caller_extensions or {}), "sni_hostname": hostname}, True
     return (dict(caller_extensions) if caller_extensions else None), False

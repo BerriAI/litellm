@@ -6638,30 +6638,6 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
     assert await totals.read("hashed-key", "minted-1") is None
 
 
-_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
-_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
-
-
-@pytest.mark.parametrize(
-    ("settings", "charged", "ledger"),
-    [
-        ({}, None, False),
-        ({}, _APP_ONLY, False),
-        ({}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": False}, None, False),
-        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": True}, None, True),
-        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
-    ],
-)
-def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
-    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
-) -> None:
-    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
-
-    assert request_uses_spend_logs_ledger(settings, charged) is ledger
-
-
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),
@@ -6728,3 +6704,27 @@ async def test_update_database_conforms_post_logging_payload_overrides() -> None
     assert queued_row["spend"] == 0
     assert queued_row["team_id"] is None
     assert queued_row["organization_id"] is None
+
+
+_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
+_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
+
+
+@pytest.mark.parametrize(
+    ("settings", "charged", "ledger"),
+    [
+        ({}, None, False),
+        ({}, _APP_ONLY, False),
+        ({}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": False}, None, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": True}, None, True),
+        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
+    ],
+)
+def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
+) -> None:
+    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
+
+    assert request_uses_spend_logs_ledger(settings, charged) is ledger

@@ -554,20 +554,12 @@ def _failure_guardrail_information(request: Mapping[str, object]) -> object:
 
 
 def _failure_row_response_cost(request: Mapping[str, object]) -> float:
-    from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
-    from litellm.types.utils import Usage as LoggedUsage
-
-    stashed: Final = request.get("response_cost")
-    recovered: Final = (
-        max(float(stashed), 0.0)
-        if isinstance(request.get("combined_usage_object"), LoggedUsage) and isinstance(stashed, int | float)
-        else 0.0
+    from litellm.proxy.hooks.proxy_track_cost_callback import (
+        billable_failure_guardrails,
+        failure_row_response_cost,
     )
-    finalized: Final = mapping(request.get("standard_logging_object")) or {}
-    amount: Final = finalized.get("response_cost")
-    if finalized.get("cost_finalized") is True and isinstance(amount, int | float):
-        return float(amount)
-    return recovered + guardrail_information_cost(_failure_guardrail_information(request))
+
+    return failure_row_response_cost(request, billable_entries=billable_failure_guardrails(request))
 
 
 def failure_cost(args: HookArgs) -> Cost | None:

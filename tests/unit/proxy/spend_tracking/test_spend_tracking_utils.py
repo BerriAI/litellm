@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
+import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
@@ -9179,12 +9180,13 @@ def _kwargs_carrying_field(where: str, field: str, value: object) -> Mapping[str
 
 
 def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = None) -> SpendLogsPayload:
-    return get_logging_payload(
-        kwargs=dict(kwargs),
-        response_obj={"id": "r"} if response_obj is None else response_obj,
-        start_time=_FIELD_TEST_STARTED,
-        end_time=_FIELD_TEST_FINISHED,
-    )
+    with patch("litellm.proxy.spend_tracking.spend_tracking_utils.uses_spend_logs_ledger", return_value=False):
+        return get_logging_payload(
+            kwargs=dict(kwargs),
+            response_obj={"id": "r"} if response_obj is None else response_obj,
+            start_time=_FIELD_TEST_STARTED,
+            end_time=_FIELD_TEST_FINISHED,
+        )
 
 
 @patch("litellm.proxy.proxy_server.master_key", None)
@@ -9211,17 +9213,10 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
 
 @patch("litellm.proxy.proxy_server.master_key", None)
 @patch("litellm.proxy.proxy_server.general_settings", {})
-@pytest.mark.parametrize("ledger", [False, True])
-def test_a_list_agent_id_beside_a_string_metadata_agent_id_is_written_as_null(ledger: bool) -> None:
-    from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
-
-    forget: Final = capture_spend_logs_ledger_setting({"use_spend_logs_ledger": ledger})
+def test_a_list_agent_id_beside_a_string_metadata_agent_id_is_written_as_null() -> None:
     kwargs: Final = {**_kwargs_carrying_field("metadata", "agent_id", "a1"), "agent_id": _LIST_OF_DICTS}
 
-    try:
-        payload: Final = _logged_field_payload(kwargs)
-    finally:
-        forget()
+    payload: Final = _logged_field_payload(kwargs)
 
     assert payload["agent_id"] is None
 

@@ -40,6 +40,7 @@ _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobu
 
 _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequired, ReadOnly, Required})
 _DECODED_JSON: Final = TypeAdapter(object)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -231,7 +232,7 @@ class _UnencodableJsonObject:
 def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject:
     """Read the bytes the way Starlette's ``request.json()`` does."""
     try:
-        parsed: Final = _JSON_REQUEST_BODY.validate_python(json.loads(body))
+        parsed: Final = _JSON_OBJECT.validate_python(json.loads(body))
     except (ValueError, RecursionError):
         return _NotJsonObject()
     try:
@@ -321,9 +322,9 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_JSON_REQUEST_BODY.validate_python(meteorjson.loads(body)))
-    except meteorjson.JSONDecodeError as error:
+    except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, error))
+            return dict(_parsed_or_refused(body, e))
     except ValidationError:
         pass
     return {}
@@ -370,9 +371,10 @@ async def _receive_body(request: Request) -> bytes:
 
 
 def is_otlp_trace_request(request: HTTPConnection) -> bool:
-    if request.scope.get("type") != "http":
+    scope: Final = getattr(request, "scope", None)
+    if not isinstance(scope, Mapping) or scope.get("type") != "http":
         return False
-    return request.scope.get("method") == "POST" and get_route_path(request.scope) in {"/v1/traces", "/v1/logs"}
+    return scope.get("method") == "POST" and get_route_path(scope) in {"/v1/traces", "/v1/logs"}
 
 
 def _parse_form_metadata(raw_metadata: str) -> object:
@@ -480,7 +482,6 @@ async def read_request_body(request: Request | None) -> dict:
                             param="request_body",
                             code=status.HTTP_400_BAD_REQUEST,
                         )
-
                     if not _is_utf8(body) and parses_request_body_like_route():
                         non_utf8_body: Final = dict(_parsed_or_refused(body, e))
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
