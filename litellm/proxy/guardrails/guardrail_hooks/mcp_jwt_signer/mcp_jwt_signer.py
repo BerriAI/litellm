@@ -941,6 +941,18 @@ async def inject_mcp_jwt_headers_for_upstream(
     if signer is None or user_api_key_dict is None:
         return merged
 
+    # Check whether the guardrail should run for this key/request before signing
+    check_data = {
+        "metadata": getattr(user_api_key_dict, "metadata", {}) or {},
+        "guardrails": getattr(user_api_key_dict, "guardrails", []) or [],
+    }
+    if hasattr(signer, "should_run_guardrail"):
+        if not signer.should_run_guardrail(
+            data=check_data,
+            event_type=GuardrailEventHooks.pre_mcp_call,
+        ):
+            return merged
+
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)
