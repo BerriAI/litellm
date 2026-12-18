@@ -2259,9 +2259,10 @@ class LiteLLMCompletionResponsesConfig:
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
-            resent_items: Final = _without_paused_turn_thinking(input)
-            late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(resent_items)
-            for _input in _without_superseded_hosted_searches(resent_items, late_hosted_tool_results):
+            late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(input)
+            for _input in _without_superseded_hosted_searches(
+                _without_paused_turn_thinking(input), late_hosted_tool_results
+            ):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,

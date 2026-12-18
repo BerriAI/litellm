@@ -2844,29 +2844,48 @@ def _late_blocks_sent(route: respx.Route) -> list[Mapping[str, object]]:
     ]
 
 
+def _streamed_thinking(index: int) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "thinking_delta", "thinking": _THINKING_AFTER_THE_RESULT["thinking"]},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "signature_delta", "signature": _THINKING_AFTER_THE_RESULT["signature"]},
+        },
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_result(index: int) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": _DEFERRED_SEARCH_RESULT},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
 def _late_result_then_thinking(stream: bool) -> tuple[httpx.Response, ...]:
     first, _, last = _search_beside_a_client_tool_then_its_result_a_response_later(stream)
     if not stream:
         return (first, _anthropic_message(_DEFERRED_SEARCH_RESULT, _THINKING_AFTER_THE_RESULT, _STAGE_TWO), last)
     return (
         first,
-        _tool_search_stream(
-            {"type": "content_block_start", "index": 0, "content_block": _DEFERRED_SEARCH_RESULT},
-            {"type": "content_block_stop", "index": 0},
-            {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}},
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "thinking_delta", "thinking": _THINKING_AFTER_THE_RESULT["thinking"]},
-            },
-            {
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {"type": "signature_delta", "signature": _THINKING_AFTER_THE_RESULT["signature"]},
-            },
-            {"type": "content_block_stop", "index": 1},
-            *_streamed_tool_use(2, _STAGE_TWO),
-        ),
+        _tool_search_stream(*_streamed_result(0), *_streamed_thinking(1), *_streamed_tool_use(2, _STAGE_TWO)),
+        last,
+    )
+
+
+def _thinking_then_late_result(stream: bool) -> tuple[httpx.Response, ...]:
+    first, _, last = _search_beside_a_client_tool_then_its_result_a_response_later(stream)
+    if not stream:
+        return (first, _anthropic_message(_THINKING_AFTER_THE_RESULT, _DEFERRED_SEARCH_RESULT, _STAGE_TWO), last)
+    return (
+        first,
+        _tool_search_stream(*_streamed_thinking(0), *_streamed_result(1), *_streamed_tool_use(2, _STAGE_TWO)),
         last,
     )
 
@@ -2892,8 +2911,9 @@ def _items_a_client_keeps(stream: bool, input_items: Sequence[object]) -> list[B
     [
         (_search_beside_a_client_tool_then_its_result_a_response_later, [_DEFERRED_SEARCH_RESULT]),
         (_late_result_then_thinking, [_DEFERRED_SEARCH_RESULT, _THINKING_AFTER_THE_RESULT]),
+        (_thinking_then_late_result, [_DEFERRED_SEARCH_RESULT, _THINKING_AFTER_THE_RESULT]),
     ],
-    ids=["no_thinking", "thinking_after_the_result"],
+    ids=["no_thinking", "thinking_after_the_result", "thinking_before_the_result"],
 )
 def test_the_items_a_client_keeps_send_a_late_search_result_back_to_claude(
     respx_mock: respx.MockRouter,
@@ -2909,6 +2929,30 @@ def test_the_items_a_client_keeps_send_a_late_search_result_back_to_claude(
 
     assert _late_blocks_sent(route) == late_blocks
     assert _server_tool_uses_without_a_result(_sent(route)) == []
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_late_search_result_reaches_claude_when_its_response_also_starts_another_search(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    another_search: Final = {**_DEFERRED_SEARCH, "id": "srvtoolu_another"}
+    first, _, last = _search_beside_a_client_tool_then_its_result_a_response_later(stream)
+    second: Final = (
+        _tool_search_stream(
+            *_streamed_result(0), *_server_tool_use_events(1, another_search), *_streamed_tool_use(2, _STAGE_TWO)
+        )
+        if stream
+        else _anthropic_message(_DEFERRED_SEARCH_RESULT, another_search, _STAGE_TWO)
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(side_effect=(first, second, last))
+    first_input: Final = [{"role": "user", "content": "Search the rate and run both stages."}]
+
+    second_input: Final = [*first_input, *_with_function_outputs(_items_a_client_keeps(stream, first_input))]
+    _responses_output(stream, [*second_input, *_with_function_outputs(_items_a_client_keeps(stream, second_input))])
+
+    assert _late_blocks_sent(route) == [_DEFERRED_SEARCH_RESULT]
+    assert _server_tool_uses_without_a_result(_sent(route)) == ["srvtoolu_another"]
 
 
 @pytest.mark.usefixtures(httpx_transport.__name__)
@@ -2986,7 +3030,7 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
             input=[{"type": "function_call_output", "call_id": "toolu_stage_one", "output": "done"}],
             tools=_SEARCH_AND_EXEC_TOOLS,
             stream=stream,
-            api_key="sk-ant-fake",
+            api_key="mock_api_key",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: later_responses[1])),
         )
         output: Final = [event async for event in response][-1].response.output if stream else response.output

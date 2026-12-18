@@ -750,17 +750,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._queue_arrived_web_search_calls(chunk)
 
     def _queue_arrived_web_search_calls(self, chunk: ModelResponseStream) -> None:
+        claimed: Final = self._claimed_tool_call_ids(chunk)
+        self._late_web_search_call_ids.update(
+            call_id for call_id in self._arrived_web_search_call_ids if call_id not in claimed
+        )
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        claimed: Final = self._claimed_tool_call_ids(chunk)
         for call_id in arrived:
             if call_id in claimed or call_id in self._queued_web_search_call_ids:
                 continue
             self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
             self._queued_web_search_call_ids.add(call_id)
-            self._late_web_search_call_ids.add(call_id)
 
     def _claimed_tool_call_ids(self, chunk: ModelResponseStream) -> frozenset[str]:
         delta: Final = _first_delta(chunk)
