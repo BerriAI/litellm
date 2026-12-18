@@ -1,6 +1,6 @@
 import asyncio
 import hashlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -404,6 +404,84 @@ async def _deliver_legacy(
         unsubscribe()
 
 
+def _validate_targets(targets: tuple[SubscriptionTarget, ...], requested: SubscriptionFilter) -> None:
+    if any(target.server.protocol_version == "2026-07-28" and target.server.transport != "http" for target in targets):
+        raise MCPError(code=-32602, message="Modern upstream subscriptions require HTTP")
+    if not targets:
+        raise HTTPException(status_code=403, detail="No authorized MCP subscription targets")
+    if requested.resource_subscriptions and len(targets) != 1:
+        raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+
+
+class StartupCatalog:
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._views: Mapping[ServerEvent, str | None] = {}
+
+    async def baseline(self, events: tuple[ServerEvent, ...], context: OperationContext) -> None:
+        async with self._lock:
+            for event in events:
+                if event not in self._views:
+                    await self._sample(event, context)
+
+    async def _sample(self, event: ServerEvent, context: OperationContext) -> bool:
+        view: Final = await _listing(event, context, read_only=True)
+        changed: Final = event in self._views and self._views[event] != view
+        self._views = {**self._views, event: view}
+        return changed
+
+    async def arm(
+        self, targets: tuple[SubscriptionTarget, ...], events: tuple[ServerEvent, ...], context: OperationContext
+    ) -> tuple[ServerEvent, ...]:
+        for target in targets:
+            operations.global_mcp_server_manager.invalidate_discovery_lists(target.server.server_id)
+        return tuple([event for event in events if await self._sample(event, context)])
+
+    async def forward(
+        self,
+        target: SubscriptionTarget,
+        stream: AsyncIterable[ServerEvent],
+        bus: _ListenerBus,
+        check: Callable[[], Awaitable[OperationContext]],
+    ) -> NoReturn:
+        await bus.ready.wait()
+        async for event in stream:
+            if await self.changed(target, event, await check()):
+                await bus.publish(event)
+        raise MCPError(code=-32001, message="Upstream subscription ended; listen again and refresh")
+
+    async def changed(self, target: SubscriptionTarget, event: ServerEvent, context: OperationContext) -> bool:
+        async with self._lock:
+            operations.global_mcp_server_manager.invalidate_discovery_lists(target.server.server_id)
+            return await self._sample(event, context)
+
+
+async def _relay_baseline(
+    startup: StartupCatalog | None,
+    events: tuple[ServerEvent, ...],
+    supported: SubscriptionFilter,
+    context: OperationContext,
+) -> Mapping[ServerEvent, str | None]:
+    if startup is None:
+        return {event: await _listing(event, context) for event in events}
+    await startup.baseline(_catalog_events(supported), context)
+    return {}
+
+
+async def _announce_changes(bus: _ListenerBus, changed: tuple[ServerEvent, ...]) -> None:
+    await bus.ready.wait()
+    for event in changed:
+        await bus.publish(event)
+
+
+def _catalog_events(notifications: SubscriptionFilter) -> tuple[ServerEvent, ...]:
+    return tuple(
+        event
+        for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
+        if event_matches(notifications, frozenset(), event)
+    )
+
+
 @dataclass
 class LegacySubscriptionSession:
     group: TaskGroup
@@ -481,7 +559,9 @@ class GatewaySubscriptions:
     async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
         return bool(await self._resolve_targets(await authorization()))
 
-    async def legacy_session(self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization) -> None:
+    async def legacy_session(
+        self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization, startup: StartupCatalog | None = None
+    ) -> None:
         key: Final = id(ctx.session.client_params)
         if ctx.session.client_params is None or key in self._legacy:
             return
@@ -496,6 +576,8 @@ class GatewaySubscriptions:
                     SubscriptionFilter(tools_list_changed=True, prompts_list_changed=True, resources_list_changed=True),
                     authorization,
                     _unmetered,
+                    None,
+                    startup,
                 )
                 if (ready := self._initializing.get(key)) is not None:
                     ready.set()
@@ -511,6 +593,7 @@ class GatewaySubscriptions:
         authorization: SubscriptionAuthorization,
         admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
         scope: anyio.CancelScope | None = None,
+        startup: StartupCatalog | None = None,
         *,
         task_status: TaskStatus[None],
     ) -> None:
@@ -526,7 +609,12 @@ class GatewaySubscriptions:
 
             async with self._capacity(authorization.owner):
                 await self._listen(
-                    ctx, SubscriptionsListenRequestParams(notifications=notifications), authorization, admit, ready
+                    ctx,
+                    SubscriptionsListenRequestParams(notifications=notifications),
+                    authorization,
+                    admit,
+                    ready,
+                    startup,
                 )
 
     async def legacy_resource(self, ctx: ServerRequestContext, uri: str, *, subscribe: bool) -> None:
@@ -562,6 +650,7 @@ class GatewaySubscriptions:
         authorize: Callable[[], Awaitable[OperationContext]],
         admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
         ready: Callable[[SubscriptionFilter], None] | None = None,
+        startup: StartupCatalog | None = None,
     ) -> SubscriptionsListenResult:
         context: Final = await authorize()
         resolve: Final = (
@@ -570,14 +659,7 @@ class GatewaySubscriptions:
             else self._resolve_targets
         )
         targets: Final = await resolve(context)
-        if any(
-            target.server.protocol_version == "2026-07-28" and target.server.transport != "http" for target in targets
-        ):
-            raise MCPError(code=-32602, message="Modern upstream subscriptions require HTTP")
-        if not targets:
-            raise HTTPException(status_code=403, detail="No authorized MCP subscription targets")
-        if params.notifications.resource_subscriptions and len(targets) != 1:
-            raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+        _validate_targets(targets, params.notifications)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
@@ -597,19 +679,14 @@ class GatewaySubscriptions:
 
             async def connected(session: ClientSession) -> None:
                 requested: Final = params.notifications
-                if ctx.protocol_version != "2026-07-28" and not any(
-                    _supported_notifications(requested, session.server_capabilities or ServerCapabilities())
-                    .model_dump()
-                    .values()
-                ):
+                supported: Final = _supported_notifications(
+                    requested, session.server_capabilities or ServerCapabilities()
+                )
+                if ctx.protocol_version != "2026-07-28" and not any(supported.model_dump().values()):
                     task_status.started(SubscriptionFilter())
                     return
-                requested_events: Final = tuple(
-                    event
-                    for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
-                    if event_matches(requested, frozenset(), event)
-                )
-                baseline: Final = {event: await _listing(event, context) for event in requested_events}
+                requested_events: Final = _catalog_events(requested)
+                baseline: Final = await _relay_baseline(startup, requested_events, supported, context)
                 stream: Final = (
                     listen(
                         session,
@@ -622,6 +699,9 @@ class GatewaySubscriptions:
                     else legacy.listen(session, requested)
                 )
                 async with stream as subscription:
+                    if startup is not None:
+                        task_status.started(subscription.honored)
+                        await startup.forward(target, subscription, bus, check)
                     events: Final = tuple(
                         event for event in requested_events if event_matches(subscription.honored, frozenset(), event)
                     )
@@ -670,6 +750,10 @@ class GatewaySubscriptions:
                 )
                 or None,
             )
+            if startup is not None:
+                changed: Final = await startup.arm(targets, _catalog_events(notifications), await check())
+
+                group.start_soon(_announce_changes, bus, changed)
             group.start_soon(_recheck_authorization, check)
             try:
                 if ctx.protocol_version != "2026-07-28":
