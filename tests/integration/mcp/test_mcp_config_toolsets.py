@@ -1,0 +1,330 @@
+import uuid
+from collections.abc import Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+import pytest
+import yaml
+from integration._support.client import Gateway, Scenario, gateway_from_environment, object_value, string_value
+from integration._support.database import scratch_database
+from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
+from integration._support.mcp_grants import create_toolset
+from integration._support.process import owned_proxy_process
+from integration._support.redis_process import owned_redis
+
+CONFIG_A: Final = "cfgts_a"
+CONFIG_B: Final = "cfgts_b"
+CONFIG_B_ID: Final = "cfgts-b-pinned"
+DB_SERVER_ID: Final = "cfgts-db-server"
+DB_SERVER_NAME: Final = "cfgts_db"
+DB_SERVER_ALIAS: Final = "cfgts_dbalias"
+CLASH: Final = "cfgts_clash"
+PINNED: Final = "cfgts_pinned"
+PINNED_ID: Final = "incident-v1"
+ADD: Final = {"a": 4, "b": 5}
+
+
+@dataclass(frozen=True, slots=True)
+class Rig:
+    gateway: Gateway
+    log: Path
+    first: McpPeer
+    second: McpPeer
+    database_peer: McpPeer
+    clash_toolset_id: str
+    pinned_toolset_id: str
+
+
+def _database_toolset(gateway: Gateway, name: str, tool: str) -> str:
+    response: Final = gateway.request(
+        "POST", "/v1/mcp/toolset", {"toolset_name": name, "tools": [{"server_id": DB_SERVER_ID, "tool_name": tool}]}
+    )
+    assert response.status_code == 201, response.text
+    return string_value(object_value(response.json())["toolset_id"])
+
+
+def _seed_database(gateway: Gateway, database_peer: McpPeer) -> tuple[str, str]:
+    created: Final = gateway.request(
+        "POST",
+        "/v1/mcp/server",
+        {
+            "server_id": DB_SERVER_ID,
+            "server_name": DB_SERVER_NAME,
+            "alias": DB_SERVER_ALIAS,
+            **database_peer.registration(),
+        },
+    )
+    assert created.status_code == 201, created.text
+    return _database_toolset(gateway, CLASH, "add"), _database_toolset(gateway, "cfgts_pinned_db", "multiply")
+
+
+def _config(base: Path, first: McpPeer, second: McpPeer, pinned_database_id: str) -> dict[str, object]:
+    return {
+        **yaml.safe_load(base.read_text()),
+        "mcp_servers": {
+            CONFIG_A: first.registration(),
+            CONFIG_B: {**second.registration(), "server_id": CONFIG_B_ID, "allowed_tools": ["add", "multiply"]},
+        },
+        "mcp_toolsets": {
+            "triage": {"description": "add on a, multiply on b", "tools": {CONFIG_A: ["add"], CONFIG_B: ["multiply"]}},
+            "incident": {"toolset_id": PINNED_ID, "tools": {CONFIG_A: ["multiply"]}},
+            "parity": {"tools": {"nowhere": ["add"], CONFIG_A: ["subtract"], CONFIG_B: ["fail", "add"]}},
+            "dbnames": {"tools": {DB_SERVER_NAME: ["add"], DB_SERVER_ALIAS: ["multiply"], DB_SERVER_ID: ["fail"]}},
+            CLASH: {"tools": {CONFIG_A: ["multiply"]}},
+            PINNED: {"toolset_id": pinned_database_id, "tools": {CONFIG_A: ["add"]}},
+        },
+    }
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    directory: Final = tmp_path_factory.mktemp("config-toolsets")
+    base: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+    with ExitStack() as stack:
+        first: Final = stack.enter_context(mcp_peer())
+        second: Final = stack.enter_context(mcp_peer())
+        database_peer: Final = stack.enter_context(mcp_peer())
+        cache: Final = stack.enter_context(owned_redis(directory / "redis"))
+        database: Final = stack.enter_context(scratch_database("config_toolsets"))
+        shared: Final = stack.enter_context(gateway_from_environment())
+        overrides: Final = {"DATABASE_URL": database, "REDIS_HOST": cache.host, "REDIS_PORT": str(cache.port)}
+        with owned_proxy_process(shared, directory / "seed", overrides, config=base) as seeding:
+            clash_id, pinned_id = _seed_database(seeding.gateway, database_peer)
+        config: Final = directory / "config_toolsets.yaml"
+        config.write_text(yaml.safe_dump(_config(base, first, second, pinned_id), sort_keys=False))
+        owned: Final = stack.enter_context(
+            owned_proxy_process(shared, directory / "rig", overrides, config=config, workers=2)
+        )
+        yield Rig(owned.gateway, owned.log, first, second, database_peer, clash_id, pinned_id)
+
+
+def _caller(rig: Rig, key: str, route: str | None) -> McpCaller:
+    if route is None:
+        return McpCaller(rig.gateway, key, "mcp")
+    return McpCaller(rig.gateway, key, "server_mcp", alias=route)
+
+
+def _routes(name: str) -> tuple[str | None, ...]:
+    return (f"toolset/{name}", name, None)
+
+
+def _listing(rig: Rig, key: str, route: str | None) -> Outcome:
+    caller: Final = _caller(rig, key, route)
+    initialized: Final = caller.initialize()
+    return caller.list_tools() if initialized.ok else initialized
+
+
+def _call(rig: Rig, key: str, route: str | None, name: str) -> Outcome:
+    caller: Final = _caller(rig, key, route)
+    initialized: Final = caller.initialize()
+    return caller.call(name, ADD) if initialized.ok else initialized
+
+
+def _tools(outcome: Outcome) -> tuple[str, ...]:
+    assert outcome.ok, outcome.raw
+    return tuple(sorted(tool for tool in outcome.tools if tool.startswith("cfgts_")))
+
+
+def _seen(outcome: Outcome) -> tuple[int, tuple[str, ...]]:
+    return outcome.status, tuple(sorted(tool for tool in outcome.tools if tool.startswith("cfgts_")))
+
+
+def _toolsets(gateway: Gateway, key: str) -> tuple[dict[str, object], ...]:
+    response: Final = gateway.request("GET", "/v1/mcp/toolset", key=key)
+    assert response.status_code == 200, response.text
+    return tuple(object_value(row) for row in response.json())
+
+
+def _config_toolset_id(rig: Rig, name: str) -> str:
+    rows: Final = tuple(
+        row for row in _toolsets(rig.gateway, rig.gateway.key) if row["toolset_name"] == name and row["is_config"]
+    )
+    assert len(rows) == 1, rows
+    return string_value(rows[0]["toolset_id"])
+
+
+def _config_server_id(rig: Rig, name: str) -> str:
+    response: Final = rig.gateway.request("GET", "/v1/mcp/server")
+    assert response.status_code == 200, response.text
+    found: Final = tuple(server["server_id"] for server in response.json() if server["server_name"] == name)
+    assert len(found) == 1, response.text
+    return string_value(found[0])
+
+
+def _team_key(scenario: Scenario, **permission: list[str]) -> str:
+    return scenario.key(team_id=scenario.team(object_permission=dict(permission)))
+
+
+def test_a_config_toolset_is_served_by_its_derived_and_pinned_id_on_every_toolset_route(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [_config_toolset_id(rig, "triage")]})
+        team_key: Final = _team_key(scenario, mcp_toolsets=[PINNED_ID])
+
+        for route in _routes("triage"):
+            assert _tools(_listing(rig, key, route)) == (f"{CONFIG_A}-add", f"{CONFIG_B}-multiply"), route
+        for route in _routes("incident"):
+            assert _tools(_listing(rig, team_key, route)) == (f"{CONFIG_A}-multiply",), route
+
+
+def test_a_tool_outside_the_config_toolset_is_refused_and_never_reaches_the_peer(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [_config_toolset_id(rig, "triage")]})
+        rig.first.drain()
+
+        served: Final = _call(rig, key, "toolset/triage", f"{CONFIG_A}-add")
+        refused: Final = tuple(_call(rig, key, route, f"{CONFIG_A}-multiply") for route in _routes("triage"))
+
+        assert served.ok and served.text == "9", served.raw
+        assert not any(outcome.ok for outcome in refused), refused
+        assert len(tool_calls(rig.first.drain())) == 1
+
+
+def test_the_toolset_listing_marks_config_rows_and_shows_them_only_to_granted_callers(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        triage_id: Final = _config_toolset_id(rig, "triage")
+        granted: Final = scenario.key(object_permission={"mcp_toolsets": [triage_id]})
+        ungranted: Final = scenario.key()
+
+        admin_rows: Final = {
+            (row["toolset_name"], row["is_config"]) for row in _toolsets(rig.gateway, rig.gateway.key)
+        }
+        detail: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{PINNED_ID}")
+        hidden: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{PINNED_ID}", key=ungranted)
+
+        assert {
+            ("triage", True),
+            ("incident", True),
+            ("parity", True),
+            ("dbnames", True),
+            (CLASH, True),
+            (CLASH, False),
+            ("cfgts_pinned_db", False),
+        } <= admin_rows, admin_rows
+        assert detail.status_code == 200 and object_value(detail.json())["is_config"] is True, detail.text
+        assert [row["toolset_id"] for row in _toolsets(rig.gateway, granted)] == [triage_id]
+        assert _toolsets(rig.gateway, ungranted) == ()
+        assert hidden.status_code == 403, hidden.text
+
+
+def test_config_toolsets_refuse_api_writes_and_keep_their_name(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        before: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{PINNED_ID}")
+        edited: Final = rig.gateway.request("PUT", "/v1/mcp/toolset", {"toolset_id": PINNED_ID, "tools": []})
+        deleted: Final = rig.gateway.request("DELETE", f"/v1/mcp/toolset/{PINNED_ID}")
+        created: Final = rig.gateway.request("POST", "/v1/mcp/toolset", {"toolset_name": "triage", "tools": []})
+        renamable_name: Final = "cfgts_renamable_" + uuid.uuid4().hex[:8]
+        renamable: Final = create_toolset(scenario, (), toolset_name=renamable_name)
+        renamed: Final = rig.gateway.request(
+            "PUT", "/v1/mcp/toolset", {"toolset_id": renamable, "toolset_name": "triage"}
+        )
+        after: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{PINNED_ID}")
+        kept: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{renamable}")
+
+        assert (edited.status_code, deleted.status_code) == (400, 400), (edited.text, deleted.text)
+        assert "config.yaml" in edited.text and "config.yaml" in deleted.text, (edited.text, deleted.text)
+        assert (created.status_code, renamed.status_code) == (409, 409), (created.text, renamed.text)
+        assert before.status_code == 200 and after.json() == before.json(), (before.text, after.text)
+        assert object_value(kept.json())["toolset_name"] == renamable_name, kept.text
+
+
+def _observed(rig: Rig, scenario: Scenario, toolset_id: str, name: str) -> tuple[object, ...]:
+    key: Final = scenario.key(object_permission={"mcp_toolsets": [toolset_id]})
+    team_key: Final = _team_key(scenario, mcp_toolsets=[toolset_id])
+    excluded: Final = _call(rig, key, f"toolset/{name}", f"{CONFIG_B}-fail")
+    unserved: Final = _call(rig, key, f"toolset/{name}", f"{CONFIG_A}-subtract")
+    return (
+        tuple(_tools(_listing(rig, key, route)) for route in _routes(name)),
+        _tools(_listing(rig, team_key, None)),
+        (excluded.status, excluded.ok),
+        (unserved.status, unserved.ok, unserved.error),
+    )
+
+
+def test_unknown_unserved_and_excluded_entries_behave_like_the_same_database_toolset(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        first_id: Final = _config_server_id(rig, CONFIG_A)
+        database_name: Final = "cfgts_parity_db_" + uuid.uuid4().hex[:8]
+        database_id: Final = create_toolset(
+            scenario,
+            (("nowhere", "add"), (first_id, "subtract"), (CONFIG_B_ID, "fail"), (CONFIG_B_ID, "add")),
+            toolset_name=database_name,
+        )
+        rig.second.drain()
+
+        from_config: Final = _observed(rig, scenario, _config_toolset_id(rig, "parity"), "parity")
+        from_database: Final = _observed(rig, scenario, database_id, database_name)
+
+        assert from_config == from_database
+        assert from_config[0] == ((f"{CONFIG_B}-add",),) * 3, from_config
+        assert from_config[1] == (f"{CONFIG_B}-add",), "a team holding the toolset must not lose all MCP access"
+        assert from_config[2] == (200, False), from_config
+        assert tool_calls(rig.second.drain()) == ()
+        assert "MCP toolset 'parity' in config.yaml names nowhere," in rig.log.read_text()
+
+
+def test_a_config_toolset_never_reaches_a_database_server_named_in_its_tools(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        dbnames_id: Final = _config_toolset_id(rig, "dbnames")
+        direct: Final = scenario.key(object_permission={"mcp_servers": [DB_SERVER_ID]})
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [dbnames_id]})
+        team_key: Final = _team_key(
+            scenario, mcp_toolsets=[dbnames_id], mcp_servers=[_config_server_id(rig, CONFIG_A)]
+        )
+        database_tools: Final = tuple(f"{DB_SERVER_ALIAS}-{tool}" for tool in ("add", "fail", "multiply"))
+        assert _tools(_listing(rig, direct, None)) == database_tools, "the database server must be served"
+        rig.database_peer.drain()
+
+        for caller in (key, team_key):
+            for route in _routes("dbnames"):
+                listed = _listing(rig, caller, route)
+                assert not set(listed.tools) & set(database_tools), (route, listed.raw)
+                assert not any(_call(rig, caller, route, tool).ok for tool in database_tools), route
+        assert _tools(_listing(rig, team_key, None)) == tuple(
+            f"{CONFIG_A}-{tool}" for tool in ("add", "fail", "multiply")
+        ), "the team key must keep its direct server grant"
+        assert tool_calls(rig.database_peer.drain()) == ()
+        assert (
+            f"MCP toolset 'dbnames' in config.yaml names {DB_SERVER_ID}, {DB_SERVER_NAME}, {DB_SERVER_ALIAS},"
+            in rig.log.read_text()
+        )
+
+
+def test_a_database_toolset_storing_a_server_name_keeps_its_behavior(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        name: Final = "cfgts_by_name_" + uuid.uuid4().hex[:8]
+        toolset_id: Final = create_toolset(scenario, ((DB_SERVER_NAME, "add"),), toolset_name=name)
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [toolset_id]})
+
+        seen: Final = tuple(_seen(_listing(rig, key, route)) for route in _routes(name))
+
+        assert seen == ((200, (f"{DB_SERVER_ALIAS}-add",)), (200, (f"{DB_SERVER_ALIAS}-add",)), (403, ())), seen
+
+
+def test_the_config_toolset_answers_a_name_a_database_toolset_also_holds(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        config_key: Final = scenario.key(object_permission={"mcp_toolsets": [_config_toolset_id(rig, CLASH)]})
+        database_key: Final = scenario.key(object_permission={"mcp_toolsets": [rig.clash_toolset_id]})
+
+        assert _tools(_listing(rig, config_key, f"toolset/{CLASH}")) == (f"{CONFIG_A}-multiply",)
+        assert _tools(_listing(rig, database_key, None)) == (f"{DB_SERVER_ALIAS}-add",)
+        assert f"MCP toolset name(s) {CLASH} are used by config.yaml and by a database toolset" in rig.log.read_text()
+
+
+def test_a_database_toolset_wins_the_id_a_config_toolset_pins(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [rig.pinned_toolset_id]})
+
+        listed: Final = _tools(_listing(rig, key, None))
+        unreachable: Final = _listing(rig, key, f"toolset/{PINNED}")
+        config_rows: Final = tuple(
+            row for row in _toolsets(rig.gateway, rig.gateway.key) if row["toolset_id"] == rig.pinned_toolset_id
+        )
+
+        assert listed == (f"{DB_SERVER_ALIAS}-multiply",)
+        assert unreachable.status == 404, unreachable.raw
+        assert [row["is_config"] for row in config_rows] == [False], config_rows
+        assert (
+            f"config.yaml MCP toolset_id(s) {rig.pinned_toolset_id} are also database toolsets" in rig.log.read_text()
+        )

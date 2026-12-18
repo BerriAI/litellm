@@ -19,7 +19,7 @@ import functools
 import importlib
 import json
 import os
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Container, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -3737,9 +3737,34 @@ if MCP_AVAILABLE:
         update_mcp_toolset,
     )
     from litellm.types.mcp_server.mcp_toolset import (
+        MCPToolset,
         NewMCPToolsetRequest,
         UpdateMCPToolsetRequest,
     )
+
+    def _config_toolsets_in(toolset_ids: Container[str] | None) -> list[MCPToolset]:
+        return [
+            toolset
+            for toolset in global_mcp_server_manager.config_mcp_toolsets.values()
+            if toolset_ids is None or toolset.toolset_id in toolset_ids
+        ]
+
+    def _config_toolset_name_taken(toolset_name: str | None) -> bool:
+        return any(
+            toolset.toolset_name == toolset_name for toolset in global_mcp_server_manager.config_mcp_toolsets.values()
+        )
+
+    def _config_toolset_name_conflict(toolset_name: str | None) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": f"A toolset named '{toolset_name}' is defined in config.yaml."},
+        )
+
+    def _config_toolset_write_refused(toolset_id: str) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": f"Toolset '{toolset_id}' is defined in config.yaml. Change it there instead."},
+        )
 
     @router.post(
         "/toolset",
@@ -3759,6 +3784,8 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can create MCP toolsets."},
             )
+        if _config_toolset_name_taken(payload.toolset_name):
+            raise _config_toolset_name_conflict(payload.toolset_name)
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
@@ -3794,12 +3821,15 @@ if MCP_AVAILABLE:
         if user_api_key_has_admin_view(user_api_key_dict):
             op: Final = user_api_key_dict.object_permission
             if op is None or not op.mcp_toolsets:
-                return await list_mcp_toolsets(prisma_client)
-            return await list_mcp_toolsets(prisma_client, toolset_ids=op.mcp_toolsets)
+                return [*await list_mcp_toolsets(prisma_client), *_config_toolsets_in(None)]
+            return [
+                *await list_mcp_toolsets(prisma_client, toolset_ids=op.mcp_toolsets),
+                *_config_toolsets_in(op.mcp_toolsets),
+            ]
         granted: Final = await granted_toolset_ids(user_api_key_dict)
         if not granted:
             return []
-        return await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted))
+        return [*await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted)), *_config_toolsets_in(granted)]
 
     @router.get(
         "/toolset/{toolset_id}",
@@ -3818,7 +3848,9 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "API key does not have access to this toolset."},
             )
-        toolset: Final = await get_mcp_toolset(prisma_client, toolset_id)
+        toolset: Final = await get_mcp_toolset(
+            prisma_client, toolset_id
+        ) or global_mcp_server_manager.config_mcp_toolsets.get(toolset_id)
         if toolset is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -3844,6 +3876,12 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can update MCP toolsets."},
             )
+        if payload.toolset_id in global_mcp_server_manager.config_mcp_toolsets:
+            raise _config_toolset_write_refused(payload.toolset_id)
+        if _config_toolset_name_taken(payload.toolset_name):
+            current: Final = await get_mcp_toolset(prisma_client, payload.toolset_id)
+            if current is not None and current.toolset_name != payload.toolset_name:
+                raise _config_toolset_name_conflict(payload.toolset_name)
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
@@ -3870,10 +3908,6 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Toolset '{payload.toolset_id}' not found."},
             )
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
         global_mcp_server_manager.invalidate_toolset_cache(getattr(payload, "toolset_id", None))
         return result
 
@@ -3894,15 +3928,13 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can delete MCP toolsets."},
             )
+        if toolset_id in global_mcp_server_manager.config_mcp_toolsets:
+            raise _config_toolset_write_refused(toolset_id)
         deleted: Final = await delete_mcp_toolset(prisma_client, toolset_id)
         if deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Toolset '{toolset_id}' not found."},
             )
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
         global_mcp_server_manager.invalidate_toolset_cache(toolset_id)
         return Response(status_code=status.HTTP_202_ACCEPTED)
