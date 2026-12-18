@@ -46,6 +46,7 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
       body:
         | components["schemas"]["AlertMonitoringUpdate"]
         | components["schemas"]["ModelDeprecationMonitoringUpdate"]
+        | components["schemas"]["PromptCacheMonitoringUpdate"]
         | components["schemas"]["AlertThresholdsUpdate"],
     ) => {
       const { data } = await backgroundFetchClient.PATCH("/alerts/monitoring", { body });
@@ -105,6 +106,23 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
                     checked={data.model_deprecations_enabled}
                     disabled={readOnly || mutation.isPending}
                     onCheckedChange={(enabled) => mutation.mutate({ model_deprecations_enabled: enabled })}
+                  />
+                </div>
+                <div className="flex items-start justify-between gap-6 py-4">
+                  <div className="space-y-1">
+                    <label htmlFor="prompt-cache-monitoring" className="text-sm font-medium">
+                      {t("alerts.monitoring.promptCache")}
+                    </label>
+                    <p id="prompt-cache-monitoring-description" className="text-sm text-muted-foreground">
+                      {t("alerts.monitoring.promptCacheDescription")}
+                    </p>
+                  </div>
+                  <Switch
+                    id="prompt-cache-monitoring"
+                    checked={data.prompt_cache_alerts_enabled}
+                    disabled={readOnly || mutation.isPending}
+                    onCheckedChange={(enabled) => mutation.mutate({ prompt_cache_alerts_enabled: enabled })}
+                    aria-describedby="prompt-cache-monitoring-description"
                   />
                 </div>
                 <div className="flex items-start justify-between gap-6 py-4">
