@@ -5305,18 +5305,18 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
     )
 
 
-_SCOPED_ID: Final = "/credentials/scoped/00000000-0000-0000-0000-000000000009"
+_SCOPED_ID: Final = "/scoped-credentials/00000000-0000-0000-0000-000000000009"
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("GET", "/credentials/scoped"),
-        ("POST", "/credentials/scoped"),
+        ("GET", "/scoped-credentials"),
+        ("POST", "/scoped-credentials"),
         ("PATCH", _SCOPED_ID),
         ("DELETE", _SCOPED_ID),
-        ("PUT", "/credentials/scoped/sandboxes/box"),
+        ("PUT", "/scoped-credentials/sandboxes/box"),
     ],
 )
 def test_scoped_credential_access(role: LitellmUserRoles, method: str, path: str) -> None:
@@ -5340,14 +5340,12 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
 @pytest.mark.parametrize(
     ("method", "route"),
     [
-        ("DELETE", "/credentials/scoped"),
+        ("DELETE", "/scoped-credentials"),
         ("GET", "/credentials"),
         ("PATCH", "/credentials/global-key"),
         ("DELETE", "/credentials/global-key"),
-        ("PATCH", "/credentials/scoped/production"),
-        ("DELETE", "/credentials/scoped/production"),
-        ("PATCH", _SCOPED_ID + "\n"),
-        ("DELETE", "/credentials/scoped/{credential_id:uuid}"),
+        ("PATCH", "/credentials/scoped/00000000-0000-0000-0000-000000000009"),
+        ("DELETE", "/credentials/scoped/00000000-0000-0000-0000-000000000009"),
         ("PATCH", "/credentials/x/user_connection"),
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),

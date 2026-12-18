@@ -142,20 +142,17 @@ def _repository_holding(stored: CredentialItem | None):
         yield repository.return_value
 
 
-def test_scoped_prefix_keeps_ordinary_admin_names_editable(restore_credential_list):
-    stored = CredentialItem(credential_name="scoped/production", credential_values={}, credential_info={})
-    with _repository_holding(stored):
-        assert (
-            _patch_credential(stored.credential_name, {"display_name": "New", "credential_info": {}}).status_code == 200
-        )
-        assert _delete_credential(stored.credential_name).status_code == 200
+def test_a_global_credential_named_like_a_scoped_row_can_still_be_created_edited_and_deleted(restore_credential_list):
+    name = "scoped/00000000-0000-0000-0000-000000000001"
+    stored = CredentialItem(credential_name=name, credential_values={}, credential_info={})
     with _repository_holding(None):
-        reserved = {
-            "credential_name": "scoped/00000000-0000-0000-0000-000000000001",
-            "credential_info": {},
-            "credential_values": {"api_key": "test-value"},
-        }
-        assert _post_credential(reserved).status_code == 400
+        created = _post_credential(
+            {"credential_name": name, "credential_info": {}, "credential_values": {"api_key": "test-value"}}
+        )
+        assert created.status_code == 200, created.text
+    with _repository_holding(stored):
+        assert _patch_credential(name, {"display_name": "New", "credential_info": {}}).status_code == 200
+        assert _delete_credential(name).status_code == 200
 
 
 def test_create_credential_write_omits_the_patch_only_deletion_field(restore_credential_list):

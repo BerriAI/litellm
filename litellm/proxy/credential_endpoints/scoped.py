@@ -9,7 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, UserAPIKeyAuth
-from litellm.proxy.auth.route_checks import SCOPED_CREDENTIAL_PATH
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets, resolver_endpoint
@@ -133,7 +132,7 @@ def encrypt(value: SecretStr) -> str:
     return encrypt_value_helper(secret)
 
 
-@router.get("/credentials/scoped")
+@router.get("/scoped-credentials")
 async def list_scoped_credentials(
     caller: _Member, store: Store, session_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None
 ) -> CredentialList:
@@ -146,7 +145,7 @@ async def list_scoped_credentials(
     )
 
 
-@router.post("/credentials/scoped")
+@router.post("/scoped-credentials")
 async def create_scoped_credential(body: NewCredential, caller: _Member, store: Store) -> CredentialId:
     target: Final = registered_targets().get(body.target)
     if target is None:
@@ -166,7 +165,7 @@ async def create_scoped_credential(body: NewCredential, caller: _Member, store: 
     return CredentialId(id=uuid.UUID(created))
 
 
-@router.patch(SCOPED_CREDENTIAL_PATH)
+@router.patch("/scoped-credentials/{credential_id}")
 async def rotate_scoped_credential(
     credential_id: uuid.UUID, body: Value, caller: _Member, store: Store
 ) -> CredentialId:
@@ -176,7 +175,7 @@ async def rotate_scoped_credential(
     return CredentialId(id=credential_id)
 
 
-@router.delete(SCOPED_CREDENTIAL_PATH)
+@router.delete("/scoped-credentials/{credential_id}")
 async def delete_scoped_credential(credential_id: uuid.UUID, caller: _Member, store: Store) -> CredentialId:
     if not await store.delete_scoped(caller, str(credential_id)):
         raise HTTPException(404, "Credential not found")
@@ -184,7 +183,7 @@ async def delete_scoped_credential(credential_id: uuid.UUID, caller: _Member, st
     return CredentialId(id=credential_id)
 
 
-@router.put("/credentials/scoped/sandboxes/{sandbox_id}")
+@router.put("/scoped-credentials/sandboxes/{sandbox_id}")
 async def grant_sandbox(
     sandbox_id: Annotated[str, Path(pattern=r"^[a-z0-9-]{1,128}$")], body: SandboxGrants, caller: _Member, store: Store
 ) -> GrantResult:

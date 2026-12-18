@@ -76,7 +76,7 @@ async def test_grant_and_resolve_use_the_same_owner_and_target(
     app.dependency_overrides[exchange.configured_verifier] = lambda: verifier
     app.dependency_overrides[get_database] = lambda: Database(prisma=client_db, native=None)
     app.dependency_overrides[scoped.member] = lambda: _MEMBER
-    root: Final = "/credentials/scoped"
+    root: Final = "/scoped-credentials"
     request: Final = {"name": "Orders", "target": "orders", "value": "original"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         box: Final = f"{root}/sandboxes/box"
