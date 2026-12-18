@@ -294,20 +294,24 @@ def get_image_dimensions(
         except Exception:
             pass
     else:
-        _header, separator, payload = data.partition(",")
-        try:
-            img_data = base64.b64decode(payload if separator else data)
-        except ValueError:
-            pass
-    if img_data is not None:
-        try:
-            return _image_dimensions_from_bytes(img_data)
-        except (ValueError, TypeError, struct.error):
-            pass
-    verbose_logger.debug(
-        "Could not read image dimensions, counting tokens for a %sx%s image", DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
-    )
-    return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+        img_data = _inline_image_bytes(data)
+    if img_data is None:
+        verbose_logger.debug(
+            "Could not read image data, counting tokens for a %sx%s image", DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+        )
+        return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
+
+    return _image_dimensions_from_bytes(img_data)
+
+
+def _inline_image_bytes(data: str) -> bytes | None:
+    _header, separator, payload = data.partition(",")
+    if separator:
+        return base64.b64decode(payload)
+    try:
+        return base64.b64decode(data)
+    except ValueError:
+        return None
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
