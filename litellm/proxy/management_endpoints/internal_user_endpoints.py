@@ -2229,6 +2229,8 @@ _BULK_ALL_USERS_SCALAR_COLUMNS: Final[frozenset[str]] = frozenset(
         "rpm_limit",
         "budget_duration",
         "budget_reset_at",
+        "rollover_max_budget",
+        "rollover_credit",
     }
 )
 _BULK_ALL_USERS_STRING_ARRAY_COLUMNS: Final[frozenset[str]] = frozenset(

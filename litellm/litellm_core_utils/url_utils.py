@@ -600,12 +600,50 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
     raise SSRFError("Too many redirects")
 
 
-async def async_validate_outbound_url(url: str) -> None:
-    if litellm.user_url_validation:
-        try:
-            await asyncio.to_thread(validate_url, url)
-        except ValueError as exc:
-            raise SSRFError(str(exc)) from exc
+def validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Validate an outbound URL (such as a discovered OAuth endpoint) against SSRF.
+
+    Enforces ``http``/``https`` scheme, non-empty hostname, no embedded userinfo,
+    and rejects DNS results targeting non-global, multicast, reserved, cloud
+    metadata, IPv4-mapped IPv6, or NAT64 addresses. Respects
+    ``litellm.user_url_validation`` and ``litellm.user_url_allowed_hosts``.
+
+    Returns the deduplicated tuple of validated resolved IP addresses in
+    ``getaddrinfo`` order, or ``()`` when validation is skipped via
+    ``user_url_validation=False`` or ``user_url_allowed_hosts``.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+
+    try:
+        parsed: Final = urlparse(url)
+        port: Final = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid URL: {exc}") from exc
+
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        raise SSRFError(f"URL scheme '{parsed.scheme}' is not allowed")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFError("URL must not contain embedded credentials")
+
+    hostname: Final = parsed.hostname
+    if not hostname:
+        raise SSRFError("URL has no hostname")
+
+    effective_port: Final = port if port is not None else _default_port_for_scheme(parsed.scheme)
+    if _is_host_allowlisted(hostname, effective_port):
+        return ()
+
+    addresses: Final = _resolve_host(hostname, effective_port)
+    return tuple(dict.fromkeys(_checked_ip(entry[4], invalid_host=SSRFError) for entry in addresses))
+
+
+async def async_validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Async wrapper around ``validate_outbound_url``."""
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+    return await asyncio.to_thread(validate_outbound_url, url)
 
 
 def sni_hop_options(
@@ -689,6 +727,16 @@ _CROSS_HOST_HEADERS: Final = frozenset(
         "user-agent",
     }
 )
+
+
+def _hop_headers(base_headers: Mapping[str, str], original_host: str, *, close_connection: bool) -> Mapping[str, str]:
+    headers: Final = dict(base_headers)
+    # A Host the caller configured wins, so the request never carries two Host lines
+    if not any(k.lower() == "host" for k in headers):
+        headers["Host"] = original_host
+    if close_connection and not any(k.lower() == "connection" for k in headers):
+        headers["Connection"] = "close"
+    return headers
 
 
 async def _checked_next_hop(
