@@ -429,6 +429,21 @@ async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_
 
 
 @pytest.mark.asyncio
+async def test_history_tool_call_object_answer_with_text_utf8_cannot_hold_is_written_as_escaped_json() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"persimmon","tag":"\\ud83d"}'},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, ObjectArgumentsMaskingGuardrail(guardrail_name="mask"))
+
+    assert data["input"][1]["arguments"] == '{"note": "[MASKED]", "tag": "\\ud83d"}'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("arguments", "nesting"),
     [({"note": "plain"}, 0), ('{"note":"plain"}', 0), ('{"note":"plain"}', 20000)],

@@ -595,6 +595,9 @@ def _returned_arguments_text(returned: object, sent: object) -> object:
     try:
         unchanged: Final = returned_object == sent_object
         text: Final = "" if unchanged else json.dumps(returned_object, ensure_ascii=False)
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(returned_object)
     except (TypeError, ValueError, RecursionError):
         return returned
     return sent if unchanged else text
