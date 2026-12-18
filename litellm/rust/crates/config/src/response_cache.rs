@@ -119,7 +119,8 @@ impl RedisSettings {
     }
 }
 
-/// `supported_call_types` with `excluded_call_types` taken out, as `Cache.__init__` does.
+/// `supported_call_types` with `excluded_call_types` taken out, as `Cache.__init__` does only when
+/// both are set and the exclusions are not empty.
 fn call_types(settings: &RedisSettings) -> Result<Option<Box<[String]>>, Unread> {
     let supported = match settings.given("supported_call_types") {
         Given::Absent => Some(DEFAULT_CALL_TYPES.map(str::to_owned).to_vec()),

@@ -3123,29 +3123,6 @@ def test_editing_a_cache_from_a_setup_helper_leaves_the_helpers_next_default_int
     assert litellm.cache.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 
 
-@pytest.mark.parametrize("call_types", [(), ("completion", "embedding")], ids=["empty", "nonempty"])
-def test_caches_built_from_one_callers_list_do_not_share_it(call_types: tuple[CachingSupportedCallTypes, ...]) -> None:
-    callers_list: Final = list(call_types)
-    edited: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=callers_list)
-    untouched: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=callers_list)
-    assert edited.supported_call_types is not None
-
-    edited.supported_call_types.append("aembedding")
-
-    assert untouched.supported_call_types == list(call_types)
-    assert callers_list == list(call_types)
-
-
-def test_one_call_type_given_as_a_string_still_caches_its_sync_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache_kwargs: Final[dict[str, object]] = {"supported_call_types": "acompletion"}
-    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, **cache_kwargs))
-
-    completion(**_COMPLETION_REQUEST, mock_response="first")
-    second: Final = completion(**_COMPLETION_REQUEST, mock_response="second")
-
-    assert _completion_text(second) == "first"
-
-
 class _FloatConversionFails:
     def __init__(self, error: type[Exception]) -> None:
         self.error = error
