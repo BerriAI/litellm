@@ -140,6 +140,41 @@ async def test_async_bridge_finishes_the_stream_off_the_event_loop() -> None:
     assert not on_loop.is_set(), "the async bridge assembled or converted the final response on the event loop"
 
 
+@pytest.mark.asyncio
+async def test_async_bridge_sends_done_events_while_worker_threads_are_busy() -> None:
+    import anyio.to_thread
+
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    stream: Final = _build_iterator([_chunk("Thurs"), _chunk("day", finish_reason="stop")])
+    while (await anext(stream)).type != ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE:
+        pass
+
+    async def next_two_events() -> tuple[BaseLiteLLMOpenAIResponseObject, BaseLiteLLMOpenAIResponseObject]:
+        return await anext(stream), await anext(stream)
+
+    limiter: Final = anyio.to_thread.current_default_thread_limiter()
+    capacity: Final = limiter.total_tokens
+    busy_worker: Final = object()
+    limiter.total_tokens = 1
+    await limiter.acquire_on_behalf_of(busy_worker)
+    light_events: Final = asyncio.ensure_future(next_two_events())
+    try:
+        _ = await asyncio.wait((light_events,), timeout=5)
+        sent_while_busy: Final = light_events.done()
+    finally:
+        limiter.release_on_behalf_of(busy_worker)
+        limiter.total_tokens = capacity
+    content_part_done, output_item_done = await light_events
+    completed: Final = await anext(stream)
+
+    assert sent_while_busy, "done events waited for a worker thread after the final response was built"
+    assert content_part_done.type == ResponsesAPIStreamEvents.CONTENT_PART_DONE
+    assert output_item_done.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.output_text == "Thursday"
+
+
 def _response_ids(events) -> list[str]:
     return [
         event.response.id
