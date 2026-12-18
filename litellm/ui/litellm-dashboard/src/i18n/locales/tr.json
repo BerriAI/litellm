@@ -2784,6 +2784,24 @@
       "notScanned": "Güvenlik taraması: Hayır",
       "search": "Becerileri, etiketleri veya kullanıcı ID'lerini arayın…",
       "clear": "Filtreleri temizle"
+    },
+    "autoRefresh": {
+      "title": "Otomatik yenileme",
+      "description": "Git kaynağından içe aktarılan her beceriyi belirli aralıklarla yeniden alır ve kaynak değiştiğinde yeni bir sürüm yayımlar. Erişim belirteci gerektiren kaynaklar atlanır ve elle yenileme seçeneğinde kalır; proxy yapılandırması genel ayarlarda ilgili Git ana makinesi için bir belirteç tanımlamadıkça.",
+      "intervalLabel": "Yenileme aralığı (saat)",
+      "schedule": "Zamanla",
+      "cancel": "Kapat",
+      "notScheduled": "Otomatik yenileme kapalı",
+      "scheduledEvery": "Her {{hours}} saatte yenileniyor. Son çalışma: {{lastRun}}. Sonraki çalışma: {{nextRun}}.",
+      "lastResult": "Sonuç: {{refreshed}} yenilendi, {{unchanged}} değişmedi, {{skipped}} yenilenmedi",
+      "never": "Hiçbir zaman",
+      "soon": "Önümüzdeki birkaç dakika içinde",
+      "loadFailed": "Otomatik yenileme zamanlaması yüklenemedi",
+      "toasts": {
+        "scheduled": "Beceriler kaynaklarından her {{hours}} saatte bir yenilenecek",
+        "cancelled": "Otomatik yenileme kapatıldı",
+        "failed": "Otomatik yenileme zamanlaması güncellenemedi"
+      }
     }
   },
   "claudeCodePlugins": {
@@ -3053,7 +3071,9 @@
         "estimatedOutputTokensPerModel": "Model Başına Tahmini Çıktı Token'ı:",
         "unlimited": "Sınırsız",
         "default": "Varsayılan",
-        "metadata": "Meta veriler"
+        "metadata": "Meta veriler",
+        "modelAliases": "Model takma adları",
+        "noModelAliases": "Model takma adı yapılandırılmamış"
       },
       "keyNotFoundDescription": "Bu bağlantıdaki ID'ye sahip bir anahtar yok. Silinmiş veya yeniden oluşturulmuş olabilir."
     },
@@ -3160,7 +3180,9 @@
         "teamPlaceholder": "Ekip seçin",
         "teamEmpty": "Ekip bulunamadı",
         "routerSettings": "Yönlendirici Ayarları",
-        "loggingSettings": "Günlük Kaydı Ayarları"
+        "loggingSettings": "Günlük Kaydı Ayarları",
+        "modelAliases": "Model takma adları",
+        "modelAliasesHint": "Özel bir model adını temel modelle eşleyin. Bu anahtarla yapılan isteklerde gerçek model adı yerine takma ad kullanılabilir."
       },
       "actions": {
         "cancel": "İptal",
@@ -3871,6 +3893,10 @@
       "selectMember": "Ekipten bir üye seçin",
       "noOtherMembers": "Bu ekipte başka üye yok",
       "selectTeamFirst": "Önce bir ekip seçin"
+    },
+    "sendInviteEmail": {
+      "label": "Anahtarı sahibine e-postayla gönder",
+      "tooltip": "Yeni anahtarı sahibinin e-posta adresine gönderir. Proxy'de e-posta bildirimleri ve kullanıcıda bir e-posta adresi ayarlanmış olmalıdır."
     }
   },
   "keyTeamHelpers": {
@@ -6389,6 +6415,14 @@
           "description": "Proxy yöneticilerinin, barındırılan bir URL'ye işaret etmek yerine Arayüz Teması logosunu, karanlık mod logosunu ve favicon'u yüklemesine olanak tanır. Yüklemeler, günlük kaydı için yapılandırılmış S3 bucket'ında saklanır.",
           "unavailable": "S3 günlük kaydı yapılandırılmadığı için yüklemeler henüz kullanılamıyor.",
           "managedByConfig": "Dağıtım yapılandırması tarafından yönetiliyor."
+        },
+        "disableBlogPosts": {
+          "label": "Blog yazılarını herkes için gizle",
+          "description": "Yeni neler var kartlarını, Güncellemeler akışını ve gezinmedeki Blog bağlantılarını yöneticiler dahil tüm kullanıcılar için gizler.",
+          "managedByConfig": "Dağıtım yapılandırması tarafından yönetiliyor."
+        },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "Genel AI Hub'da Agent Hub ve MCP Hub'ı göster"
         }
       },
       "moyai": {
@@ -7206,7 +7240,9 @@
       "disabledByConfig": "Proxy ayarlarında devre dışı.",
       "upgrade": "Enterprise'a Yükselt",
       "loadError": "İzleme ayarları yüklenemedi.",
-      "saveError": "İzleme ayarları kaydedilemedi. Tekrar deneyin."
+      "saveError": "İzleme ayarları kaydedilemedi. Tekrar deneyin.",
+      "promptCache": "İstem önbelleği uyarıları",
+      "promptCacheDescription": "Bir Anthropic dağıtımı daha önce kullandığı istem önbelleğini okumayı veya yazmayı bıraktığında uyar. Redis gerekir; uygulanması bir dakika sürebilir."
     },
     "bulk": {
       "resolve": "Tümünü çöz",
@@ -7648,7 +7684,8 @@
         "mcpServers": "Bu gruba atanmış MCP sunucusu yok",
         "agents": "Bu gruba atanmış ajan yok",
         "skills": "Bu gruba atanmış yetenek yok",
-        "vectorStores": "Bu gruba atanmış vektör deposu yok"
+        "vectorStores": "Bu gruba atanmış vektör deposu yok",
+        "mcpServersBlocked": "Bu grubun izin verdiği tüm MCP sunucuları silindi. Yeni sunucu ekleyene kadar grup hiçbir MCP sunucusuna izin vermez."
       },
       "toolPermissions": {
         "label": "MCP araç izinleri",
@@ -7747,7 +7784,9 @@
         "outageAlerts": "Kesinti Uyarıları",
         "regionOutageAlerts": "Bölge Kesintisi Uyarıları",
         "modelDeprecationWarnings": "Model Kullanımdan Kaldırma Uyarıları",
-        "performanceAlerts": "Performans Uyarıları"
+        "performanceAlerts": "Performans Uyarıları",
+        "serviceAlerts": "Hizmet uyarıları (trafik artışları, başarısız istekler ve yavaş yanıtların günlük özeti)",
+        "spendAlerts": "Harcama uyarıları (harcama artışları ve istem önbelleği isabet etmeme durumlarının günlük özeti)"
       },
       "enterpriseFeature": "✨ Enterprise Özelliği",
       "saveChanges": "Değişiklikleri Kaydet",
@@ -7893,7 +7932,8 @@
       "storage": {
         "inDb": "Veritabanında",
         "inConfig": "Yapılandırmada",
-        "notSet": "Ayarlanmadı"
+        "notSet": "Ayarlanmadı",
+        "default": "Varsayılan"
       },
       "resetField": "{{field}} sıfırla",
       "submit": "Ayarları Güncelle",
@@ -8962,10 +9002,8 @@
       "step1Title": "Hub için MCP Sunucularını Seçin",
       "selectAll": "Tümünü Seç",
       "description": "Herkese açık hub'da yayımlanacak MCP sunucularının tam listesini seçin. Bir sunucuyu bu listeden kaldırmak için işaretini kaldırın veya listeyi temizlemek için tümünün işaretini kaldırın. Kimlik doğrulama ve erişim izinleri yine geçerlidir",
-      "legacyNote": "Eski mod, herkese açık IP erişimi etkin olan sunucuları da listeler. Yalnızca yayın listesini kullanmak için yapılandırmanızda public_mcp_hub_strict_whitelist değerini true olarak ayarlayın",
       "noServers": "Kullanılabilir MCP sunucusu yok.",
       "publishServer": "{{name}} sunucusunu yayımla",
-      "listedLegacy": "Eski mod tarafından listelendi",
       "listed": "Listelendi",
       "statusUnknown": "bilinmiyor",
       "moreTools": "+{{extra}} daha",
@@ -9084,7 +9122,17 @@
       "clearAll": "Tümünü temizle",
       "loadingSkills": "Beceriler yükleniyor…",
       "skillCount_one": "{{count}} beceri",
-      "skillCount_other": "{{count}} beceri"
+      "skillCount_other": "{{count}} beceri",
+      "agentsDescription": "Bu ağ geçidi üzerinden çağırabileceğiniz ajanları bulun.",
+      "mcpDescription": "Bu ağ geçidine bağlayabileceğiniz MCP sunucularını bulun.",
+      "agent": "Ajan",
+      "mcpServer": "MCP sunucusu",
+      "allSkillTags": "Tüm beceri etiketleri",
+      "allTransports": "Tüm taşıma türleri",
+      "agentCount_one": "{{count}} ajan",
+      "agentCount_other": "{{count}} ajan",
+      "mcpServerCount_one": "{{count}} MCP sunucusu",
+      "mcpServerCount_other": "{{count}} MCP sunucusu"
     },
     "modelHubPage": {
       "loading": "Yükleniyor..."
@@ -9319,7 +9367,8 @@
       "connect": "Bir istemci bağlayın"
     },
     "resourcePane": {
-      "search": "{{noun}} ara"
+      "search": "{{noun}} ara",
+      "ambiguous": "“{{name}}” adını kullanan birden fazla kayıt var. Bu iletişim kutusunu kapatıp listeden birini seçin."
     },
     "agentsPane": {
       "noun": "ajan",
@@ -13861,7 +13910,10 @@
       "tooltipLabel": "Logo hakkında",
       "tooltip": "Bilinen bir logo seçin veya herhangi bir görselin URL'sini yapıştırın. Logo, yönetici ve sohbet sayfalarında gösterilir.",
       "selectedLabel": "Seçili",
-      "customUrlPlaceholder": "Veya özel bir logo URL'si yapıştırın..."
+      "customUrlPlaceholder": "Veya özel bir logo URL'si yapıştırın...",
+      "upload": "Görsel yükle",
+      "uploaded": "Görsel yüklendi",
+      "uploadError": "Bu görsel yüklenemedi. En fazla 2 MB boyutunda PNG, JPEG veya WebP seçin."
     },
     "permissionManagement": {
       "title": "İzin Yönetimi / Erişim Denetimi",
@@ -15682,7 +15734,8 @@
         "errorCode": "Hata Kodu:",
         "errorMessage": "Mesaj:",
         "tags": "Etiketler",
-        "maskedCount": "{{count}} maskelendi"
+        "maskedCount": "{{count}} maskelendi",
+        "providerSpecificFields": "Sağlayıcı ayrıntıları:"
       },
       "metrics": {
         "secondsSuffix": " sn",
@@ -16052,7 +16105,10 @@
           "type": "Tür",
           "description": "Açıklama"
         },
-        "calledWith": "Çağrı Argümanları"
+        "calledWith": "Çağrı Argümanları",
+        "webSearch": "Web araması",
+        "summaryWithUnattributedSearch": "{{provided}} sağlandı, {{called}} çağrıldığı doğrulandı · Web araması yapıldı",
+        "unattributedCall": "hangi araca ait olduğu belirlenemeyen çağrı"
       },
       "realtime": {
         "unknownStatus": "bilinmiyor",
@@ -16497,80 +16553,6 @@
     "placeholder": "Politikaları seçin (üretim veya yayımlanmış sürümler)"
   },
   "usage": {
-    "wrapped": {
-      "open": "LiteLLM Wrapped",
-      "announcement": "{{year}} Wrapped'inizi görün",
-      "homeBadge": "Yeni",
-      "banner": {
-        "description": "Gateway'inizin yılını isteklerle, modellerle ve daha fazlasıyla yeniden keşfedin.",
-        "open": "Wrapped'i Aç",
-        "dismiss": "Kapat"
-      },
-      "release": "v{{version}} yüklendi",
-      "version": "v{{version}}",
-      "cardTitle": "Benim {{year}} Yılım",
-      "insights": {
-        "growth": "İstek büyümesi",
-        "growthMonths": "{{first}} - {{last}}",
-        "tool": "En çok kullanılan yapay zekâ aracı",
-        "multiple": "{{value}}×",
-        "cacheBaseline": "tahmini önbellek öncesi harcamanın"
-      },
-      "title": "Gateway'inizin {{year}} yılı, özetlendi.",
-      "description": "Ekibinizin bu yıl bu LiteLLM gateway'i üzerinden neleri yönlendirdiğini görün. İstatistiklerinizi paylaşın veya özeti indirin.",
-      "share": {
-        "linkedIn": "LinkedIn'de paylaş",
-        "x": "X'te paylaş",
-        "tokensText": "{{year}} LiteLLM Wrapped'im: {{requests}} istek ve {{value}} token.",
-        "spendText": "{{year}} LiteLLM Wrapped'im: {{requests}} istek ve {{value}} harcama."
-      },
-      "releaseNotes": "Sürüm notlarını okuyun",
-      "download": "PNG İndir",
-      "downloading": "PNG indiriliyor",
-      "downloadFailed": "Görsel indirilemedi. Tekrar deneyin.",
-      "metric": {
-        "label": "Özet metriği",
-        "spend": "Harcama"
-      },
-      "close": "Kapat",
-      "requests": "İstekler",
-      "tokens": "Token'lar",
-      "routed": "LiteLLM üzerinden yönlendirildi",
-      "topModel": "En çok kullanılan model",
-      "topAgents": "İsteklere göre en çok kullanılan ajanlar",
-      "topClients": "İsteklere göre en çok kullanılan istemciler",
-      "empty": "Bu yıl için henüz kullanım kaydedilmedi.",
-      "preparing": "Özetiniz hazırlanıyor",
-      "unavailable": "Özet kullanılamıyor",
-      "partial": "Kısmi özet. Bazı kullanımlar dahil edilemedi.",
-      "peakDay": "En yoğun gün",
-      "requestCount_one": "{{formatted}} istek",
-      "requestCount_other": "{{formatted}} istek",
-      "cacheSaved": "Önbellek tasarrufu",
-      "providers": "Sağlayıcılar",
-      "unattributed": "Atanmamış",
-      "modelsUsed": "Kullanılan modeller",
-      "busiestWeekday": "En yoğun hafta içi gün",
-      "totalSpend": "Toplam harcama",
-      "gatewayLevel": "Gateway seviyesi",
-      "monthlyRequests": "Aylara göre istekler",
-      "dailyRequests": "Günlere göre istekler",
-      "weekdays": {
-        "Monday": "Pazartesi",
-        "Tuesday": "Salı",
-        "Wednesday": "Çarşamba",
-        "Thursday": "Perşembe",
-        "Friday": "Cuma",
-        "Saturday": "Cumartesi",
-        "Sunday": "Pazar"
-      },
-      "levels": {
-        "active": "Aktif Gateway",
-        "single_model": "Model Uzmanı",
-        "multi_model": "Çok Modelli Maestro",
-        "multi_provider": "Çok Sağlayıcılı Maestro"
-      }
-    },
     "pageView": {
       "accessDenied": "Bu kullanım görünümüne erişiminiz yok",
       "linkCopied": "Bağlantı kopyalandı",
@@ -16930,7 +16912,8 @@
         "pydanticAi": "Ajan çerçevesi",
         "python": "Betikler ve HTTP istemcileri",
         "node": "Betikler ve HTTP istemcileri",
-        "customClient": "Özel istemci"
+        "customClient": "Özel istemci",
+        "moyai": "Ajan çalışma alanı ve orkestrasyonu"
       }
     },
     "errors": {
@@ -20950,7 +20933,8 @@
       "createdBy": {
         "definedInConfig": "Yapılandırmada tanımlı",
         "unknown": "Bilinmiyor",
-        "unknownDate": "Bilinmeyen tarih"
+        "unknownDate": "Bilinmeyen tarih",
+        "enterpriseFeature": "Kurumsal özellik"
       },
       "costs": {
         "perSecondTooltip": "1M token başına maliyet; /s, çıktının saniye başına maliyetidir",
@@ -21017,7 +21001,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Erişim grubu bütçesini yalnızca bir proxy yöneticisi değiştirebilir",
-        "slashInName": "Adında eğik çizgi bulunan bir gruba bütçe ayarlanamaz"
+        "unsafePathSegment": "Adında güvenli olmayan bir yol bölümü bulunan gruba bütçe atanamaz"
       },
       "actions": {
         "open": "{{accessGroup}} için bütçe işlemlerini aç",
@@ -21548,6 +21532,15 @@
       },
       "team": {
         "label": "Ekip"
+      },
+      "longContextInputCost": {
+        "label": "{{threshold}} belirtecin üzerindeki girdi maliyeti (1 milyon belirteç başına)"
+      },
+      "longContextOutputCost": {
+        "label": "{{threshold}} belirtecin üzerindeki çıktı maliyeti (1 milyon belirteç başına)"
+      },
+      "longContextCost": {
+        "placeholder": "Boş bırakılırsa maliyet haritasındaki değer kullanılır"
       }
     },
     "validation": {
@@ -21563,6 +21556,14 @@
     "actions": {
       "cancel": "İptal",
       "saveChanges": "Değişiklikleri Kaydet"
+    },
+    "customPricing": {
+      "label": "Özel fiyatlandırma",
+      "onDescription": "Burada belirlenen fiyatlar bu model için maliyet haritasını geçersiz kılar. Kapatıp kaydederek bu fiyatları temizleyin.",
+      "offDescription": "Bu model maliyet haritasındaki fiyatları kullanıyor. Kendi fiyatlarınızı belirlemek için açın.",
+      "warningTitle": "Özel fiyatlandırma önerilmez",
+      "warning": "Özel fiyat belirlemek risklidir; sorumluluk size aittir. Bunun yerine maliyet haritasını kullanıp düzenli olarak yenilemenizi öneririz. Ağınız dış bağlantılara izin vermiyorsa <docs/> sayfasına bakın. Maliyet haritası yenilendiğinde özel fiyatlar sabit kalır.",
+      "customBadge": "Özel"
     }
   },
   "modelInfoView": {
@@ -22035,7 +22036,8 @@
         "resetBudgetDescription": "Varsayılan bütçenin ne sıklıkla sıfırlanacağı",
         "models": "Varsayılan Modeller",
         "modelsDescription": "Yeni kullanıcıların erişebileceği modeller",
-        "teams": "Varsayılan Ekipler"
+        "teams": "Varsayılan Ekipler",
+        "maxParallelRequestsDescription": "Yeni kullanıcılar için varsayılan en yüksek eşzamanlı istek sayısı"
       },
       "teams": {
         "description": "Yeni kullanıcılar bu ekiplere eklenir. Yalnızca zaten var olan ekipler seçilebilir.",
@@ -22267,7 +22269,8 @@
     "editView": {
       "errors": {
         "rateLimit": "Negatif olmayan bir tam sayı girin veya sınırsız için boş bırakın",
-        "budgetRequired": "Lütfen bir bütçe girin veya Sınırsız Bütçe'yi seçin"
+        "budgetRequired": "Lütfen bir bütçe girin veya Sınırsız Bütçe'yi seçin",
+        "maxParallelRequests": "2147483647 veya daha küçük bir değer girin"
       },
       "modelOptions": {
         "allProxyModels": "Tüm Proxy Modelleri",
@@ -22298,7 +22301,8 @@
         "metadataPlaceholder": "Meta veriyi JSON olarak girin",
         "mcpServers": "MCP Sunucuları / Erişim Grupları",
         "mcpServersHint": "Bu kullanıcının hangi MCP sunucularına, erişim gruplarına ve araçlara ulaşabileceğini sınırlar. Kullanıcının sahip olduğu her anahtar bu kümeyle sınırlıdır.",
-        "mcpServersPlaceholder": "MCP sunucularını veya erişim gruplarını seçin (isteğe bağlı)"
+        "mcpServersPlaceholder": "MCP sunucularını veya erişim gruplarını seçin (isteğe bağlı)",
+        "maxParallelRequests": "En fazla eşzamanlı istek"
       },
       "actions": {
         "cancel": "İptal",
@@ -22930,5 +22934,24 @@
       "findProblems": "Düzeltilmesi gerekenleri bulun",
       "nextRun": "Sonraki çalıştırma için içgörüler"
     }
+  },
+  "modelRuntimePricing": {
+    "title": "Çalışma zamanı fiyatlandırması",
+    "description": "Bu proxy'nin model çağrıları için faturalandırdığı fiyatlar; çalışan maliyet hesabından alınır.",
+    "billedFromDeployment": "Bu model kendi fiyatlarını belirliyor. Boş bıraktığı alanlar {{row}} maliyet haritası satırından alınır; bu tabloda bulunmayan bir oran için 0 $ faturalandırılır.",
+    "billedFromPtu": "Bu model, sağlanan aktarım kapasitesi (PTU) için sabit saatlik ücret alır; belirteç başına fiyatlar uygulanmaz. Azure'ın kullandıkça öde kapasitesine aktardığı bir çağrı yine belirteç başına ücretlendirilir.",
+    "ptuHourlyRate": "PTU başına saatte ${{cost}}",
+    "ptuNotBilled": "Bu model PTU alanlarını tanımlıyor ancak bunlar ücretlendirilmez: PTU maliyet ilişkilendirmesi kapalı veya PTU yapılandırması eksik. Aşağıdaki belirteç başına fiyatlar geçerlidir.",
+    "billedFromCostMap": "{{row}} maliyet haritası satırından ücretlendirilir.",
+    "requestDependent": "Sağlayıcının yanıtta bildirdiği modele, bölgeye veya hizmet katmanına göre satır değişebilir.",
+    "providerCostBeatsCustomPrice": "Sağlayıcı yanıtta toplam maliyet döndürdüğünde, görüntü ve video çağrıları hariç bu fiyatlar yerine toplam maliyet faturalandırılır. Bu fiyatları kullanmak için litellm_settings altında custom_pricing_overrides_provider_returned_cost: true ayarlayın.",
+    "providerCostBeatsListedPrice": "Sağlayıcı yanıtta toplam maliyet döndürdüğünde bu fiyatlar yerine toplam maliyet faturalandırılır.",
+    "unresolved": "Bu model için çağrıdan önce çözümlenebilecek bir fiyat yok. Çağrılar, yanıtın belirttiği maliyet haritası satırından veya hiçbir satırda fiyat yoksa 0 $ üzerinden faturalandırılır.",
+    "baseModel": "base_model: {{value}}",
+    "pricingProvider": "pricing_provider: {{value}}",
+    "field": "Alan",
+    "price": "Fiyat",
+    "source": "Kaynak",
+    "sourceCostMap": "Maliyet haritası ({{row}})"
   }
 }
