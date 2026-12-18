@@ -1448,3 +1448,20 @@ describe("team member add error messages", () => {
     await expect(addMember()).rejects.toThrow(fallback);
   });
 });
+
+describe("patchAgentCall", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it("rejects with the backend's reason for a refused update", async () => {
+    const reason = "Agent with name support-agent already exists";
+    global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: reason }), { status: 400 }));
+
+    await expect(Networking.patchAgentCall("token", "agent-1", { agent_name: "support-agent" })).rejects.toThrow(
+      reason,
+    );
+  });
+});

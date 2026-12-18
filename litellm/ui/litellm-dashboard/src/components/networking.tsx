@@ -5883,7 +5883,7 @@ export const patchAgentCall = async (
     if (!response.ok) {
       const errorData = await response.text();
       handleError(errorData);
-      throw new Error("Failed to patch agent");
+      throw new Error(errorData);
     }
 
     const data = await response.json();
