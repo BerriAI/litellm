@@ -633,6 +633,38 @@ async def test_session_reuse_integration():
     await client2.close()
 
 
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_session():
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+        first_client_again: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+
+        assert second_client.shared_session is second_session, "second caller was handed the first caller's session"
+        assert first_client.shared_session is first_session
+        assert first_client_again is first_client, "a repeat call with the same session must reuse its cached client"
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    other_keepalive: Final = float(AIOHTTP_KEEPALIVE_TIMEOUT) + 15
+    async with (
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as first_session,
+        ClientSession(connector=TCPConnector(keepalive_timeout=other_keepalive)) as second_session,
+    ):
+        first_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=first_session)
+        second_client: Final = get_async_httpx_client(llm_provider=LlmProviders.GROQ, shared_session=second_session)
+
+        assert second_client is first_client, "sessions litellm will not send on must not each build a new client"
+
+
 @pytest.mark.parametrize(
     "env_curve,litellm_curve,expected_curve,should_call",
     [
