@@ -20,6 +20,7 @@ from litellm.proxy._experimental.mcp_server.oauth_identity_binding import (
 )
 from litellm.proxy._experimental.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    validate_mcp_oauth_endpoint,
 )
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
@@ -2284,11 +2285,13 @@ async def refresh_user_oauth_token(
             "refresh_token": refresh_token,
             **token_request.body,
         }
+        await validate_mcp_oauth_endpoint(token_url, server, "token")
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
         response: Final = await async_client.post(
             token_url,
             headers={"Accept": "application/json", **token_request.headers},
             data=token_data,
+            follow_redirects=False,
         )
         response.raise_for_status()
         body: Final[_OAuthTokenRefreshResponse] = response.json()

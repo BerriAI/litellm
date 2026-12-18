@@ -34,7 +34,7 @@ def _client_raising_4xx(body: object):
             raise httpx.HTTPStatusError("bad request", request=request, response=response)
 
     class _Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, follow_redirects=None):
             return _Resp()
 
     return _Client()
@@ -66,7 +66,7 @@ async def test_post_parses_json_body_on_success():
             return {"access_token": "x", "expires_in": 60}
 
     class _Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, follow_redirects=None):
             return _Resp()
 
     with patch(_HTTP_CLIENT, return_value=_Client()):
@@ -110,7 +110,7 @@ async def test_post_returns_none_on_non_object_json(payload):
             return payload
 
     class _Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, follow_redirects=None):
             return _Resp()
 
     with patch(_HTTP_CLIENT, return_value=_Client()):
@@ -151,3 +151,23 @@ async def test_post_gateway_fault_still_wins_when_claims_are_present():
     with patch(_HTTP_CLIENT, return_value=_client_raising_4xx(body)):
         with pytest.raises(TokenExchangeClientError):
             await _post_exchange_endpoint("https://idp/token", {"grant_type": "x"}, {})
+
+
+@pytest.mark.asyncio
+async def test_post_exchange_endpoint_blocks_ssrf_and_disables_redirects():
+    from unittest.mock import AsyncMock, MagicMock
+
+    mock_client = AsyncMock()
+    with patch(_HTTP_CLIENT, return_value=mock_client):
+        blocked = await _post_exchange_endpoint("http://169.254.169.254/latest/meta-data/", {"grant_type": "x"}, {})
+    assert blocked is None
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.json.return_value = {"access_token": "obo-tok", "expires_in": 60}
+    mock_client.post.return_value = ok_resp
+    with patch(_HTTP_CLIENT, return_value=mock_client):
+        allowed = await _post_exchange_endpoint("https://idp.example.com/token", {"grant_type": "x"}, {})
+    assert allowed == {"access_token": "obo-tok", "expires_in": 60}
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

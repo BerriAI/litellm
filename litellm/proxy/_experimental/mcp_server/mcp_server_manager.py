@@ -84,7 +84,7 @@ from litellm.experimental_mcp_client.client import (
 from litellm.integrations.custom_guardrail import (
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage] - the same bridge @log_guardrail_information uses; reimplementing it here would fork the metadata-key logic
 )
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get
+from litellm.litellm_core_utils.url_utils import SSRFError, _origin_of, async_safe_get
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
@@ -121,6 +121,7 @@ from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: F401  
     get_byok_www_authenticate,
     needs_cimd_discovery,
     redact_mcp_resource_url,
+    validate_discovered_oauth_endpoint,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials import (
     Error,
@@ -762,6 +763,23 @@ def _normalized_authorize_endpoint(url: str) -> str:
     ``https://IDP.example.com:443/authorize/`` and ``https://idp.example.com/authorize`` are the same
     identity, while query, fragment and a trailing slash are dropped."""
     return canonicalize_url_identity(url)
+
+
+async def _without_refused_endpoints(
+    metadata: MCPOAuthMetadata | None, approved_origin: tuple[str, str, int] | None
+) -> MCPOAuthMetadata | None:
+    if metadata is None:
+        return None
+    refused: Final[dict[str, None]] = {}  # mutable-ok: collects the fields to blank
+    for field, url in (("token_url", metadata.token_url), ("registration_url", metadata.registration_url)):
+        if not url:
+            continue
+        try:
+            await validate_discovered_oauth_endpoint(url, approved_origin)
+        except SSRFError as exc:
+            verbose_logger.warning("MCP OAuth discovery: discarding the discovered %s: %s", field, exc)
+            refused[field] = None
+    return metadata.model_copy(update=refused) if refused else metadata
 
 
 def _issuer_matches(claimed_issuer: object, configured_issuer: str) -> bool:
@@ -2158,14 +2176,17 @@ class MCPServerManager:
             manual_authorization_url=manual_authorization_url,
             manual_token_url=manual_token_url,
         )
-        metadata: Final = await (
-            self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
-            if use_issuer_anchor and manual_issuer is not None
-            else self._descovery_metadata(
-                server_url=server.url or "",
-                allow_origin_fallback=is_discovery_auth_type,
-                warn_when_no_metadata=warn_on_empty_discovery,
-            )
+        metadata: Final = await _without_refused_endpoints(
+            await (
+                self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
+                if use_issuer_anchor and manual_issuer is not None
+                else self._descovery_metadata(
+                    server_url=server.url or "",
+                    allow_origin_fallback=is_discovery_auth_type,
+                    warn_when_no_metadata=warn_on_empty_discovery,
+                )
+            ),
+            server.registered_oauth_origin,
         )
         if use_issuer_anchor:
             return metadata
@@ -2694,6 +2715,11 @@ class MCPServerManager:
                     allow_origin_fallback=is_discovery_auth_type,
                     warn_when_no_metadata=warn_on_empty_discovery,
                 )
+            oauth_origin_source = manual_issuer if (use_issuer_anchor and manual_issuer) else server_url
+            registered_oauth_origin = (
+                _origin_of(oauth_origin_source, allow_userinfo=True) if oauth_origin_source else None
+            )
+            mcp_oauth_metadata = await _without_refused_endpoints(mcp_oauth_metadata, registered_oauth_origin)
 
             if use_issuer_anchor:
                 gated_oauth_metadata = mcp_oauth_metadata
@@ -2811,6 +2837,8 @@ class MCPServerManager:
                 configured_authorization_url=configured_authorization_url,
                 configured_token_url=configured_token_url,
                 configured_registration_url=configured_registration_url,
+                registered_oauth_origin=registered_oauth_origin,
+                oauth_endpoints_from_config=True,
                 token_endpoint_auth_method=server_config.get("token_endpoint_auth_method", None),
                 # TODO: utility fn the default values
                 transport=server_config.get("transport", MCPTransport.http),
@@ -3222,6 +3250,7 @@ class MCPServerManager:
         credentials_are_encrypted: bool = True,
         env_vars_are_encrypted: bool | None = None,
         register_oauth_discovery: bool = True,
+        for_registry: bool = False,
     ) -> MCPServer:
         _mcp_info: Final[MCPInfo] = mcp_server.mcp_info or {}
         env_dict: Final = _deserialize_json_dict(getattr(mcp_server, "env", None))
@@ -3334,7 +3363,17 @@ class MCPServerManager:
             manual_registration_url,
             mcp_server.alias or mcp_server.server_name or mcp_server.server_id,
         )
-        gated_oauth_metadata, _ = await self._resolve_table_oauth_metadata(
+        oauth_origin_source: Final = manual_issuer if (use_issuer_anchor and manual_issuer) else server_url
+        registered_oauth_origin: Final = (
+            _origin_of(oauth_origin_source, allow_userinfo=True)
+            if for_registry
+            and oauth_origin_source
+            and mcp_server.approval_status == "active"
+            and mcp_server.submitted_by is None
+            and mcp_server.submitted_at is None
+            else None
+        )
+        discovered_oauth_metadata, _ = await self._resolve_table_oauth_metadata(
             mcp_server=mcp_server,
             auth_type=auth_type,
             server_url=server_url,
@@ -3345,6 +3384,9 @@ class MCPServerManager:
             use_issuer_anchor=use_issuer_anchor,
             scopes=scopes,
             token_exchange_endpoint=token_exchange_endpoint,
+        )
+        gated_oauth_metadata: Final = await _without_refused_endpoints(
+            discovered_oauth_metadata, registered_oauth_origin
         )
 
         resolved_scopes: Final = scopes or (gated_oauth_metadata.scopes if gated_oauth_metadata else None)
@@ -3364,6 +3406,7 @@ class MCPServerManager:
             alias=getattr(mcp_server, "alias", None),
             server_name=getattr(mcp_server, "server_name", None),
             url=mcp_server.url,
+            registered_oauth_origin=registered_oauth_origin,
             spec_path=getattr(mcp_server, "spec_path", None),
             transport=cast(MCPTransportType, mcp_server.transport),
             auth_type=auth_type,
@@ -3504,7 +3547,9 @@ class MCPServerManager:
                 # Re-decrypting plaintext would zero the values, so build with
                 # env_vars_are_encrypted=False.
                 self.warn_if_newly_blocked_stdio(mcp_server, None)
-                new_server: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
+                new_server: Final = await self.build_mcp_server_from_table(
+                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
@@ -3534,7 +3579,9 @@ class MCPServerManager:
             if mcp_server.server_id in self.registry:
                 # See add_server: db.py helpers already decrypted env var
                 # values, so don't decrypt them a second time here.
-                new_server: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
+                new_server: Final = await self.build_mcp_server_from_table(
+                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                )
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.
                 existing_prefix: Final = self.registry[mcp_server.server_id].short_prefix
@@ -7615,9 +7662,9 @@ class MCPServerManager:
             args=getattr(server, "args", None) or [],
             env=getattr(server, "env", None) or {},
             issuer=server.issuer,
-            authorization_url=server.configured_authorization_url or server.authorization_url,
-            token_url=server.configured_token_url or server.token_url,
-            registration_url=server.configured_registration_url or server.registration_url,
+            authorization_url=server.configured_authorization_url,
+            token_url=server.configured_token_url,
+            registration_url=server.configured_registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
@@ -7732,9 +7779,9 @@ class MCPServerManager:
             args=getattr(server, "args", None) or [],
             env=getattr(server, "env", None) or {},
             issuer=server.issuer,
-            authorization_url=server.configured_authorization_url or server.authorization_url,
-            token_url=server.configured_token_url or server.token_url,
-            registration_url=server.configured_registration_url or server.registration_url,
+            authorization_url=server.configured_authorization_url,
+            token_url=server.configured_token_url,
+            registration_url=server.configured_registration_url,
             oauth2_flow=server.oauth2_flow,
             token_exchange_endpoint=server.token_exchange_endpoint,
             audience=server.audience,

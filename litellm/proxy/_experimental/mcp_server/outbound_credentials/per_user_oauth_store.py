@@ -110,6 +110,9 @@ async def _persist_credential(
 async def _post_token_endpoint(
     url: str, form: dict[str, str], headers: dict[str, str]
 ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
+    from litellm.litellm_core_utils.url_utils import (  # noqa: PLC0415
+        async_validate_outbound_url,
+    )
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
     )
@@ -118,8 +121,11 @@ async def _post_token_endpoint(
     provider: Final = httpxSpecialProvider.Oauth2Check
     request_headers: Final = {"Accept": "application/json", **headers}
     try:
+        await async_validate_outbound_url(url)
         client: Final = get_async_httpx_client(llm_provider=provider)  # pyright: ignore
-        response: Final = await client.post(url, headers=request_headers, data=form)  # pyright: ignore
+        response: Final = await client.post(  # pyright: ignore
+            url, headers=request_headers, data=form, follow_redirects=False
+        )
         response.raise_for_status()  # pyright: ignore
     except httpx.HTTPStatusError as exc:
         verbose_logger.warning("MCP OAuth refresh token endpoint returned HTTP %s", exc.response.status_code)

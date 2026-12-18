@@ -885,3 +885,138 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/token",
+        "http://[::1]:8080/token",
+        "http://[::ffff:127.0.0.1]/token",
+        "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+        "http://0.0.0.0/token",
+        "http://[::]/token",
+        "http://localhost/token",
+        "http://10.0.0.1/token",
+        "http://172.16.0.1/token",
+        "http://192.168.1.1/token",
+        "http://240.0.0.1/token",
+        "http://224.0.0.1/token",
+        "file:///etc/passwd",
+        "ftp://idp.example.com/token",
+        "gopher://127.0.0.1:6379/",
+        "http:///token",
+        "",
+        "http://public.example@127.0.0.1/token",
+        "https://user:pass@idp.example.com/token",
+    ],
+)
+def test_validate_outbound_url_blocks_ssrf_vectors(blocked_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+
+    def fake_getaddrinfo(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        if normalized == "localhost":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return [
+            (socket.AF_INET6 if ":" in normalized else socket.AF_INET, socket.SOCK_STREAM, 6, "", (normalized, port))
+        ]
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(SSRFError):
+        url_utils.validate_outbound_url(blocked_url)
+
+
+def test_validate_outbound_url_blocks_hostname_resolving_to_private_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", port))],
+    )
+    with pytest.raises(SSRFError):
+        url_utils.validate_outbound_url("https://rebind.attacker.example/oauth/token")
+
+
+def test_validate_outbound_url_allows_public_idp_and_opt_outs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    assert url_utils.validate_outbound_url("https://api.notion.com/v1/oauth/token") == ("93.184.216.34",)
+
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["keycloak.internal:8443"])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))],
+    )
+    assert (
+        url_utils.validate_outbound_url("https://keycloak.internal:8443/realms/main/protocol/openid-connect/token")
+        == ()
+    )
+
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    assert url_utils.validate_outbound_url("http://169.254.169.254/latest/meta-data/") == ()
+
+
+@pytest.mark.asyncio
+async def test_async_validate_outbound_url_blocks_private_and_allows_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    with pytest.raises(SSRFError):
+        await url_utils.async_validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    await url_utils.async_validate_outbound_url("https://login.microsoftonline.com/common/oauth2/v2.0/token")
+
+
+@pytest.mark.parametrize("bad_url", ["https://" + "a" * 64 + ".example/token", "https://a..b/token"])
+def test_malformed_hostname_labels_raise_ssrf_error(monkeypatch: pytest.MonkeyPatch, bad_url: str) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    with pytest.raises(SSRFError):
+        url_utils.validate_outbound_url(bad_url)
+    with pytest.raises(SSRFError):
+        validate_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    ("nat64_ip", "blocked"),
+    [
+        ("64:ff9b::93.184.216.34", False),  # public IPv4 via DNS64/NAT64
+        ("64:ff9b::169.254.169.254", True),  # IMDS
+        ("64:ff9b::127.0.0.1", True),  # loopback
+        ("64:ff9b::10.0.0.1", True),  # RFC1918
+        ("64:ff9b::168.63.129.16", True),  # Azure Wire Server
+        ("64:ff9b:1::93.184.216.34", True),  # RFC 8215 local-use NAT64
+    ],
+)
+def test_nat64_unwraps_embedded_ipv4_address(
+    monkeypatch: pytest.MonkeyPatch,
+    nat64_ip: str,
+    blocked: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (nat64_ip, port, 0, 0))],
+    )
+    if blocked:
+        with pytest.raises(SSRFError):
+            url_utils.validate_outbound_url("https://idp.example/oauth/token")
+    else:
+        url_utils.validate_outbound_url("https://idp.example/oauth/token")

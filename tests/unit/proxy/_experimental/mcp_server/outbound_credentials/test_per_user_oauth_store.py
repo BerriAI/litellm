@@ -522,11 +522,13 @@ async def test_token_endpoint_success_is_typed_with_the_json_body(monkeypatch):
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenSuccess
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenSuccess,
+    )
     from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, *, follow_redirects):
             request = httpx.Request("POST", url)
             return httpx.Response(200, json={"access_token": "new"}, request=request)
 
@@ -541,11 +543,13 @@ async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkey
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenDenied,
+    )
     from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, *, follow_redirects):
             request = httpx.Request("POST", url)
             response = httpx.Response(400, json={"error": "invalid_grant"}, request=request)
             response.raise_for_status()
@@ -560,11 +564,13 @@ async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkey
 @pytest.mark.asyncio
 async def test_token_endpoint_transport_failure_is_typed_unreachable(monkeypatch):
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenUnreachable
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenUnreachable,
+    )
     from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, *, follow_redirects):
             raise TimeoutError("connect timed out")
 
     monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
@@ -579,11 +585,13 @@ async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, ra
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenDenied,
+    )
     from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, *, follow_redirects):
             request = httpx.Request("POST", url)
             return httpx.Response(200, content=raw_body, request=request)
 
@@ -597,7 +605,9 @@ async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, ra
 
 def test_redis_availability_reads_the_shared_usage_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _redis_cache_is_available
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import (
+        _redis_cache_is_available,
+    )
 
     monkeypatch.setattr(proxy_server, "redis_usage_cache", object())
     assert _redis_cache_is_available() is True
@@ -828,3 +838,34 @@ async def test_lazy_store_peek_enforces_identity_binding_and_invalidates_mismatc
     )
     assert await store.peek("alice", "srv") is None
     assert invalidated == [("alice", "srv")]
+
+
+@pytest.mark.asyncio
+async def test_post_token_endpoint_blocks_ssrf_url_and_disables_redirects(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy._experimental.mcp_server.outbound_credentials import per_user_oauth_store as module
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenSuccess,
+        AuthorizationCodeTokenUnreachable,
+    )
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **_: mock_client)
+
+    blocked = await module._post_token_endpoint("http://169.254.169.254/latest/meta-data/", {}, {})
+    assert isinstance(blocked, AuthorizationCodeTokenUnreachable)
+    mock_client.post.assert_not_called()
+
+    endpoint = "https://idp.example.com/oauth/token"
+    mock_client.post.return_value = httpx.Response(
+        200, json={"access_token": "fresh-tok"}, request=httpx.Request("POST", endpoint)
+    )
+
+    allowed = await module._post_token_endpoint(endpoint, {}, {})
+    assert isinstance(allowed, AuthorizationCodeTokenSuccess)
+    assert allowed.body == {"access_token": "fresh-tok"}
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

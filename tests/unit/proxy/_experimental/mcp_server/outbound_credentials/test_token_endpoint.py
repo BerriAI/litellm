@@ -482,3 +482,32 @@ async def test_cache_does_not_store_a_failed_compute():
     assert isinstance(first, Error)
     assert isinstance(second, Ok) and second.ok == "recovered"
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_client_blocks_ssrf_and_disables_redirects():
+    mock_client = AsyncMock()
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        blocked = await TokenEndpointClient().fetch(
+            "http://169.254.169.254/latest/meta-data/",
+            _CLIENT_ID,
+            {"grant_type": "client_credentials"},
+            ClientSecretAuth(client_secret=SecretStr("s")),
+        )
+    assert isinstance(blocked, Error)
+    assert blocked.error.tag == "upstream_unavailable"
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.json.return_value = {"access_token": "minted", "expires_in": 60}
+    mock_client.post.return_value = ok_resp
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        allowed = await TokenEndpointClient().fetch(
+            _ENDPOINT,
+            _CLIENT_ID,
+            {"grant_type": "client_credentials"},
+            ClientSecretAuth(client_secret=SecretStr("s")),
+        )
+    assert isinstance(allowed, Ok) and allowed.ok.access_token == "minted"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
