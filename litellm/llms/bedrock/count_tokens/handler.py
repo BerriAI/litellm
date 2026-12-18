@@ -122,7 +122,10 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
         Returns:
             Dictionary containing token count response
         """
-        problem: Final = self.count_tokens_request_problem(request_data)
+        deployment_model: Final = litellm_params.get("model")
+        problem: Final = self.count_tokens_request_problem(
+            request_data, resolved_model, deployment_model if isinstance(deployment_model, str) else resolved_model
+        )
         if problem is not None:
             raise BedrockCountTokensRequestError(problem)
         try:

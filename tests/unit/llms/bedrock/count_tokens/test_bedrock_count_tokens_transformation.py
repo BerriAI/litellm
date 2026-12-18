@@ -325,10 +325,37 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
             "model": "us.anthropic.claude-opus-4-8",
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}, {"content": "hi"}],
         },
+        {
+            "model": "us.anthropic.claude-opus-4-8",
+            "system": [{"type": "text", "text": "Be brief"}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "ok"}]},
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ok"},
+                        {"type": "text", "text": "hi", "content": [None]},
+                    ],
+                }
+            ],
+        },
+        {
+            "model": "us.anthropic.claude-opus-4-8",
+            "messages": [
+                {"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "content": [{"text": "ok"}]}}]},
+            ],
+        },
+        {
+            "model": "us.moonshotai.kimi-k3",
+            "system": [None],
+            "messages": [{"role": "user", "content": [None, {"type": "tool_result", "content": [None]}]}],
+        },
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):
-    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data) is None
+    model: Final = request_data["model"]
+
+    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data, model, model) is None
 
 
 def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_content():
@@ -342,7 +369,9 @@ def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_con
                     "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
                 },
             ],
-        }
+        },
+        "us.amazon.nova-pro-v1:0",
+        "bedrock/us.amazon.nova-pro-v1:0",
     )
 
     assert problem is not None

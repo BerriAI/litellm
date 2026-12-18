@@ -73,6 +73,58 @@ def count_tokens_messages_problem(messages: Sequence[JsonValue]) -> str | None:
     return next((problem for problem in problems if problem is not None), None)
 
 
+def _first_non_object(blocks: JsonValue) -> int | None:
+    items: Final = blocks if isinstance(blocks, list) else []
+    return next((position for position, block in enumerate(items) if not isinstance(block, dict)), None)
+
+
+def _tool_result_content(block: Mapping[str, JsonValue]) -> JsonValue:
+    if "type" not in block:
+        return _json_dict(block.get("toolResult")).get("content")
+    return block.get("content") if block.get("type") == "tool_result" else None
+
+
+def _tool_result_block_problem(index: int, block_index: int, block: Mapping[str, JsonValue]) -> str | None:
+    nested: Final = _first_non_object(_tool_result_content(block))
+    if nested is None:
+        return None
+    return (
+        f"Message {index} content block {block_index} is a tool result whose content block {nested} must be an object"
+    )
+
+
+def _block_problem(index: int, block_index: int, block: JsonValue) -> str | None:
+    if not isinstance(block, dict):
+        return f"Message {index} content block {block_index} must be an object"
+    return _tool_result_block_problem(index, block_index, block)
+
+
+def _content_block_problem(index: int, message: JsonValue) -> str | None:
+    content: Final = _json_dict(message).get("content")
+    blocks: Final = content if isinstance(content, list) else []
+    problems: Final = (_block_problem(index, block_index, block) for block_index, block in enumerate(blocks))
+    return next((problem for problem in problems if problem is not None), None)
+
+
+def _system_block_problem(system: JsonValue) -> str | None:
+    position: Final = _first_non_object(system)
+    return None if position is None else f"System block {position} must be an object"
+
+
+def _content_blocks_problem(messages: Sequence[JsonValue]) -> str | None:
+    problems: Final = (_content_block_problem(index, message) for index, message in enumerate(messages))
+    return next((problem for problem in problems if problem is not None), None)
+
+
+def _inference_validates_anthropic_blocks(resolved_model: str, deployment_model: str) -> bool:
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return (
+        is_claude_model_target("bedrock", resolved_model)
+        and BedrockModelInfo.get_bedrock_provider_config_for_messages_api(deployment_model) is not None
+    )
+
+
 def _sanitized_bedrock_tool_name(raw_name: JsonValue) -> str:
     name: Final = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name if isinstance(raw_name, str) else "")
     prefixed: Final = name if not name or name[0].isalpha() else f"t_{name}"
@@ -314,12 +366,21 @@ class BedrockCountTokensConfig(BaseAWSLLM):
 
         return {"input_tokens": input_tokens}
 
-    def count_tokens_request_problem(self, request_data: Mapping[str, JsonValue]) -> str | None:
+    def count_tokens_request_problem(
+        self, request_data: Mapping[str, JsonValue], resolved_model: str, deployment_model: str
+    ) -> str | None:
         if not request_data.get("model"):
             return "model parameter is required"
+        messages: Final = _json_list(request_data.get("messages"))
+        block_problem: Final = (
+            _system_block_problem(request_data.get("system")) or _content_blocks_problem(messages)
+            if _inference_validates_anthropic_blocks(resolved_model, deployment_model)
+            else None
+        )
+        if block_problem is not None:
+            return block_problem
         if self._detect_input_type(request_data) == "invokeModel":
             return "Request must contain content to count tokens" if len(request_data) <= 1 else None
-        messages: Final = _json_list(request_data.get("messages"))
         if not messages:
             return "messages parameter is required for Converse input"
         return count_tokens_messages_problem(messages)
