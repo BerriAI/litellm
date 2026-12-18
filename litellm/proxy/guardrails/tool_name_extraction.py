@@ -45,6 +45,8 @@ def _register_standalone_extractors() -> None:
         return
     STANDALONE_EXTRACTORS[CallTypes.generate_content.value] = _extract_generate_content_tool_names
     STANDALONE_EXTRACTORS[CallTypes.agenerate_content.value] = _extract_generate_content_tool_names
+    STANDALONE_EXTRACTORS[CallTypes.generate_content_stream.value] = _extract_generate_content_tool_names
+    STANDALONE_EXTRACTORS[CallTypes.agenerate_content_stream.value] = _extract_generate_content_tool_names
     STANDALONE_EXTRACTORS[CallTypes.call_mcp_tool.value] = _extract_mcp_tool_names
 
 
@@ -58,6 +60,8 @@ TOOL_CAPABLE_CALL_TYPES: Final = frozenset(
         CallTypes.anthropic_messages.value,
         CallTypes.generate_content.value,
         CallTypes.agenerate_content.value,
+        CallTypes.generate_content_stream.value,
+        CallTypes.agenerate_content_stream.value,
         CallTypes.call_mcp_tool.value,
     }
 )

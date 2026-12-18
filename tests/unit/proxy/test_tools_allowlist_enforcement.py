@@ -539,6 +539,50 @@ async def test_generate_content_allowed_declaration_passes_under_either_spelling
     )
 
 
+_STREAM_GENERATE_CONTENT_ROUTES: Final = (
+    "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+    "/models/gemini-2.5-flash:streamGenerateContent",
+)
+
+
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+def test_stream_generate_content_tools_extracted_under_either_spelling(route: str, key: str) -> None:
+    data: Final[dict[str, object]] = {"tools": [{key: [{"name": "schedule_meeting"}]}]}
+    assert extract_request_tool_names(route, data) == ["schedule_meeting"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_stream_generate_content_forbidden_declaration_raises_under_either_spelling(route: str, key: str) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "delete_db", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "delete_db" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_stream_generate_content_allowed_declaration_passes_under_either_spelling(route: str, key: str) -> None:
+    assert (
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "get_weather", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
+        )
+        is None
+    )
+
+
 def test_inline_openai_format_definition_yields_its_function_name() -> None:
     data: Final = {
         "messages": [
