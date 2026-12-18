@@ -6695,6 +6695,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         requester_metadata: dict[str, object] | None = None,
         response_cost: float | None = None,
         call_type: str | None = None,
+        price_is_known: bool | None = None,
     ):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
@@ -6717,6 +6718,8 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             kwargs["response_cost"] = response_cost
         if call_type is not None:
             kwargs["call_type"] = call_type
+        if price_is_known is not None:
+            kwargs["response_price_is_known"] = price_is_known
         start = datetime.utcnow()
         end = start + timedelta(seconds=1)
         otel._handle_success(kwargs, response_obj, start, end)
@@ -6742,6 +6745,11 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
 
     def test_zero_cost_of_a_read_charged_elsewhere_is_not_recorded(self):
         reader = self._record(None, response_cost=0.0, call_type="aget_responses")
+
+        self.assertEqual(self._cost_points(reader), [])
+
+    def test_zero_cost_of_a_call_whose_price_is_unknown_is_not_recorded(self):
+        reader = self._record(None, response_cost=0.0, price_is_known=False)
 
         self.assertEqual(self._cost_points(reader), [])
 

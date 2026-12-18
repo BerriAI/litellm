@@ -193,6 +193,7 @@ class _MetricKwargs(TypedDict, total=False):
     call_type: ReadOnly[str | None]
     litellm_params: ReadOnly[Mapping[str, object] | None]
     response_cost: ReadOnly[float | None]
+    response_price_is_known: ReadOnly[bool]
     completion_start_time: ReadOnly[datetime | float | str | None]
     api_call_start_time: ReadOnly[datetime | float | str | None]
     end_time: ReadOnly[datetime | float | str | None]
@@ -292,7 +293,12 @@ class GenAIMetricRecorder:
             self._record_token_usage(response_obj, common_attrs)
 
         cost: Final = kwargs.get("response_cost")
-        if cost is not None and not usage_is_replayed and not defers_batch_cost(kwargs, response_obj):
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)
+            or kwargs.get("response_price_is_known") is False
+        )
+        if cost is not None and not cost_is_not_this_calls:
             self._metrics.token_cost.record(cost, attributes=common_attrs)
 
         self._record_time_to_first_token(kwargs, common_attrs)

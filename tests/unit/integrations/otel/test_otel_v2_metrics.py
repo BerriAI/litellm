@@ -248,6 +248,84 @@ def test_cost_metric_records_the_batch_poll_that_settles_the_cost():
     assert [(dp.count, dp.sum) for dp in cost_points] == [(1, 0.0)]
 
 
+def test_cost_metric_is_skipped_when_zero_stands_for_an_unknown_price():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(response_cost=0.0, response_price_is_known=False)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [({}, []), ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, [(1, 0.0)])],
+    ids=["no price", "priced at zero"],
+)
+def test_cost_metric_of_a_real_call_tells_a_free_model_from_one_without_a_price(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, pricing: dict[str, float], expected: list[tuple[int, float]]
+):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "deployment",
+                "litellm_params": {
+                    "model": "openai/model-missing-from-the-cost-map",
+                    "api_key": "unused",
+                    "mock_response": "hello",
+                    **pricing,
+                },
+            }
+        ]
+    )
+
+    async def call() -> None:
+        response = await router.acompletion(
+            model="deployment", messages=[{"role": "user", "content": "hi"}], stream=stream
+        )
+        if stream:
+            async for _ in response:
+                pass
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    metrics = _metrics_by_name(reader)
+    assert OPERATION_DURATION in metrics
+    assert [(dp.count, dp.sum) for dp in metrics.get(TOKEN_COST, [])] == expected
+
+
+def test_cost_metric_records_a_call_priced_at_zero_by_its_own_arguments(monkeypatch: pytest.MonkeyPatch):
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(litellm, "callbacks", [_logger(reader, enable_metrics=True)])
+
+    async def call() -> None:
+        await litellm.acompletion(
+            model="openai/model-missing-from-the-cost-map",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="hello",
+            input_cost_per_token=0.0,
+            output_cost_per_token=0.0,
+        )
+        for _ in range(100):
+            if OPERATION_DURATION in _metrics_by_name(reader):
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(call())
+
+    assert [(dp.count, dp.sum) for dp in _metrics_by_name(reader).get(TOKEN_COST, [])] == [(1, 0.0)]
+
+
 def test_time_to_first_token_is_streaming_only():
     """time_to_first_token is gated on streaming: a non-streaming call emits the
     other five metrics but never that one."""

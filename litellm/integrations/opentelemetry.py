@@ -1947,8 +1947,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
         cost: Final = kwargs.get("response_cost")
-        cost_is_charged_elsewhere: Final = usage_is_replayed or defers_batch_cost(kwargs, response_obj)  # pyright: ignore[reportUnknownArgumentType]  # _record_metrics takes the untyped callback kwargs
-        if self._cost_histogram and cost is not None and not cost_is_charged_elsewhere:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)  # pyright: ignore[reportUnknownArgumentType]  # _record_metrics takes the untyped callback kwargs
+            or kwargs.get("response_price_is_known") is False  # pyright: ignore[reportUnknownMemberType]  # the untyped callback kwargs again
+        )
+        if self._cost_histogram and cost is not None and not cost_is_not_this_calls:
             self._cost_histogram.record(cost, attributes=common_attrs)
 
         # Record latency metrics (TTFT, TPOT, and Total Generation Time)
