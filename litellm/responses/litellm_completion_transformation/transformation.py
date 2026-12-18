@@ -159,8 +159,8 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStatus,
-    ToolChoice,
     ToolMessageContentPart,
     ValidChatCompletionMessageContentTypesLiteral,
 )
@@ -289,6 +289,13 @@ def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesR
     return _ECHOED_PARAMS_ADAPTER.validate_python(echoable)
 
 
+def echoed_reasoning(
+    request: Mapping[str, object],
+) -> dict[str, object] | None:  # mutable-ok: assigned to ResponsesAPIResponse.reasoning, a dict field
+    reasoning: Final = _echoable_request_params(request).get("reasoning")
+    return None if reasoning is None else {"effort": None, "summary": None, **reasoning}
+
+
 class _ToolCallStatusField(Protocol):
     def get(self, key: Literal["status"], /) -> Literal["in_progress", "completed", "incomplete"] | None: ...
 
@@ -366,7 +373,9 @@ _InputItemT = TypeVar("_InputItemT")
 _CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
 _TEXT_ADAPTER: Final = TypeAdapter(str)
-_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ToolChoice]] = TypeAdapter(ToolChoice)
+_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ResponsesAPIResponseToolChoice]] = TypeAdapter(
+    ResponsesAPIResponseToolChoice
+)
 
 
 def _tool_mapping(entry: object) -> Mapping[str, object] | None:
@@ -1348,7 +1357,8 @@ class ChatCompletionSession(TypedDict, total=False):
     replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
-    rebuilds exactly this path instead of the whole session."""
+    rebuilds exactly this path instead of the whole session. A lookup that found no turns names the turn it
+    continues, whose own path a follow-up reads once that turn is logged."""
 
 
 ########### End of Initialize Classes used for Responses API  ###########
@@ -1492,7 +1502,7 @@ class LiteLLMCompletionResponsesConfig:
         return tool_choice
 
     @staticmethod
-    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ToolChoice:
+    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         if tool_choice is None:
             return "auto"
         try:
@@ -1503,7 +1513,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_tool_choice_for_responses_api_response = transform_tool_choice_for_responses_api_response
 
     @staticmethod
-    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ToolChoice:
+    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         match tool_choice, LiteLLMCompletionResponsesConfig._transform_tool_choice(tool_choice):
             case {"type": "custom"}, {"function": {"name": str(custom_name)}}:
                 return ToolChoiceCustomParam(type="custom", name=custom_name)
@@ -4101,7 +4111,7 @@ class LiteLLMCompletionResponsesConfig:
             top_p=echoed.get("top_p"),
             max_output_tokens=echoed.get("max_output_tokens"),
             previous_response_id=echoed.get("previous_response_id"),
-            reasoning=echoed.get("reasoning"),
+            reasoning=echoed_reasoning(responses_api_request),
             status=(
                 LiteLLMCompletionResponsesConfig._responses_status_for_choice(choices[0]) if choices else "incomplete"
             ),

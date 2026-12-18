@@ -4,32 +4,10 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-_OPENAI_ASSISTANTS_SDK_TYPES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
-    {
-        "AssistantEventHandler": ("openai.lib.streaming._assistants", "AssistantEventHandler"),
-        "AssistantStreamManager": ("openai.lib.streaming._assistants", "AssistantStreamManager"),
-        "AsyncAssistantEventHandler": ("openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
-        "AsyncAssistantStreamManager": ("openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
-        "Assistant": ("openai.types.beta.assistant", "Assistant"),
-        "AssistantToolParam": ("openai.types.beta.assistant_tool_param", "AssistantToolParam"),
-        "OpenAICreateThreadParamsMessage": ("openai.types.beta.thread_create_params", "Message"),
-        "OpenAIMessage": ("openai.types.beta.threads.message", "Message"),
-        "MessageContent": ("openai.types.beta.threads.message_content", "MessageContent"),
-        "Run": ("openai.types.beta.threads.run", "Run"),
-    }
-)
-_OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
-    {
-        **_OPENAI_ASSISTANTS_SDK_TYPES,
-        "AssistantDeleted": ("openai.types.beta.assistant_deleted", "AssistantDeleted"),
-    }
-)
-
 LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingProxyType(
     {
         "litellm": MappingProxyType(
             {
-                **_OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
                 "completion_cost": (".cost.entry", "completion_cost"),
                 "Router": (".router", "Router"),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
@@ -94,7 +72,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "cost_per_token": (".cost.dispatch", "cost_per_token"),
                 "response_cost_calculator": (".cost.entry", "response_cost_calculator"),
                 "Logging": ("litellm.litellm_core_utils.litellm_logging", "Logging"),
-                "modify_integration": ("litellm.litellm_core_utils.litellm_logging", "modify_integration"),
                 "run_server": ("litellm.proxy.proxy_cli", "run_server"),
                 "get_optional_params": (".utils", "get_optional_params"),
                 "get_response_string": (".utils", "get_response_string"),
@@ -180,6 +157,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformConfig": (
                     ".llms.bedrock.claude_platform.transformation",
                     "BedrockClaudePlatformConfig",
+                ),
+                "AnthropicGoogleCloudConfig": (
+                    ".llms.anthropic_google_cloud.chat.transformation",
+                    "AnthropicGoogleCloudConfig",
                 ),
                 "AnthropicTextConfig": (".llms.anthropic.completion.transformation", "AnthropicTextConfig"),
                 "GroqSTTConfig": (".llms.groq.stt.transformation", "GroqSTTConfig"),
@@ -277,6 +258,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformMessagesConfig": (
                     ".llms.bedrock.claude_platform.messages_transformation",
                     "BedrockClaudePlatformMessagesConfig",
+                ),
+                "AnthropicGoogleCloudMessagesConfig": (
+                    ".llms.anthropic_google_cloud.messages.transformation",
+                    "AnthropicGoogleCloudMessagesConfig",
                 ),
                 "AmazonAnthropicClaudeMessagesConfig": (
                     ".llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
@@ -546,7 +531,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.inception.completion.transformation",
                     "InceptionTextCompletionConfig",
                 ),
-                "AzureOpenAIAssistantsAPIConfig": (".llms.azure.azure", "AzureOpenAIAssistantsAPIConfig"),
                 "HerokuChatConfig": (".llms.heroku.chat.transformation", "HerokuChatConfig"),
                 "CometAPIConfig": (".llms.cometapi.chat.transformation", "CometAPIConfig"),
                 "AzureOpenAIConfig": (".llms.azure.chat.gpt_transformation", "AzureOpenAIConfig"),
@@ -894,13 +878,5 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "LiteLLM_Params": ("litellm.types.router", "LiteLLM_Params"),
             }
         ),
-        "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,
-        "litellm.assistants.utils": _OPENAI_ASSISTANTS_SDK_TYPES,
-        "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
-        "litellm.llms.openai.openai": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
-        "litellm.llms.azure.assistants": _OPENAI_ASSISTANTS_SDK_TYPES,
-        "litellm.llms.azure.files.handler": _OPENAI_ASSISTANTS_SDK_TYPES,
-        "litellm.llms.azure.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
-        "litellm.llms.openai.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
     }
 )

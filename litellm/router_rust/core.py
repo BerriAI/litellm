@@ -58,7 +58,9 @@ from litellm.litellm_core_utils.attempt_settlement import (
 )
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_str_mapping,
+    canonical_drop_params,
     get_parent_otel_span_from_kwargs,
     lax_bool,
     without,
@@ -126,7 +128,6 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
-    python_handler_name,
     realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
@@ -859,6 +860,8 @@ class Resolved:
                 else {}
             ),
         }
+        defaults: Final = dict(as_str_mapping(get("default_litellm_params")) or {})
+        apply_best_effort_alias(defaults)
         return cls(
             # An explicit `routing_strategy=None` is stored as None (no strategy picks).
             routing_strategy=None
@@ -884,7 +887,7 @@ class Resolved:
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
             model_group_alias=MappingProxyType(dict(as_str_mapping(get("model_group_alias")) or {})),
-            default_litellm_params=MappingProxyType(dict(as_str_mapping(get("default_litellm_params")) or {})),
+            default_litellm_params=MappingProxyType(defaults),
             fallback_access_check=get("fallback_access_check"),
             fallback_budget_check=get("fallback_budget_check"),
             fallback_rate_limit_check=get("fallback_rate_limit_check"),
@@ -2884,6 +2887,7 @@ class RustCore(
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
         prepared: Final = dict(request) if prepared_already else self._endpoints.prepare(plan, request, model)  # pyright: ignore[reportArgumentType]  # the name as given, which the metadata keeps
+        apply_best_effort_alias(prepared)
         if not prepared_already:
             # `async_function_with_fallbacks`: a selection the caller sent is not one the router made,
             # so it never exempts a fallback target from the access gate.
@@ -5552,7 +5556,7 @@ class _Driver:
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
         from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
 
-        return is_create_that_may_already_exist(python_handler_name(self._plan), error)
+        return is_create_that_may_already_exist(self._plan.handler, error)
 
     def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
         from litellm.router_utils.fallback_event_handlers import log_create_not_resent
@@ -5878,9 +5882,10 @@ class _Driver:
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
         request: Final = self._request if inherited is None else inherited
-        params: Final = as_str_mapping(step.get("params"))
-        if params is None:
+        target: Final = as_str_mapping(step.get("params"))
+        if target is None:
             return request
+        params: Final = canonical_drop_params(target)
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}
