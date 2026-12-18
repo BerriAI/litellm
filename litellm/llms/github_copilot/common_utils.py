@@ -92,12 +92,11 @@ def copilot_integration_id() -> str:
     return COPILOT_CLI_INTEGRATION_ID
 
 
-def _client_header(environment_variable: str, default: str) -> str | None:
-    """An unset variable keeps the default, and an empty one leaves the header out."""
-    configured: Final = os.getenv(environment_variable)
+def _client_header(configured: str | None, default: str) -> str | None:
+    """An unset variable keeps the default, and an empty or whitespace-only one leaves the header out."""
     if configured is None:
         return default
-    return configured or None
+    return configured.strip() or None
 
 
 def get_copilot_default_headers(
@@ -105,15 +104,21 @@ def get_copilot_default_headers(
 ) -> dict[str, str]:  # mutable-ok: callers merge caller headers into the returned dict
     """Headers every Copilot API request carries. The client identity headers are read from GITHUB_COPILOT_*."""
     client_headers: Final = (
-        ("copilot-integration-id", _client_header("GITHUB_COPILOT_INTEGRATION_ID", copilot_integration_id())),
-        ("editor-version", _client_header("GITHUB_COPILOT_EDITOR_VERSION", "vscode/1.95.0")),
-        ("editor-plugin-version", _client_header("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", EDITOR_PLUGIN_VERSION)),
-        ("user-agent", _client_header("GITHUB_COPILOT_USER_AGENT", USER_AGENT)),
-        ("openai-intent", _client_header("GITHUB_COPILOT_OPENAI_INTENT", "conversation-panel")),
-        ("x-github-api-version", _client_header("GITHUB_COPILOT_API_VERSION", API_VERSION)),
+        (
+            "copilot-integration-id",
+            _client_header(os.getenv("GITHUB_COPILOT_INTEGRATION_ID"), copilot_integration_id()),
+        ),
+        ("editor-version", _client_header(os.getenv("GITHUB_COPILOT_EDITOR_VERSION"), "vscode/1.95.0")),
+        (
+            "editor-plugin-version",
+            _client_header(os.getenv("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION"), EDITOR_PLUGIN_VERSION),
+        ),
+        ("user-agent", _client_header(os.getenv("GITHUB_COPILOT_USER_AGENT"), USER_AGENT)),
+        ("openai-intent", _client_header(os.getenv("GITHUB_COPILOT_OPENAI_INTENT"), "conversation-panel")),
+        ("x-github-api-version", _client_header(os.getenv("GITHUB_COPILOT_API_VERSION"), API_VERSION)),
         (
             "x-vscode-user-agent-library-version",
-            _client_header("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "electron-fetch"),
+            _client_header(os.getenv("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION"), "electron-fetch"),
         ),
     )
     return {

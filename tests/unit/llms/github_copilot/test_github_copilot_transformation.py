@@ -1288,6 +1288,33 @@ def test_base_http_handler_chat_sends_user_agent_and_content_type_once(
     assert (sent.get_list("user-agent"), sent.get_list("content-type")) == ([user_agent], ["application/json"]), sent
 
 
+@pytest.mark.parametrize(
+    ("header", "value"),
+    (("accept", "application/json"), ("content-type", "application/json"), ("user-agent", "deploy-client/3.0")),
+)
+def test_chat_sends_a_lowercase_deployment_header_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, header: str, value: str
+) -> None:
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock, {header: value})
+
+    assert sent.get_list(header) == [value], sent
+
+
+@pytest.mark.parametrize(("configured", "sent_values"), (("2026-06-01\n", ["2026-06-01"]), (" \t", [])))
+def test_chat_ignores_whitespace_around_a_configured_client_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    configured: str,
+    sent_values: list[str],
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_API_VERSION", configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list("x-github-api-version") == sent_values, sent
+
+
 def _config_signed_in_through(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str | None
 ) -> GithubCopilotConfig:

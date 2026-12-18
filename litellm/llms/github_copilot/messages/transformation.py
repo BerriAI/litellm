@@ -296,13 +296,18 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
             )
 
         # Merge Copilot headers with provided headers
-        copilot_headers: Final = get_copilot_default_headers(dynamic_api_key)
-        for key, value in copilot_headers.items():
-            if key not in headers:
-                headers[key] = value
+        caller_headers: Final = cast("dict[str, str]", headers)  # cast-ok: request headers are str-valued at runtime
+        caller_header_names: Final = {name.lower() for name in caller_headers}
+        caller_headers.update(
+            {
+                key: value
+                for key, value in get_copilot_default_headers(dynamic_api_key).items()
+                if key.lower() not in caller_header_names
+            }
+        )
         if user_session is not None:
             pin_session_authorization(
-                cast("dict[str, str]", headers),  # cast-ok: headers is a str-valued request dict at runtime
+                caller_headers,
                 user_session.token,
                 user_session.integration_id,
             )

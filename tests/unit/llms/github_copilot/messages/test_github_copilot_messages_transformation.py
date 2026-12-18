@@ -546,6 +546,23 @@ def test_github_copilot_anthropic_messages_validate_environment_injects_context_
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
+def test_a_deployment_user_agent_reaches_copilot_messages_once() -> None:
+    session: Final = GithubCopilotUserSession(token="gh.test-key", api_base="https://api.githubcopilot.com")
+
+    validated_headers, _ = GithubCopilotAnthropicMessagesConfig().validate_anthropic_messages_environment(
+        headers={"User-Agent": "deploy-client/3.0"},
+        model="github_copilot/claude-haiku-4.5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={GITHUB_COPILOT_USER_SESSION_KWARG_KEY: session},
+        api_key=None,
+        api_base=None,
+    )
+
+    assert httpx.Headers(validated_headers).get_list("user-agent") == ["deploy-client/3.0"], validated_headers
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
 def test_github_copilot_safeguards_do_not_derive_the_dangerous_tool_use_beta() -> None:
     session: Final = GithubCopilotUserSession(token="gh.test-key", api_base="https://api.githubcopilot.com")
 
