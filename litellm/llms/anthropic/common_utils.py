@@ -1355,7 +1355,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
 
     @staticmethod
-    def supports_legacy_thinking(model: str, custom_llm_provider: str) -> bool:
+    def _supports_legacy_thinking(model: str, custom_llm_provider: str) -> bool:
         """Whether ``model`` is an adaptive-thinking model that still accepts legacy
         ``thinking.type=enabled`` with ``budget_tokens`` (the Claude 4.6 family).
         The model cost map is authoritative: an explicit ``supports_legacy_thinking``
@@ -1436,7 +1436,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         """
         if not AnthropicModelInfo._is_adaptive_thinking_model(model, custom_llm_provider):
             return None
-        if AnthropicModelInfo.supports_legacy_thinking(model, custom_llm_provider):
+        if AnthropicModelInfo._supports_legacy_thinking(model, custom_llm_provider):
             return None
         thinking: Final = validated_object_mapping(optional_params.get("thinking"))
         if thinking is None or thinking.get("type") != "enabled":
@@ -1454,7 +1454,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
-        effort: Final = AnthropicModelInfo.legacy_budget_to_effort(
+        effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
             model=model, budget_tokens=budget_tokens, custom_llm_provider=custom_llm_provider
         )
         existing_output_config: Final = optional_params.get("output_config")
@@ -1465,7 +1465,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
-    def legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
+    def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
         if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
             AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
         ):

@@ -16,6 +16,7 @@ import litellm
 from litellm.constants import (
     BEDROCK_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 
@@ -363,34 +364,31 @@ def test_bedrock_invoke_messages_transform_names_only_custom_tools() -> None:
     ]
 
 
-@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
-@pytest.mark.parametrize(
-    "model",
-    ("global.anthropic.claude-sonnet-4-6-v1:0", "us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-opus-4-6-v1"),
-)
-@pytest.mark.parametrize("budget_tokens", (2048, DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, 31999))
-def test_bedrock_clear_thinking_keeps_enabled_thinking_on_legacy_thinking_models(model: str, budget_tokens: int):
+def test_bedrock_invoke_messages_skips_thinking_injection_when_already_enabled(
+    local_model_cost_map,
+):
     from litellm.types.router import GenericLiteLLMParams
 
-    def transformed(extra_params: Mapping[str, object]) -> dict[str, object]:
-        return AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
-            model=model,
-            messages=[{"role": "user", "content": "hi"}],
-            anthropic_messages_optional_request_params={
-                "max_tokens": 32000,
-                "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
-                **extra_params,
-            },
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
-
-    with_edit: Final = transformed({"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}})
-    without_edit: Final = transformed({})
-
-    assert with_edit["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
-    assert with_edit["thinking"] == without_edit["thinking"]
-    assert with_edit.get("output_config") == without_edit.get("output_config")
+    cfg = AmazonAnthropicClaudeMessagesConfig()
+    optional_params = {
+        "max_tokens": 32000,
+        "stream": False,
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+    }
+    result = cfg.transform_anthropic_messages_request(
+        model="global.anthropic.claude-sonnet-4-6-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(optional_params),
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    # Claude 4.6/4.7 reject ``thinking.type=enabled``; legacy ``enabled`` is
+    # translated to ``adaptive`` (budget_tokens => output_config.effort) and the
+    # pre-4.6 ``interleaved-thinking-2025-05-14`` beta must not be attached.
+    assert result["thinking"]["type"] == "adaptive"
+    betas = result.get("anthropic_beta") or []
+    assert "interleaved-thinking-2025-05-14" not in betas
 
 
 def test_bedrock_invoke_messages_transform_converts_custom_tool_schema_type_to_object():
@@ -1617,6 +1615,52 @@ def test_bedrock_clear_thinking_converts_legacy_enabled_budget_to_effort():
     assert request["output_config"]["effort"] == "high"
 
 
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+def test_clear_thinking_rounds_an_unsupported_xhigh_up_to_max_on_bedrock():
+    from litellm.types.router import GenericLiteLLMParams
+
+    adaptive_models: Final = tuple(
+        model
+        for model, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "bedrock_converse" and row.get("supports_adaptive_thinking")
+    )
+
+    def sent_effort(model: str) -> object:
+        return (
+            AmazonAnthropicClaudeMessagesConfig()
+            .transform_anthropic_messages_request(
+                model=model,
+                messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+                anthropic_messages_optional_request_params={
+                    "max_tokens": 32000,
+                    "thinking": {"type": "enabled", "budget_tokens": 31999},
+                    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+                },
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
+            .get("output_config", {})
+            .get("effort")
+        )
+
+    sent_xhigh_without_support: Final = tuple(
+        model
+        for model in adaptive_models
+        if sent_effort(model) == "xhigh" and not litellm.model_cost[model].get("supports_xhigh_reasoning_effort")
+    )
+
+    max_without_xhigh: Final = tuple(
+        model
+        for model in adaptive_models
+        if litellm.model_cost[model].get("supports_max_reasoning_effort")
+        and not litellm.model_cost[model].get("supports_xhigh_reasoning_effort")
+    )
+
+    assert "us.anthropic.claude-sonnet-4-6" in max_without_xhigh
+    assert sent_xhigh_without_support == ()
+    assert tuple(model for model in max_without_xhigh if sent_effort(model) != "max") == ()
+
+
 def test_resolve_clear_thinking_budget_tokens_honors_explicit_zero():
     """A truthiness guard would treat an explicit ``budget_tokens=0`` as missing
     and silently substitute the Bedrock minimum. The resolver must honor ``0``
@@ -2339,31 +2383,23 @@ def test_as_system_content_blocks_handles_each_shape():
     assert as_system_content_blocks(block) == [block]
 
 
-@pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize(("supports_xhigh", "expected_effort"), ((True, "xhigh"), (False, "high")))
-def test_clear_thinking_effort_stays_within_the_model_effort_levels(
-    monkeypatch: pytest.MonkeyPatch, supports_xhigh: bool, expected_effort: str
-):
-    from litellm.types.router import GenericLiteLLMParams
-
-    model: Final = "us.anthropic.claude-fable-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_xhigh_reasoning_effort", supports_xhigh)
-    litellm.get_model_info.cache_clear()
-
-    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
-        model=model,
-        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
-        anthropic_messages_optional_request_params={
-            "max_tokens": 32000,
-            "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET},
-            "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
-        },
-        litellm_params=GenericLiteLLMParams(),
-        headers={},
-    )
-
-    assert result.get("thinking") == {"type": "adaptive"}
-    assert result.get("output_config") == {"effort": expected_effort}
+@pytest.mark.parametrize(
+    "budget_tokens,expected_effort",
+    [
+        (0, "low"),
+        (DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET - 1, "low"),
+        (DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET, "medium"),
+        (DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET - 1, "medium"),
+        (DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, "high"),
+        (DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET - 1, "high"),
+        (DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET, "xhigh"),
+        (DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET * 2, "xhigh"),
+    ],
+)
+def test_effort_from_thinking_budget_tiers(budget_tokens, expected_effort):
+    """The budget -> effort mapping pins each tier boundary so a shifted threshold
+    is caught."""
+    assert AmazonAnthropicClaudeMessagesConfig._effort_from_thinking_budget(budget_tokens) == expected_effort
 
 
 def test_inject_adaptive_thinking_preserves_existing_effort():
@@ -3402,7 +3438,7 @@ def test_bedrock_clear_thinking_preserves_display_updates() -> None:
     from litellm.types.router import GenericLiteLLMParams
 
     result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
-        model="eu.anthropic.claude-opus-5",
+        model="us.anthropic.claude-opus-4-6",
         messages=[{"role": "user", "content": "Reply with OK"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 512,
@@ -3431,7 +3467,7 @@ BLOCK_BINDING: Final = {"prefix_mismatch_behavior": "error"}
             {},
         ),
         (
-            "eu.anthropic.claude-opus-5",
+            "us.anthropic.claude-opus-4-6",
             {"type": "enabled", "budget_tokens": 2048, "display": "updates", "block_binding": BLOCK_BINDING},
             {"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}},
         ),
@@ -3466,7 +3502,7 @@ def test_bedrock_messages_keeps_block_binding_with_display_updates(
             {"type": "adaptive"},
         ),
         (
-            "eu.anthropic.claude-opus-5",
+            "us.anthropic.claude-opus-4-6",
             {"type": "enabled", "budget_tokens": 2048},
             {"not_a_thinking_key": True},
             {"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}},

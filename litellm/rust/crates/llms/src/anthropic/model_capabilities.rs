@@ -134,7 +134,6 @@ pub fn with_invoke_flags(
     BedrockCapabilities {
         supports_adaptive_thinking: invoke.supports_adaptive_thinking,
         supports_effort_param: supports_effort_param(invoke),
-        supports_legacy_thinking: invoke.supports_legacy_thinking,
         ..bedrock
     }
 }

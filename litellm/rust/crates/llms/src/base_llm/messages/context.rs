@@ -73,8 +73,6 @@ pub struct BedrockCapabilities {
     #[serde(default)]
     pub supports_effort_param: bool,
     #[serde(default)]
-    pub supports_legacy_thinking: bool,
-    #[serde(default)]
     pub output_config_effort_ceiling: Option<EffortLevel>,
     #[serde(default)]
     pub supports_output_config: bool,

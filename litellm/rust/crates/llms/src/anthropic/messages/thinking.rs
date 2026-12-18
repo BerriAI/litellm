@@ -43,12 +43,12 @@ fn budget_for_effort(budgets: &ThinkingBudgets, effort: ReasoningEffort) -> Opti
     }
 }
 
-pub(crate) fn effort_for_budget(
+fn effort_for_budget(
     budgets: &ThinkingBudgets,
-    budget_tokens: i128,
+    budget_tokens: i64,
     capabilities: &MessagesModelCapabilities,
 ) -> EffortLevel {
-    let reaches = |tier: u64| budget_tokens >= i128::from(tier);
+    let reaches = |tier: u64| i128::from(budget_tokens) >= i128::from(tier);
     if reaches(budgets.xhigh) && capabilities.effort_tiers.xhigh {
         return EffortLevel::Xhigh;
     }
@@ -693,7 +693,7 @@ fn translate_legacy_thinking_for_adaptive_model(
     let output_config = match budget {
         Some(budget) => with_default_effort(
             request.params.output_config,
-            effort_for_budget(&context.budgets, i128::from(budget), capabilities),
+            effort_for_budget(&context.budgets, budget, capabilities),
         ),
         None => request.params.output_config,
     };
