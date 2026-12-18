@@ -1071,7 +1071,7 @@ async def get_auto_router_session(
     if not api_key:
         raise HTTPException(
             status_code=404,
-            detail=f"No auto-routed turns recorded for session {session_id!r}, because the caller has no key",
+            detail=f"Session {session_id!r} has no per-key auto-router record, because the caller has no key",
         )
     row: Final = await AutoRouterSessionRepository(prisma_client).find_latest_for_key(
         api_key, bounded_session_id(session_id)
