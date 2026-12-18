@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
@@ -215,8 +216,17 @@ def _round(answer: Mapping[str, object]) -> int | None:
     return None if isinstance(value, bool) or not isinstance(value, int) else value
 
 
-def redrive_request(answer: object) -> RedriveRequest | None:
-    """The provider request Headroom asks for next, or None when the turn is done or the request is malformed."""
+def turn_tools(*tool_lists: object) -> tuple[Mapping[str, object], ...]:
+    listed: Final = chain.from_iterable(as_object_list(tools) or () for tools in tool_lists)
+    return tuple(tool for tool in map(as_str_mapping, listed) if tool is not None)
+
+
+def redrive_request(answer: object, allowed_tools: Sequence[Mapping[str, object]]) -> RedriveRequest | None:
+    """The provider request Headroom asks for next, or None when the turn is done or the request is malformed.
+
+    A re-drive may offer the model only tools the turn was already sent with, so Headroom's answer cannot add
+    a tool that runs elsewhere (an MCP server, a hosted fetch) or carries credentials.
+    """
     fields: Final = as_str_mapping(answer) or {}
     request: Final = as_str_mapping(fields.get("request"))
     round_no: Final = _round(fields)
@@ -227,6 +237,8 @@ def redrive_request(answer: object) -> RedriveRequest | None:
         messages: Final = _ROWS.validate_python(request.get("messages"))
         checked_tools: Final = None if tools is None else _ROWS.validate_python(tools)
     except ValidationError:
+        return None
+    if checked_tools is not None and any(tool not in allowed_tools for tool in checked_tools):
         return None
     return RedriveRequest(messages, checked_tools, round_no) if messages else None
 

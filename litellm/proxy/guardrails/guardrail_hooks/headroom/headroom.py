@@ -65,6 +65,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     redrive_request,
     request_rewrites,
     response_half_payload,
+    turn_tools,
 )
 from litellm.proxy.spend_tracking.compression_savings import HEADROOM_GUARDRAIL_PROVIDER
 from litellm.secret_managers.main import get_secret_str
@@ -944,12 +945,13 @@ class HeadroomGuardrail(CustomGuardrail):
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats, redrive_turn_id=turn_id):
                 self._gateway_turn_retry_at = 0.0
+                rewrites, dropped = request_rewrites(payload, body)
                 if can_redrive and turn_id is not None:
+                    turn = HeadroomGatewayTurn(turn_id, tools=turn_tools(payload.get("tools"), rewrites.get("tools")))
                     context = HeadroomRequestContext(
-                        frozenset(), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS, HeadroomGatewayTurn(turn_id)
+                        frozenset(), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS, turn
                     )
                     request_data[HEADROOM_REQUEST_CONTEXT_KEY] = context  # rebind-ok: the loop reads the turn here
-                rewrites, dropped = request_rewrites(payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
                 for key in dropped:
                     _ = request_data.pop(key, None)
@@ -1302,7 +1304,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 sent if isinstance(sent, str) else sent.status_code,
             )
             return None
-        request: Final = redrive_request(_json_or_none(sent))
+        request: Final = redrive_request(_json_or_none(sent), turn.tools)
         if request is None:
             return None
         return _Redrive(context, replace(turn, round=request.round), request)

@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
@@ -12,10 +13,15 @@ HeadroomCompressionMode: TypeAlias = Literal["lossless", "lossy_inline", "ccr"]
 
 @dataclass(frozen=True, slots=True)
 class HeadroomGatewayTurn:
-    """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is."""
+    """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is.
+
+    ``tools`` are the tools the turn was sent with, as the caller sent them and as Headroom rewrote them; a
+    re-drive may offer the model only these.
+    """
 
     turn_id: str
     round: int = 0
+    tools: tuple[Mapping[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

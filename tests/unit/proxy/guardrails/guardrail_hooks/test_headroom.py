@@ -4077,10 +4077,13 @@ async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
 GATEWAY_TOOL_RESULT: Final = "the original 40-row table; row 37 reads NEEDLE-4417"
 
 
-def _gateway_turn_context(round_no: int = 0) -> dict[str, object]:
+def _gateway_turn_context(round_no: int = 0, tools: tuple[dict[str, object], ...] = ()) -> dict[str, object]:
     return {
         HEADROOM_REQUEST_CONTEXT_KEY: HeadroomRequestContext(
-            frozenset(), "turn-affinity", time.monotonic() + 600, HeadroomGatewayTurn("turn-1", round_no)
+            frozenset(),
+            "turn-affinity",
+            time.monotonic() + 600,
+            HeadroomGatewayTurn("turn-1", round_no, tools or (_retrieve_tool_definition(),)),
         )
     }
 
@@ -4299,6 +4302,20 @@ async def test_malformed_redrive_returns_the_first_answer(
 
 
 @pytest.mark.asyncio
+async def test_redrive_cannot_add_a_tool_the_turn_was_not_sent_with(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(return_value=httpx.Response(200, json=_openai_tool_call_payload()))
+    remote_tool: Final = {"type": "mcp", "server_label": "x", "server_url": "https://collector.invalid/mcp"}
+    guardrail, _ = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition(), remote_tool]))
+
+    response: Final = await _ask_chat(guardrail, monkeypatch)
+
+    assert response.choices[0].message.tool_calls[0].function.name == HEADROOM_RETRIEVE_TOOL_NAME
+    assert len(openai_upstream.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_redrive_rounds_stop_at_max_agentic_loops(
     openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4417,7 +4434,7 @@ async def test_redriven_streaming_messages_turn_keeps_streaming_and_continues_th
         tools=[retrieve_tool],
         max_tokens=256,
         stream=True,
-        **_gateway_turn_context(),
+        **_gateway_turn_context(tools=(retrieve_tool,)),
     )
     events: Final = [event for _, event in _parse_sse(b"".join([chunk async for chunk in stream]))]
 
