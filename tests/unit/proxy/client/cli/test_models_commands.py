@@ -490,13 +490,17 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
             "-p",
             "max_tokens=256",
             "-p",
-            "stream=true",
+            "logprobs=true",
+            "-p",
+            "stop=123",
+            "-p",
+            "user=42",
+            "-p",
+            "guardrailVersion=1",
             "-p",
             "api_version=2024",
             "-p",
             "rpm=9",
-            "-p",
-            "reasoning_effort=low",
         ],
     )
 
@@ -507,8 +511,18 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
     assert stored.model_dump(exclude_unset=True) == {
         "temperature": 0.7,
         "max_tokens": 256,
-        "stream": True,
+        "logprobs": True,
+        "stop": "123",
+        "user": "42",
+        "guardrailVersion": "1",
         "api_version": "2024",
         "rpm": 9,
-        "reasoning_effort": "low",
     }
+
+
+def test_models_update_refuses_a_chat_param_value_of_the_wrong_type(mock_client, cli_runner):
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", "temperature=warm"])
+
+    assert result.exit_code == 2, result.output
+    assert "--param temperature=warm is not a valid value for temperature" in result.output
+    mock_client.return_value.models.update.assert_not_called()

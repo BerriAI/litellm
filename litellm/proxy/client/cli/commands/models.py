@@ -4,13 +4,13 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_type_hints
 
 # third party imports
 import click
 import rich
 import yaml
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import (
@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.types.llms.openai import ChatCompletionRequest
 from litellm.types.router import updateLiteLLMParams
 
 # local imports
@@ -340,21 +341,22 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
         rich.print(table)
 
 
-_INTEGER: Final = re.compile(r"-?\d+")
-_DECIMAL: Final = re.compile(r"-?\d+\.\d+")
+_SCALAR_CHAT_PARAMS: Final = {
+    name: TypeAdapter[int | float | bool](kind)
+    for name, kind in get_type_hints(ChatCompletionRequest).items()
+    if kind in (int, float, bool) and name not in updateLiteLLMParams.model_fields
+}
 
 
-def _undeclared_param_value(key: str, value: str) -> str | int | float | bool:
-    """The proxy converts the params it declares and stores the rest as sent, so those need their JSON type here"""
-    if key in updateLiteLLMParams.model_fields:
+def _typed_param_value(name: str, value: str) -> str | int | float | bool:
+    """The proxy converts the params it declares and stores the rest as sent, so a chat param needs its type here"""
+    adapter: Final = _SCALAR_CHAT_PARAMS.get(name)
+    if adapter is None:
         return value
-    if value in ("true", "false"):
-        return value == "true"
-    if _INTEGER.fullmatch(value):
-        return int(value)
-    if _DECIMAL.fullmatch(value):
-        return float(value)
-    return value
+    try:
+        return adapter.validate_python(value)
+    except ValidationError:
+        raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
 
 
 @models.command("update")
@@ -374,7 +376,7 @@ def _undeclared_param_value(key: str, value: str) -> str | int | float | bool:
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    model_params: Final = {key: _undeclared_param_value(key, value) for key, value in (p.split("=", 1) for p in param)}
+    model_params: Final = {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
     info_id: Final = (model_info or {}).get("id")
