@@ -155,6 +155,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -2735,8 +2736,11 @@ def client(original_function):
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
-                report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
-                raise
+                attempt_error: Final = first_output_miss_or(deployment_error)
+                report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
+                if attempt_error is deployment_error:
+                    raise
+                raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
