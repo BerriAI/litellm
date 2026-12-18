@@ -17187,3 +17187,29 @@ async def test_router_huggingface_rerank_bills_the_deployment_query_price(monkey
         response: Final = await router.arerank(model="rerank", query="capital of France", documents=["Paris"])
 
     assert response._hidden_params["response_cost"] == pytest.approx(per_query_price)
+
+
+async def test_router_huggingface_embedding_bills_the_deployment_token_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_token_price: Final = 0.00001
+
+    with respx.mock(assert_all_called=False) as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        http.post(host="tei.test").mock(return_value=httpx.Response(200, json=[[0.1, 0.2]]))
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "embed",
+                    "litellm_params": {
+                        "model": "huggingface/tei-embedder",
+                        "api_base": "http://tei.test",
+                        "input_type": "feature-extraction",
+                        "input_cost_per_token": per_token_price,
+                    },
+                }
+            ]
+        )
+        response: Final = await router.aembedding(model="embed", input=["Paris is the capital of France"])
+
+    assert response.usage.prompt_tokens > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(response.usage.prompt_tokens * per_token_price)
