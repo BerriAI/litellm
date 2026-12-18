@@ -5504,8 +5504,8 @@ class TestHandleLLMApiExceptionDictDetail:
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
-    async def test_a_hook_crash_on_a_string_content_item_answers_400_naming_it(self) -> None:
-        item: Final = "Say hi"
+    @pytest.mark.parametrize("item", ["Say hi", "", "a"])
+    async def test_a_hook_crash_on_a_string_content_item_answers_400_naming_it(self, item: str) -> None:
         content: Final = [{"type": "text", "text": "Hi"}, item]
         data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": content}]}
         with pytest.raises(AttributeError) as crash:
@@ -5524,17 +5524,6 @@ class TestHandleLLMApiExceptionDictDetail:
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
-    @pytest.mark.parametrize("shared", ["", "a", None, 7])
-    async def test_a_crash_on_a_value_the_interpreter_shares_stays_a_500_even_when_the_request_holds_it(
-        self, shared: object
-    ) -> None:
-        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [shared]}]}
-        with pytest.raises(AttributeError) as crash:
-            getattr(shared, "get")
-        proxy_exc: Final = await self._invoke(crash.value, data=data)
-        assert proxy_exc.code == "500"
-        assert proxy_exc.headers["x-should-retry"] == "false"
-
     async def test_a_provider_400_raised_from_a_content_item_crash_keeps_its_own_message(self) -> None:
         item: Final = "Say hi"
         data: Final = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [item]}]}
@@ -5549,6 +5538,21 @@ class TestHandleLLMApiExceptionDictDetail:
         proxy_exc: Final = await self._invoke(mapped, data=data)
         assert proxy_exc.code == "400"
         assert "AnthropicException - content must be a list of blocks" in proxy_exc.message
+
+    async def test_a_provider_500_wrapping_a_content_item_crash_answers_400_naming_it(self) -> None:
+        item: Final = "Say hi"
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [item]}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        wrapped: Final = litellm.APIConnectionError(
+            message="TextCompletionException - 'str' object has no attribute 'get'",
+            llm_provider="text-completion-openai",
+            model="gpt-5.6-luna",
+        )
+        wrapped.__cause__ = crash.value
+        proxy_exc: Final = await self._invoke(wrapped, data=data)
+        assert proxy_exc.code == "400"
+        assert "messages[0].content[0]" in proxy_exc.message
 
     async def test_a_rate_limit_raised_while_handling_a_content_item_crash_keeps_its_429(self) -> None:
         item: Final = "Say hi"

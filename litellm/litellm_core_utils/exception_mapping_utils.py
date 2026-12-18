@@ -2998,16 +2998,6 @@ def provider_origin_status(error: BaseException) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
-def _shared_by_the_interpreter(item: object) -> bool:
-    match item:
-        case None | bool() | int():
-            return True
-        case str():
-            return len(item) < 2
-        case _:
-            return False
-
-
 def non_object_content_item_error(
     error: AttributeError, completion_kwargs: object, model: str | None, custom_llm_provider: str | None
 ) -> BadRequestError | None:
@@ -3019,7 +3009,7 @@ def non_object_content_item_error(
         (
             (path, item)
             for path, item in content_items
-            if item is error.obj and not isinstance(item, (Mapping, BaseModel)) and not _shared_by_the_interpreter(item)
+            if item is error.obj and not isinstance(item, (Mapping, BaseModel))
         ),
         None,
     )
