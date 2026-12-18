@@ -116,7 +116,10 @@ def batch_cost_calculator(
     if not model_info:
         return 0.0, 0.0
 
-    priced: Final = with_batch_rates(model_info)
+    priced: Final = with_batch_rates(
+        model_info,
+        input_rate_is_set=get_batch_cost_rates(model_info, usage, custom_llm_provider).input is not None,
+    )
     batch_rates: Final = get_batch_cost_rates(priced, usage, custom_llm_provider)
     total_prompt_cost: Final = (
         _batch_prompt_cost(

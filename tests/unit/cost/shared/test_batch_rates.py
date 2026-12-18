@@ -113,3 +113,41 @@ def test_get_model_info_carries_the_batch_rates_of_a_registered_row_without_any(
 
     assert billed == pytest.approx(_billed_from_the_row(row))
     assert row["input_cost_per_token_batches"] == pytest.approx(INPUT * BATCH_DISCOUNT)
+
+
+def test_a_row_billed_at_its_long_context_batch_input_rate_keeps_its_standard_cache_rate() -> None:
+    tier_batch_input: Final = 3e-6
+    row: Final[ModelInfo] = {
+        "input_cost_per_token": INPUT,
+        "output_cost_per_token": OUTPUT,
+        "cache_read_input_token_cost": CACHE_READ,
+        "input_cost_per_token_above_200k_tokens_batches": tier_batch_input,
+    }
+    usage: Final = Usage(
+        prompt_tokens=250_000,
+        completion_tokens=0,
+        total_tokens=250_000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+    )
+
+    prompt_cost, _ = batch_cost_calculator(
+        usage=usage, model="acme-unlisted-model", custom_llm_provider="openai", model_info=row
+    )
+
+    assert prompt_cost == pytest.approx(249_600 * tier_batch_input + 400 * CACHE_READ)
+
+
+def test_a_row_priced_at_zero_carries_no_batch_rates() -> None:
+    row: Final[ModelInfo] = {"input_cost_per_token": 0, "output_cost_per_token": 0}
+
+    assert with_batch_rates(row) == row
+
+
+def test_get_model_info_cache_info_counts_the_lookups_get_model_info_serves() -> None:
+    litellm.get_model_info.cache_clear()
+
+    litellm.get_model_info("gpt-4o-mini")
+    litellm.get_model_info("gpt-4o-mini")
+
+    info: Final = litellm.get_model_info.cache_info()
+    assert (info.hits, info.misses) == (1, 1)

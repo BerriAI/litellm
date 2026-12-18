@@ -8748,7 +8748,7 @@ def _clear_model_info_caches() -> None:
 
 
 get_model_info.cache_clear = _clear_model_info_caches
-get_model_info.cache_info = _cached_get_model_info.cache_info
+get_model_info.cache_info = _cached_model_info_with_batch_rates.cache_info
 
 
 def json_schema_type(python_type_name: str):

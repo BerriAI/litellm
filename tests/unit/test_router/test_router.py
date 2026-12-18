@@ -33,6 +33,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
 from litellm import APIConnectionError, Router
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.caching import RedisClusterCache
@@ -1937,7 +1938,11 @@ def test_model_group_info_lists_every_cost_map_price_of_a_deployment(local_model
 
     assert group is not None
     assert [(p.provider, dict(p.costs), p.tiered_pricing) for p in group.deployment_pricing] == [
-        ("openai", dict(_HUB_PRICES), ())
+        (
+            "openai",
+            {**_HUB_PRICES, "output_cost_per_token_batches": _HUB_PRICES["output_cost_per_token"] * BATCH_DISCOUNT},
+            (),
+        )
     ]
 
 

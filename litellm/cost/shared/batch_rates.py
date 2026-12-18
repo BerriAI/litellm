@@ -41,9 +41,13 @@ def _audio_tiers(row: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(field for field in row if field.startswith(f"{_AUDIO_INPUT}_above_") and field.endswith("_tokens"))
 
 
+def _set_input_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
+    return _discounted(row, (_AUDIO_INPUT, *_audio_tiers(row)))
+
+
 def _input_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
     if row.get(f"{_INPUT}{_SUFFIX}") is not None:
-        return _discounted(row, (_AUDIO_INPUT, *_audio_tiers(row)))
+        return _set_input_rates(row)
     input_rate: Final = _rate(row, _INPUT)
     if input_rate is None:
         return {}
@@ -63,15 +67,24 @@ def _input_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
     }
 
 
-def derived_batch_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
+def derived_batch_rates(row: Mapping[str, object], *, input_rate_is_set: bool = False) -> Mapping[str, DerivedRate]:
     """Each batch rate ``row`` leaves unset and a batch on it bills, with the standard field it is discounted from.
     A row with no batch input rate bills every input token kind at the discount, audio at the text rate and a cache
-    read it has no rate for at zero. A row with one keeps its standard cache rates and discounts only audio"""
-    return MappingProxyType({**_input_rates(row), **_discounted(row, (_OUTPUT, _OUTPUT_IMAGE))})
+    read it has no rate for at zero. A row with one keeps its standard cache rates and discounts only audio, and
+    ``input_rate_is_set`` says a long-context batch input rate of the row is the one in force. A row whose
+    token rates are all zero carries none, since ``get_model_info`` fills an unpriced row's rates with zero"""
+    derived: Final = {
+        **(_set_input_rates(row) if input_rate_is_set else _input_rates(row)),
+        **_discounted(row, (_OUTPUT, _OUTPUT_IMAGE)),
+    }
+    is_priced: Final = any(
+        (*(_rate(row, field) for field in (_INPUT, _OUTPUT)), *(rate.rate for rate in derived.values()))
+    )
+    return MappingProxyType(derived if is_priced else {})
 
 
-def with_batch_rates(model_info: ModelInfo) -> ModelInfo:
-    derived: Final = derived_batch_rates(model_info)
+def with_batch_rates(model_info: ModelInfo, *, input_rate_is_set: bool = False) -> ModelInfo:
+    derived: Final = derived_batch_rates(model_info, input_rate_is_set=input_rate_is_set)
     if not derived:
         return model_info
     return {**model_info, **{field: rate.rate for field, rate in derived.items()}}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
