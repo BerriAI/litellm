@@ -4043,6 +4043,10 @@ def _supports_provider_info_factory(model: str, custom_llm_provider: str | None,
     return None
 
 
+def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
+    return row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+
+
 def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> bool:
     """
     Check if the given model supports function calling and return a boolean value.
@@ -4080,8 +4084,8 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
             if bare_model_key is not None:
-                bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
-                if bare_entry.get(key, False) is True:
+                bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
+                if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
 
             supported_by_provider = _supports_provider_info_factory(model, custom_llm_provider, key)
@@ -8165,9 +8169,7 @@ def _look_up_model_info(
                 _model_info = dict(
                     with_row_configs(
                         _model_info,
-                        registered=(
-                            _model_info.registered_fields if isinstance(_model_info, AliasedCostEntry) else frozenset()
-                        ),
+                        registered=_registered_fields(_model_info),
                         rule_filled=mapped_model_fill_missing(key, _model_info),
                     )
                 )

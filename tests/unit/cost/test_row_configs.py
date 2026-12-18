@@ -145,7 +145,12 @@ def catalog_model() -> Iterator[str]:
         "max_input_tokens": 1000,
         "supports_vision": False,
         "supports_tool_choice": True,
-        "anthropic_chat_model_config": {"supports_vision": True, "supports_pdf_input": None},
+        "supports_pdf_input": True,
+        "anthropic_chat_model_config": {
+            "supports_vision": True,
+            "supports_pdf_input": None,
+            "supports_output_config": True,
+        },
         "anthropic_provider_config": {"supports_tool_choice": False},
     }
     publish(litellm.model_cost)
@@ -163,6 +168,44 @@ def test_get_model_info_reads_a_catalog_rows_config_objects_over_its_flat_fields
         read["supports_pdf_input"],
         read["supports_function_calling"],
     ) == (True, False, None, True)
+
+
+def test_the_supports_helpers_read_the_rows_config_object_over_its_flat_fields(catalog_model: str) -> None:
+    assert (
+        litellm.supports_vision(catalog_model, "anthropic"),
+        litellm.utils.supports_pdf_input(catalog_model, "anthropic"),
+    ) == (True, False)
+
+
+@pytest.mark.parametrize(
+    ("row", "flag", "supported"),
+    [
+        pytest.param({"supports_output_config": True}, "supports_output_config", True, id="flat field"),
+        pytest.param(
+            {"anthropic_chat_model_config": {"supports_output_config": True}},
+            "supports_output_config",
+            True,
+            id="config object",
+        ),
+        pytest.param(
+            {"supports_pdf_input": True, "anthropic_chat_model_config": {"supports_pdf_input": None}},
+            "supports_pdf_input",
+            False,
+            id="null in the config object over a true flat field",
+        ),
+    ],
+)
+def test_a_supports_helper_reads_a_bare_keyed_rows_config_object_over_its_flat_field(
+    row: Mapping[str, object], flag: str, supported: bool
+) -> None:
+    bare_key: Final = "row-configs-test-bare-model"
+    litellm.model_cost[bare_key] = {"litellm_provider": "anthropic", "mode": "chat", **row}
+    publish(litellm.model_cost)
+    try:
+        assert litellm.utils.supports_factory(bare_key, "anthropic", flag) is supported
+    finally:
+        litellm.model_cost.pop(bare_key, None)
+        publish(litellm.model_cost)
 
 
 def test_get_model_info_reads_a_flat_field_register_model_wrote_over_the_rows_config_object(catalog_model: str) -> None:
