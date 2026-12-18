@@ -201,6 +201,60 @@ def test_strict_scope_blocks_an_open_server_grant_outside_the_team_list(
             assert _row_counts(strict) == before
 
 
+@pytest.fixture(scope="module")
+def inherited_scope(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("inherited-scope")
+    config: Final = directory / "config.yaml"
+    settings: Final = CONFIGURATION.validate_python(yaml.safe_load(_DEFAULTS.read_text()))
+    settings["litellm_settings"] = {
+        **CONFIGURATION.validate_python(settings["litellm_settings"]),
+        "personal_key_model_access_from_teams": True,
+        "default_key_generate_params": {"team_id": "default-team"},
+    }
+    with mcp_peer() as peer, oauth_server() as issuer, gateway_from_environment() as gateway:
+        settings["mcp_servers"] = {
+            "archive": _archive(peer, issuer),
+            "tickets": {**peer.registration(), "server_id": _SERVER, "alias": "tickets"},
+        }
+        config.write_text(yaml.safe_dump(settings))
+        with owned_proxy(gateway, directory, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as active:
+            yield active
+
+
+@pytest.mark.parametrize("personal", [True, False], ids=["personal-key", "default-team"])
+def test_profile_grant_respects_inherited_scope(inherited_scope: Gateway, personal: bool) -> None:
+    gateway: Final = inherited_scope
+    with gateway.scenario() as scenario:
+        fields: Final[dict[str, JsonValue]] = {}
+        if personal:
+            team: Final = scenario.team(object_permission={"mcp_servers": [_SERVER]})
+            fields.update(user_id=scenario.member(team), team_id=None)
+        else:
+            assert gateway.database_url is not None
+            write_rows(
+                'WITH budget AS (INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) '
+                "VALUES ('budget', 'test', 'test') RETURNING budget_id), "
+                'scope AS (INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) '
+                "VALUES ('scope', ARRAY[%s]) RETURNING object_permission_id) "
+                'INSERT INTO "LiteLLM_OrganizationTable" '
+                "(organization_id, organization_alias, budget_id, object_permission_id, created_by, updated_by) "
+                "SELECT 'org', 'org', budget_id, object_permission_id, 'test', 'test' FROM budget, scope",
+                (_SERVER,),
+                database_url=gateway.database_url,
+            )
+            scenario.team(team_id="default-team", organization_id="org")
+        before: Final = _row_counts(gateway)
+        result: Final = gateway.request(
+            "POST", "/key/generate", {**fields, "object_permission": _permission(_PLAIN, "default")}
+        )
+        assert result.status_code == 400, result.status_code
+        assert "accessible config server ID" in result.text
+        assert _row_counts(gateway) == before
+        key: Final = scenario.key(**fields, object_permission=_permission(_SERVER, "default"))
+        response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
+        assert response.status_code == 200, response.text
+
+
 def test_profile_grant_cannot_exceed_team_scope(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
     gateway, _, _ = tickets
     with gateway.scenario() as scenario:

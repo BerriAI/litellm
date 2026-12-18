@@ -2117,7 +2117,7 @@ async def _common_key_generation_helper(
             data,
             as_str_mapping(_as_object_dict(data_json).get("object_permission")) or {},
             grants,
-            team_table.organization_id if team_table else None,
+            team_table,
         )
         if grants
         else None

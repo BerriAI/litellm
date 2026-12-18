@@ -18,6 +18,7 @@ from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyReq
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
+    from litellm.models.team import LiteLLM_TeamTable
     from litellm.proxy.utils import PrismaClient
 
 
@@ -62,8 +63,9 @@ async def granted_key_writer(
     data: GenerateKeyRequest,
     fields: Mapping[str, object],
     grants: Mapping[str, str],
-    team_org_id: str | None,
+    team: "LiteLLM_TeamTable | None",
 ) -> GrantedKeyWriter:
+    from litellm.proxy.auth.auth_checks import personal_key_team_model_access_applies
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
@@ -77,13 +79,24 @@ async def granted_key_writer(
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id=data.user_id,
         team_id=data.team_id,
-        org_id=data.organization_id or team_org_id,
+        org_id=data.organization_id or (team.organization_id if team else None),
         agent_id=data.agent_id,
         object_permission=LiteLLM_ObjectPermissionTable.model_validate(
             {**fields, "object_permission_id": permission.object_permission_id}
         ),
     ).model_copy(update={"requires_fresh_policy": True, "via_virtual_key": True})
-    access: Final = await MCPRequestHandler.get_mcp_server_access(holder, require_readable_team_policy=True)
+    # Key defaults can supply a team after the endpoint has loaded the requested team.
+    if holder.team_id and team is None and not holder.org_id:
+        default_team: Final = await MCPRequestHandler.permission_team(holder)
+        if default_team is not None:
+            holder.org_id = default_team.organization_id
+
+    # The runtime recognizes a personal key by its token, which doesn't exist yet.
+    access: Final = (
+        await MCPRequestHandler.resolve_personal_key_team_servers(holder)
+        if holder.team_id is None and personal_key_team_model_access_applies(holder)
+        else await MCPRequestHandler.get_mcp_server_access(holder, require_readable_team_policy=True)
+    )
     allowed: Final = await global_mcp_server_manager.get_allowed_mcp_servers(holder, access=access)
 
     def profile_id(server_id: str) -> str:
