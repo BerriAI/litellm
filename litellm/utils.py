@@ -1614,7 +1614,7 @@ def function_setup(
                 removed_async_items: list[int] = []
                 for index, callback in enumerate(litellm.input_callback):
                     if coroutine_checker.is_async_callable(callback):
-                        litellm._async_input_callback.append(callback)
+                        litellm.logging_callback_manager.add_litellm_input_callback(callback)
                         removed_async_items.append(index)
 
                 # Pop the async items from input_callback in reverse order to avoid index issues
@@ -2705,7 +2705,7 @@ def client(original_function):
 
             # [OPTIONAL] CHECK CACHE
             print_verbose(
-                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {kwargs.get('cache', {}).get('no-cache', False)}"
+                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {({} if kwargs.get('cache') is None else kwargs['cache']).get('no-cache', False)}"
             )
             if (
                 (kwargs.get("caching", None) is None and litellm.cache is not None)
@@ -4713,11 +4713,13 @@ class _FallbackRegistration:
     matched_builtin: bool
 
 
-def _fallback_registration(key: str, provider: str, value: Mapping[str, object]) -> _FallbackRegistration:
+def _fallback_registration(
+    key: str, provider: str, value: Mapping[str, object], *, key_has_a_row: bool = True
+) -> _FallbackRegistration:
     """The key keeps its own entry, seeded from the capability rules an unregistered lookup resolves it to, with the
     matched built-in entry on top. The matched row's provider stays behind, since the key's own lookup can reject it
     (an ``azure_ai/`` key never resolves to an ``openai`` entry), and the key keeps the provider its caller gave."""
-    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider)
+    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider, key_has_a_row=key_has_a_row)
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
@@ -4726,7 +4728,9 @@ def _fallback_registration(key: str, provider: str, value: Mapping[str, object])
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 
 
-def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMatch | None:
+def _resolve_builtin_model_cost_entry(
+    key: str, provider: str, *, key_has_a_row: bool = True
+) -> _BuiltinCostMatch | None:
     """Best-effort lookup of a built-in ``model_cost`` entry for a custom key
     whose shape ``get_model_info`` cannot resolve (repeated provider prefixes
     like ``bedrock/bedrock/bedrock/us.anthropic.claude-sonnet-4-6`` or region
@@ -4759,7 +4763,8 @@ def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMa
     )
     stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
     row_names: Final = (key, *prefix_stripped, base, stripped)
-    candidates: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    named: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    candidates: Final = named if key_has_a_row else tuple(name for name in named if name != key)
 
     builtin_cost_map: Final = _builtin_cost_map()
     for candidate in candidates:
@@ -4809,6 +4814,16 @@ def lookup_model_info_for_registration(model: str, custom_llm_provider: str | No
 def lookup_catalog_model_info(model: str, custom_llm_provider: str | None) -> ModelInfoBase | ModelInfoLookupMiss:
     return _lookup_mapped_model_info(
         lambda: get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+    )
+
+
+def registered_row_model_info(key: str, custom_llm_provider: str | None) -> ModelInfoBase | ModelInfoLookupMiss:
+    """The ``litellm.model_cost`` row stored under exactly ``key``, even where a lookup of that name under
+    ``custom_llm_provider`` would land on another row, such as ``<custom_llm_provider>/<key>``."""
+    return _lookup_mapped_model_info(
+        lambda: get_model_info_helper(
+            model=key, custom_llm_provider=custom_llm_provider, catalog_only=True, exact_key=True
+        )
     )
 
 
@@ -4871,6 +4886,16 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
+
+
+def deployment_row_registered_alone(key: str, value: Mapping[str, object]) -> AliasedCostEntry:
+    """The row a ``register_model`` entry writes when no row answers to ``key`` yet. ``registration_base`` starts a
+    key that already has a row of its own from that row."""
+    provider: Final = str(value.get("litellm_provider") or "")
+    if _skips_builtin_registration_lookup(key, provider):
+        return model_cost_registration_write(None, {}, value)
+    base: Final = _fallback_registration(key=key, provider=provider, value=value, key_has_a_row=False).entry
+    return model_cost_registration_write(None, base, value)
 
 
 _CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
@@ -8007,6 +8032,7 @@ def get_model_info_helper(
     *,
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
+    exact_key: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -8018,6 +8044,7 @@ def get_model_info_helper(
         api_key=api_key,
         catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
+        exact_key=exact_key,
     )
     return looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8031,16 +8058,17 @@ def _look_up_model_info(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
     declared_keys: AbstractSet[str] = frozenset(),
+    exact_key: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
     try:
         azure_llms: Final = {**litellm.azure_llms, **litellm.azure_embedding_models}
-        if model in azure_llms:
+        if model in azure_llms and not exact_key:
             model = azure_llms[model]
         if custom_llm_provider is not None and custom_llm_provider == "vertex_ai_beta":
             custom_llm_provider = "vertex_ai"
-        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
+        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai" and not exact_key:
             if "meta/" + model in litellm.vertex_llama3_models:
                 model = "meta/" + model
             elif (
@@ -8122,8 +8150,12 @@ def _look_up_model_info(
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             """
 
-            lookup: Final = _first_registered_match(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            lookup: Final = (
+                (model, _get_model_info_from_model_cost(key=model))
+                if exact_key
+                else _first_registered_match(
+                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+                )
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
@@ -9578,12 +9610,33 @@ def mock_stream_usage_chunk(model_response: ModelResponseStream, model: str, pro
     )
 
 
+def mock_stream_tool_calls_chunk(
+    model_response: ModelResponseStream, mock_tool_calls: Sequence[Mapping[str, object]], n: int | None
+) -> ModelResponseStream:
+    tool_calls: Final = [
+        {"type": "function", **tool_call, "id": tool_call.get("id") or str(uuid.uuid4()), "index": index}
+        for index, tool_call in enumerate(mock_tool_calls)
+    ]
+    return ModelResponseStream(
+        id=model_response.id,
+        model=model_response.model,
+        choices=[
+            StreamingChoices(
+                index=choice_index,
+                delta=Delta(role="assistant", content="", tool_calls=tool_calls if choice_index == 0 else None),
+            )
+            for choice_index in range(n or 1)
+        ],
+    )
+
+
 def mock_completion_streaming_obj(
     model_response: ModelResponseStream,
     mock_response: str | MockException | ModelResponseStream,
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> Iterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9604,6 +9657,8 @@ def mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9614,6 +9669,7 @@ async def async_mock_completion_streaming_obj(
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> AsyncIterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9634,6 +9690,8 @@ async def async_mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9799,6 +9857,20 @@ def shorten_message_to_fit_limit(
 # LiteLLM token trimmer
 # this code is borrowed from https://github.com/KillianLucas/tokentrim/blob/main/tokentrim/tokentrim.py
 # Credits for this code go to Killian Lucas
+def _max_input_tokens_for_trimming(model: str | None) -> int | None:
+    if model is None:
+        return None
+    if model in litellm.model_cost:
+        return litellm.model_cost[model]["max_input_tokens"]
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider, separator, _ = model.partition("/")
+    if not separator or (provider not in LlmProvidersSet and not JSONProviderRegistry.exists(provider)):
+        return None
+    model_info: Final = lookup_catalog_model_info(model, None)
+    return None if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("max_input_tokens")
+
+
 def trim_messages(
     messages,
     model: str | None = None,
@@ -9825,15 +9897,10 @@ def trim_messages(
     messages = copy.deepcopy(messages)
     try:
         if max_tokens is None:
-            # Check if model is valid
-            if model in litellm.model_cost:
-                max_tokens_for_model: Final = litellm.model_cost[model]["max_input_tokens"]
-                max_tokens = int(max_tokens_for_model * trim_ratio)
-            else:
-                # if user did not specify max (input) tokens
-                # or passed an llm litellm does not know
-                # do nothing, just return messages
+            max_tokens_for_model: Final = _max_input_tokens_for_trimming(model)
+            if max_tokens_for_model is None:
                 return messages
+            max_tokens = int(max_tokens_for_model * trim_ratio)
 
         system_message = ""
         for message in messages:
