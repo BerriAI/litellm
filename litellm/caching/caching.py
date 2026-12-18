@@ -511,7 +511,9 @@ class Cache:
         default_in_memory_ttl: float | None = None,
         default_in_redis_ttl: float | None = None,
         similarity_threshold: float | None = None,
-        supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+        supported_call_types: list[CachingSupportedCallTypes] | CachingSupportedCallTypes | None = list(
+            DEFAULT_CACHING_SUPPORTED_CALL_TYPES
+        ),
         # s3 Bucket, boto3 configuration
         azure_account_url: str | None = None,
         azure_blob_container: str | None = None,
@@ -721,10 +723,13 @@ class Cache:
             litellm.logging_callback_manager.add_litellm_success_callback("cache")
         if "cache" not in litellm._async_success_callback:
             litellm.logging_callback_manager.add_litellm_async_success_callback("cache")
+        given_call_types: Final = (
+            [supported_call_types] if isinstance(supported_call_types, str) else supported_call_types
+        )
         self.supported_call_types = (
             None
-            if supported_call_types is None
-            else [call_type for call_type in supported_call_types if call_type not in (excluded_call_types or ())]
+            if given_call_types is None
+            else [call_type for call_type in given_call_types if call_type not in (excluded_call_types or ())]
         )
         self.type = type
         self.namespace = namespace

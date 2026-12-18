@@ -3136,6 +3136,12 @@ def test_caches_built_from_one_callers_list_do_not_share_it(call_types: tuple[Ca
     assert callers_list == list(call_types)
 
 
+def test_a_call_type_given_as_one_string_is_cached_as_that_call_type() -> None:
+    assert Cache(type=LiteLLMCacheType.LOCAL, supported_call_types="acompletion").supported_call_types == [
+        "acompletion"
+    ]
+
+
 class _FloatConversionFails:
     def __init__(self, error: type[Exception]) -> None:
         self.error = error
