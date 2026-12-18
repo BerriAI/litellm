@@ -663,6 +663,7 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
     complete_streaming_response: _CompleteStreamingResponse = None
+    _retains_complete_streaming_response: bool = False
     _drains_upstream_on_disconnect: bool = False
     _upstream_iterator: AsyncIterator[object] | None = None
     _upstream_iterator_source: object = None
@@ -3032,7 +3033,7 @@ class CustomStreamWrapper:
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
                 complete_streaming_response: Final = self._build_complete_streaming_response()
-                self.complete_streaming_response = complete_streaming_response
+                self.complete_streaming_response = self._retained_copy(complete_streaming_response)
                 response = self._new_usage_chunk()
                 logs_stream_end: Final = not self.sent_stream_usage
                 if complete_streaming_response is not None:
@@ -3272,7 +3273,7 @@ class CustomStreamWrapper:
 
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()
-            self.complete_streaming_response = complete_streaming_response
+            self.complete_streaming_response = self._retained_copy(complete_streaming_response)
             response: Final = self._new_usage_chunk()
             if complete_streaming_response is not None:
                 self._propagate_usage_cost_to_hidden_params(
@@ -3393,6 +3394,17 @@ class CustomStreamWrapper:
 
     def bill_failure_after_earlier_rounds(self, earlier: "BilledRoundsSpend") -> None:
         self._earlier_rounds_spend = earlier
+
+    def retain_complete_streaming_response(self) -> None:
+        self._retains_complete_streaming_response = True
+
+    def _retained_copy(self, response: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
+        if not self._retains_complete_streaming_response or response is None:
+            return None
+        try:
+            return response.model_copy(deep=True)
+        except RuntimeError:
+            return None
 
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (

@@ -233,6 +233,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.model: str = model
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
+        litellm_custom_stream_wrapper.retain_complete_streaming_response()
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
@@ -1058,7 +1059,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def create_litellm_model_response(self) -> ModelResponse | None:
         built_by_chat_stream: Final = self.litellm_custom_stream_wrapper.complete_streaming_response
         response: Final = (
-            built_by_chat_stream.model_copy(deep=True)
+            built_by_chat_stream
             if isinstance(built_by_chat_stream, ModelResponse)
             else cast(
                 ModelResponse | None,
