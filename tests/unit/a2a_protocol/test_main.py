@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 pytest.importorskip("a2a.compat.v0_3.conversions")
 
+from importlib.metadata import version
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from a2a.compat.v0_3.types import (
     SendMessageRequest,
     SendStreamingMessageRequest,
 )
+from packaging.version import Version
 
 import litellm
 from litellm.a2a_protocol.exception_mapping_utils import A2A_UNREADABLE_V1_REPLY
@@ -43,6 +45,9 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+
+# a2a-sdk 1.3 started ignoring fields and enum values that A2A 1.0 does not define
+_SDK_IGNORES_UNKNOWN_FIELDS: Final = Version(version("a2a-sdk")) >= Version("1.3")
 
 
 def _request() -> SendMessageRequest:
@@ -535,6 +540,7 @@ async def test_agent_pinned_to_0_3_relays_a_task_in_the_unknown_state(streaming,
     assert [result.status.state.value for result in results] == ["unknown"]
 
 
+@pytest.mark.skipif(not _SDK_IGNORES_UNKNOWN_FIELDS, reason="a2a-sdk<1.3 rejects unknown fields")
 @pytest.mark.asyncio
 async def test_v1_agent_reply_with_an_unrecognized_field_is_relayed(isolated_client_cache):
     """A2A spec section 5.7: a receiver ignores fields it does not know, such as Task.generation from A2A 1.1."""
@@ -613,7 +619,8 @@ async def test_uppercase_binding_card_stream_without_override_fails(isolated_cli
         ),
     )
 
-    with pytest.raises(ValueError, match=A2A_UNREADABLE_V1_REPLY):
+    expected: Final = A2A_UNREADABLE_V1_REPLY if _SDK_IGNORES_UNKNOWN_FIELDS else 'has no field named "kind"'
+    with pytest.raises(Exception, match=expected):
         async for _ in _stream_messages(a2a_client, request):
             pass
 
