@@ -804,6 +804,19 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_bridged_context_window_error_frame_is_forwarded_when_only_a_content_policy_chain_is_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    )
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, content_policy_fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
 async def test_a_bridged_context_window_error_frame_after_content_is_forwarded_without_fallback(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

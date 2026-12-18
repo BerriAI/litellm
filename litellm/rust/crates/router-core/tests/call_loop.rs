@@ -3575,6 +3575,34 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
 }
 
 #[rstest]
+#[case::a_context_window_list_for_the_group(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::regular_fallbacks_only(json!({"fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::default_fallbacks_only(json!({"default_fallbacks": ["backup"]}), false, true)]
+#[case::a_context_window_list_for_another_group_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"other": ["backup"]}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    true
+)]
+#[case::a_content_policy_list_only(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), false, false)]
+#[case::weighted_failover_only(json!({"enable_weighted_failover": true}), false, false)]
+#[case::no_fallbacks(json!({}), false, false)]
+#[case::fallbacks_disabled(json!({"fallbacks": [{"primary": ["backup"]}]}), true, false)]
+fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_walk_runs_for_it(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] disable_fallbacks: bool,
+    #[case] context_window_takeover: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let request = RouterRequest {
+        disable_fallbacks,
+        ..request()
+    };
+    let policy = router.stream_policy(&request, &stream_origin(), None);
+    assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]
 fn a_request_fallback_list_replaces_the_router_list_for_a_stream(

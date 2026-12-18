@@ -1837,9 +1837,7 @@ def _anthropic_recoverable_frame_error(
     if has_generated_content or error_event is None:
         return None
     if isinstance(bridged_failure, litellm_exceptions.ContextWindowExceededError):
-        policy: Final = attempt.policy()
-        takes_over: Final = policy.get("context_window_fallback") is True or policy.get("can_fall_back") is True
-        return bridged_failure if takes_over else None
+        return bridged_failure if attempt.policy().get("context_window_takeover") is True else None
     error_type, message, status_code = error_event
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
