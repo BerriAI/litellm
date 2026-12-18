@@ -343,6 +343,28 @@ class TestMistralReasoningSupport:
             assert "reasoning_effort" in supported_params, f"Failed for model: {model}"
 
 
+@pytest.mark.parametrize(
+    ("token_params", "sent_max_tokens"),
+    [
+        ({"max_completion_tokens": 100}, 100),
+        ({"max_tokens": 50}, 50),
+        ({"max_tokens": 50, "max_completion_tokens": 100}, 100),
+    ],
+)
+def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
+    token_params: dict[str, int], sent_max_tokens: int
+) -> None:
+    import litellm
+
+    optional_params: Final = litellm.get_optional_params(
+        model="mistral-medium-latest",
+        custom_llm_provider="mistral",
+        **token_params,
+    )
+
+    assert optional_params["max_tokens"] == sent_max_tokens
+
+
 def test_mistral_streaming_chunk_preserves_thinking_blocks():
     """Ensure streaming chunks keep magistral reasoning content."""
     iterator = MistralChatResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)
