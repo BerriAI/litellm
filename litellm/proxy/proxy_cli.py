@@ -2296,6 +2296,7 @@ def run_server(
                 ciphers=ciphers,
             )
         elif run_granian is True:
+            start_query_engine_reaper()
             ProxyInitializationHelpers.init_granian_server(
                 host=host,
                 port=port,
