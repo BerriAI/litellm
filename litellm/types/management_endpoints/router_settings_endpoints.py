@@ -147,7 +147,7 @@ ROUTER_SETTINGS_FIELDS: Final[list[RouterSettingsField]] = [
         field_name="max_fallbacks",
         field_type="Integer",
         field_value=None,
-        field_description="Maximum number of fallbacks to try before exiting the call",
+        field_description="Maximum depth of nested fallbacks (a fallback's own fallbacks). Every model in one fallback list is still tried",
         field_default=5,
         ui_field_name="Max Fallbacks",
     ),
