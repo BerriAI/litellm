@@ -118,6 +118,15 @@ def _only_body(wire: Wire) -> dict[str, JsonValue]:
             (None, None, None),
             id="reasoning-flag-keeps-disabled-thinking",
         ),
+        pytest.param(
+            {"supports_reasoning": True},
+            True,
+            None,
+            {"output_config": {"effort": "unreleased-effort-level"}},
+            False,
+            (None, None, None),
+            id="reasoning-flag-drops-unknown-effort",
+        ),
     ],
 )
 async def test_native_passthrough_honors_the_called_deployments_reasoning_flags(
