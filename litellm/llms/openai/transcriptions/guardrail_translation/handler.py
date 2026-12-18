@@ -61,7 +61,7 @@ _INNERMOST_BRACKETED: Final = re.compile(
         for opening, closing in _BRACKET_PAIRS
     )
 )
-_GLUED_MASK: Final = re.compile(f"{_INNERMOST_BRACKETED.pattern}|[^{re.escape(''.join(_BRACKET_PAIRS))}]+")
+_GLUED_MASK: Final = re.compile(rf"{_INNERMOST_BRACKETED.pattern}|\*+")
 _ONE_SIDED_OPENING_SPACE: Final = re.compile(
     "|".join(
         f"(?<={re.escape(opening)}) +(?=[^{re.escape(''.join(_BRACKET_PAIRS))}]*"
@@ -139,6 +139,9 @@ def _joined(tokens: tuple[str, ...]) -> str:
     return "".join(chain.from_iterable(zip(tokens, (*gaps, ""))))
 
 
+_NAME_JOINERS: Final = frozenset("·・")
+
+
 def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
@@ -151,8 +154,19 @@ def _word_masks(word: str) -> tuple[str, ...]:
     return (*masks[:-1], masks[-1] + word[len(bare) :])
 
 
+def _spaced_copies(piece: str) -> tuple[str, ...]:
+    return tuple(chain.from_iterable((f" {masks[0]}", *masks[1:]) for masks in map(_word_masks, piece.split())))
+
+
 def _mask_copies(piece: str) -> tuple[str, ...]:
-    return tuple(chain.from_iterable(_word_masks(word) for word in piece.split()))
+    return tuple(copy.lstrip() for copy in _spaced_copies(piece))
+
+
+def _owned_copies(piece: str, owners: tuple[int, ...]) -> tuple[tuple[int, str], ...]:
+    return tuple(
+        (owner, "".join(copy for _, copy in group).lstrip())
+        for owner, group in groupby(zip(owners, _spaced_copies(piece), strict=True), key=lambda pair: pair[0])
+    )
 
 
 def _holds_letters(word: str) -> bool:
@@ -162,6 +176,8 @@ def _holds_letters(word: str) -> bool:
 def _opens_name(words: tuple[str, ...], index: int) -> bool:
     previous: Final = words[index - 1] if index else ""
     initial: Final = len(previous) == 2 and previous[0].isupper()
+    if previous in _NAME_JOINERS:
+        return False
     return not _holds_letters(previous) or (previous.endswith(tuple(_WORD_END_MARKS)) and not initial)
 
 
@@ -170,27 +186,55 @@ def _is_mask(copy: str) -> bool:
     return _INNERMOST_BRACKETED.fullmatch(bare) is not None or not _holds_letters(bare)
 
 
-def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int, ...]:
+def _spread_owners(piece: str, words: tuple[str, ...]) -> tuple[int, ...]:
+    copies: Final = _mask_copies(piece)
     if len(frozenset(copy.rstrip(_WORD_END_MARKS) for copy in copies)) != 1 and not all(map(_is_mask, copies)):
         return ()
     named: Final = tuple(index for index, word in enumerate(words) if _holds_letters(word))
     names: Final = tuple(index for index in named if _opens_name(words, index))
-    if len(names) == len(copies):
-        return names
-    if not named:
+    if len(names) > 1 and _repeats_per_name(piece, copies, tuple(words[index] for index in named), len(names)):
+        return _owners_by_name(len(copies) // len(names), named, names)
+    fits: Final = len(copies) <= len(named) or all(map(_is_mask, copies))
+    if not named or not fits:
         return ()
-    return tuple(named[index * len(named) // len(copies)] for index in range(len(copies)))
+    return _spread_over(named, len(copies))
+
+
+def _group_count(piece: str, copies: tuple[str, ...]) -> int:
+    units: Final = tuple(piece.split())
+    if len(units) > 1 and len(frozenset(units)) == 1 and len(copies) > len(units):
+        return len(units)
+    period: Final = next((size for size in range(1, len(copies)) if copies[:size] * (len(copies) // size) == copies), 0)
+    return len(copies) // period if period > 1 else 0
+
+
+def _repeats_per_name(piece: str, copies: tuple[str, ...], named: tuple[str, ...], names: int) -> bool:
+    groups: Final = _group_count(piece, copies)
+    if groups:
+        return groups == names
+    if len(copies) % names:
+        return False
+    runs: Final = sum(len(_ALNUM_RUN.findall(word)) for word in named)
+    return len(copies) % runs != 0 or (len(copies) != len(named) and any(map(_UNSPACED.match, named)))
+
+
+def _spread_over(words: tuple[int, ...], count: int) -> tuple[int, ...]:
+    return tuple(words[index * len(words) // count] for index in range(count))
+
+
+def _owners_by_name(count: int, named: tuple[int, ...], names: tuple[int, ...]) -> tuple[int, ...]:
+    bounds: Final = (*map(named.index, names), len(named))
+    return tuple(chain.from_iterable(_spread_over(named[start:end], count) for start, end in pairwise(bounds)))
 
 
 def _spread_masks(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     joined: Final = _joined(guardrailed)
-    copies: Final = _mask_copies(joined)
-    owners: Final = _spread_owners(copies, originals) or (0,)
+    first_named: Final = next((index for index, original in enumerate(originals) if _holds_letters(original)), 0)
+    owners: Final = _spread_owners(joined, originals) or (first_named,)
     if len(owners) == 1:
         return tuple(joined if index == owners[0] else "" for index in range(len(originals)))
-    return tuple(
-        " ".join(copy for copy, owner in zip(copies, owners) if owner == index) for index in range(len(originals))
-    )
+    owned: Final = _owned_copies(joined, owners)
+    return tuple(next((copy for owner, copy in owned if owner == index), "") for index in range(len(originals)))
 
 
 def _with_added(texts: tuple[str, ...], leading: tuple[str, ...], trailing: tuple[str, ...]) -> tuple[str, ...]:
@@ -226,11 +270,10 @@ def _first_letter(original: str, start: int, end: int) -> int:
 
 
 def _replaced_pieces(piece: str, first: int, words: tuple[str, ...]) -> Iterator[tuple[int, str]]:
-    copies: Final = _mask_copies(piece)
-    owners: Final = _spread_owners(copies, words)
+    owners: Final = _spread_owners(piece, words)
     if len(owners) < 2:
         return iter(((first, piece),))
-    return ((first + owner, copy) for owner, copy in zip(owners, copies, strict=True))
+    return ((first + owner, copy) for owner, copy in _owned_copies(piece, owners))
 
 
 def _owned_pieces(

@@ -4674,7 +4674,7 @@ class TestPIIMaskingScenario:
                 ],
                 [
                     "[PERSON] [PERSON]", "[PERSON]", "さ", "ん", "に", "会", "い", "ま", "し", "た",
-                    "[PERSON][PERSON]", "[PERSON]", "さ", "ん", "も", "来", "ま", "し", "た",
+                    "[PERSON] [PERSON]", "[PERSON]", "さ", "ん", "も", "来", "ま", "し", "た",
                     "[PERSON]", "[PERSON]", "[PERSON]", "さ", "ん", "は", "帰", "り", "ま", "し", "た",
                 ],
             ),
@@ -4695,9 +4695,9 @@ class TestPIIMaskingScenario:
                 (("王小明|约翰", "[PERSON][PERSON][PERSON]"),),
                 ("我见到了王小明。", "约翰也同意。", "谢谢大家!"),
                 ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
-                ["我见到了[PERSON] [PERSON][PERSON][PERSON]", "[PERSON][PERSON]也同意", "谢谢大家"],
+                ["我见到了[PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON]也同意", "谢谢大家"],
                 [
-                    "我", "见", "到了", "[PERSON] [PERSON]", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON]",
+                    "我", "见", "到了", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON][PERSON]", "[PERSON]",
                     "也", "同", "意", "谢谢", "大家",
                 ],
             ),
@@ -4713,6 +4713,152 @@ class TestPIIMaskingScenario:
                     "我", "见", "到了", "[PERSON] ****", "****", "[PERSON]", "****", "****",
                     "[PERSON]", "****", "****", "也", "同", "意", "谢谢", "大家",
                 ],
+            ),
+            (
+                (("王晓明|约翰", "****[PERSON]"),),
+                ("我见到了王晓明。", "约翰也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "王", "晓", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了****[PERSON]", "****[PERSON]也同意", "谢谢大家"],
+                ["我", "见", "到了", "****", "[PERSON]", "", "****", "[PERSON]", "也", "同", "意", "谢谢", "大家"],
+            ),
+            (
+                (("约翰·史密斯|王小明", "[PERSON][PERSON][PERSON][PERSON][PERSON]"),),
+                ("我见到了约翰·史密斯。", "王小明也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "约", "翰", "·", "史", "密", "斯", "王", "小", "明", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到了", "[PERSON]", "[PERSON]", "", "[PERSON]", "[PERSON]", "[PERSON]",
+                    "[PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "也", "同", "意", "谢谢", "大家",
+                ],
+            ),
+            (
+                ((r"Dana J\. Smith|Marcus", "****[PERSON]"),),
+                (" We met Dana J. Smith.", " Marcus agreed.", " Thank you."),
+                ("We", "met", "Dana", "J", "Smith", "Marcus", "agreed", "Thank", "you"),
+                [" We met **** [PERSON]", " ****[PERSON] agreed", " Thank you"],
+                ["We", "met", "****", "[PERSON]", "", "****[PERSON]", "agreed", "Thank", "you"],
+            ),
+            (
+                (("New York City", "[LOCATION][LOCATION][LOCATION]"), ("Dana", "[PERSON]")),
+                (" We met Dana.", " New York City was rainy."),
+                ("We", "met", "Dana", "New", "York", "City", "was", "rainy"),
+                [" We met [PERSON]", " [LOCATION] [LOCATION] [LOCATION] was rainy"],
+                ["We", "met", "[PERSON]", "[LOCATION]", "[LOCATION]", "[LOCATION]", "was", "rainy"],
+            ),
+            (
+                ((r"Dana|J\.|Smith|Marcus", "[PERSON] [PERSON]"),),
+                (" We met Dana J. Smith.", " Marcus agreed.", " Thank you."),
+                ("We", "met", "Dana", "J.", "Smith.", "Marcus", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]", " [PERSON] [PERSON] agreed", " Thank you"],
+                [
+                    "We", "met", "[PERSON] [PERSON]", "[PERSON] [PERSON]", "[PERSON] [PERSON]", "[PERSON] [PERSON]",
+                    "agreed", "Thank", "you",
+                ],
+            ),
+            (
+                (("王小明|约翰", "[PERSON] [PERSON] [PERSON]"),),
+                ("我见到了王小明。", "约翰也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON]", "[PERSON] [PERSON][PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到了", "[PERSON] [PERSON]", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON]",
+                    "也", "同", "意", "谢谢", "大家",
+                ],
+            ),
+            (
+                (("王小明|约翰", "[PERSON][PERSON][PERSON][PERSON][PERSON]"), ("。 ", "")),
+                ("我见到了王小明。", "约翰也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到了", "[PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "[PERSON][PERSON][PERSON]",
+                    "[PERSON][PERSON]", "也", "同", "意", "谢谢", "大家",
+                ],
+            ),
+            (
+                (("约翰|玛丽亚|王小明", "****[PERSON]"),),
+                ("我见到了约翰玛丽亚。", "王小明也同意。", "谢谢大家!"),
+                ("我", "见", "到", "了", "约", "翰", "玛", "丽", "亚", "王", "小", "明", "也", "同", "意", "谢", "谢", "大", "家"),
+                ["我见到了****[PERSON]****[PERSON]", "****[PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到", "了", "****", "[PERSON]", "****", "", "[PERSON]", "****", "[PERSON]", "",
+                    "也", "同", "意", "谢", "谢", "大", "家",
+                ],
+            ),
+            (
+                (("Smith-Jones", "[PERSON] [PERSON] [PERSON] [PERSON]"), ("Mary|Dana", "[PERSON] [PERSON]")),
+                (" We met Mary Smith-Jones.", " Dana agreed.", " Thank you."),
+                ("We", "met", "Mary", "Smith-Jones.", "Dana", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]", " [PERSON] [PERSON] agreed", " Thank you"],
+                [
+                    "We", "met", "[PERSON] [PERSON] [PERSON]", "[PERSON] [PERSON] [PERSON]", "[PERSON] [PERSON]",
+                    "agreed", "Thank", "you",
+                ],
+            ),
+            (
+                ((r"Dana J\. Smith|Marcus", "[PERSON][PERSON]"),),
+                (" We met Dana J. Smith.", " Marcus agreed.", " Thank you."),
+                ("We", "met", "Dana", "J.", "Smith.", "Marcus", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON]", " [PERSON][PERSON] agreed", " Thank you"],
+                ["We", "met", "[PERSON]", "[PERSON]", "", "[PERSON][PERSON]", "agreed", "Thank", "you"],
+            ),
+            (
+                (("王小明", "[PERSON][PERSON]"), ("北京", "[LOCATION][LOCATION]")),
+                ("我见到了王小明。", "北京也很好。"),
+                ("我", "见", "到了", "王", "小", "明", "北", "京", "也", "很", "好"),
+                ["我见到了[PERSON][PERSON]", "[LOCATION][LOCATION]也很好"],
+                ["我", "见", "到了", "[PERSON]", "[PERSON]", "", "[LOCATION]", "[LOCATION]", "也", "很", "好"],
+            ),
+            (
+                (("Dana", "[PERSON] [PERSON]"), ("Marcus", "[PERSON]")),
+                (" We met Dana.", " Marcus agreed.", " Thank you."),
+                ("We", "met", "Dana.", "Marcus", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON]", " [PERSON] agreed", " Thank you"],
+                ["We", "met", "[PERSON] [PERSON]", "[PERSON]", "agreed", "Thank", "you"],
+            ),
+            (
+                (("John|王小明", "[PERSON][PERSON][PERSON][PERSON]"), ("。 ", "")),
+                ("我见到了John。", "王小明也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "John。", "王", "小", "明", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到了", "[PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "[PERSON]",
+                    "也", "同", "意", "谢谢", "大家",
+                ],
+            ),
+            (
+                (("[王小明李]", "[PERSON]"),),
+                ("我见到了王小明。", "李也同意。", "谢谢大家!"),
+                ("我", "见", "到了", "王", "小", "明", "李", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON]", "[PERSON]也同意", "谢谢大家"],
+                ["我", "见", "到了", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON]", "也", "同", "意", "谢谢", "大家"],
+            ),
+            (
+                (("约翰|玛丽亚|王小明|田中", "[PERSON]s"),),
+                ("我们见了约翰和玛丽亚。", "王小明说。", "好!", "田中さんも来ました。"),
+                (
+                    "我们", "见了", "约", "翰", "和", "玛", "丽", "亚。", "王", "小", "明", "说。", "好!",
+                    "田", "中", "さ", "ん", "も", "来", "ま", "し", "た。",
+                ),
+                ["我们见了[PERSON]s和[PERSON]s", "[PERSON]s说", "好", "[PERSON]sさんも来ました"],
+                [
+                    "我们", "见了", "[PERSON]s", "", "和", "[PERSON]s", "", "", "[PERSON]s", "", "", "说", "好",
+                    "[PERSON]s", "", "さ", "ん", "も", "来", "ま", "し", "た",
+                ],
+            ),
+            (
+                (("Marcus Bell", "[PERSON]"),),
+                (' Dana said, "Marcus Bell is here."', " Thank you."),
+                ("Dana", "said,", '"Marcus', "Bell", "is", 'here."', "Thank", "you"),
+                [' Dana said, "[PERSON] is here"', " Thank you"],
+                ["Dana", "said,", '"[PERSON]', "", "is", 'here"', "Thank", "you"],
+            ),
+            (
+                (("Dana|John Smith", "no no no"),),
+                (" Dana flew from Paris to Berlin.", " John Smith stayed in London."),
+                ("Dana", "flew", "from", "Paris", "to", "Berlin", "John", "Smith", "stayed", "in", "London"),
+                [" no no no flew from Paris to Berlin", " no no no stayed in London"],
+                ["no no no", "flew", "from", "Paris", "to", "Berlin", "no no no", "", "stayed", "in", "London"],
             ),
         ],
     )
@@ -4749,6 +4895,36 @@ class TestPIIMaskingScenario:
 
         assert [entry["text"] for entry in result.segments] == masked_segments
         assert [word["word"] for word in result.words] == masked_words
+
+    @pytest.mark.asyncio
+    async def test_replacement_longer_than_its_name_stays_in_the_caption_that_said_the_name(self):
+        class FirstTextOnlyTripleRedaction(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                redacted: Final = re.sub("王小明|田中", " REDACTED REDACTED REDACTED ", inputs["texts"][0])
+                return {"texts": [re.sub(r" {2,}", " ", re.sub("。", "", redacted)).strip()]}
+
+        segments: Final = ("王小明说,好。", "田中さんも来ました。")
+        words: Final = ("王", "小", "明", "说,", "好。", "田", "中", "さ", "ん", "も", "来", "ま", "し", "た。")
+        response: Final = TranscriptionResponse(
+            text=" ".join(segments),
+            segments=[{"id": index, "start": index, "end": index + 1, "text": text} for index, text in enumerate(segments)],
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(words)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyTripleRedaction(guardrail_name="first_text_triple_redaction")
+        )
+
+        assert [entry["text"] for entry in result.segments] == [
+            "REDACTEDREDACTEDREDACTED说,好",
+            "REDACTED REDACTED REDACTEDさんも来ました",
+        ]
 
 
 class TestContentModerationScenario:
