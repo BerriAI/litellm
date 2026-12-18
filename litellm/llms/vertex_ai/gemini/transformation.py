@@ -86,6 +86,7 @@ from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_row_flag,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
@@ -1139,7 +1140,9 @@ def gemini_convert_messages_with_history(
 
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(
+        model or "", custom_llm_provider
+    )
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
     )
@@ -1455,15 +1458,15 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
     }
 
 
-def _tools_fit_for_caller_tool_config(tools: Tools, tool_config: JsonValue | None, model: str) -> Tools:
+def _tools_fit_for_caller_tool_config(
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+) -> Tools:
     if tool_config is None:
         return tools
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     fitted: Final = with_integer_enums_that_fit(
         partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        VertexGeminiConfig.is_gemini_3_or_newer(model),
+        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
 
@@ -1620,7 +1623,9 @@ def transform_request_body(
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
-                data["tools"] = _tools_fit_for_caller_tool_config(tool_fields.tools, caller_tool_config, model)
+                data["tools"] = _tools_fit_for_caller_tool_config(
+                    tool_fields.tools, caller_tool_config, model, custom_llm_provider
+                )
             if tool_fields.tool_config is not None:
                 data["toolConfig"] = tool_fields.tool_config
         if safety_settings is not None:
