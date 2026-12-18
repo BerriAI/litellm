@@ -76,7 +76,7 @@ async def granted_key_writer(
     if data.object_permission is None or not grants.keys() <= set(data.object_permission.mcp_servers or ()):
         raise HTTPException(status_code=400, detail="List each MCP grant's server ID in mcp_servers.")
     permission: Final = await prepare_object_permission_upsert(fields, None, client)
-    holder: Final = UserAPIKeyAuth(
+    pending: Final = UserAPIKeyAuth(
         user_role=effective_user_role(owner_role),
         user_id=data.user_id,
         team_id=data.team_id,
@@ -87,10 +87,14 @@ async def granted_key_writer(
         ),
     ).model_copy(update={"requires_fresh_policy": True, "via_virtual_key": True})
     # Key defaults can supply a team after the endpoint has loaded the requested team.
-    if holder.team_id and team is None and not holder.org_id:
-        default_team: Final = await MCPRequestHandler.permission_team(holder)
-        if default_team is not None:
-            holder.org_id = default_team.organization_id
+    default_team: Final = (
+        await MCPRequestHandler.permission_team(pending)
+        if pending.team_id and team is None and not pending.org_id
+        else None
+    )
+    holder: Final = (
+        pending.model_copy(update={"org_id": default_team.organization_id}) if default_team is not None else pending
+    )
 
     # The runtime recognizes a personal key by its token, which doesn't exist yet.
     access: Final = (
