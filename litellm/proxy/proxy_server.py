@@ -3485,8 +3485,8 @@ async def get_current_spend(
     counters read the DB row; per-window counters (``window_start`` supplied)
     read the maintained window-spend row and only aggregate spend logs when
     that row is missing or stale; end-user counters read ``LiteLLM_EndUserTable``, the
-    row the budget reset zeroes; tag counters are floored by the caller's
-    ``fallback_spend`` (loaded in auth) rather than a DB read. The DB read is
+    row the budget reset zeroes; a cold tag counter is seeded from the tag row, and a warm
+    one is floored by the caller's ``fallback_spend`` (loaded in auth). The DB read is
     skipped for healthy primary counters (counter at or above recorded spend)
     and cached in-process for a few seconds, so a persistently stale counter
     drives at most one read per counter per window rather than one per request.
@@ -3603,8 +3603,6 @@ async def _floor_spend_from_db(
 ) -> float | None:
     if counter_key.startswith(END_USER_COUNTER_PREFIX):
         return await SpendCounterReseed.end_user_from_db(prisma_client=prisma_client, counter_key=counter_key)
-    if counter_key.startswith("spend:tag:"):
-        return None
     entity_spend: Final = await SpendCounterReseed.from_db(prisma_client=prisma_client, counter_key=counter_key)
     if entity_spend is not None:
         return entity_spend
@@ -3708,6 +3706,7 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
         prisma_client=prisma_client,
         spend_counter_store=spend_counter_store,
         counter_key=counter_key,
+        budgeted_tag=counter_key.startswith("spend:tag:"),
     )
     if db_spend is not None:
         return db_spend, True

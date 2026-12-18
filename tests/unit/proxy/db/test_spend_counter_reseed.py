@@ -51,7 +51,23 @@ async def test_only_a_users_own_counter_reseeds_from_the_user_row(counter_key: s
 
 
 @pytest.mark.asyncio
-async def test_cold_tag_counter_reseeds_from_the_tag_row() -> None:
+async def test_a_budget_check_reseeds_a_cold_tag_counter_from_the_tag_row() -> None:
+    tags: Final = _FakeFindUniqueTable(row=SimpleNamespace(tag_name="team:a", spend=50.0))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_tagtable=tags))
+    cache: Final = SpendCounterStore(connect(None).spend_counters())
+    counter_key: Final = tag_counter("team:a")
+
+    seeded: Final = await SpendCounterReseed.coalesced(
+        prisma_client=prisma, spend_counter_store=cache, counter_key=counter_key, budgeted_tag=True
+    )
+
+    assert seeded == 50.0
+    assert cache.get_local(counter_key) == 50.0
+    assert tags.where_clauses == [{"tag_name": "team:a"}]
+
+
+@pytest.mark.asyncio
+async def test_a_charge_on_a_cold_tag_counter_reads_no_tag_row() -> None:
     tags: Final = _FakeFindUniqueTable(row=SimpleNamespace(tag_name="team:a", spend=50.0))
     prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_tagtable=tags))
     cache: Final = SpendCounterStore(connect(None).spend_counters())
@@ -61,9 +77,9 @@ async def test_cold_tag_counter_reseeds_from_the_tag_row() -> None:
         prisma_client=prisma, spend_counter_store=cache, counter_key=counter_key
     )
 
-    assert seeded == 50.0
-    assert cache.get_local(counter_key) == 50.0
-    assert tags.where_clauses == [{"tag_name": "team:a"}]
+    assert seeded is None
+    assert cache.get_local(counter_key) is None
+    assert tags.where_clauses == []
 
 
 @pytest.mark.asyncio
