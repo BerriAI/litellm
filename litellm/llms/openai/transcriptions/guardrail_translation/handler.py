@@ -1018,9 +1018,22 @@ def _carried_word(
     )
 
 
+def _masks_per_piece(copies: tuple[str, ...], change: str) -> tuple[str, ...] | None:
+    bare: Final = change.rstrip(_WORD_END_MARKS)
+    masks: Final = tuple(_GLUED_MASK.findall(bare)) if _MASK_RUN.fullmatch(bare) else ()
+    if len(copies) < 2 or len(masks) < 2 or not all(map(_holds_letters, copies)):
+        return None
+    used: Final = min(len(masks), len(copies))
+    pieces: Final = (*masks[: used - 1], "".join(masks[used - 1 :]), *("" for _ in copies[used:]))
+    return (*pieces[:-1], pieces[-1] + change[len(bare) :])
+
+
 def _carried_span(
     copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
+    per_piece: Final = _masks_per_piece(copies, changes[0]) if len(originals) == 1 else None
+    if per_piece is not None:
+        return per_piece
     if _spelled_alike(copies, originals):
         return _resplit_span(copies, originals, changes, masked)
     if originals == changes:

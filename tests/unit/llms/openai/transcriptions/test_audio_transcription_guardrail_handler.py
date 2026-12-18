@@ -5043,6 +5043,36 @@ class TestPIIMaskingScenario:
                 "Use code [SECRET] [SECRET] [SECRET] now. Thank you.",
                 ("Use", "code", "[SECRET] [SECRET] [SECRET]", "", "now.", "Thank", "you."),
             ),
+            (
+                (" I read J.R. Tolkien.", " Dana loved it.", " Thank you."),
+                ("I", "read", "J", "R", "Tolkien", "Dana", "loved", "it", "Thank", "you"),
+                "I read [PERSON] **** **** [PERSON] loved it Thank you",
+                ("I", "read", "[PERSON]", "****", "****", "[PERSON]", "loved", "it", "Thank", "you"),
+            ),
+            (
+                (" We met Dana Whitfield.", " Thank you all."),
+                ("We", "met", "D", "ana", "Whitfield.", "Thank", "you", "all."),
+                "We met [PERSON] [PERSON] [PERSON]. Thank you all.",
+                ("We", "met", "[PERSON]", "[PERSON]", "[PERSON].", "Thank", "you", "all."),
+            ),
+            (
+                (" We met J.R. today.", " Thank you."),
+                ("We", "met", "J.", "R.", "today.", "Thank", "you."),
+                "We met [PERSON] [PERSON] [PERSON] today. Thank you.",
+                ("We", "met", "[PERSON]", "[PERSON] [PERSON]", "today.", "Thank", "you."),
+            ),
+            (
+                (" We met Whitfield.", " Thank you."),
+                ("We", "met", "Whit", "fi", "eld.", "Thank", "you."),
+                "We met [PERSON] [PERSON]. Thank you.",
+                ("We", "met", "[PERSON]", "[PERSON]", ".", "Thank", "you."),
+            ),
+            (
+                (" We met Dana-Smith today.", " Thank you."),
+                ("We", "met", "Dana", "-", "Smith", "today.", "Thank", "you."),
+                "We met [PERSON] [PERSON] today. Thank you.",
+                ("We", "met", "[PERSON] [PERSON]", "", "", "today.", "Thank", "you."),
+            ),
         ],
     )
     async def test_spaced_masks_for_each_name_stay_with_that_name_in_the_words(
