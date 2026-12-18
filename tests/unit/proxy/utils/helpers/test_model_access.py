@@ -727,6 +727,14 @@ async def test_get_available_models_for_user_lists_no_model_of_another_team_behi
                     "team_public_model_name": "other-team-model",
                 },
             },
+            *(
+                {
+                    "model_name": f"model_name_{team_id}_legacy",
+                    "litellm_params": {"model": "openai/legacy", "mock_response": "pong"},
+                    "model_info": {"access_groups": ["my-tag"], "team_id": team_id},
+                }
+                for team_id in ("team-1", "team-2")
+            ),
         ]
     )
 
@@ -746,7 +754,7 @@ async def test_get_available_models_for_user_lists_no_model_of_another_team_behi
         proxy_logging_obj=proxy_logging_obj,
         user_api_key_cache=user_api_key_cache,
     )
-    assert result == ["tagged-model", "own-team-model"]
+    assert result == ["tagged-model", "model_name_team-1_legacy", "own-team-model"]
 
 
 @pytest.mark.asyncio
@@ -1015,6 +1023,14 @@ async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str
             }
             for team_id in ("team-1", "team-2")
         ]
+        + [
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+                "model_info": {"access_groups": [access_group], "team_id": team_id},
+            }
+            for team_id, access_group in (("team-1", "other-tag"), ("team-2", "my-tag"))
+        ]
     )
 
     result: Final = await _models_listed_for_a_team_key_granted_my_tag(
@@ -1031,6 +1047,30 @@ async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str
     )
 
     assert result == ["model_name_team-1_legacy"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "lists_wildcard"), [("team-1", True), ("team-2", False)])
+async def test_team_tag_lists_a_wildcard_model_only_to_its_own_team(team_id: str, lists_wildcard: bool) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "team1-openai/*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"access_groups": ["my-tag"], "team_id": "team-1"},
+            }
+        ]
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"), user_id="user-1", team_id=team_id, models=[], team_models=["my-tag"]
+        ),
+    )
+
+    assert bool(result) is lists_wildcard
+    assert all(name.startswith("team1-openai/") for name in result)
 
 
 @pytest.mark.asyncio

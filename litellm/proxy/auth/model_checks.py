@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -247,15 +249,26 @@ def get_key_models(
     return all_models
 
 
-def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
+_ACCESS_GROUPS: Final = TypeAdapter(list[object])
+
+
+def _configured_name_groups(deployment: object, team_id: str) -> tuple[tuple[str, str], ...]:
+    if not is_str_keyed_mapping(deployment) or _deployment_team_id(deployment) != team_id:
+        return ()
+    if _model_info_field(deployment, "team_public_model_name"):
+        return ()
+    name: Final = deployment.get("model_name")
+    groups: Final = _model_info_field(deployment, "access_groups")
+    if not isinstance(name, str) or not isinstance(groups, list):
+        return ()
+    return tuple((name, group) for group in _ACCESS_GROUPS.validate_python(groups) if isinstance(group, str))
+
+
+def _team_configured_name_groups(deployments: Iterable[object], team_id: str | None) -> frozenset[tuple[str, str]]:
     if team_id is None:
-        return False
-    return any(
-        _deployment_team_id(deployment) == team_id
-        and not _model_info_field(deployment, "team_public_model_name")
-        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
-        and group in groups
-        for deployment in registry.deployments(name, source="named") or ()
+        return frozenset()
+    return frozenset(
+        itertools.chain.from_iterable(_configured_name_groups(deployment, team_id) for deployment in deployments)
     )
 
 
@@ -270,6 +283,7 @@ def team_visible_model_access_groups(
     shared_names: Final = frozenset(registry.names())
     own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    own_configured_names: Final = _team_configured_name_groups(registry.all(), team_id)
     return {
         group: list(
             dict.fromkeys(
@@ -277,7 +291,7 @@ def team_visible_model_access_groups(
                     *(
                         member
                         for member in members
-                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                        if member in shared_names or (member, group) in own_configured_names
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
                 )
