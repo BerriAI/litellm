@@ -1249,6 +1249,159 @@ async def test_a_customer_created_before_its_first_request_is_reset_by_the_key_t
             await database.aclose()
 
 
+def _key_tier_due_two_hours_ago(parity_database: str, customers_ahead: int) -> datetime:
+    reset_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute('DELETE FROM "LiteLLM_EndUserTable"')
+        connection.execute(
+            'INSERT INTO "LiteLLM_EndUserTable" (user_id) '
+            "SELECT 'a-customer-ahead-' || lpad(n::text, 6, '0') FROM generate_series(1, %s) n",
+            (customers_ahead,),
+        )
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET max_budget=0.6, budget_duration='1d', budget_reset_at=%s",
+            (reset_at,),
+        )
+        connection.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET metadata=%s::jsonb', (json.dumps({"end_user_budget_id": "budget"}),)
+        )
+    return reset_at
+
+
+async def _held_first_charge(client: PrismaClient, served: datetime) -> DBSpendUpdateWriter:
+    from litellm.proxy._types import LitellmUserRoles, NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+    from litellm.proxy.utils import ProxyUpdateSpend
+
+    await new_end_user(
+        NewCustomerRequest(user_id="end-user"), UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    writer: Final = DBSpendUpdateWriter()
+    await _record_call(writer, "first-request", end_user="end-user", served=served, cost=0.7)
+    rows: Final = _wire(client.spend_log_transactions)
+    client.spend_log_transactions = []
+    await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_server.proxy_logging_obj, rows)
+    await proxy_server.spend_counter_store.set(end_user_counter("end-user"), 0.7)
+    return writer
+
+
+async def _end_user_after_delivery(
+    client: PrismaClient, writer: DBSpendUpdateWriter, parity_database: str
+) -> tuple[tuple[object, ...] | None, str]:
+    from litellm.accounting.worker import flush_accounting_deliveries
+    from litellm.proxy.auth.auth_checks import check_end_user_budget, get_end_user_object
+
+    await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
+    with psycopg.connect(parity_database) as connection:
+        period: Final = connection.execute(
+            'SELECT spend, budget_period_start FROM "LiteLLM_EndUserTable" WHERE user_id = %s', ("end-user",)
+        ).fetchone()
+    customer: Final = await get_end_user_object(
+        "end-user", client, proxy_server.user_api_key_cache, key_end_user_budget_id="budget"
+    )
+    assert customer is not None
+    return period, await _admission(check_end_user_budget(customer, "/chat/completions"))
+
+
+@pytest.mark.asyncio
+async def test_a_customer_past_the_first_page_is_reset_by_the_key_tier_its_held_charge_went_through(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first charge's delivery has been held since its request was served, before the reset. The sweep reads
+    the pending deliveries once before its first page of customers, so a customer on a later page still rides the
+    key tier that charge went through."""
+    from litellm.constants import RESET_BUDGET_JOB_BATCH_SIZE
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+
+    reset_at: Final = _key_tier_due_two_hours_ago(parity_database, customers_ahead=RESET_BUDGET_JOB_BATCH_SIZE)
+    served: Final = reset_at - timedelta(hours=1)
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
+        database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+        try:
+            writer: Final = await _held_first_charge(client, served=served)
+            with psycopg.connect(parity_database, autocommit=True) as connection:
+                held: Final = connection.execute(
+                    'UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = %s, created_at = %s',
+                    (served.replace(tzinfo=None), served.replace(tzinfo=None)),
+                )
+                assert held.rowcount == 1
+
+            await ResetBudgetJob(
+                proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
+            ).reset_budget_for_litellm_budget_table()
+
+            assert await _end_user_after_delivery(client, writer, parity_database) == (
+                (0.0, reset_at.replace(tzinfo=None)),
+                "admitted",
+            )
+        finally:
+            await proxy_server.spend_counter_store.delete((end_user_counter("end-user"),))
+            await database.aclose()
+
+
+async def _until_blocked_on(parity_database: str, table: str, sweep: asyncio.Task[None]) -> None:
+    async with await psycopg.AsyncConnection.connect(parity_database, autocommit=True) as probe:
+        while not sweep.done():
+            waiting = await probe.execute(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = %s::regclass", (f'"{table}"',)
+            )
+            if await waiting.fetchone() == (1,):
+                return
+            await asyncio.sleep(0.05)
+    await sweep
+    raise AssertionError(f"the sweep finished without reading {table}")
+
+
+@pytest.mark.asyncio
+async def test_a_held_charge_committed_after_the_sweep_read_the_backlog_still_resets_its_customer(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delivery's transaction starts before the sweep reads the pending deliveries and commits only after that
+    read, before the customer's page, as a pod flushing its queue during the sweep does. The page still sees it and
+    resets the customer through the key tier."""
+    from psycopg.types.json import Jsonb
+
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+
+    reset_at: Final = _key_tier_due_two_hours_ago(parity_database, customers_ahead=0)
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
+        database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+        try:
+            writer: Final = await _held_first_charge(client, served=reset_at - timedelta(hours=1))
+            with psycopg.connect(parity_database, autocommit=True) as connection:
+                deliveries: Final = connection.execute(
+                    'DELETE FROM "LiteLLM_SpendLogDelivery" '
+                    "RETURNING delivery_id, request_id, accounting_payload, is_batch"
+                ).fetchall()
+            assert len(deliveries) == 1
+            async with await psycopg.AsyncConnection.connect(parity_database) as late_writer:
+                await late_writer.cursor().executemany(
+                    'INSERT INTO "LiteLLM_SpendLogDelivery" '
+                    "(delivery_id, request_id, accounting_payload, is_batch, next_attempt_at, created_at) "
+                    "VALUES (%s, %s, %s, %s, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC')",
+                    [(delivery, request, Jsonb(payload), batch) for delivery, request, payload, batch in deliveries],
+                )
+                await late_writer.execute('LOCK TABLE "LiteLLM_EndUserTable" IN ACCESS EXCLUSIVE MODE')
+                sweep: Final = asyncio.create_task(
+                    ResetBudgetJob(
+                        proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
+                    ).reset_budget_for_litellm_budget_table()
+                )
+                await _until_blocked_on(parity_database, "LiteLLM_EndUserTable", sweep)
+                await late_writer.commit()
+            await sweep
+
+            assert await _end_user_after_delivery(client, writer, parity_database) == (
+                (0.0, reset_at.replace(tzinfo=None)),
+                "admitted",
+            )
+        finally:
+            await proxy_server.spend_counter_store.delete((end_user_counter("end-user"),))
+            await database.aclose()
+
+
 _OWN_CLOCKS: Final =("LiteLLM_VerificationToken", "LiteLLM_UserTable", "LiteLLM_TeamTable")
 
 

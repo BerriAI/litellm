@@ -407,7 +407,13 @@ class MockDB:
         self.key_tiers_spent_through: Dict[str, List[str]] = {}
         self.key_customer_lookups_that_succeed: int | None = None
         self.key_customer_lookups = 0
+        self.key_customer_lookup_error: BaseException = RuntimeError("daily end user spend is unreadable")
         self.linked_page_reads: List[Dict[str, Any]] = []
+        self.key_tier_of: Dict[str, str] = {}
+        self.pending_charges: List[tuple[str, str, int]] = []
+        self.charges_committed_after_held_read: Dict[int, List[tuple[str, str]]] = {}
+        self.held_charge_reads: List[str | None] = []
+        self.transaction_starts = 0
 
     def _linked_page(self, query: str, args: Sequence[Any]) -> List[Dict[str, Any]]:
         """One keyset page of a linked table's canned rows past the cursor, carrying the columns the query selects."""
@@ -440,25 +446,55 @@ class MockDB:
         )
         return [{column: getattr(row, column, None) for column in columns} for row in rows[:limit]]
 
+    def _held_charges(self, since: str | None) -> List[Dict[str, Any]]:
+        """The pending charges stamped at or after ``since``. A charge listed for this read commits right after it,
+        stamped with the oldest transaction start the horizon before the read saw, as a writer still open then is."""
+        self.held_charge_reads.append(since)
+        visible: Final = [(user, key) for user, key, stamp in self.pending_charges if since is None or stamp >= int(since)]
+        self.pending_charges.extend(
+            (user, key, self.transaction_starts)
+            for user, key in self.charges_committed_after_held_read.get(len(self.held_charge_reads), [])
+        )
+        return [
+            {"user_id": user, "api_keys": sorted({key for owner, key in visible if owner == user})}
+            for user in dict.fromkeys(user for user, _ in visible)
+        ]
+
     async def query_raw(self, query: str, *args: Any) -> List[Dict[str, Any]]:
         """Answers the linked-table pages the cache walk reads after a reset, which expiring tiers a key names as
-        its ``end_user_budget_id``, and which of them each customer spent through a key of."""
+        its ``end_user_budget_id``, which keys each customer's pending deliveries went through, and which tiers
+        each customer spent through a key of, delivered or pending."""
         if "ORDER BY" in query and query.split('"')[1] in _LINKED_PAGE_TABLES:
             return self._linked_page(query, args)
+        if "pg_stat_activity" in query:
+            self.transaction_starts += 1
+            return [{"horizon": str(self.transaction_starts)}]
+        if "LiteLLM_SpendLogDelivery" in query:
+            return self._held_charges(args[0] if args else None)
         assert "metadata->>'end_user_budget_id'" in query, f"Unexpected query_raw call: {query}"
         if "LiteLLM_DailyEndUserSpend" not in query:
             return [{"budget_id": tier} for tier in self.key_default_tiers if tier in args[0]]
-        user_ids, closing_tiers = args
+        user_ids, closing_tiers, held_users, held_keys = args
         self.key_customer_lookups += 1
         if (
             self.key_customer_lookups_that_succeed is not None
             and self.key_customer_lookups > self.key_customer_lookups_that_succeed
         ):
-            raise RuntimeError("daily end user spend is unreadable")
+            raise self.key_customer_lookup_error
+        held_tiers: Final = [(user, self.key_tier_of.get(key)) for user, key in zip(held_users, held_keys)]
         return [
             {"user_id": user_id, "budget_id": min(tiers)}
             for user_id in user_ids
-            if (tiers := [tier for tier in self.key_tiers_spent_through.get(user_id, []) if tier in closing_tiers])
+            if (
+                tiers := [
+                    tier
+                    for tier in [
+                        *self.key_tiers_spent_through.get(user_id, []),
+                        *(tier for user, tier in held_tiers if user == user_id),
+                    ]
+                    if tier in closing_tiers
+                ]
+            )
         ]
 
     def batch_(self):
@@ -897,6 +933,61 @@ def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_sp
     assert _enduser_writes(mock_prisma_client) == []
 
 
+def _customer_on_the_second_page_with_a_held_charge(
+    mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> FakeSpendCounters:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    database: Final = mock_prisma_client.db
+    database.key_default_tiers = ["key-tier"]
+    database.key_tier_of = {"key-on-the-tier": "key-tier"}
+    database.litellm_endusertable.set_find_many_results(
+        [
+            *(_unlinked_enduser(f"customer-a{index:04d}") for index in range(RESET_BUDGET_JOB_BATCH_SIZE)),
+            _unlinked_enduser("customer-spruce"),
+        ]
+    )
+    return _make_counter_invalidation_job(monkeypatch)
+
+
+def _resets_of_customer_spruce(mock_prisma_client) -> list[dict[str, Any]]:
+    closed_at: Final = mock_prisma_client.data["budget"][0].budget_reset_at
+    return [
+        _period_start_write("enduser", {"user_id": {"in": ["customer-spruce"]}}, closed_at),
+        {
+            "table": "enduser",
+            "op": "update_many",
+            "where": {"user_id": {"in": ["customer-spruce"]}, "spend": {"gt": 0}},
+            "data": {"spend": 0, "budget_period_start": closed_at},
+        },
+    ]
+
+
+def test_a_charge_pending_when_the_sweep_starts_resets_its_customer_on_a_later_page_with_one_backlog_read(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counter_cache: Final = _customer_on_the_second_page_with_a_held_charge(mock_prisma_client, monkeypatch)
+    mock_prisma_client.db.pending_charges = [("customer-spruce", "key-on-the-tier", 0)]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _enduser_writes(mock_prisma_client) == _resets_of_customer_spruce(mock_prisma_client)
+    assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
+    assert mock_prisma_client.db.held_charge_reads.count(None) == 1
+
+
+def test_a_charge_committed_after_the_sweep_read_the_backlog_still_resets_its_customer(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counter_cache: Final = _customer_on_the_second_page_with_a_held_charge(mock_prisma_client, monkeypatch)
+    mock_prisma_client.db.charges_committed_after_held_read = {1: [("customer-spruce", "key-on-the-tier")]}
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _enduser_writes(mock_prisma_client) == _resets_of_customer_spruce(mock_prisma_client)
+    assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
+
+
 def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_linked_customers_of_the_page(
     reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -925,6 +1016,23 @@ def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_link
         },
         {"spend:end_user:customer-linked", "spend:committed:end_user:customer-linked"},
     ]
+
+
+def test_a_key_default_lookup_cancelled_after_the_commit_cancels_the_sweep(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_customer_lookups_that_succeed = 1
+    mock_prisma_client.db.key_customer_lookup_error = asyncio.CancelledError()
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results([_unlinked_enduser("customer-spruce")])
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert counter_cache.deletes == []
 
 
 def test_an_expiring_proxy_wide_default_tier_resets_every_unlinked_customer(
