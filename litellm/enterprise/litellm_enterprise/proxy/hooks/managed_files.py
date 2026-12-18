@@ -2346,7 +2346,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         - A string (no files)
         - A list of input items, where each item can have:
           - type: "input_file" with file_id
-          - content: a list that can contain items with type: "input_file" and file_id
+          - content: a list whose parts of any type (input_file, input_image, input_video_reference) can have a file_id
         """
         file_ids: List[str] = []
 
@@ -2366,11 +2366,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            # Check for input_file in content array
             content = item.get("content")
             if isinstance(content, list):
                 for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                    if isinstance(content_item, dict):
                         file_id = content_item.get("file_id")
                         if isinstance(file_id, str) and file_id:
                             file_ids.append(file_id)
