@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import importlib
+import math
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints, overload
@@ -93,9 +94,13 @@ _UnsetT = TypeVar("_UnsetT")
 
 
 def _seconds_or(timeout: _TimeoutT | str, unset: _UnsetT) -> _TimeoutT | float | _UnsetT:
-    if isinstance(timeout, str):
-        return float(timeout) if timeout.strip() else unset
-    return timeout
+    if not isinstance(timeout, str):
+        return timeout
+    try:
+        seconds: Final = float(timeout)
+    except ValueError:
+        return unset
+    return seconds if math.isfinite(seconds) and seconds >= 0 else unset
 
 
 def _sdk_max_retries(max_retries: object, is_router_call: bool) -> int:

@@ -1021,10 +1021,10 @@ def test_image_request_with_a_numeric_string_timeout_is_sent_with_that_many_seco
 
 @pytest.mark.parametrize("operation", ("generation", "edit"))
 @pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
-@pytest.mark.parametrize("blank", ("", "   "))
-def test_image_request_with_a_blank_timeout_is_sent_like_one_with_no_timeout(
-    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, blank: str
+@pytest.mark.parametrize("not_a_duration", ("", "   ", "abc", "-5", "nan", "inf"))
+def test_image_request_with_a_text_timeout_that_is_no_duration_is_sent_like_one_with_no_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, not_a_duration: str
 ) -> None:
     unset: Final = _image_request_timeout(respx_mock, operation, model)
 
-    assert _image_request_timeout(respx_mock, operation, model, timeout=blank) == unset
+    assert _image_request_timeout(respx_mock, operation, model, timeout=not_a_duration) == unset
