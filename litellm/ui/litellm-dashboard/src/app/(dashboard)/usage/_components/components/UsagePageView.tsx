@@ -9,6 +9,7 @@
 import { AlertTriangle, BarChart3, Download, Link2, Search, X } from "lucide-react";
 import { useQueryStates } from "nuqs";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
+import BetaBadge from "@/components/BetaBadge";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
@@ -17,7 +18,6 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/s
 import { ErrorState } from "@/components/shared/ErrorState";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
-import { WrappedBanner } from "@/components/Wrapped/Wrapped";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -528,7 +528,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         </PageHeaderControls>
       </PageHeader>
       <PageContent>
-        <WrappedBanner />
         {aggregatedFailed && (
           <ErrorState
             title={t("usage.pageView.spendLoadFailed")}
@@ -567,6 +566,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                               })}
                             </Badge>
                           )}
+                          <BetaBadge />
                         </span>
                       </TabsTrigger>
                       <TabsTrigger value="keys" className="flex-none px-3">
@@ -591,8 +591,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         </ControlPlaneActionTooltip>
                       )}
                       {isAdmin && (
-                        <TabsTrigger value="reconciliation" className="flex-none px-3">
-                          {t("usage.pageView.tabs.providerCostReconciliation")}
+                        <TabsTrigger value="reconciliation" className="flex-none gap-2 px-3">
+                          {t("usage.pageView.tabs.providerCostReconciliation")} <BetaBadge />
                         </TabsTrigger>
                       )}
                     </TabsList>

@@ -10820,8 +10820,10 @@ def test_update_config_environment_variables_encrypted_before_write(
         restore()
 
 
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
     _update_config_setup,
+    flag: str,
 ):
     """Sending {"drop_params": False} when the row holds drop_params: True
     must persist False (request wins). Untouched keys preserved."""
@@ -10831,7 +10833,7 @@ def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
         }
     )
     try:
-        resp = client.post("/config/update", json={"litellm_settings": {"drop_params": False}})
+        resp = client.post("/config/update", json={"litellm_settings": {flag: False}})
         assert resp.status_code == 200
         stored = prisma.db.litellm_config.rows["litellm_settings"]
         assert stored["drop_params"] is False
