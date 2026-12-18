@@ -22,7 +22,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache, partial
+from functools import lru_cache, partial, reduce
 from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
@@ -548,12 +548,15 @@ def _failed_finalization_guardrail_cost(
         is_custom_guardrail_billing_prepared(data)
     )
     params: Final = object_mapping(logging_obj.model_call_details.get("litellm_params")) or {}
-    billed: tuple[object, ...] = ()
-    for bucket in (metadata_bucket, params.get("metadata"), params.get("litellm_metadata")):
-        raw = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
-        entries = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
+    buckets: Final = (metadata_bucket, params.get("metadata"), params.get("litellm_metadata"))
+
+    def append_bucket(billed: tuple[object, ...], bucket: object) -> tuple[object, ...]:
+        raw: Final = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
+        entries: Final = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
         # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
-        billed += tuple(entry for entry in entries if entry not in billed)
+        return billed + tuple(entry for entry in entries if entry not in billed)
+
+    billed: Final = reduce(append_bucket, buckets, ())
     return guardrail_information_cost(billed)
 
 
