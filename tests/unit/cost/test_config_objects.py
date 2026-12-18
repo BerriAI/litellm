@@ -40,6 +40,29 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
     assert (read.supports_tool_choice, read.supports_web_search) == (True, None)
 
 
+def test_an_anthropic_api_flag_every_model_shares_defaults_to_true_and_is_not_marked_as_written() -> None:
+    read: Final = AnthropicProviderConfig.model_validate({"supports_tool_choice": False})
+
+    assert (
+        read.supports_tool_choice,
+        read.supports_prompt_caching,
+        read.supports_response_schema,
+        read.supports_native_structured_output,
+        read.supports_web_search,
+        read.model_fields_set,
+    ) == (False, True, True, True, None, {"supports_tool_choice"})
+
+
+@pytest.mark.parametrize("config", [c for c in PROVIDER_CONFIGS if c is not AnthropicProviderConfig])
+def test_a_provider_config_whose_models_disagree_declares_no_default(config: type[BaseProviderConfig]) -> None:
+    assert config().model_dump(exclude_none=True) == {}
+
+
+@pytest.mark.parametrize("config", MODEL_CONFIGS)
+def test_a_model_config_declares_no_default(config: type[BaseModelConfig]) -> None:
+    assert config().model_dump(exclude_none=True) == {}
+
+
 def test_a_provider_specific_key_the_object_leaves_out_is_unset() -> None:
     read: Final = GeminiModelConfig.model_validate({"native_audio": True})
 
