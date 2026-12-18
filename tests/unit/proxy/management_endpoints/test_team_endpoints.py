@@ -18714,6 +18714,10 @@ def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_
         ("global.*[200k]*", "anthropic.claude-haiku-5-5"),
         ("global.anthropic.claude-haiku-5-5[2*", "claude-haiku-5-5"),
         ("global.anthropic.claude-haiku-4-5-20251001-v1:0:5*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1*51*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.*200k*", "anthropic.claude-haiku-5-5"),
     ],
     ids=[
         "context_pattern_under_profile_pattern",
@@ -18722,6 +18726,10 @@ def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_
         "model_id_under_a_context_window_followed_by_a_star",
         "family_name_under_a_partial_context_window",
         "model_id_under_a_partial_throughput",
+        "model_id_under_a_context_window_value_between_stars",
+        "family_name_under_one_character_of_a_context_window",
+        "model_id_under_a_throughput_value_between_stars",
+        "model_id_under_a_region_wide_context_window_value",
     ],
 )
 def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedrock_wildcard_route(
@@ -18746,6 +18754,8 @@ def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedro
         ("*claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
         ("*gpt-5.6-luna[1m]", "global.anthropic.claude-haiku-5-5"),
         ("*claude-haiku-4-5-20251001-v1:0:28k", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        ("*claude-haiku-5-5:*k", "global.anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
     ],
     ids=[
         "another_region",
@@ -18753,6 +18763,8 @@ def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedro
         "another_models_context_window",
         "another_vendors_context_window",
         "another_models_throughput",
+        "throughput_on_a_model_without_a_version",
+        "another_models_context_window_value",
     ],
 )
 def test_team_admin_can_add_a_profile_entry_beside_a_cap_it_never_governs_through_a_bedrock_wildcard_route(
