@@ -10,9 +10,11 @@ Covers:
 import asyncio
 import gzip
 import time
+from collections.abc import Callable
 from itertools import count
+from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -235,7 +237,7 @@ async def test_oauth_protected_resource_passthrough_proxies_upstream_metadata():
         "scopes_supported": ["openid", "profile"],
         "bearer_methods_supported": ["header"],
     }
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = upstream_payload
     mock_client = MagicMock()
@@ -274,7 +276,7 @@ async def test_oauth_protected_resource_passthrough_cache_hit():
     )
     global_mcp_server_manager.registry[passthrough_server.server_id] = passthrough_server
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "authorization_servers": ["https://okta.example.com"],
@@ -366,7 +368,7 @@ async def test_oauth_metadata_cache_expired_entry_is_refetched():
         {"authorization_servers": ["https://stale.example.com"]},
     )
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "authorization_servers": ["https://fresh.example.com"],
@@ -429,7 +431,7 @@ async def test_fetch_upstream_metadata_returns_none_when_not_all_candidates_netw
         oauth_passthrough=True,
     )
 
-    not_found_response = MagicMock()
+    not_found_response = MagicMock(is_redirect=False)
     not_found_response.status_code = 404
     mock_client = MagicMock()
     mock_client.get = AsyncMock(side_effect=[not_found_response, httpx.ConnectError("path fallback failed")])
@@ -492,7 +494,7 @@ def _make_upstream_metadata_client() -> tuple[dict, MagicMock]:
         "scopes_supported": ["openid", "profile"],
         "bearer_methods_supported": ["header"],
     }
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = upstream_payload
     mock_client = MagicMock()
@@ -1013,10 +1015,15 @@ async def test_dashboard_uses_first_usable_issuer(config_only_mcp_manager_factor
         assert result.registration_url == (manual_registration or registration)
     assert result.token_url == origin + "/token"
     initial_requests: Final = ["/metadata", "/.well-known/oauth-authorization-server/first"]
-    if manual_registration or first == "valid_with_client":
-        dns.assert_not_called()
+    # Discovery checks the token and retained registration URLs before the
+    # configured override is applied. Only the selected issuer is contacted.
+    docs: Final = call("docs.example.com", 443, proto=6)
+    if manual_registration:
+        assert dns.call_args_list == [docs, docs, call("unavailable.example.com", 443, proto=6)]
+    elif first == "valid_with_client":
+        assert dns.call_args_list == [docs, docs, docs]
     elif first == "unused_registration":
-        dns.assert_called_once_with("identity.example.com", 80, proto=6)
+        assert dns.call_args_list == [docs, call("identity.example.com", 80, proto=6), docs]
     fallback_requests: Final = [
         "/.well-known/openid-configuration/first",
         "/first/.well-known/openid-configuration",
@@ -1084,6 +1091,18 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
     assert metadata.token_url == expected + "/token"
 
 
+@pytest.fixture
+def inline_endpoint_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep discovery and endpoint DNS checks on the fake clock without changing the event loop."""
+    from litellm.litellm_core_utils import url_utils
+
+    async def run_inline(validate: Callable[[str], object], url: str) -> object:
+        return validate(url)
+
+    monkeypatch.setattr(url_utils, "asyncio", SimpleNamespace(to_thread=run_inline))
+
+
+@pytest.mark.usefixtures("inline_endpoint_validation")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usable_issuer", ["first", "second"])
 @pytest.mark.parametrize("failure", ["slow", "malformed"])
@@ -1155,6 +1174,7 @@ async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
     )
 
 
+@pytest.mark.usefixtures("inline_endpoint_validation")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("issuer_count", "resource_delay"), [(1, 9.64), (2, 9.64), (2, 9.95)])
 async def test_dashboard_issuer_discovery_has_its_own_budget_after_slow_resource_metadata(
