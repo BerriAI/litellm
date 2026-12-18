@@ -86,6 +86,32 @@ async def test_bridged_stream_generate_content_returns_litellm_headers_without_p
     assert "llm_provider-x-request-id" not in response.headers
 
 
+
+@pytest.mark.asyncio
+async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_transport: None):
+    from collections.abc import AsyncGenerator
+
+    from litellm.google_genai import agenerate_content_stream
+
+    api_base: Final = "http://upstream.test/v1"
+    with respx.mock() as upstream:
+        upstream.post(f"{api_base}/chat/completions").respond(
+            text=_CHAT_SSE_WITH_USAGE, headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = await agenerate_content_stream(
+            model="openai/gpt-5.4-mini",
+            api_base=api_base,
+            api_key="local",
+            contents=[{"role": "user", "parts": [{"text": "12 * 12"}]}],
+        )
+        assert isinstance(stream, AsyncGenerator)
+        first: Final = await stream.asend(None)
+        assert first.startswith(b"data: ")
+        with pytest.raises(RuntimeError, match="caller stopped"):
+            await stream.athrow(RuntimeError("caller stopped"))
+        with pytest.raises(StopAsyncIteration):
+            await stream.__anext__()
+
 def test_stream_transformation_error_sync():
     """
     Test that when a stream transformation fails, the sync handler raises a ValueError.
