@@ -487,7 +487,7 @@ def _logging_obj(route: str) -> Logging:
         messages="placeholder",
         stream=False,
         call_type=f"a{route}",
-        start_time=datetime.now(timezone.utc),
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
         litellm_call_id="bivia-options",
         function_id="bivia-options",
     )
