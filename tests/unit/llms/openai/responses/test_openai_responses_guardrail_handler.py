@@ -253,6 +253,27 @@ class FlatShapeGuardrail(CustomGuardrail):
         return {**inputs, "tool_calls": flat_tool_calls}
 
 
+class ObjectArgumentsMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = [
+            {
+                **tool_call,
+                "function": {
+                    **tool_call["function"],
+                    "arguments": json.loads(tool_call["function"]["arguments"].replace("persimmon", "[MASKED]")),
+                },
+            }
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
 class DroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -355,6 +376,31 @@ async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_to
         f'{{"note": "{masked}"}}',
         {"query": masked},
         f"find {masked}",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "tool-call-text-flag"])
+async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_written_back(strict: bool) -> None:
+    guardrail: Final = ObjectArgumentsMaskingGuardrail(guardrail_name="mask")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"plain"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note":"persimmon"}'},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert [item.get("arguments") for item in data["input"]] == [
+        None,
+        '{"note":"plain"}',
+        '{"note": "[MASKED]"}',
+        {"query": "[MASKED]"},
     ]
 
 

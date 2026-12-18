@@ -75,7 +75,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, loads_json_object
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -581,6 +581,20 @@ def _is_tool_call_input_item(item: object) -> bool:
     return isinstance(item, Mapping) and item.get("type") in _OUTPUT_TOOL_CALL_ITEM_TYPES
 
 
+def _returned_arguments_text(returned: object, sent: object) -> object:
+    """A guardrail's tool-call arguments answer, with an object written as JSON text, or as the sent text when equal to it."""
+    returned_object: Final = as_str_mapping(returned)
+    if returned_object is None:
+        return returned
+    if isinstance(sent, str) and loads_json_object(sent) == returned_object:
+        return sent
+    try:
+        text: Final = json.dumps(returned_object)
+    except (TypeError, ValueError):
+        return returned
+    return text
+
+
 def _write_back_history_tool_calls(
     history_tool_call_items: Sequence[tuple[int, Mapping[str, object]]],
     sent_tool_calls: Sequence[ChatCompletionToolCallChunk],
@@ -603,7 +617,10 @@ def _write_back_history_tool_calls(
     rewrites: Final = (
         (
             item,
-            stream_item_field(stream_item_field(returned, "function"), "arguments"),
+            _returned_arguments_text(
+                stream_item_field(stream_item_field(returned, "function"), "arguments"),
+                sent["function"].get("arguments"),
+            ),
             sent["function"].get("arguments"),
         )
         for (_, item), sent, returned in zip(history_tool_call_items, sent_tool_calls, returned_tool_calls, strict=True)
