@@ -2849,7 +2849,7 @@ class RustCore(
         return self._call_sync(plan_for("completion"), request_from_call("completion", args, kwargs))
 
     def text_completion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
-        return self._endpoints.text_completion(request_from_call("text_completion", args, kwargs))
+        return self._call_sync(plan_for("text_completion"), request_from_call("text_completion", args, kwargs))
 
     def embedding(
         self,
@@ -4760,6 +4760,7 @@ _ATTEMPT_LOG_NAMES: Final = MappingProxyType(
         "aspeech": "litellm.aspeech",
         "arerank": "litellm.arerank",
         "atext_completion": "litellm.atext_completion",
+        "text_completion": "litellm.text_completion",
         "aadapter_completion": "litellm.aadapter_completion",
     }
 )
@@ -6263,7 +6264,10 @@ class _Driver:
     def _head_response(self) -> object | None:
         """``set_response_headers`` up to its usage read: the deployment id, the model group the
         response was served as and the routers' decisions."""
-        response: Final = prepare_response_for_header_attachment(self._last_response)
+        last: Final = self._last_response
+        response: Final = (
+            last if self._plan.sync and hasattr(last, "__next__") else prepare_response_for_header_attachment(last)
+        )
         if response is None:
             return None
         name, kwargs = self._served
