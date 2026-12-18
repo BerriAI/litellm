@@ -6956,6 +6956,30 @@ async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("part_type", ["input_file", "input_video_reference", "input_image"])
+async def test_responses_content_part_with_another_users_managed_file_is_denied(part_type: str) -> None:
+    unified_file_id: Final = (
+        base64.urlsafe_b64encode(
+            b"litellm_proxy:video/mp4;unified_id,owned-by-user-a;target_model_names,gpt-6.3-astra"
+            b";llm_output_file_id,file-provider;llm_output_file_model_id,model-123"
+        )
+        .decode()
+        .rstrip("=")
+    )
+    row: Final = _team_a_output_row().model_copy(update={"unified_file_id": unified_file_id, "created_by": "user-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [{"role": "user", "content": [{"type": part_type, "file_id": unified_file_id}]}],
+    }
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(UserAPIKeyAuth(user_id="user-b"), DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["v1", "v1beta"])
 @pytest.mark.parametrize(("media_type", "field"), [("input_image", "image_url"), ("input_file", "file_url")])
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
