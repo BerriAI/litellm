@@ -1,12 +1,15 @@
+import contextlib
 import json
+import os
+import queue
 import signal
 import socket
 import stat
 import threading
-import time
 from pathlib import Path
 from typing import Optional
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -62,6 +65,24 @@ def _upgrade_lock_held(home: Path) -> bool:
             return False
     except Timeout:
         return True
+
+
+def _announced_upgrade_waits(monkeypatch) -> "queue.SimpleQueue[str]":
+    announcements: queue.SimpleQueue[str] = queue.SimpleQueue()
+    echo = click.echo
+
+    def echo_and_record(message=None, *args, **kwargs):
+        echo(message, *args, **kwargs)
+        if "Waiting for a lite upgrade" in str(message):
+            announcements.put(str(message))
+
+    monkeypatch.setattr(click, "echo", echo_and_record)
+    return announcements
+
+
+def _until_start_waits(announcements: "queue.SimpleQueue[str]") -> None:
+    with contextlib.suppress(queue.Empty):
+        announcements.get(timeout=30)
 
 
 def _silence_signal_handling(monkeypatch):
@@ -237,12 +258,13 @@ class TestStartCommand:
         monkeypatch.setenv("HOME", str(tmp_path))
         _silence_signal_handling(monkeypatch)
         upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
         upgrade_finished = []
 
         def upgrade():
             with upgrade_lock(tmp_path / ".litellm"):
                 upgrading.set()
-                time.sleep(1)
+                _until_start_waits(announcements)
                 upgrade_finished.append(True)
 
         upgrader = threading.Thread(target=upgrade)
@@ -278,11 +300,12 @@ class TestStartCommand:
         monkeypatch.setenv("HOME", str(tmp_path))
         _silence_signal_handling(monkeypatch)
         upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
 
         def upgrade_then_another_start_boots():
             with upgrade_lock(tmp_path / ".litellm"):
                 upgrading.set()
-                time.sleep(1)
+                _until_start_waits(announcements)
                 write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
 
         other = threading.Thread(target=upgrade_then_another_start_boots)
@@ -326,6 +349,43 @@ class TestStartCommand:
         result = self.runner.invoke(start)
 
         assert result.exit_code == 1
+        assert str(lock_path) in result.output
+        assert launched == []
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+        assert not backup_path.exists()
+
+    def test_start_explains_an_upgrade_lock_that_becomes_unusable_while_it_waits(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, _pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        lock_path = tmp_path / ".litellm" / "upgrade.lock"
+        monkeypatch.setenv("HOME", str(tmp_path))
+        _silence_signal_handling(monkeypatch)
+        upgrading = threading.Event()
+        announcements = _announced_upgrade_waits(monkeypatch)
+        unusable_lock = tmp_path / ".litellm" / "unusable.lock"
+
+        def upgrade_that_leaves_an_unusable_lock():
+            with upgrade_lock(tmp_path / ".litellm"):
+                unusable_lock.symlink_to(tmp_path)
+                upgrading.set()
+                _until_start_waits(announcements)
+                os.replace(unusable_lock, lock_path)
+
+        upgrader = threading.Thread(target=upgrade_that_leaves_an_unusable_lock)
+        upgrader.start()
+        upgrading.wait()
+        launched = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: launched.append(True))
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+
+        result = self.runner.invoke(start)
+        upgrader.join()
+
+        assert result.exit_code == 1
+        assert "Waiting for a lite upgrade to finish" in result.output
         assert str(lock_path) in result.output
         assert launched == []
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}

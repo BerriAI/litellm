@@ -249,8 +249,8 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
     )
 
 
-def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> None:
-    subprocess.run(
+def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+    return subprocess.run(
         command,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -258,17 +258,18 @@ def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> None:
         stderr=subprocess.DEVNULL,
         timeout=UPGRADE_TIMEOUT_SECONDS,
         check=False,
-    )
+    ).returncode
 
 
 def compile_command(prefix: Path, environ: Mapping[str, str]) -> tuple[str, ...] | None:
     """Writes the bytecode Python would otherwise write on the first import after an upgrade, which can make that first
     proxy boot outlast `lite autoroute start`'s health wait. uv's own compile option is not used, since uv saves it in
-    the install's receipt, where it overrides the user's `UV_COMPILE_BYTECODE` on every later upgrade"""
+    the install's receipt, where it overrides the user's `UV_COMPILE_BYTECODE` on every later upgrade. `-I` keeps `-m`
+    from loading a `compileall.py` in the directory `lite update` was run from"""
     if environ.get("PYTHONDONTWRITEBYTECODE"):
         return None
     site_packages: Final = sysconfig.get_path("purelib", vars={"base": str(prefix)})
-    return (sys.executable, "-m", "compileall", "-q", "-j", "0", site_packages)
+    return (sys.executable, "-I", "-m", "compileall", "-q", "-j", "0", site_packages)
 
 
 def claim_daily_check(state_path: Path, now: float) -> bool:
@@ -352,7 +353,7 @@ def background_update(
     environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
-    run: Callable[[tuple[str, ...], Mapping[str, str]], None] = _run_quietly,
+    run: Callable[[tuple[str, ...], Mapping[str, str]], int] = _run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
     """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
@@ -365,9 +366,8 @@ def background_update(
     if command is None or (latest is not None and newer_version(installed, latest) is None):
         return
     with upgrade_lock(state_path.parent):
-        if proxy_running():
+        if proxy_running() or run(command, package_manager_env(environ, prefix)) != 0:
             return
-        run(command, package_manager_env(environ, prefix))
         compile_files: Final = compile_command(prefix, environ)
         if compile_files is not None:
             run(compile_files, _without_proxy_credentials(environ))

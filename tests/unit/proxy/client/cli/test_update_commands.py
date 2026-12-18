@@ -90,9 +90,15 @@ def _background(
     auto_update=True,
     proxy_running: Callable[[], bool] = lambda: False,
     environ: Mapping[str, str] = NO_BYTECODE,
+    returncode: int = 0,
 ):
     ran: Final[list[tuple[str, ...]]] = []
     state_path: Final = tmp_path / "state" / "update_check.json"
+
+    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+        ran.append(command)
+        return returncode
+
     background_update(
         state_path=state_path,
         prefix=_tool_env(tmp_path, receipt),
@@ -101,7 +107,7 @@ def _background(
         environ=environ,
         installed="1.110.0",
         fetch_latest=lambda: latest,
-        run=lambda command, env: ran.append(command),
+        run=run,
         which=_which_uv,
     )
     return ran, read_state(state_path)
@@ -165,6 +171,10 @@ def test_the_upgrade_writes_no_bytecode_for_a_user_who_turned_bytecode_off(tmp_p
     assert _bytecode_after_upgrade(tmp_path, environ={"PYTHONDONTWRITEBYTECODE": "1"}) is False
 
 
+def test_a_failed_upgrade_writes_no_bytecode(tmp_path: Path):
+    assert _background(tmp_path, environ={}, returncode=1)[0] == [UPGRADE]
+
+
 @pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version"])
 def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_path: Path, latest: str):
     assert _background(tmp_path, latest=latest)[0] == []
@@ -182,12 +192,13 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs_and_t
     home_lock: Final = tmp_path / UPGRADE_LOCK
     held_while_running: Final[list[bool]] = []
 
-    def run(command: tuple[str, ...], env: Mapping[str, str]) -> None:
+    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
         try:
             with FileLock(str(home_lock), timeout=0):
                 held_while_running.append(False)
         except Timeout:
             held_while_running.append(True)
+        return 0
 
     background_update(
         state_path=tmp_path / ".litellm" / "update_check.json",
@@ -442,6 +453,11 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
     tool_dir: Final = tmp_path / "tools"
     (tool_dir / "litellm").mkdir(parents=True)
     envs: Final[list[Mapping[str, str]]] = []
+
+    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+        envs.append(env)
+        return 0
+
     background_update(
         state_path=tmp_path / "state" / "update_check.json",
         prefix=_tool_env(tool_dir / "litellm", _receipt_linking_lite_into(tmp_path / "bin")),
@@ -455,8 +471,9 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
         },
         installed="1.110.0",
         fetch_latest=lambda: "1.111.0",
-        run=lambda command, env: envs.append(env),
+        run=run,
         which=_which_uv,
     )
     assert envs[0] == {"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir), "UV_TOOL_BIN_DIR": str(tmp_path / "bin")}
+    assert len(envs) == 2
     assert [env for env in envs if "LITELLM_PROXY_API_KEY" in env] == []

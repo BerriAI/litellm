@@ -80,16 +80,20 @@ def _wait_out_upgrade() -> BaseFileLock:
     starting before the proxy is recorded as running"""
     lock: Final = upgrade_lock(lite_state_dir())
     try:
-        lock.acquire(timeout=0)
+        _acquire_announcing_any_wait(lock)
     except Timeout:
-        click.echo("Waiting for a lite upgrade to finish before starting the proxy", err=True)
-        try:
-            lock.acquire()
-        except Timeout:
-            raise click.ClickException("A lite upgrade is still running, try again in a few minutes")
+        raise click.ClickException("A lite upgrade is still running, try again in a few minutes")
     except OSError as e:
         raise click.ClickException(unusable_upgrade_lock_help(lock, e))
     return lock
+
+
+def _acquire_announcing_any_wait(lock: BaseFileLock) -> None:
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        click.echo("Waiting for a lite upgrade to finish before starting the proxy", err=True)
+        lock.acquire()
 
 
 def _refuse_when_already_started(port: int) -> None:

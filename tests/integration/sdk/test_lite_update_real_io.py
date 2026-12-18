@@ -259,7 +259,7 @@ def test_claude_codes_key_helper_starts_the_daily_check_and_prints_no_notice(
     assert read_state(state_path).checked_at > 0
 
 
-def test_lite_update_upgrades_the_install_lite_runs_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _uv_tool_install_with_a_recording_uv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     tool_dir: Final = tmp_path / "tools"
     (tool_dir / "litellm").mkdir(parents=True)
     bin_dir: Final = tmp_path / "bin"
@@ -275,10 +275,29 @@ def test_lite_update_upgrades_the_install_lite_runs_from(tmp_path: Path, monkeyp
     monkeypatch.setattr("sys.prefix", str(tool_env))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return tool_dir, bin_dir, uv_call
+
+
+def test_lite_update_upgrades_the_install_lite_runs_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tool_dir, bin_dir, uv_call = _uv_tool_install_with_a_recording_uv(tmp_path, monkeypatch)
     monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "other-tools"))
     monkeypatch.setenv("UV_TOOL_BIN_DIR", str(tmp_path / "other-bin"))
     assert CliRunner().invoke(cli, ["update"]).exit_code == 0
     assert uv_call.read_text(encoding="utf-8") == f"{tool_dir} {bin_dir} tool upgrade litellm"
+
+
+def test_lite_update_never_runs_code_from_the_directory_it_was_started_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _uv_tool_install_with_a_recording_uv(tmp_path, monkeypatch)
+    checkout: Final = tmp_path / "checkout"
+    checkout.mkdir()
+    planted_code_ran: Final = tmp_path / "planted_code_ran"
+    (checkout / "compileall.py").write_text(f"open({str(planted_code_ran)!r}, 'w').close()\n")
+    monkeypatch.chdir(checkout)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    assert CliRunner().invoke(cli, ["update"]).exit_code == 0
+    assert not planted_code_ran.exists()
 
 
 def test_the_deprecated_litellm_proxy_command_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(
