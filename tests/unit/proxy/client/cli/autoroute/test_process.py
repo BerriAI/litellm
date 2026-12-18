@@ -66,6 +66,38 @@ class TestLaunchProxy:
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
 
+    def test_relative_tls_paths_the_caller_exported_still_open_the_callers_files(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "project"
+        (start_folder / "certs").mkdir(parents=True)
+        (start_folder / "corp-ca.pem").write_text("caller's bundle")
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv("SSL_CERT_FILE", "corp-ca.pem")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "./corp-ca.pem")
+        monkeypatch.setenv("SSL_CERT_DIR", "certs")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert (proxy_folder / proxy_environment["SSL_CERT_FILE"]).read_text() == "caller's bundle"
+        assert (proxy_folder / proxy_environment["REQUESTS_CA_BUNDLE"]).read_text() == "caller's bundle"
+        assert (proxy_folder / proxy_environment["SSL_CERT_DIR"]).samefile(start_folder / "certs")
+
+    def test_tls_settings_that_name_no_file_in_the_callers_folder_pass_through_unchanged(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("SSL_VERIFY", "False")
+        monkeypatch.setenv("SSL_CERT_FILE", "")
+        monkeypatch.setenv("SSL_CERTIFICATE", "/etc/ssl/client.pem")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "config.yaml", 12345, tmp_path / "proxy.log")
+
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert proxy_environment["SSL_VERIFY"] == "False"
+        assert proxy_environment["SSL_CERT_FILE"] == ""
+        assert proxy_environment["SSL_CERTIFICATE"] == "/etc/ssl/client.pem"
+
 
 def _raise_process_lookup(_pid: int) -> int:
     raise ProcessLookupError

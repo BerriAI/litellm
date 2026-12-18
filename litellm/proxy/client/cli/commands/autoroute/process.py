@@ -8,8 +8,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import click
@@ -66,11 +68,29 @@ def is_port_available(port: int) -> bool:
         return True
 
 
+_TLS_PATH_VARIABLES: Final = frozenset(
+    ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CERTIFICATE", "SSL_VERIFY", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+)
+
+
+def _anchor_tls_path(start_folder: Path, name: str, value: str) -> str:
+    if name not in _TLS_PATH_VARIABLES or not value or os.path.isabs(value):
+        return value
+    candidate: Final = start_folder / value
+    return str(candidate) if candidate.exists() else value
+
+
+def _proxy_environment(start_folder: Path) -> Mapping[str, str]:
+    return MappingProxyType({name: _anchor_tls_path(start_folder, name, value) for name, value in os.environ.items()})
+
+
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
     """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
-    ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside lite's folder."""
-    working_dir: Final = log_path.parent / "proxy"
+    ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
+    Relative TLS file paths the caller exported still point at the caller's folder."""
+    working_dir: Final = log_path.parent / "proxy" / "workdir"
     working_dir.mkdir(parents=True, exist_ok=True)
+    environment: Final = _proxy_environment(Path.cwd())
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
             [
@@ -85,6 +105,7 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
                 "127.0.0.1",
             ],
             cwd=working_dir,
+            env=environment,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=os.name != "nt",

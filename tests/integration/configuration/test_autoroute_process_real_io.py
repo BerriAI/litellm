@@ -63,15 +63,16 @@ def _plant_module(module_path: Path, marker: Path) -> None:
     module_path.write_text(f"open({str(marker)!r}, 'w').close()\nraise SystemExit('imported {module_path}')\n")
 
 
-def test_launch_proxy_never_imports_same_named_modules_from_the_start_or_home_folder(tmp_path, monkeypatch):
+def test_launch_proxy_never_imports_same_named_modules_from_the_start_home_or_lite_folder(tmp_path, monkeypatch):
     home = tmp_path / "home"
     start_folder = home / "project"
     _plant_module(start_folder / "litellm" / "__init__.py", tmp_path / "start_folder_code_ran")
     _plant_module(home / "uvicorn.py", tmp_path / "home_folder_code_ran")
+    _plant_module(home / ".litellm" / "uvicorn.py", tmp_path / "lite_folder_code_ran")
     autoroute_dir = home / ".litellm" / "autorouter"
     autoroute_dir.mkdir(parents=True)
     config_path = autoroute_dir / "config.yaml"
-    config_path.write_text("model_list: []\n")
+    config_path.write_text("general_settings:\n  master_key: sk-autoroute-test\nmodel_list: []\n")
     log_path = autoroute_dir / "proxy.log"
     monkeypatch.chdir(start_folder)
     monkeypatch.delenv("DATABASE_URL", raising=False)
