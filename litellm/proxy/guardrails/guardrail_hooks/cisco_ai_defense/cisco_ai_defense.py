@@ -20,12 +20,12 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 import json
 import os
 import re
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
-from itertools import accumulate, chain
+from itertools import accumulate, chain, islice, repeat, takewhile
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -1691,47 +1691,59 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
         A mask starts at a reported span start, ends at a reported span end and
         becomes one ``[TOKEN]``. Spans that were detected but left unmasked are
-        skipped, so this searches depth first over (sent, masked) positions,
-        holding only the current path and never revisiting a position.
+        skipped. The tokens are walked in order, keeping for each one only the
+        earliest span start it can open at, since every span end after that
+        start can close it, so the work grows with the number of masks instead
+        of with every pair of spans.
         """
-        starts: Final = sorted({span.start for span in spans})
-        ends: Final = sorted({span.end for span in spans})
+        starts: Final = frozenset(span.start for span in spans)
+        end_set: Final = frozenset(span.end for span in spans)
+        ends: Final = sorted(end_set)
         if not ends or ends[-1] > len(sent):
             return None
+        tokens: Final = tuple(_MASK_TOKEN.finditer(masked))
+        openings: Final = dict[int, tuple[int, int, int]]()
 
-        def steps(i: int, j: int) -> Iterator[tuple[int, int, _MaskRegion]]:
-            for start_index in range(bisect_left(starts, i), len(starts)):
-                start = starts[start_index]
-                literal_end = j + start - i
-                if masked[j:literal_end] != sent[i:start]:
-                    return
-                token = _MASK_TOKEN.match(masked, literal_end)
-                if token is None:
+        def resume_points(index: int) -> Iterator[int]:
+            return iter((0,)) if index < 0 else islice(ends, bisect_right(ends, openings[index][0]), None)
+
+        def trace(last: int, closing: int) -> tuple[_MaskRegion, ...]:
+            links: Final = takewhile(
+                lambda link: link[0] >= 0,
+                accumulate(repeat(None), lambda link, _: openings[link[0]][1:], initial=(last, closing)),
+            )
+            return tuple(
+                _MaskRegion(start=openings[index][0], end=end, token=tokens[index].group())
+                for index, end in reversed(tuple(links))
+            )
+
+        for index in range(-1, len(tokens)):
+            if index >= 0 and index not in openings:
+                continue
+            after = 0 if index < 0 else tokens[index].end()
+            floor = 0 if index < 0 else openings[index][0] + 1
+            closing = len(sent) - len(masked) + after
+            closes_here = closing >= floor and closing in end_set and sent[closing:] == masked[after:]
+            if index >= 0 and closes_here:
+                return trace(index, closing)
+            for later in range(index + 1, len(tokens)):
+                literal = masked[after : tokens[later].start()]
+                if sent.find(literal, floor) < 0:
+                    break
+                resumed = next(
+                    (
+                        point
+                        for point in resume_points(index)
+                        if sent.startswith(literal, point) and point + len(literal) in starts
+                    ),
+                    None,
+                )
+                if resumed is None:
                     continue
-                for end_index in range(bisect_right(ends, start), len(ends)):
-                    end = ends[end_index]
-                    yield end, token.end(), _MaskRegion(start=start, end=end, token=token.group())
-
-        def finished(i: int, j: int) -> bool:
-            return len(sent) - i == len(masked) - j and sent[i:] == masked[j:]
-
-        root: Final = steps(0, 0)
-        visited: Final = set[tuple[int, int]]()
-        path: Final = list[tuple[_MaskRegion, Iterator[tuple[int, int, _MaskRegion]]]]()
-        while True:
-            step = next(path[-1][1] if path else root, None)
-            if step is None and not path:
-                return None
-            if step is None:
-                path.pop()
-                continue
-            next_i, next_j, region = step
-            if finished(next_i, next_j):
-                return (*(taken for taken, _ in path), region)
-            if (next_i, next_j) in visited:
-                continue
-            visited.add((next_i, next_j))
-            path.append((region, steps(next_i, next_j)))
+                opening = resumed + len(literal)
+                if later not in openings or opening < openings[later][0]:
+                    openings[later] = (opening, index, resumed)
+        return None
 
     @staticmethod
     def _slot_mask_edits(slots: Sequence[_TextSlot], regions: Sequence[_MaskRegion]) -> tuple[_SlotEdit, ...] | None:
