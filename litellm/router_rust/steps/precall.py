@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
+    contains_original_detail_image,
     deployment_openai_models,
     inline_pdf_token_deltas,
     input_audio_durations,
@@ -94,16 +95,18 @@ def _tokenizer(openai_model: str | None) -> _Tokenizer:
     return _Tokenizer("", stand_in_tokenizer())
 
 
-def _token_count_key(openai_model: str | None) -> _TokenCountKey:
+def _token_count_key(openai_model: str | None, has_original_detail_image: bool) -> _TokenCountKey:
     return _TokenCountKey(
         _STAND_IN_ENCODING if openai_model is None else openai_tokenizer_encoding_name(openai_model),
         message_count_framing(openai_model or ""),
-        None if openai_model is None else original_detail_image_policy(openai_model),
+        original_detail_image_policy(openai_model) if openai_model is not None and has_original_detail_image else None,
     )
 
 
-def _token_count_keys(models: Mapping[str, str | None]) -> Mapping[str, _TokenCountKey]:
-    keys: Final = {model: _token_count_key(model) for model in frozenset(models.values())}
+def _token_count_keys(
+    models: Mapping[str, str | None], has_original_detail_image: bool
+) -> Mapping[str, _TokenCountKey]:
+    keys: Final = {model: _token_count_key(model, has_original_detail_image) for model in frozenset(models.values())}
     return {id: keys[model] for id, model in models.items()}
 
 
@@ -647,9 +650,12 @@ class PreCallFacts:
             for id, count in counts.items()
         }
 
+    def _has_original_detail_image(self) -> bool:
+        return contains_original_detail_image(self._messages if self._messages is not None else self._input)
+
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models)
+        keys: Final = _token_count_keys(models, self._has_original_detail_image())
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
@@ -659,7 +665,7 @@ class PreCallFacts:
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models)
+        keys: Final = _token_count_keys(models, self._has_original_detail_image())
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)

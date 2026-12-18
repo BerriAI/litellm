@@ -2603,6 +2603,17 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
 
+def contains_original_detail_image(value: object) -> bool:
+    """True when a request's messages or Responses input carry an image sent with detail ``original``."""
+    normalized: Final[object] = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
+    mapping: Final = as_str_mapping(normalized)
+    if mapping is not None:
+        return mapping.get("detail") == "original" or any(map(contains_original_detail_image, mapping.values()))
+    return isinstance(normalized, (list, tuple)) and any(
+        map(contains_original_detail_image, cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
+    )
+
+
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
     """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
     body: Final = as_str_mapping(entry.get("body"))
