@@ -12815,6 +12815,36 @@ def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_toke
     ]
 
 
+def test_openai_stream_finishes_a_later_choice_whose_bare_finish_is_packed_behind_a_choice_with_only_token_ids(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12, 13]},
+                    {"index": 1, "delta": {}, "finish_reason": "length"},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+    assert [(choice.index, ids) for choice in choices if (ids := choice.model_dump().get("token_ids"))] == [
+        (0, [12, 13])
+    ], emitted
+
+
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
     logging_obj: Logging,
 ) -> None:

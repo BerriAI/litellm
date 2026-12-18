@@ -1857,7 +1857,11 @@ class CustomStreamWrapper:
         elif self._has_special_delta_content(model_response):
             return self._handle_special_delta_content(model_response)
         elif chunk_choice_fields:
-            return _choice_fields_chunk(model_response, _response_choice_index(response_obj), chunk_choice_fields)
+            choice_fields_chunk: Final = _choice_fields_chunk(
+                model_response, _response_choice_index(response_obj), chunk_choice_fields
+            )
+            self._finish_batched_sibling_choices(choice_fields_chunk, response_obj)
+            return choice_fields_chunk
         elif (
             batched_sibling_finish_chunk := self._batched_sibling_finish_chunk(model_response, response_obj)
         ) is not None:
