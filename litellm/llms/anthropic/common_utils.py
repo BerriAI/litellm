@@ -1218,6 +1218,13 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def is_bundled_model(model: str) -> bool:
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        return any(cand in bundled for cand in AnthropicModelInfo._model_map_lookup_candidates(model))
+
+    @staticmethod
     def is_mapped_model(model: str) -> bool:
         from litellm.utils import get_bundled_model_cost_map
 
