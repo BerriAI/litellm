@@ -3901,12 +3901,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return True
         if self.model_call_details.get("cache_hit") is True or _served_from_cache_at_no_charge(result):
             return True
-        params: Final = _LITELLM_PARAMS.validate_python(self._model_call_details_view.get("litellm_params") or {})
         if is_unbilled_non_inference_call(
-            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(params), result
+            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(self._litellm_params_view), result
         ):
             return True
-        if self.custom_cost_per_token is not None or self.custom_cost_per_second is not None:
+        if (
+            self.custom_cost_per_token is not None
+            or self.custom_cost_per_second is not None
+            or self.custom_pricing_for(result)
+        ):
             return True
         passthrough: Final = _LITELLM_PARAMS.validate_python(
             self._model_call_details_view.get("passthrough_logging_payload") or {}
@@ -4787,6 +4790,10 @@ class Logging(LiteLLMLoggingBaseClass):
             status="success",
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
+        if payload is not None:
+            self.model_call_details["response_price_is_known"] = self._response_price_is_known(
+                init_response_obj, payload["response_cost"], payload
+            )
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 

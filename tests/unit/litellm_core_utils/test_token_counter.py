@@ -6,6 +6,7 @@ import copy
 import importlib
 import io
 import json
+import struct
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
+import httpx
 import pytest
 import tiktoken
 from PIL import Image
@@ -29,6 +31,8 @@ import litellm.constants
 from litellm import decode, encode, get_modified_max_tokens
 from litellm import token_counter as token_counter_old
 from litellm.constants import (
+    DEFAULT_IMAGE_HEIGHT,
+    DEFAULT_IMAGE_WIDTH,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
@@ -49,6 +53,7 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
+    get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -57,6 +62,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    resize_image_high_res,
     split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
@@ -1388,6 +1394,43 @@ def test_img_url_token_counter(img_url, monkeypatch):
 
     assert width is not None
     assert height is not None
+
+
+def _png_base64(width: int, height: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">LL", width, height)
+    return base64.b64encode(header).decode()
+
+
+def test_get_image_dimensions_reads_base64_without_data_url_prefix() -> None:
+    assert get_image_dimensions(data=_png_base64(100, 200)) == (100, 200)
+
+
+def test_get_image_dimensions_raises_a_clear_error_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _refuse(client: object, url: str, **kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _refuse)
+
+    with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        get_image_dimensions(data="http://127.0.0.1:9/x.png")
+
+
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_get_image_dimensions_raises_for_truncated_image(prefix: str) -> None:
+    truncated: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode()
+
+    with pytest.raises(struct.error):
+        get_image_dimensions(data=prefix + truncated)
+
+
+def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
+    encoded: Final = _png_base64(2000, 1000)
+
+    def _count(url: str) -> int:
+        content: Final = [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]
+        return token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": content}])
+
+    assert _count(encoded) == _count(f"data:image/png;base64,{encoded}")
 
 
 def test_token_encode_disallowed_special():
@@ -4043,7 +4086,17 @@ def test_repricing_leaves_every_prompt_without_a_counted_readable_pdf_alone(
 
 
 @pytest.mark.parametrize(
-    ("width", "height", "expected"), [(256, 256, 262), (512, 512, 262), (768, 768, 772), (1024, 1024, 772)]
+    ("width", "height", "expected"),
+    [
+        (256, 256, 262),
+        (512, 512, 262),
+        (768, 768, 772),
+        (1024, 1024, 772),
+        (1000, 700, 772),
+        (700, 1000, 772),
+        (3000, 700, 772),
+        (2000, 1000, 1112),
+    ],
 )
 @pytest.mark.parametrize("detail", [None, "auto", "high"])
 def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, expected: int, detail: str | None) -> None:
@@ -4053,6 +4106,44 @@ def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, exp
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
 
     assert token_counter_new(model="gpt-4o", messages=messages) == expected
+
+
+def _high_detail_image_tokens(model: str, width: int, height: int) -> int:
+    image_url: Final = {"url": _png_data_url(width, height), "detail": "high"}
+    with_image: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
+    return token_counter_new(model=model, messages=with_image) - token_counter_new(
+        model=model, messages=[{"role": "user", "content": []}]
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-2024-08-06", "gpt-4.1", "openai/gpt-4o", "azure/gpt-4o"])
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, 765), (700, 1000, 765), (769, 100, 425), (3000, 700, 765), (2000, 1000, 1105)],
+)
+def test_models_billed_at_native_size_do_not_upscale_small_images(
+    model: str, width: int, height: int, expected: int
+) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, (1000, 700)), (700, 1000, (700, 1000)), (3000, 700, (2000, 466)), (2000, 1000, (1536, 768))],
+)
+def test_resize_image_high_res_keeps_images_within_the_limits(
+    width: int, height: int, expected: tuple[int, int]
+) -> None:
+    assert resize_image_high_res(width=width, height=height) == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"],
+)
+@pytest.mark.parametrize(("width", "height", "expected"), [(1000, 700, 1105), (700, 1000, 1105), (769, 100, 765)])
+def test_other_models_keep_their_image_estimate(model: str, width: int, height: int, expected: int) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
 
 
 @pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
