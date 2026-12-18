@@ -5057,7 +5057,7 @@
         },
         "potentialSavings": {
           "label": "Est. potential savings",
-          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
       "uncachedOfTotal": "{{uncached}} / {{total}}",

@@ -70,7 +70,7 @@ const compareRows = (a: CacheLeakageRow, b: CacheLeakageRow, sort: SortState): n
 
 const InfoTooltip = ({ info }: { info: string }) => (
   <Tooltip>
-    <TooltipTrigger render={<span className="inline-flex" aria-label={info} />}>
+    <TooltipTrigger render={<span className="inline-flex shrink-0" aria-label={info} />}>
       <Info className="h-3 w-3 text-muted-foreground" />
     </TooltipTrigger>
     <TooltipContent className="max-w-xs">{info}</TooltipContent>
@@ -95,16 +95,16 @@ const SortableHead = ({
   const ActiveArrow = sort.dir === "asc" ? ArrowUp : ArrowDown;
   const Arrow = active ? ActiveArrow : ArrowUpDown;
   return (
-    <TableHead className="text-right">
-      <span className="inline-flex items-center justify-end gap-1">
+    <TableHead className="h-auto py-2 text-right whitespace-normal">
+      <span className="inline-flex items-center justify-end gap-1 leading-tight">
         <button
           type="button"
           onClick={() => onSort(column)}
           aria-label={t("costOptimization.cacheLeakage.sortBy", { label })}
-          className="inline-flex items-center gap-1 font-medium hover:text-foreground"
+          className="inline-flex items-center justify-end gap-1 text-right font-medium hover:text-foreground"
         >
-          {label}
-          <Arrow className={`h-3 w-3 ${active ? "text-foreground" : "text-muted-foreground"}`} />
+          <span>{label}</span>
+          <Arrow className={`h-3 w-3 shrink-0 ${active ? "text-foreground" : "text-muted-foreground"}`} />
         </button>
         <InfoTooltip info={info} />
       </span>
@@ -232,7 +232,10 @@ const CacheLeakageCard: React.FC<CacheLeakageCardProps> = ({ activity }) => {
               <TableBody>
                 {rows.map((row) => (
                   <TableRow key={row.id}>
-                    <TableCell className="font-medium">
+                    <TableCell
+                      className="max-w-[220px] truncate font-medium"
+                      title={row.sublabel ? `${row.label} (${row.sublabel})` : row.label}
+                    >
                       {row.label}
                       {row.sublabel && <span className="ml-1 text-xs text-muted-foreground">({row.sublabel})</span>}
                     </TableCell>
