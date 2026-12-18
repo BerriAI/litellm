@@ -1,12 +1,16 @@
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, Scenario, object_value, string_value
+import yaml
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, object_value, string_value
 from integration._support.database import read_rows
+from integration._support.process import graceful_stop_seconds, owned_proxy_process
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 SCIM_HEADERS: Final = {"Content-Type": "application/scim+json"}
@@ -717,6 +721,125 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
             0,
             [],
         ), absent_text
+
+
+@pytest.fixture(scope="module")
+def scim_id_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("scim-user-id")
+    config: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    path: Final = directory / "scim-user-id.yaml"
+    path.write_text(yaml.safe_dump({**config, "scim_settings": {"user_name_attribute": "user_id"}}))
+    with owned_proxy_process(session_gateway, directory, {}, config=path, workers=2) as owned:
+        yield owned.gateway
+
+
+@pytest.mark.timeout(int(2 * graceful_stop_seconds() + 120))
+def test_entra_reads_user_id_as_username_before_any_lookup(scim_id_gateway: Gateway) -> None:
+    gateway: Final = scim_id_gateway
+    with gateway.scenario() as scenario:
+        suffix: Final = uuid.uuid4().hex
+        signed_in: Final = scenario.user(user_email=f"signed-in-{suffix}@example.com", user_role="internal_user")
+        provisioned: Final = f"object-id-{suffix}"
+        created: Final = _scim_request(
+            gateway,
+            "POST",
+            "/scim/v2/Users",
+            {
+                "schemas": [SCIM_CORE_USER_SCHEMA],
+                "userName": provisioned,
+                "emails": [{"value": f"provisioned-{suffix}@example.com", "primary": True, "type": "work"}],
+            },
+        )
+        scenario.cleanups.callback(_delete_user_if_present, gateway, provisioned)
+        assert created.status_code == 201, created.text
+
+        def read_back(user_id: str) -> str:
+            response: Final = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_id}")
+            assert response.status_code == 200, response.text
+            return ScimUserResponse.model_validate(response.json()).userName
+
+        def stored_profile() -> list[dict[str, JsonValue]]:
+            return read_rows(
+                'SELECT metadata, updated_at::text FROM "LiteLLM_UserTable" WHERE user_id = %s', (signed_in,)
+            )
+
+        before: Final = stored_profile()
+        assert read_back(signed_in) == signed_in
+        assert read_back(provisioned) == provisioned
+        lookup: Final = gateway.request(
+            "GET",
+            "/scim/v2/Users",
+            params={"filter": f'userName eq "{signed_in}"'},
+            headers={"Accept": "application/scim+json"},
+        )
+        assert lookup.status_code == 200, lookup.text
+
+        by_email: Final = gateway.request(
+            "GET", "/scim/v2/Users", params={"filter": f'userName eq "signed-in-{suffix}@example.com"'}
+        )
+        assert by_email.status_code == 200
+        assert ScimListResponse.model_validate(by_email.json()).totalResults == 0
+        assert len(before) == 1 and stored_profile() == before
+        assert (
+            [resource.userName for resource in ScimListResponse.model_validate(lookup.json()).Resources],
+            ScimUserResponse.model_validate(created.json()).userName,
+            read_back(signed_in),
+            read_back(provisioned),
+        ) == ([signed_in], provisioned, signed_in, provisioned), (lookup.text, created.text)
+
+        for user_id, surname in (
+            (signed_in, "First"),
+            (provisioned, "First"),
+            (signed_in, "Second"),
+            (provisioned, "Second"),
+        ):
+            edited = _scim_request(
+                gateway,
+                "PATCH",
+                f"/scim/v2/Users/{user_id}",
+                {
+                    "schemas": [SCIM_PATCH_OP_SCHEMA],
+                    "Operations": [{"op": "Replace", "path": "name.familyName", "value": surname}],
+                },
+            )
+            assert edited.status_code == 200, edited.text
+            assert ScimUserResponse.model_validate(edited.json()).userName == user_id
+            confirmed = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_id}")
+            assert confirmed.status_code == 200, confirmed.text
+            current = ScimUserResponse.model_validate(confirmed.json())
+            assert current.name is not None and current.name.familyName == surname
+            assert current.userName == current.id == user_id
+
+
+@pytest.mark.timeout(int(2 * graceful_stop_seconds() + 120))
+def test_scim_id_mode_rejects_a_different_user_id_for_the_same_email(scim_id_gateway: Gateway) -> None:
+    gateway: Final = scim_id_gateway
+    with gateway.scenario() as scenario:
+        email: Final = f"profile-{uuid.uuid4().hex}@example.com"
+        user_id: Final = scenario.user(user_email=email, user_role="internal_user")
+        other: Final = uuid.uuid4().hex
+        path: Final = f"/scim/v2/Users/{user_id}"
+        before: Final = _scim_request(gateway, "GET", path)
+        assert before.status_code == 200
+        profile: Final[dict[str, JsonValue]] = {
+            "schemas": [SCIM_CORE_USER_SCHEMA],
+            "userName": other,
+            "emails": [{"value": email, "primary": True}],
+        }
+        scenario.cleanups.callback(_delete_user_if_present, gateway, other)
+        assert _scim_request(gateway, "POST", "/scim/v2/Users", profile).status_code == 409
+        assert _scim_request(gateway, "PUT", path, profile).status_code == 400
+        for operation in (
+            {"op": "Replace", "path": "userName", "value": other},
+            {"op": "Replace", "value": {"userName": other}},
+            {"op": "Remove", "path": "userName"},
+        ):
+            patched = _scim_request(
+                gateway, "PATCH", path, {"schemas": [SCIM_PATCH_OP_SCHEMA], "Operations": [operation]}
+            )
+            assert patched.status_code == 400, patched.text
+        assert _scim_request(gateway, "GET", path).json() == before.json()
+        assert not read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (other,))
 
 
 @pytest.mark.parametrize(
