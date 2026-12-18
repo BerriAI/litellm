@@ -1,10 +1,11 @@
 # stdlib imports
+import inspect
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_type_hints
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 
 # third party imports
 import click
@@ -13,6 +14,7 @@ import yaml
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -23,7 +25,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.types.llms.openai import ChatCompletionRequest
 from litellm.types.router import updateLiteLLMParams
 
 # local imports
@@ -341,10 +342,15 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
         rich.print(table)
 
 
+def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | None:
+    kinds: Final = [kind for kind in get_args(annotation) if kind is not type(None)]
+    return kinds[0] if len(kinds) == 1 and kinds[0] in (int, float, bool) else None
+
+
 _SCALAR_CHAT_PARAMS: Final = {
     name: TypeAdapter[int | float | bool](kind)
-    for name, kind in get_type_hints(ChatCompletionRequest).items()
-    if kind in (int, float, bool) and name not in updateLiteLLMParams.model_fields
+    for name, parameter in inspect.signature(litellm.completion).parameters.items()
+    if (kind := _scalar_type(parameter.annotation)) is not None and name not in updateLiteLLMParams.model_fields
 }
 
 
