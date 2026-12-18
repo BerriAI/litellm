@@ -1661,6 +1661,22 @@ def test_cache_key_ignores_an_endpoint_marker_sent_as_request_data(sent_value: o
     assert cache.get_cache_key(**request, **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}) != plain_key
 
 
+def test_provider_specific_param_caching_keeps_the_endpoint_marker_out_of_the_keyed_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "model",
+        "messages": [{"role": "user", "content": "hello"}],
+        CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages,
+    }
+    key_without_provider_params: Final = cache.get_cache_key(**request)
+
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", True)
+
+    assert cache.get_cache_key(**request) == key_without_provider_params
+
+
 _SCHEMA_PROPERTIES: Final = MappingProxyType({"first_name": {"type": "string"}, "last_name": {"type": "string"}})
 _REORDERED_SCHEMA_PROPERTIES: Final = MappingProxyType(dict(reversed(_SCHEMA_PROPERTIES.items())))
 
