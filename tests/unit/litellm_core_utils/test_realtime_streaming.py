@@ -8499,7 +8499,9 @@ _AVATAR_UPDATE: Final = json.dumps(
 )
 
 
-def _avatar_streaming(client_messages: Sequence[str]) -> tuple[RealTimeStreaming, MagicMock]:
+def _avatar_streaming(
+    client_messages: Sequence[str], model: str = "gemini-3.8-live"
+) -> tuple[RealTimeStreaming, MagicMock]:
     from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
 
     client_ws: Final = MagicMock()
@@ -8513,7 +8515,7 @@ def _avatar_streaming(client_messages: Sequence[str]) -> tuple[RealTimeStreaming
         backend_ws,
         _mock_logging(),
         provider_config=VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1"),
-        model="gemini-3.8-live",
+        model=model,
     )
     return streaming, backend_ws
 
@@ -8585,6 +8587,30 @@ async def test_avatar_setup_drops_audio_the_client_cleared_while_waiting(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("defer_setup", (False, True), ids=["default_mode", "deferred_setup"])
+async def test_a_text_turn_held_for_an_avatar_setup_on_a_live_translate_model_gets_the_refusal_and_audio_goes_on(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
+    avatar_translation: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"avatar": "Ben", "translation_config": {"target_language_code": "ko"}},
+        }
+    )
+    streaming, backend_ws = _avatar_streaming(
+        [avatar_translation, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _audio_append("AAAA")],
+        model="gemini-4-live-translate",
+    )
+    streaming.websocket.close = AsyncMock()
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
+
+
+@pytest.mark.asyncio
 async def test_frame_arriving_while_held_content_is_released_stays_behind_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8627,6 +8653,46 @@ async def _relay_client_events(streaming: RealTimeStreaming, *events: Mapping[st
         side_effect=[*(json.dumps(event) for event in events), ConnectionClosed(None, None)]
     )
     await streaming.client_ack_messages()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_live_translation_is_done_before_the_next_translated_audio_opens_a_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [], model="gemini-4-live-translate")
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    cancel_sending: Final = asyncio.Event()
+
+    async def slow_client_socket(text: str) -> None:
+        cancel_sending.set()
+        await asyncio.sleep(0)
+
+    async def next_translation_while_the_cancel_is_sent() -> str:
+        if cancel_sending.is_set():
+            raise ConnectionClosed(None, None)
+        await cancel_sending.wait()
+        return _GEMINI_AUDIO_FRAME
+
+    streaming.websocket.send_text = AsyncMock(side_effect=slow_client_socket)
+    streaming.backend_ws.recv = AsyncMock(side_effect=next_translation_while_the_cancel_is_sent)
+    await asyncio.wait_for(
+        asyncio.gather(
+            _relay_client_events(streaming, {"type": "response.cancel"}),
+            streaming.backend_to_client_send_messages(),
+        ),
+        timeout=5,
+    )
+
+    after_cancel: Final = [json.loads(call.args[0]) for call in streaming.websocket.send_text.await_args_list]
+    assert [event["type"] for event in after_cancel[:5]] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+        "response.created",
+    ], [event["type"] for event in after_cancel]
+    assert after_cancel[3]["response"]["status"] == "cancelled", after_cancel[3]
 
 
 @pytest.mark.asyncio
