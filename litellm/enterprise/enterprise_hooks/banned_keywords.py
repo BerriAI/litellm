@@ -24,7 +24,13 @@ from fastapi import HTTPException
 class ENTERPRISE_BannedKeywords(CustomLogger):
     enforces_request_content: bool = True
     # Class variables or attributes
-    def __init__(self):
+    def __init__(
+        self,
+        skip_system_message_in_guardrail: bool | None = None,
+        skip_tool_message_in_guardrail: bool | None = None,
+    ):
+        self.skip_system_message_in_guardrail = skip_system_message_in_guardrail
+        self.skip_tool_message_in_guardrail = skip_tool_message_in_guardrail
         banned_keywords_list = litellm.banned_keywords_list
 
         if banned_keywords_list is None:
@@ -80,7 +86,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             """
             self.print_verbose("Inside Banned Keyword List Pre-Call Hook")
             if is_text_content_call_type(call_type):
-                for text in iter_message_text(data):
+                for text in iter_message_text(data, guardrail=self, call_type=call_type):
                     self.test_violation(test_str=text)
 
         except HTTPException as e:

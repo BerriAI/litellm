@@ -109,7 +109,7 @@ class ENTERPRISE_GoogleTextModeration(CustomLogger):
             verbose_proxy_logger.debug("Google text moderation: skipping non-conversational call type %s", call_type)
             return
         # Covers multimodal list content + Responses-API input.
-        text = "".join(iter_message_text(data))
+        text = "".join(iter_message_text(data, guardrail=self, call_type=call_type))
         if text:
             document = self.language_document(content=text, type_=self.document_type)
 

@@ -25,7 +25,12 @@ from litellm.llms.anthropic.common_utils import (
     changed_server_tool_call_arguments,
     write_request_hosted_web_call_arguments,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import part_with_speech_style, speech_style
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
+    part_with_speech_style,
+    speech_style,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     input_items,
@@ -45,13 +50,56 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 # ``pre_call_hook`` directly with the sync name. Embedding, moderation,
 # audio, and transcription endpoints are deliberately excluded — text
 # guardrails on those paths are a separate scope.
-TEXT_CONTENT_CALL_TYPES: Final[frozenset[str]] = frozenset({"completion", "acompletion", "aresponses"})
+TEXT_CONTENT_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "completion",
+        "acompletion",
+        "aresponses",
+        "responses",
+        "acompact_responses",
+        "compact_responses",
+        "anthropic_messages",
+    }
+)
 
 
 def is_text_content_call_type(call_type: str) -> bool:
     """Return True if ``call_type`` carries free-form text that text
-    guardrails should inspect (Chat Completions or Responses API)."""
+    guardrails should inspect (Chat Completions, Responses API, or Anthropic Messages)."""
     return call_type in TEXT_CONTENT_CALL_TYPES
+
+
+@dataclass(frozen=True, slots=True)
+class ContentInspectionScope:
+    skip_system_message: bool = False
+    skip_tool_message: bool = False
+    include_top_level_system: bool = False
+    include_tool_results: bool = False
+    is_anthropic_messages: bool = False
+
+
+def content_inspection_scope(
+    guardrail: object = None,
+    *,
+    call_type: str | None = None,
+    skip_system_message: bool | None = None,
+    skip_tool_message: bool | None = None,
+    include_top_level_system: bool = False,
+    include_tool_results: bool = False,
+) -> ContentInspectionScope:
+    resolved_skip_system: Final = (
+        effective_skip_system_message_for_guardrail(guardrail) if skip_system_message is None else skip_system_message
+    )
+    resolved_skip_tool: Final = (
+        effective_skip_tool_message_for_guardrail(guardrail) if skip_tool_message is None else skip_tool_message
+    )
+    return ContentInspectionScope(
+        skip_system_message=resolved_skip_system,
+        skip_tool_message=resolved_skip_tool,
+        include_top_level_system=include_top_level_system,
+        include_tool_results=include_tool_results,
+        is_anthropic_messages=call_type == "anthropic_messages",
+    )
 
 
 # Call types whose request body carries no conversation at all. Embeddings carry
@@ -59,7 +107,7 @@ def is_text_content_call_type(call_type: str) -> bool:
 # :func:`build_inspection_messages` would lift into synthetic chat messages.
 #
 # Deny-list on purpose: ``TEXT_CONTENT_CALL_TYPES`` above omits conversational
-# call types (``anthropic_messages``, ``responses``, ``call_mcp_tool``), so a
+# call types (``call_mcp_tool``), so a
 # blocking guardrail gated on that allow-list would stop inspecting real chat
 # traffic. Testing this instead leaves an unrecognised call type inspected.
 NON_CONVERSATIONAL_CALL_TYPES: Final[frozenset[str]] = frozenset({"embedding", "aembedding"})
@@ -297,32 +345,45 @@ def _is_json_part(part: Mapping[str, object]) -> bool:
     return part.get("type") == "input_json" and "data" in part
 
 
-def _iter_text_parts_in_content(content: object) -> Iterator[str]:
+def _iter_single_part_text(part: object) -> Iterator[str]:
+    if isinstance(part, str):
+        if part:
+            yield part
+        return
+    fields: Final = _text_object(part)
+    if fields is None:
+        return
+    if _is_json_part(fields):
+        yield json.dumps(fields["data"], ensure_ascii=False)
+        return
+    text: Final = _part_text(fields)
+    if text is not None:
+        yield text
+    style: Final = speech_style(fields)
+    if style is not None:
+        yield style
+
+
+def _iter_text_parts_in_content(content: object, *, include_tool_results: bool = False) -> Iterator[str]:
     """Yield text fragments from a ``message.content`` value (string or
     multimodal list). Non-text parts (images, audio, …) are skipped."""
     if isinstance(content, str):
         if content:
             yield content
-    elif isinstance(content, list):
-        for part in _object_list(content) or ():
-            if isinstance(part, str):
-                # A bare string in a content/input list is itself a text
-                # fragment (Responses-API mixed-list shape).
-                if part:
-                    yield part
-                continue
+    elif (parts := _object_list(content)) is not None:
+        for part in parts:
             fields = _text_object(part)
-            if fields is None:
+            if fields is not None and fields.get("type") == "tool_result" and "content" in fields:
+                if include_tool_results:
+                    tool_content: object = fields["content"]
+                    if isinstance(tool_content, str):
+                        if tool_content:
+                            yield tool_content
+                    else:
+                        for nested_part in _object_list(tool_content) or ():
+                            yield from _iter_single_part_text(nested_part)
                 continue
-            if _is_json_part(fields):
-                yield json.dumps(fields["data"], ensure_ascii=False)
-                continue
-            text = _part_text(fields)
-            if text is not None:
-                yield text
-            style = speech_style(fields)
-            if style is not None:
-                yield style
+            yield from _iter_single_part_text(part)
 
 
 def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:
@@ -368,21 +429,70 @@ def _iter_inspection_messages(data: Mapping[str, object]) -> Iterator[object]:
     yield from _coerce_input_to_messages(data.get("input"))
 
 
-def iter_message_text(data: Mapping[str, object]) -> Iterator[str]:
-    """Yield every text fragment from ``messages`` AND ``input``.
-
-    Walks every role (user, assistant, system, …) — guardrails inspect
-    the entire conversation, not just user turns.
-    """
-    for message in _iter_inspection_messages(data):
-        if not is_str_keyed_dict(message):
-            continue
-        yield from _iter_text_parts_in_content(message.get("content"))
+def _is_system_message(message: object) -> bool:
+    fields: Final = _text_object(message)
+    return fields is not None and str(fields.get("role") or "").lower() == "system"
 
 
 def _is_tool_message(message: object) -> bool:
     fields: Final = _text_object(message)
     return fields is not None and str(fields.get("role") or "").lower() == "tool"
+
+
+def _should_skip_message(
+    message: object,
+    scope: ContentInspectionScope,
+    *,
+    in_messages_list: bool,
+) -> bool:
+    if scope.skip_tool_message and _is_tool_message(message):
+        return True
+    if scope.skip_system_message and _is_system_message(message):
+        return not (in_messages_list and scope.is_anthropic_messages)
+    return False
+
+
+def iter_message_text(
+    data: Mapping[str, object],
+    *,
+    scope: ContentInspectionScope | None = None,
+    guardrail: object = None,
+    call_type: str | None = None,
+    skip_system_message: bool | None = None,
+    skip_tool_message: bool | None = None,
+    include_top_level_system: bool = False,
+    include_tool_results: bool = False,
+) -> Iterator[str]:
+    """Yield text fragments from ``messages`` and ``input`` according to ``scope``.
+
+    Top-level ``system`` / ``instructions`` and native ``tool_result`` blocks stay
+    outside the default unless explicitly opted in. ``skip_system_message`` and
+    ``skip_tool_message`` resolve per-guardrail overrides before global settings.
+    """
+    resolved_scope: Final = (
+        scope
+        if scope is not None
+        else content_inspection_scope(
+            guardrail,
+            call_type=call_type,
+            skip_system_message=skip_system_message,
+            skip_tool_message=skip_tool_message,
+            include_top_level_system=include_top_level_system,
+            include_tool_results=include_tool_results,
+        )
+    )
+    if resolved_scope.include_top_level_system and not resolved_scope.skip_system_message:
+        yield from _iter_text_parts_in_content(data.get("system"))
+        yield from _iter_text_parts_in_content(data.get("instructions"))
+    scan_tool_results: Final = resolved_scope.include_tool_results and not resolved_scope.skip_tool_message
+    for message in _object_list(data.get("messages")) or ():
+        if not is_str_keyed_dict(message) or _should_skip_message(message, resolved_scope, in_messages_list=True):
+            continue
+        yield from _iter_text_parts_in_content(message.get("content"), include_tool_results=scan_tool_results)
+    for message in _coerce_input_to_messages(data.get("input")):
+        if _should_skip_message(message, resolved_scope, in_messages_list=False):
+            continue
+        yield from _iter_text_parts_in_content(message.get("content"), include_tool_results=scan_tool_results)
 
 
 def _call_item(item: object) -> tuple[str, object] | None:
@@ -397,17 +507,35 @@ def walk_user_text(
     visit: Callable[[str], str],
     visit_tool: Callable[[JsonValue], JsonValue] | None = None,
     *,
-    skip_tool_message: bool = False,
+    scope: ContentInspectionScope | None = None,
+    guardrail: object = None,
+    call_type: str | None = None,
+    skip_system_message: bool | None = None,
+    skip_tool_message: bool | None = None,
+    include_top_level_system: bool = True,
+    include_tool_results: bool = True,
     visit_json: Callable[[JsonValue], JsonValue] | None = None,
 ) -> int:
-    """Rewrite every text fragment in place via ``visit``.
+    """Rewrite text fragments in place via ``visit`` according to ``scope``.
 
-    Mutates ``data["messages"]`` and ``data["input"]`` (including tool payloads), ``data["system"]`` and
-    ``data["instructions"]``. ``skip_tool_message`` leaves ``role: tool`` messages and ``tool_result``
-    blocks as sent. Returns the number
-    of fragments visited so callers can short-circuit when nothing was
+    Mutates ``data["messages"]`` and ``data["input"]`` (including tool payloads),
+    and ``data["system"]`` / ``data["instructions"]`` when in scope. Returns the
+    number of fragments visited so callers can short-circuit when nothing was
     inspected.
     """
+    resolved_scope: Final = (
+        scope
+        if scope is not None
+        else content_inspection_scope(
+            guardrail,
+            call_type=call_type,
+            skip_system_message=skip_system_message,
+            skip_tool_message=skip_tool_message,
+            include_top_level_system=include_top_level_system,
+            include_tool_results=include_tool_results,
+        )
+    )
+    skip_tool_results: Final = resolved_scope.skip_tool_message or not resolved_scope.include_tool_results
     visited = 0
 
     def _rewrite_tool(value: object) -> JsonValue:
@@ -447,7 +575,7 @@ def walk_user_text(
 
     def _rewrite_part(part: Mapping[str, object], native: bool) -> Mapping[str, object]:
         nonlocal visited
-        if skip_tool_message and part.get("type") == "tool_result":
+        if skip_tool_results and part.get("type") == "tool_result":
             return part
         text: Final = _part_text(part)
         style: Final = speech_style(part)
@@ -472,9 +600,9 @@ def walk_user_text(
                 visited += 1
                 return visit(content)
             return content
-        if isinstance(content, list):
+        if (parts := _object_list(content)) is not None:
             new_parts: Final[list[object]] = []
-            for part in content:
+            for part in parts:
                 if isinstance(part, str) and part:
                     visited += 1
                     new_parts.append(visit(part))
@@ -494,7 +622,7 @@ def walk_user_text(
     messages: Final = _object_list(data.get("messages")) or ()
     server_tool_calls_before: Final = tuple(anthropic_server_tool_call_params(message) for message in messages)
     for message in messages:
-        if (skip_tool_message and _is_tool_message(message)) or not is_str_keyed_dict(message):
+        if not is_str_keyed_dict(message) or _should_skip_message(message, resolved_scope, in_messages_list=True):
             continue
         if "content" in message:
             message["content"] = _rewrite_content(message["content"])
@@ -507,10 +635,12 @@ def walk_user_text(
             message, changed_server_tool_call_arguments(original, anthropic_server_tool_call_params(message))
         )
 
-    if "system" in data:
-        data["system"] = _rewrite_content(data["system"])  # rebind-ok: preserve the native hook's in-place contract
-    if "instructions" in data:
-        data["instructions"] = _rewrite_content(data["instructions"])  # rebind-ok: Responses system prompt, in place
+    if resolved_scope.include_top_level_system and not resolved_scope.skip_system_message:
+        if "system" in data:
+            data["system"] = _rewrite_content(data["system"])  # rebind-ok: in-place native contract
+        if "instructions" in data:
+            instructions: Final = data["instructions"]
+            data["instructions"] = _rewrite_content(instructions)  # rebind-ok: in-place Responses prompt
 
     input_value: Final = data.get("input")
     if isinstance(input_value, str):
@@ -528,6 +658,8 @@ def walk_user_text(
                 visited += 1
                 input_value[idx] = compaction
             elif is_str_keyed_dict(item):
+                if _should_skip_message(item, resolved_scope, in_messages_list=False):
+                    continue
                 if (item_text := _part_text(item)) is not None:
                     visited += 1
                     input_value[idx] = {**item, "text": visit(item_text)}
@@ -539,7 +671,8 @@ def walk_user_text(
                 elif "content" in item:
                     item["content"] = _rewrite_content(item["content"])
                 elif item.get("type") in _OUTPUT_ITEM_TYPES and "output" in item:
-                    item["output"] = _rewrite_content(item["output"])
+                    if not resolved_scope.skip_tool_message:
+                        item["output"] = _rewrite_content(item["output"])
                 elif (call := _call_item(item)) is not None:
                     item[call[0]] = _rewrite_arguments(call[1])
         return visited

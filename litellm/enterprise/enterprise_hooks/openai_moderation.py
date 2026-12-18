@@ -38,7 +38,7 @@ class ENTERPRISE_OpenAI_Moderation(CustomLogger):
         call_type: CallTypesLiteral,
     ):
         # Covers multimodal list content + Responses-API input.
-        text = "".join(iter_message_text(data))
+        text = "".join(iter_message_text(data, guardrail=self, call_type=call_type))
 
         from litellm.proxy.proxy_server import llm_router
 
