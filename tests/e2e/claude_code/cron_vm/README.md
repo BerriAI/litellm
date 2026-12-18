@@ -30,7 +30,7 @@ GPT columns need `COMPAT_OPENAI_GPT_CELLS=1` and `COMPAT_MANTLE_CELLS=1`.
 | `run_daily.sh` | The actual cron job. Resolves versions, clones the worktree, installs the Claude Code CLI under test, boots the proxy, runs pytest, builds the JSON, opens (or updates) a docs PR, sweeps stale compat-matrix PRs. |
 | `install_claude_code.sh` | Downloads one Claude Code release (`<version> <dest-dir>`) from the vendor's native release channel, verifies it against the sha256 in that release's `manifest.json`, and refuses a binary whose `--version` disagrees. Run by the populator and by the `compat-matrix-image` GitHub workflow. |
 | `build_matrix.py` | Tiny Python CLI that wraps `claude_code.matrix_builder.build_from_paths`. Exists only because the bash script needs *some* way to render the per-cell aggregation, and the builder is already Python. |
-| `check_regressions.py` | Tiny Python CLI that wraps `claude_code.matrix_builder.find_regressions`. Diffs the freshly built matrix against the currently-published one and exits `3` if any cell flipped green→red, which gates auto-merge. |
+| `check_regressions.py` | Tiny Python CLI that wraps `claude_code.matrix_builder.find_regressions`. Diffs the freshly built matrix against the currently-published one and exits `3` if any cell flipped green to red, which gates auto-merge. |
 
 ## What `run_daily.sh` does
 
@@ -81,10 +81,10 @@ GPT columns need `COMPAT_OPENAI_GPT_CELLS=1` and `COMPAT_MANTLE_CELLS=1`.
    **Auto-merge is gated on a regression check**: before enabling
    auto-merge, `check_regressions.py` diffs the new matrix against the
    one currently on `main`. Auto-merge (`gh pr merge --auto --squash`)
-   is only enabled when **no cell flipped green→red** — i.e. every
-   transition is red→green, green→green, or red→red. A pre-existing red
-   cell (e.g. a provider that's out of API credits) is `red→red` and
-   does **not** block; only a `pass`→`fail` flip does. When a regression
+   is only enabled when **no cell flipped green to red** — i.e. every
+   transition is red to green, green to green, or red to red. A pre-existing red
+   cell (e.g. a provider that's out of API credits) is `red to red` and
+   does **not** block; only a `pass` to `fail` flip does. When a regression
    is detected the PR is still opened/updated (with a warning banner
    naming the offending cells) but auto-merge is left **off** — and any
    auto-merge a prior same-day run enabled is explicitly disabled — so a
@@ -132,6 +132,6 @@ database.
   at least 3 days ago, downloaded from
   `https://downloads.claude.ai/claude-code-releases/<version>/linux-x64/claude`
   and verified against the sha256 in that release's `manifest.json`.
-  A CLI release that breaks a cell shows up as a green→red flip, which
+  A CLI release that breaks a cell shows up as a green to red flip, which
   withholds auto-merge on that day's docs PR for review. To rerun the
   matrix on one specific CLI, set `CLAUDE_CODE_VERSION` on the run.
