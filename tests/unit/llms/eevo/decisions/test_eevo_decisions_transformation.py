@@ -312,7 +312,7 @@ async def test_an_image_with_characters_outside_base64_is_a_bad_request_that_nev
 
 
 @pytest.mark.asyncio
-async def test_with_drop_params_an_image_with_characters_outside_base64_is_dropped_and_the_rest_reach_eevo(
+async def test_with_drop_params_an_image_with_characters_outside_base64_is_dropped_and_the_rest_keep_their_names(
     respx_mock: respx.MockRouter,
 ) -> None:
     route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
@@ -321,14 +321,72 @@ async def test_with_drop_params_an_image_with_characters_outside_base64_is_dropp
         model="eevo/eevo-1",
         state=_STATE,
         questions=_QUESTIONS,
-        images=({"content_type": "image/png", "base64": "iVBORw0KGgo=\n"}, "data:image/png;base64,iVBO"),
+        images=(
+            {"content_type": "image/png", "base64": "iVBORw0KGgo=\n"},
+            "data:image/png;base64,iVBO",
+            "data:image/jpeg;base64,/9j/AA==",
+        ),
         api_key="caller-key",
         drop_params=True,
     )
 
     body: Final = json.loads(route.calls.last.request.content)
-    assert body["assets"] == {"litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBO"}}
-    assert body["state"] == f"{_STATE}\n\nlitellm_image_1"
+    assert body["assets"] == {
+        "litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"},
+        "litellm_image_3": dict(_PHOTO_ASSET),
+    }
+    assert body["state"] == f"{_STATE}\n\nlitellm_image_2\n\nlitellm_image_3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dropped_image_url", ("data:image/gif;base64,R0lGODlh", "not-an-image-url"), ids=("gif", "malformed")
+)
+async def test_with_drop_params_a_dropped_message_image_leaves_its_name_unused(
+    dropped_image_url: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.adecisions(
+        model="eevo/eevo-1",
+        input=(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": dropped_image_url},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBO"},
+                ],
+            },
+        ),
+        questions=({"type": "box", "name": "square", "instructions": "the square in litellm_image_2"},),
+        api_key="caller-key",
+        drop_params=True,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {"litellm_image_2": {"type": "image", "format": "png", "data_base64": "iVBO"}}
+    assert body["state"] == "litellm_image_2"
+
+
+@pytest.mark.asyncio
+async def test_unpadded_and_url_safe_image_base64_reach_eevo_as_padded_standard_base64(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=({"content_type": "image/png", "base64": "iVBORw"}, "data:image/jpeg;base64,_9j-AA"),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {
+        "litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBORw=="},
+        "litellm_image_2": {"type": "image", "format": "jpg", "data_base64": "/9j+AA=="},
+    }
 
 
 @pytest.mark.asyncio

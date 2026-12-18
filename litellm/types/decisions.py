@@ -746,6 +746,7 @@ class DecisionsIRRequest:
     audio: tuple[DecisionsAudio, ...] = ()
     videos: tuple[DecisionsVideo, ...] = ()
     drop_params: bool = False
+    dropped_image_positions: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)

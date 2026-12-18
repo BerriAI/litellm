@@ -39,6 +39,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     with_images_where,
     with_inlined_images,
     with_readable_raw_prompt_cache_breakpoints,
+    with_request_images_where,
     without_json_input,
     without_prompt_cache_breakpoints,
     without_raw_prompt_cache_breakpoints,
@@ -642,7 +643,7 @@ def _without_malformed_images(
     malformed: Final = sum(1 for image in input_images(ir_request.input) if not _is_well_formed_image(image))
     if not malformed:
         return ir_request
-    well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
+    well_formed: Final = with_request_images_where(ir_request, _is_well_formed_image)
     if not drops_params or _leaves_no_input(well_formed.input):
         return _MalformedImages(count=malformed)
     return well_formed
@@ -999,9 +1000,9 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
     if not unsupported:
         return call
-    supported: Final = with_images_where(call.ir_request.input, partial(_has_media_type_in, media_types))
-    if _drops_params(call.litellm_params) and not _leaves_no_input(supported):
-        return replace(call, ir_request=replace(call.ir_request, input=supported))
+    supported: Final = with_request_images_where(call.ir_request, partial(_has_media_type_in, media_types))
+    if _drops_params(call.litellm_params) and not _leaves_no_input(supported.input):
+        return replace(call, ir_request=supported)
     raise litellm.BadRequestError(
         message=(
             f"{call.custom_llm_provider} takes only {', '.join(sorted(media_types))} images, "
@@ -1018,9 +1019,9 @@ def _checked_image_encoding(call: DecisionsCall) -> DecisionsCall:
     unfit: Final = sum(1 for image in input_images(call.ir_request.input) if not fits_an_asset(image))
     if not unfit:
         return call
-    fitting: Final = with_images_where(call.ir_request.input, fits_an_asset)
-    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting):
-        return replace(call, ir_request=replace(call.ir_request, input=fitting))
+    fitting: Final = with_request_images_where(call.ir_request, fits_an_asset)
+    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting.input):
+        return replace(call, ir_request=fitting)
     raise litellm.BadRequestError(
         message=(
             f"{call.custom_llm_provider} takes image base64 only in the base64 alphabet, and {unfit} image(s) "

@@ -190,6 +190,26 @@ def with_images_where(
             assert_never(decision_input)
 
 
+def _kept_image_positions(request: DecisionsIRRequest) -> tuple[int, ...]:
+    total: Final = len(input_images(request.input)) + len(request.dropped_image_positions)
+    return tuple(position for position in range(1, total + 1) if position not in request.dropped_image_positions)
+
+
+def with_request_images_where(
+    request: DecisionsIRRequest, keep: Callable[[DecisionsImage], bool]
+) -> DecisionsIRRequest:
+    dropped: Final = frozenset(
+        position
+        for image, position in zip(input_images(request.input), _kept_image_positions(request))
+        if not keep(image)
+    )
+    return replace(
+        request,
+        input=with_images_where(request.input, keep),
+        dropped_image_positions=request.dropped_image_positions | dropped,
+    )
+
+
 def _is_json_part(part: OpenAIDecisionContentPart) -> bool:
     return isinstance(part, OpenAIDecisionInputJSON)
 
