@@ -17683,6 +17683,21 @@ async def test_initialize_prints_an_ascii_banner_to_a_stdout_that_cannot_encode_
 
 
 @pytest.mark.asyncio
+async def test_initialize_keeps_the_block_banner_on_an_ascii_stdout_that_click_writes_as_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    monkeypatch.setenv("LITELLM_DONT_SHOW_FEEDBACK_BOX", "true")
+    raw: Final = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="ascii", errors="strict"))
+
+    await proxy_server_module.initialize()
+
+    assert raw.getvalue().decode("utf-8").startswith(f"\n{LITELLM_BANNER}\n\n")
+
+
+@pytest.mark.asyncio
 async def test_initialize_prints_the_banner_as_one_json_record_in_json_mode(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
