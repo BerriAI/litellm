@@ -103,21 +103,27 @@ def _looks_like_ciphertext(value: str) -> bool:
     return value.startswith(V2_GCM_PREFIX) or (len(value) % 4 == 0 and _LEGACY_CIPHERTEXT.fullmatch(value) is not None)
 
 
-async def _count_stored_values(database: SupportsRawQueries, counted: Callable[[str], bool]) -> int:
+def _matches_in_row(secret_column: _SecretColumn, row: Mapping[str, object], counted: Callable[[str], bool]) -> int:
     def keep(value: str) -> str | None:
         return value if counted(value) else None
 
+    return _replace_column_ciphertexts(secret_column, _STORED_VALUE.validate_python(row[secret_column.column]), keep)[1]
+
+
+async def _count_stored_values(database: SupportsRawQueries, counted: Callable[[str], bool]) -> int:
     return sum(
         [
-            sum(
-                _replace_column_ciphertexts(
-                    secret_column, _STORED_VALUE.validate_python(row[secret_column.column]), keep
-                )[1]
-                for row in await _rows_of(database, secret_column)
-            )
+            sum(_matches_in_row(secret_column, row, counted) for row in await _rows_of(database, secret_column))
             for secret_column in await _secret_columns_in(database)
         ]
     )
+
+
+async def _stores_any_value(database: SupportsRawQueries, counted: Callable[[str], bool]) -> bool:
+    for secret_column in await _secret_columns_in(database):
+        if any(_matches_in_row(secret_column, row, counted) for row in await _rows_of(database, secret_column)):
+            return True
+    return False
 
 
 async def count_values_encrypted_with_or_none(
@@ -466,7 +472,7 @@ async def _migrate(
 async def _nothing_to_migrate_or_wrong_previous_key(
     change: _KeyChange, database: SupportsRawQueries
 ) -> NothingToMigrate | NoStoredValueReadable:
-    if await count_values_encrypted_with(database, change.to_key) > 0:
+    if await _stores_any_value(database, lambda value: decrypt_if_encrypted_with(value, change.to_key) is not None):
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
     unreadable: Final = await _count_stored_values(database, _looks_like_ciphertext)
     return NoStoredValueReadable(unreadable) if unreadable else NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
@@ -504,9 +510,9 @@ def describe_outcome(
             )
         case NoStoredValueReadable(unreadable=unreadable):
             return (
-                f"{variable} is set, but neither it nor the {new_key} can decrypt any of the {unreadable} encrypted "
-                f"value(s) in the database, so nothing was migrated and the proxy cannot read them. Set {variable} "
-                "to the key that encrypted them, then restart the proxy."
+                f"{variable} is set, but neither it nor the {new_key} can decrypt any of the {unreadable} stored "
+                f"value(s) that look encrypted, so nothing was migrated. If they are encrypted, set {variable} to the "
+                "key that encrypted them, then restart the proxy."
             )
         case MigrationFailed(error=SaltKeyStoredInDatabaseError() as refusal):
             return str(refusal)

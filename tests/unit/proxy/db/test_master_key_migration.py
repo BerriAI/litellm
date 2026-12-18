@@ -896,8 +896,11 @@ async def test_wrong_previous_key_says_nothing_could_be_read_instead_of_saying_t
     assert outcome == NoStoredValueReadable(unreadable=_VALUES_UNDER_THE_PREVIOUS_KEY + _VALUES_UNDER_AN_UNRELATED_KEY)
     assert len(logged) == 1
     assert "may now delete" not in logged[0]
-    assert f"{_VALUES_UNDER_THE_PREVIOUS_KEY + _VALUES_UNDER_AN_UNRELATED_KEY} encrypted value(s)" in logged[0]
-    assert f"Set {variable} to the key that encrypted them" in logged[0]
+    assert (
+        f"{_VALUES_UNDER_THE_PREVIOUS_KEY + _VALUES_UNDER_AN_UNRELATED_KEY} stored value(s) that look encrypted"
+        in logged[0]
+    )
+    assert f"set {variable} to the key that encrypted them" in logged[0]
     assert json.dumps(database.tables) == stored_before
 
 
