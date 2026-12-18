@@ -1,11 +1,11 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from itertools import chain
-from typing import Final, Self
+from typing import Final
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from typing_extensions import assert_never
+from typing_extensions import Self, assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
