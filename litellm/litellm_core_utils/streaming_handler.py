@@ -505,14 +505,35 @@ class _StreamFailureMapping:
     model: object
     custom_llm_provider: str | None
     litellm_params: object
+    applied_timeout: Callable[[], float | httpx.Timeout | None]
 
     def mapped(self, error: Exception) -> Exception:
-        return exception_type(
-            model=self.model,
-            custom_llm_provider=self.custom_llm_provider,
-            original_exception=error,
-            extra_kwargs=with_deployment_api_base(self.litellm_params),
+        if isinstance(error, Timeout):
+            explanation: Final = self._stalled_stream_explanation(error, error.__cause__)
+            error.message += explanation  # rebind-ok: an inner stream already mapped this timeout
+        try:
+            return exception_type(
+                model=self.model,
+                custom_llm_provider=self.custom_llm_provider,
+                original_exception=error,
+                extra_kwargs=with_deployment_api_base(self.litellm_params),
+            )
+        except Timeout as stalled:
+            stalled.message += self._stalled_stream_explanation(stalled, error)
+            raise
+
+    def _stalled_stream_explanation(self, stalled: Timeout, transport_error: BaseException | None) -> str:
+        if not isinstance(transport_error, httpx.ReadTimeout):
+            return ""
+        applied: Final = self.applied_timeout()
+        read: Final = applied.read if isinstance(applied, httpx.Timeout) else applied
+        silence: Final = f" for {read:g}s" if isinstance(read, int | float) else ""
+        deployment: Final = "/".join(part for part in (stalled.llm_provider, stalled.model) if part)
+        explanation: Final = (
+            f". The stream from {deployment} sent no data{silence}, the longest silence this request allows. "
+            "Raise `stream_timeout` on the model to allow longer pauses between chunks."
         )
+        return "" if stalled.message.endswith(explanation) else explanation
 
     def openai_error(self, error: Exception) -> Exception:
         if isinstance(error, OpenAIError):
@@ -3656,6 +3677,7 @@ class CustomStreamWrapper:
             model=self.model,
             custom_llm_provider=self.custom_llm_provider,
             litellm_params=self.logging_obj.model_call_details.get("litellm_params"),
+            applied_timeout=lambda: self.logging_obj.applied_timeout,
         )
 
     def _map_stream_exception(self, original_exception: Exception) -> Exception:
