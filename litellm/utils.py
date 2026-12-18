@@ -7768,7 +7768,9 @@ def _first_registered_match(
 
 def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
     entry: Final = _first_registered_match(candidates, custom_llm_provider)[1]
-    return entry is not None and any("cost_per" in field or field == "tiered_pricing" for field in entry)
+    return entry is not None and any(
+        value is not None and ("cost_per" in field or field == "tiered_pricing") for field, value in entry.items()
+    )
 
 
 def _model_cost_lookup_order(

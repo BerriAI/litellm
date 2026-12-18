@@ -17189,6 +17189,19 @@ async def test_router_huggingface_rerank_bills_the_deployment_query_price(monkey
     assert response._hidden_params["response_cost"] == pytest.approx(per_query_price)
 
 
+def test_huggingface_row_with_only_unset_prices_keeps_the_free_chat_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "huggingface/tei-shared"
+    monkeypatch.setitem(
+        litellm.model_cost, model, {"litellm_provider": "huggingface", "input_cost_per_query": None, "mode": None}
+    )
+
+    with respx.mock() as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        info: Final = litellm.get_model_info(model)
+
+    assert (info["mode"], info["input_cost_per_token"]) == ("chat", 0)
+
+
 async def test_router_huggingface_embedding_bills_the_deployment_token_price(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     per_token_price: Final = 0.00001
@@ -17210,6 +17223,8 @@ async def test_router_huggingface_embedding_bills_the_deployment_token_price(mon
             ]
         )
         response: Final = await router.aembedding(model="embed", input=["Paris is the capital of France"])
+        string_response: Final = await router.aembedding(model="embed", input="Paris is the capital of France")
 
     assert response.usage.prompt_tokens > 0
+    assert string_response.usage.prompt_tokens == response.usage.prompt_tokens
     assert response._hidden_params["response_cost"] == pytest.approx(response.usage.prompt_tokens * per_token_price)
