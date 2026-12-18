@@ -9,9 +9,10 @@ the objects: billing reads the flat price fields, which `scheduled_pricing` and 
 import logging
 from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass, field
+from functools import reduce
 from itertools import chain
 from types import MappingProxyType
-from typing import Annotated, Final, get_args, get_origin
+from typing import Final, get_args
 
 from pydantic import BaseModel, ValidationError
 
@@ -115,13 +116,15 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
 )
 
 
+_ANNOTATION_NESTING: Final = 4
+
+
+def _with_type_arguments(annotations: tuple[object, ...], _level: int) -> tuple[object, ...]:
+    return tuple(chain.from_iterable((annotation, *get_args(annotation)) for annotation in annotations))
+
+
 def _holds_a_price(annotation: object) -> bool:
-    if annotation is float:
-        return True
-    inner: Final[tuple[object, ...]] = get_args(annotation)
-    if get_origin(annotation) is Annotated:
-        return _holds_a_price(inner[0])
-    return any(_holds_a_price(part) for part in inner)
+    return float in reduce(_with_type_arguments, range(_ANNOTATION_NESTING), (annotation,))
 
 
 def price_keys(config: type[BaseModel]) -> frozenset[str]:
