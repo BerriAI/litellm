@@ -11231,23 +11231,75 @@ def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyag
     assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
 
 
+_KEYLESS_ENVIRONMENT: Final = ("OPENAI_API_KEY", "COHERE_API_KEY", "CO_API_KEY")
+_KEY_SETTINGS: Final = ("api_key", "openai_key", "cohere_key")
+
+
+@pytest.fixture
+def no_provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _KEYLESS_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+    for setting in _KEY_SETTINGS:
+        monkeypatch.setattr(litellm, setting, None)
+
+
+@pytest.mark.usefixtures("no_provider_keys")
 @pytest.mark.parametrize(
     ("model", "key_name"),
     [
         ("text-completion-openai/gpt-3.5-turbo-instruct", "OPENAI_API_KEY"),
+        ("gpt-3.5-turbo-instruct", "OPENAI_API_KEY"),
         ("cohere_chat/command-r", "COHERE_API_KEY"),
+        ("command-r-08-2024", "COHERE_API_KEY"),
     ],
 )
 def test_validate_environment_checks_the_key_text_completion_openai_and_cohere_chat_authenticate_with(
     monkeypatch: pytest.MonkeyPatch, model: str, key_name: str
 ) -> None:
-    monkeypatch.delenv(key_name, raising=False)
     without_key: Final = validate_environment(model=model)
     monkeypatch.setenv(key_name, "provider-test-key")
     with_key: Final = validate_environment(model=model)
 
     assert without_key == {"keys_in_environment": False, "missing_keys": [key_name]}
     assert with_key == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize(
+    ("model", "setting"),
+    [
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "openai_key"),
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "api_key"),
+        ("openai/gpt-4o", "openai_key"),
+        ("openai/gpt-4o", "api_key"),
+        ("cohere_chat/command-r", "cohere_key"),
+        ("cohere_chat/command-r", "api_key"),
+        ("cohere/command-r", "cohere_key"),
+        ("cohere/command-r", "api_key"),
+    ],
+)
+def test_validate_environment_accepts_a_key_set_in_code_for_openai_and_cohere(
+    monkeypatch: pytest.MonkeyPatch, model: str, setting: str
+) -> None:
+    monkeypatch.setattr(litellm, setting, "provider-test-key")
+
+    assert validate_environment(model=model) == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize(
+    ("model", "setting", "key_name"),
+    [
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "cohere_key", "OPENAI_API_KEY"),
+        ("cohere_chat/command-r", "openai_key", "COHERE_API_KEY"),
+    ],
+)
+def test_validate_environment_ignores_a_key_set_in_code_for_another_provider(
+    monkeypatch: pytest.MonkeyPatch, model: str, setting: str, key_name: str
+) -> None:
+    monkeypatch.setattr(litellm, setting, "provider-test-key")
+
+    assert validate_environment(model=model) == {"keys_in_environment": False, "missing_keys": [key_name]}
 
 
 def test_get_supported_openai_params() -> None:

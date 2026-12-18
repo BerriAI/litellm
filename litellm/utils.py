@@ -8967,6 +8967,11 @@ _ALTERNATE_KEY_ENV_VARS: Final = {
     "VOYAGE_API_KEY": ("VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"),
 }
 
+_KEY_SETTINGS: Final = {
+    "COHERE_API_KEY": ("cohere_key", "api_key"),
+    "OPENAI_API_KEY": ("openai_key", "api_key"),
+}
+
 
 def validate_environment(
     model: str | None = None,
@@ -9377,7 +9382,10 @@ def validate_environment(
         return [key for key in keys if exclude_pattern not in key.lower()]
 
     missing_keys = [  # rebind-ok: narrows the list like the filters below
-        key for key in missing_keys if not any(name in os.environ for name in _ALTERNATE_KEY_ENV_VARS.get(key, ()))
+        key
+        for key in missing_keys
+        if not any(name in os.environ for name in _ALTERNATE_KEY_ENV_VARS.get(key, ()))
+        and not any(getattr(litellm, setting, None) for setting in _KEY_SETTINGS.get(key, ()))
     ]
 
     if api_key is not None:
