@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 from collections.abc import Awaitable, Coroutine, Mapping
 from functools import partial
+from itertools import chain
 from typing import Final, Literal
 
 from pydantic import TypeAdapter, ValidationError
@@ -21,6 +22,12 @@ from litellm.llms.together_ai.rerank.handler import TogetherAIRerank
 from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
+from litellm.types.proxy.carried_budget_state import (
+    KeyBudgetSnapshot,
+    OrgBudgetSnapshot,
+    TeamBudgetSnapshot,
+    UserBudgetSnapshot,
+)
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
 from litellm.types.utils import CallerCredentialField, StandardLoggingUserAPIKeyMetadata
@@ -37,6 +44,12 @@ _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
 _PROXY_FIELD_NAME_LISTS: Final = ("caller_credential_fields", "credential_fields")
 _FIELD_NAMES: Final = TypeAdapter(tuple[CallerCredentialField, ...])
+_BUDGET_SNAPSHOT_FIELDS: Final = tuple(
+    chain.from_iterable(
+        snapshot.model_fields.values()
+        for snapshot in (KeyBudgetSnapshot, TeamBudgetSnapshot, UserBudgetSnapshot, OrgBudgetSnapshot)
+    )
+)
 _NON_CREDENTIAL_FIELDS: Final = {
     "user_api_key",
     *StandardLoggingUserAPIKeyMetadata.__annotations__,
@@ -45,12 +58,18 @@ _NON_CREDENTIAL_FIELDS: Final = {
     CUSTOMER_USAGE_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     MODEL_ACCESS_GROUP_METADATA_KEY,
+    *(field.serialization_alias for field in _BUDGET_SNAPSHOT_FIELDS if field.serialization_alias),
     "access_group_ids",
     "access_groups",
+    "agent_access_groups",
     "cache_key",
     "key_alias",
+    "key_id",
+    "key_rotation_at",
     "key_type",
     "matched_model_access_groups",
+    "mcp_access_groups",
+    "mcp_auth_profiles",
     "partition_key",
     "return_token_count",
     "sort_key",

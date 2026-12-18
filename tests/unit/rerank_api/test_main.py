@@ -892,13 +892,26 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "user_api_key_matched_model_access_groups": ["search-team"],
         "user_api_key_exact_cache_partition": "c" * 64,
         "user_api_key_customer_usage": '{"customer_org_id":"org-1"}',
+        "user_api_key_user_alias": "search-user",
+        "user_api_key_budget_reset_at": "2027-01-01T00:00:00Z",
+        "user_api_key_team_budget_reset_at": "2027-01-02T00:00:00Z",
+        "user_api_key_user_budget_reset_at": "2027-01-03T00:00:00Z",
         "user_api_key_auth": {
             "key_alias": "search-team-key",
             "key_type": "llm_api",
+            "key_id": "key-1",
+            "key_rotation_at": "2027-02-01T00:00:00Z",
             "access_group_ids": ["group-1"],
             "matched_model_access_groups": ["search-team"],
+            "object_permission": {
+                "mcp_access_groups": ["mcp-group"],
+                "agent_access_groups": ["agent-group"],
+                "mcp_auth_profiles": {"github": "default"},
+            },
             "token": credential,
             "api_key": credential,
+            "key_name": credential,
+            "committed_budget_spend": {"key": credential},
         },
         "headers": {"authorization": credential},
     }
@@ -961,7 +974,13 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "return_token_count": True,
         "metadata": {
             **metadata,
-            "user_api_key_auth": {**metadata["user_api_key_auth"], "token": masked, "api_key": masked},
+            "user_api_key_auth": {
+                **metadata["user_api_key_auth"],
+                "token": masked,
+                "api_key": masked,
+                "key_name": masked,
+                "committed_budget_spend": {"key": masked},
+            },
             "headers": {"authorization": masked},
         },
         "proxy_server_request": {
