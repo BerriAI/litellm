@@ -116,7 +116,7 @@ def test_a_cost_map_priced_row_lists_the_cost_map_rates_with_their_key(catalog: 
     pricing: Final = row["runtime_pricing"]
     assert (pricing["billed_from"], pricing["cost_map_key"]) == ("cost_map", "acme-chat")
     assert pricing["request_dependent"] is True
-    assert pricing["provider_cost_beats_custom_price"] is False
+    assert pricing["provider_cost_beats_custom_price"] is True
     assert row["model_info"]["input_cost_per_token"] == CATALOG_INPUT
     assert row["model_info"]["output_cost_per_token"] == CATALOG_OUTPUT
 
@@ -361,6 +361,18 @@ def test_a_batch_rate_the_row_sets_is_listed_as_set(catalog: None) -> None:
     assert batch["input_cost_per_token_batches"] == (0.0009, "litellm_params")
     assert "cache_read_input_token_cost_batches" not in batch
     assert batch["output_cost_per_token_batches"] == (0.001, "litellm_params")
+
+
+def test_a_deployment_with_its_own_price_is_custom_priced_even_when_that_price_resolves_no_billing_row(
+    catalog: None,
+) -> None:
+    unknown: Final = "openai/acme-not-in-the-map"
+    cache_only: Final = _listed({"cache_read_input_token_cost": 0.0005}, {"id": "rp-cache-flag"}, model=unknown)
+    plain: Final = _listed({}, {"id": "rp-plain-flag"}, model=unknown)
+
+    assert cache_only["runtime_pricing"]["billed_from"] == plain["runtime_pricing"]["billed_from"] == "unresolved"
+    assert cache_only["runtime_pricing"]["custom_priced"] is True
+    assert plain["runtime_pricing"]["custom_priced"] is False
 
 
 def test_provider_total_still_beats_a_custom_price_on_a_deployment_with_a_base_model(catalog: None) -> None:

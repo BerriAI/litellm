@@ -1004,6 +1004,36 @@ async def test_get_available_models_for_user_lists_a_tagged_team_model_named_lik
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_id", [None, "agent-1"])
+async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str | None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"model_name_{team_id}_legacy",
+                "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+                "model_info": {"access_groups": ["my-tag"], "team_id": team_id},
+            }
+            for team_id in ("team-1", "team-2")
+        ]
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"),
+            user_id="user-1",
+            agent_id=agent_id,
+            team_id="team-1",
+            models=[],
+            team_models=["my-tag"],
+        ),
+        resolve_agent_ceiling=_agent_ceiling(frozenset({"my-tag"})),
+    )
+
+    assert result == ["model_name_team-1_legacy"]
+
+
+@pytest.mark.asyncio
 async def test_agent_ceiling_on_a_tag_keeps_the_model_the_team_of_the_key_serves_under_it() -> None:
     router: Final = Router(model_list=[_team_tagged_deployment("team-1", "own-team-model")])
 
