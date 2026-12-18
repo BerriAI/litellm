@@ -212,7 +212,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
             asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
-            self._cold_storage_token_lock: Final = asyncio.Lock()
             self._token_refresh: asyncio.Task[None] | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
             super().__init__(**kwargs, flush_lock=self.flush_lock)
@@ -316,7 +315,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """The log this logger wrote for the spend log row that records `object_key`, or None when signing in
         fails or the file cannot be read in time"""
         try:
-            await self._wait_for_read_token()
+            if not self.azure_storage_account_key:
+                await self.set_valid_azure_ad_token()
             content: Final = await asyncio.wait_for(
                 self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
@@ -325,12 +325,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             verbose_logger.warning("AzureBlobStorageLogger: could not read the log file %s: %r", object_key, e)
             return None
         return None if logged is None else dict(logged)
-
-    async def _wait_for_read_token(self) -> None:
-        if self.azure_storage_account_key:
-            return
-        async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
-            await self.set_valid_azure_ad_token()
 
     async def _download_file(self, file_path: str) -> bytes:
         if self.azure_storage_account_key:
