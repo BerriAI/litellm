@@ -263,6 +263,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_low_reasoning_effort: bool | None
     supports_xhigh_reasoning_effort: bool | None
     supports_max_reasoning_effort: bool | None
+    supports_persistent_reasoning: ReadOnly[bool | None]
     reasoning_effort_levels: ReadOnly[Sequence[str] | None]
     reasoning_modes: ReadOnly[Sequence[str] | None]
     reasoning_contexts: ReadOnly[Sequence[str] | None]
@@ -4452,6 +4453,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_continuation",
         "reasoning_modes",
         "reasoning_contexts",
+        "supports_persistent_reasoning",
     }
 )
 
