@@ -72,7 +72,9 @@ def test_a_missing_confidence_is_filled_the_way_google_defines_it(
     ),
     ids=("one_level", "levels_not_indexes", "no_probabilities"),
 )
-def test_a_score_answer_without_numbered_level_probabilities_to_measure_gets_no_confidence(answer: Mapping[str, object]) -> None:
+def test_a_score_answer_without_numbered_level_probabilities_to_measure_gets_no_confidence(
+    answer: Mapping[str, object],
+) -> None:
     response: Final = DecisionsResponse.model_validate(
         {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
     )
