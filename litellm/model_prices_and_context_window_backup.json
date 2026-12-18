@@ -28767,12 +28767,12 @@
         "mode": "search"
     },
     "wikivectors/search": {
-        "input_cost_per_query": 0.002,
+        "input_cost_per_query": 0.001,
         "litellm_provider": "wikivectors",
         "mode": "search",
         "source": "https://wikivectors.com/#pricing",
         "metadata": {
-            "notes": "WikiVectors POST /v1/search. $2 per 1,000 searches (1,000 free per month). https://wikivectors.com/#pricing"
+            "notes": "WikiVectors POST /v1/search. $1 per 1,000 searches (1,000 free per month). https://wikivectors.com/#pricing"
         }
     },
     "seltz/search": {

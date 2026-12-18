@@ -393,7 +393,7 @@ def test_sync_tavily_advanced_search_reports_the_advanced_price(respx_mock: resp
 
 def test_wikivectors_catalog_records_the_published_price() -> None:
     catalog: Final = GetModelCostMap.load_local_model_cost_map()
-    assert catalog["wikivectors/search"]["input_cost_per_query"] == pytest.approx(0.002)
+    assert catalog["wikivectors/search"]["input_cost_per_query"] == pytest.approx(0.001)
     assert catalog["wikivectors/search"]["litellm_provider"] == "wikivectors"
     assert catalog["wikivectors/search"]["source"] == "https://wikivectors.com/#pricing"
 
