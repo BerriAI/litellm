@@ -336,7 +336,7 @@ def test_profile_fronting_a_model_that_takes_budget_thinking_sends_it_once_with_
                 ("xhigh", "xhigh"),
             )
         ),
-        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, _adaptive(None), id="enabled_2048"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 2048}}, _adaptive("medium"), id="enabled_2048"),
         pytest.param({"thinking": {"type": "adaptive"}}, _adaptive(None), id="adaptive"),
         pytest.param(
             {
@@ -400,7 +400,7 @@ def test_retry_on_a_rejecting_profile_sends_the_beta_its_block_binding_needs(
     named_betas: Final = _model_fields(named).get("anthropic_beta")
     assert isinstance(named_betas, list) and ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in named_betas
     assert "anthropic_beta" not in _model_fields(first)
-    assert _model_fields(retry).get("anthropic_beta") == named_betas
+    assert _model_fields(retry) == _model_fields(named)
     assert bedrock.statuses() == (400, 200, 200)
     if lookup_answer is _control_plane:
         assert retry == named

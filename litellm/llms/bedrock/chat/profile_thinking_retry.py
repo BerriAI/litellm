@@ -7,7 +7,11 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
-from litellm.llms.anthropic.common_utils import adaptive_thinking_from_legacy, validated_object_mapping
+from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
+    adaptive_thinking_from_legacy,
+    validated_object_mapping,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
@@ -137,9 +141,11 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     thinking: Final = validated_object_mapping(params.get("thinking"))
     if thinking is None or thinking.get("type") != "enabled":
         return params
-    effort: Final = _output_config_effort(ctx.request_params.get("reasoning_effort"))
-    output_config: Final = as_str_mapping(params.get("output_config")) or {}
     drop_params: Final = drops_unsupported_params(ctx.litellm_params.get("drop_params"))
+    effort: Final = _output_config_effort(ctx.request_params.get("reasoning_effort")) or _caller_budget_effort(
+        ctx, drop_params
+    )
+    output_config: Final = as_str_mapping(params.get("output_config")) or {}
     effort_display: Final = (
         {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
     )
@@ -148,6 +154,13 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
         "thinking": {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
+
+
+def _caller_budget_effort(ctx: CompletionDispatchContext, drop_params: bool) -> str | None:
+    thinking: Final = validated_object_mapping(ctx.request_params.get("thinking"))
+    if thinking is None or thinking.get("type") != "enabled":
+        return None
+    return AnthropicModelInfo.effort_from_legacy_budget(thinking, ctx.model, ctx.custom_llm_provider, drop_params)
 
 
 def _output_config_effort(reasoning_effort: object) -> str | None:

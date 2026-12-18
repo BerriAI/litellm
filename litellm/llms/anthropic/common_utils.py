@@ -1457,6 +1457,17 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def effort_from_legacy_budget(
+        thinking: Mapping[object, object], model: str, custom_llm_provider: str, drop_params: bool
+    ) -> str | None:
+        budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
+        if isinstance(budget_tokens, DroppedThinkingBudget):
+            return None
+        return AnthropicModelInfo._legacy_budget_to_effort(
+            model=model, budget_tokens=budget_tokens, custom_llm_provider=custom_llm_provider
+        )
+
+    @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
         if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
             AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
