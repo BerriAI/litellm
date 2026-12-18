@@ -11,17 +11,26 @@ from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
-_REQUEST_PRICE_FIELDS: Final = "_request_price_fields"
+_REQUEST_SET_PRICES: Final = "_request_set_prices"
 
 
 def model_info_with_request_prices(
     model_info: Mapping[str, object], request: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Remember which rates the caller set before the Router merges deployment defaults into the same kwargs."""
-    fields: Final = tuple(
-        key for key, value in request.items() if value is not None and key in CustomPricingLiteLLMParams.model_fields
+    """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs."""
+    sets_prices: Final = any(request.get(field) is not None for field in CustomPricingLiteLLMParams.model_fields)
+    return {**model_info, _REQUEST_SET_PRICES: True} if sets_prices else model_info
+
+
+def request_set_prices(litellm_params: object) -> bool:
+    """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
+    deployment's price."""
+    deployment: Final = (
+        _router_deployment_model_info(_STR_MAPPING.validate_python(litellm_params))
+        if isinstance(litellm_params, Mapping)
+        else None
     )
-    return {**model_info, _REQUEST_PRICE_FIELDS: fields} if fields else model_info
+    return deployment is not None and deployment.get(_REQUEST_SET_PRICES) is True
 
 
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -47,16 +56,10 @@ def per_call_model_info(
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
     registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
-    request_fields: Final = deployment.get(_REQUEST_PRICE_FIELDS) if deployment is not None else None
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
-        if kwargs.get(field) is not None
-        and (
-            registered is None
-            or registered.get(field) != kwargs[field]
-            or (isinstance(request_fields, tuple) and field in request_fields)
-        )
+        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
     }
     if not custom:
         return None

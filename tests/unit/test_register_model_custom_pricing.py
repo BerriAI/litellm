@@ -1683,6 +1683,61 @@ def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the
     assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+def test_router_request_rates_matching_a_tiered_deployment_bill_its_tiers_over_provider_cost() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tiered-request-prices",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "tiered_pricing": [
+                        {"range": [0, 1000000], "input_cost_per_token": 0.003, "output_cost_per_token": 0.004}
+                    ],
+                },
+            }
+        ]
+    )
+    response: Final = router.completion(
+        model="tiered-request-prices",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.0000027),
+        ),
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.002,
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(14 * 0.003 + 1 * 0.004)
+
+
+def test_router_request_rates_matching_the_deployment_keep_its_flat_price_on_long_prompts() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "long-prompt-request-prices",
+                "litellm_params": {
+                    "model": "gemini/gemini-2.5-pro",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+    response: Final = router.completion(
+        model="long-prompt-request-prices",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="gemini/gemini-2.5-pro",
+            usage=Usage(prompt_tokens=250000, completion_tokens=10, total_tokens=250010),
+        ),
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.002,
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(250000 * 0.001 + 10 * 0.002)
+
+
 def test_direct_call_flat_rates_override_the_catalogs_tiers_per_direction():
     model_key: Final = "openai/lit-tiered-catalog-model"
     litellm.register_model(
