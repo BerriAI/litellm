@@ -634,6 +634,72 @@ def test_init_guardrails_v2_names_every_guardrail_that_fails_when_failing_on_inv
     assert "'second-bad'" in str(refused.value), str(refused.value)
 
 
+def test_init_guardrails_v2_joins_failures_whose_errors_end_with_a_period_into_readable_sentences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+    guardrails: Final = (
+        {
+            "guardrail_name": "panw-without-key",
+            "litellm_params": {"guardrail": SupportedGuardrailIntegrations.PANW_PRISMA_AIRS.value, "mode": "pre_call"},
+        },
+        {"guardrail_name": "unknown-kind", "litellm_params": {"guardrail": "not-a-guardrail", "mode": "pre_call"}},
+    )
+
+    with pytest.raises(GuardrailInitializationError) as refused:
+        init_guardrails_v2(all_guardrails=guardrails, fail_on_invalid_guardrail=True)
+
+    message: Final = str(refused.value)
+    assert str(refused.value.__cause__).endswith("."), f"the first error must end with a period: {refused.value.__cause__}"
+    assert ".." not in message, message
+    assert ". Guardrail 'unknown-kind' also failed to initialize: " in message, message
+
+
+def test_init_guardrails_v2_logs_a_skipped_guardrail_before_a_later_guardrail_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("APORIO_API_KEY", raising=False)
+    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+    guardrails: Final = (
+        {"guardrail_name": "unknown-kind", "litellm_params": {"guardrail": "not-a-guardrail", "mode": "pre_call"}},
+        {
+            "guardrail_name": "aporia-without-key",
+            "litellm_params": {"guardrail": SupportedGuardrailIntegrations.APORIA.value, "mode": "pre_call"},
+        },
+    )
+
+    with pytest.raises(KeyError):
+        init_guardrails_v2(all_guardrails=guardrails)
+
+    assert "Skipping guardrail 'unknown-kind'" in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize(
+    "stream_scope", (pytest.param("not_a_scope", id="unknown_scope"), pytest.param(7, id="not_a_string"))
+)
+def test_init_guardrails_v2_refuses_an_invalid_stream_scope_only_when_failing_on_invalid_guardrails(
+    stream_scope: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.clear()
+    IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.clear()
+    guardrail: Final = _presidio_guardrail_with({"mode": "pre_call", "stream_scope": stream_scope})
+
+    with pytest.raises(GuardrailInitializationError, match=f"'{_GUARDRAIL_WITH_AN_IGNORED_SETTING}'") as refused:
+        init_guardrails_v2(all_guardrails=[guardrail], fail_on_invalid_guardrail=True)
+    assert "stream_scope" in str(refused.value), str(refused.value)
+    assert not IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS
+
+    init_guardrails_v2(all_guardrails=[guardrail])
+
+    loaded_names: Final = {
+        loaded["guardrail_name"] for loaded in IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.values()
+    }
+    assert _GUARDRAIL_WITH_AN_IGNORED_SETTING in loaded_names, f"the guardrail must still load, loaded {loaded_names}"
+    assert "Ignoring invalid stored stream_scope" in caplog.text
+
+
 def test_init_guardrails_v2_names_a_guardrail_whose_setup_raises_any_error_only_when_failing_on_invalid_guardrails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

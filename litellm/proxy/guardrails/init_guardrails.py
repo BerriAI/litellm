@@ -5,11 +5,12 @@ from typing import Final, cast
 import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.router_api import ChangeSet
 
 # v2 implementation
-from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec
+from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope
 
 all_guardrails: list[GuardrailItem] = []
 
@@ -38,6 +39,8 @@ def _initialize_config_guardrail(
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
     try:
+        if fail_on_invalid_guardrail:
+            _reject_invalid_stream_scope(guardrail)
         return IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
             guardrail=cast(Guardrail, guardrail),
             config_file_path=config_file_path,
@@ -46,9 +49,22 @@ def _initialize_config_guardrail(
             reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
         )
     except Exception as init_error:
-        if not fail_on_invalid_guardrail and not isinstance(init_error, (ValueError, TypeError)):
+        if fail_on_invalid_guardrail:
+            return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
+        if not isinstance(init_error, (ValueError, TypeError)):
             raise
-        return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
+        verbose_proxy_logger.error(
+            "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",
+            guardrail.get("guardrail_name"),
+            init_error,
+        )
+        return None
+
+
+def _reject_invalid_stream_scope(guardrail: Mapping[str, object]) -> None:
+    litellm_params: Final = as_str_mapping(guardrail.get("litellm_params"))
+    if litellm_params is not None:
+        coerce_stream_scope(litellm_params.get("stream_scope"))
 
 
 def init_guardrails_v2(
@@ -63,22 +79,17 @@ def init_guardrails_v2(
         for guardrail in all_guardrails
     )
     failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, _GuardrailInitFailure))
-    if fail_on_invalid_guardrail and failures:
+    if failures:
         first, *others = failures
+        reasons: Final = (
+            str(first.error),
+            *(f"Guardrail '{other.guardrail_name}' also failed to initialize: {other.error}" for other in others),
+        )
         raise GuardrailInitializationError(
             f"Guardrail '{first.guardrail_name}' failed to initialize and "
             "general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: "
-            f"{first.error}"
-            + "".join(
-                f". Guardrail '{other.guardrail_name}' also failed to initialize: {other.error}" for other in others
-            )
+            + " ".join(reason if reason.endswith(".") else f"{reason}." for reason in reasons)
         ) from first.error
-    for failure in failures:
-        verbose_proxy_logger.error(
-            "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",
-            failure.guardrail_name,
-            failure.error,
-        )
 
     _populate_router_guardrail_list(
         guardrail_list=[
