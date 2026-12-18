@@ -397,7 +397,11 @@ def _tunnel(
 
 
 @contextmanager
-def device_login_peers(directory: Path, provider: Callable[[Request], Reply] | None = None) -> Generator[Peers]:
+def device_login_peers(
+    directory: Path,
+    provider: Callable[[Request], Reply] | None = None,
+    auth_responder: Callable[[Request], Reply] | None = None,
+) -> Generator[Peers]:
     cert, key = write_self_signed_cert(directory, (*AUTH_HOSTS, *COPILOT_API_HOSTS))
     switches: Final = Switches(threading.Event(), threading.Event(), threading.Event(), threading.Event())
     authorities: Final[SimpleQueue[str]] = SimpleQueue()
@@ -406,7 +410,10 @@ def device_login_peers(directory: Path, provider: Callable[[Request], Reply] | N
     with (
         wire_server(respond) as api,
         wire_server(respond, tls=server_context(cert, key)) as copilot_api,
-        wire_server(_auth_hosts(api.url, switches.grant), tls=server_context(cert, key)) as auth,
+        wire_server(
+            auth_responder if auth_responder is not None else _auth_hosts(api.url, switches.grant),
+            tls=server_context(cert, key),
+        ) as auth,
         _tunnel(auth, copilot_api, switches, authorities, hangups) as tunnel,
     ):
         yield Peers(_ProviderAPI(api, copilot_api), auth, tunnel, cert, authorities, hangups, switches)

@@ -11981,6 +11981,7 @@ async def get_available_models_for_user(
         get_complete_model_list,
         get_key_models,
         get_team_models,
+        per_user_listing_credentials_context,
         run_model_listing,
         team_visible_model_access_groups,
     )
@@ -12078,67 +12079,73 @@ async def get_available_models_for_user(
     )
 
     # Get complete model list
-    complete_models: Final = await run_model_listing(
-        partial(
-            get_complete_model_list,
-            key_models=granted_key_models,
-            team_models=granted_team_models,
-            proxy_model_list=proxy_model_list,
-            user_model=user_model,
-            infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
-            return_wildcard_routes=return_wildcard_routes,
-            llm_router=llm_router,
-            model_access_groups=model_access_groups,
-            include_model_access_groups=include_model_access_groups,
-            only_model_access_groups=only_model_access_groups,
-            team_id=effective_team_id,
-        )
-    )
-    owner_filtered_models: Final = (
-        list(
-            await personal_key_owner_visible_models(
-                models=complete_models,
-                user_api_key_dict=user_api_key_dict,
-                llm_router=llm_router,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
-        )
-        if personal_key_owner_model_access_applies(
-            user_api_key_dict=user_api_key_dict,
-            requested_team_object=requested_team_object,
-            key_models=key_models,
-            team_models=team_models,
-        )
-        else complete_models
-    )
-    all_models: Final = (
-        list(
-            await personal_key_team_visible_models(
-                models=owner_filtered_models,
-                user_api_key_dict=user_api_key_dict,
-                llm_router=llm_router,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-                only_model_access_groups=only_model_access_groups,
-                team_object=requested_team_object,
-                return_wildcard_routes=return_wildcard_routes,
-            )
-        )
-        if personal_key_team_model_access_applies(user_api_key_dict)
-        else owner_filtered_models
-    )
-
-    agent_visible: Final = await _agent_access_group_visible_models(
-        user_api_key_dict=user_api_key_dict,
+    async with per_user_listing_credentials_context(
+        user_id=user_api_key_dict.user_id,
         llm_router=llm_router,
-        include_model_access_groups=include_model_access_groups,
-        return_wildcard_routes=return_wildcard_routes,
-        team_id=effective_team_id,
-        resolve_agent_ceiling=resolve_agent_ceiling,
-    )
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    ):
+        complete_models: Final = await run_model_listing(
+            partial(
+                get_complete_model_list,
+                key_models=granted_key_models,
+                team_models=granted_team_models,
+                proxy_model_list=proxy_model_list,
+                user_model=user_model,
+                infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+                return_wildcard_routes=return_wildcard_routes,
+                llm_router=llm_router,
+                model_access_groups=model_access_groups,
+                include_model_access_groups=include_model_access_groups,
+                only_model_access_groups=only_model_access_groups,
+                team_id=effective_team_id,
+            )
+        )
+        owner_filtered_models: Final = (
+            list(
+                await personal_key_owner_visible_models(
+                    models=complete_models,
+                    user_api_key_dict=user_api_key_dict,
+                    llm_router=llm_router,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+            )
+            if personal_key_owner_model_access_applies(
+                user_api_key_dict=user_api_key_dict,
+                requested_team_object=requested_team_object,
+                key_models=key_models,
+                team_models=team_models,
+            )
+            else complete_models
+        )
+        all_models: Final = (
+            list(
+                await personal_key_team_visible_models(
+                    models=owner_filtered_models,
+                    user_api_key_dict=user_api_key_dict,
+                    llm_router=llm_router,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                    only_model_access_groups=only_model_access_groups,
+                    team_object=requested_team_object,
+                    return_wildcard_routes=return_wildcard_routes,
+                )
+            )
+            if personal_key_team_model_access_applies(user_api_key_dict)
+            else owner_filtered_models
+        )
+
+        agent_visible: Final = await _agent_access_group_visible_models(
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            include_model_access_groups=include_model_access_groups,
+            return_wildcard_routes=return_wildcard_routes,
+            team_id=effective_team_id,
+            resolve_agent_ceiling=resolve_agent_ceiling,
+        )
     if agent_visible is None:
         return all_models
     capped: Final = [m for m in all_models if m in agent_visible]

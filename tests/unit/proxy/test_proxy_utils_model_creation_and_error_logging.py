@@ -2732,6 +2732,51 @@ def test_create_model_info_response_omits_non_string_mode():
     assert "mode" not in response
 
 
+def test_create_model_info_response_preserves_custom_ollama_mode_and_token_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and str(request.url) == "http://ollama.test:11434/api/show"
+            and json.loads(request.content) == {"name": "custom-local-model"}
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "template": "{{ .Prompt }}",
+                    "model_info": {"llama.context_length": 8192},
+                },
+            )
+        return httpx.Response(404)
+
+    transport: Final = httpx.MockTransport(respond)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama.test:11434")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    litellm.get_model_info.cache_clear()
+    try:
+        response: Final = create_model_info_response(
+            model_id="ollama/custom-local-model",
+            provider="ollama",
+            llm_router=None,
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert response == {
+        "id": "ollama/custom-local-model",
+        "object": "model",
+        "created": response["created"],
+        "owned_by": "ollama",
+        "mode": "chat",
+        "max_input_tokens": 8192,
+        "max_output_tokens": 8192,
+    }
+
+
 class TestPostCallFailureHookLLMExceptionAlerting:
     """The llm_exceptions alert is for infra / LLM-API failures, not user
     errors (https://github.com/BerriAI/litellm/issues/3395). Already-normalized
