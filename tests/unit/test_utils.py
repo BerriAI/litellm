@@ -1294,6 +1294,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_box_questions": {"type": "boolean"},
             "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
+            "supports_service_tier": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
             "token_count_tool_framing": {"type": "integer"},

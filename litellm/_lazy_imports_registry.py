@@ -80,6 +80,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "create_tokenizer": (".utils", "create_tokenizer"),
                 "supports_function_calling": (".utils", "supports_function_calling"),
                 "supports_web_search": (".utils", "supports_web_search"),
+                "supports_service_tier": (".utils", "supports_service_tier"),
                 "supports_tool_search": (".utils", "supports_tool_search"),
                 "supports_url_context": (".utils", "supports_url_context"),
                 "supports_continuation": (".utils", "supports_continuation"),
