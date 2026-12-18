@@ -10796,6 +10796,47 @@ def test_trimming_shortens_a_long_refusal_part_like_the_same_words_in_a_text_par
     ]
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-4o",
+        "anthropic/claude-haiku-4-5",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+    ],
+)
+def test_trimming_with_provider_prefixed_model_uses_the_catalog_context_window(model: str) -> None:
+    assert model not in litellm.model_cost
+    max_input_tokens: Final = litellm.get_model_info(model)["max_input_tokens"]
+    assert max_input_tokens is not None
+    budget: Final = 20
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    trimmed_messages: Final = trim_messages(messages, model=model, trim_ratio=budget / max_input_tokens)
+
+    assert get_token_count(trimmed_messages, model=model) <= budget
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/model-litellm-does-not-map", "unknown-provider/gpt-4o", "model-litellm-does-not-map", "GPT-4o"],
+)
+def test_trimming_with_unmapped_model_returns_messages_unchanged_and_prints_nothing(
+    model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_debug_info", False)
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        assert trim_messages(messages, model=model) == messages
+
+    assert capsys.readouterr().out == ""
+    assert caplog.records == []
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "claude-sonnet-4-6"])
 def test_trimming_with_model_cost_max_input_tokens(model):
     messages = [

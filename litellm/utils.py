@@ -2705,7 +2705,7 @@ def client(original_function):
 
             # [OPTIONAL] CHECK CACHE
             print_verbose(
-                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {kwargs.get('cache', {}).get('no-cache', False)}"
+                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {({} if kwargs.get('cache') is None else kwargs['cache']).get('no-cache', False)}"
             )
             if (
                 (kwargs.get("caching", None) is None and litellm.cache is not None)
@@ -9832,6 +9832,20 @@ def shorten_message_to_fit_limit(
 # LiteLLM token trimmer
 # this code is borrowed from https://github.com/KillianLucas/tokentrim/blob/main/tokentrim/tokentrim.py
 # Credits for this code go to Killian Lucas
+def _max_input_tokens_for_trimming(model: str | None) -> int | None:
+    if model is None:
+        return None
+    if model in litellm.model_cost:
+        return litellm.model_cost[model]["max_input_tokens"]
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider, separator, _ = model.partition("/")
+    if not separator or (provider not in LlmProvidersSet and not JSONProviderRegistry.exists(provider)):
+        return None
+    model_info: Final = lookup_catalog_model_info(model, None)
+    return None if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("max_input_tokens")
+
+
 def trim_messages(
     messages,
     model: str | None = None,
@@ -9858,15 +9872,10 @@ def trim_messages(
     messages = copy.deepcopy(messages)
     try:
         if max_tokens is None:
-            # Check if model is valid
-            if model in litellm.model_cost:
-                max_tokens_for_model: Final = litellm.model_cost[model]["max_input_tokens"]
-                max_tokens = int(max_tokens_for_model * trim_ratio)
-            else:
-                # if user did not specify max (input) tokens
-                # or passed an llm litellm does not know
-                # do nothing, just return messages
+            max_tokens_for_model: Final = _max_input_tokens_for_trimming(model)
+            if max_tokens_for_model is None:
                 return messages
+            max_tokens = int(max_tokens_for_model * trim_ratio)
 
         system_message = ""
         for message in messages:

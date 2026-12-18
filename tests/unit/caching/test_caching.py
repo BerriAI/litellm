@@ -2074,6 +2074,49 @@ def test_caching_kwargs_input(monkeypatch: pytest.MonkeyPatch) -> None:
     assert first.id == second.id
 
 
+def test_explicit_null_cache_controls_derive_the_same_key_as_omitted_controls() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, namespace="instance")
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "null cache controls"}]}
+
+    omitted: Final = cache.get_cache_key(**request)
+    null_controls: Final = cache.get_cache_key(**request, cache=None)
+    request_namespace: Final = cache.get_cache_key(**request, cache={"namespace": "request"})
+
+    assert omitted.startswith("instance:"), omitted
+    assert null_controls == omitted
+    assert request_namespace == omitted.replace("instance:", "request:", 1)
+
+
+def test_completion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="stored")
+    second: Final = completion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
+
+
+@pytest.mark.asyncio
+async def test_acompletion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = await acompletion(**request, mock_response="stored")
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    second: Final = await acompletion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
+
+
 def test_caching_reasoning_args_hit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
     request: Final = {
