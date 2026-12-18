@@ -379,7 +379,7 @@ def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
 
 def calculate_img_tokens(
     data: str,
-    mode: Literal["low", "high", "auto"] = "auto",
+    mode: Literal["low", "high", "auto", "original"] = "auto",
     base_tokens: int = 85,  # openai default - https://openai.com/pricing
     use_default_image_token_count: bool = False,
 ):
@@ -388,7 +388,8 @@ def calculate_img_tokens(
 
     Args:
         data (str): The URL or base64 encoded string of the image.
-        mode (Literal["low", "high", "auto"]): Auto uses high-detail tiles for readable inline images;
+        mode (Literal["low", "high", "auto", "original"]): Auto uses high-detail tiles for readable inline images,
+            and original counts their full-resolution patches.
             URLs and unreadable images keep the base estimate without network I/O.
         base_tokens (int): The base number of tokens for an image.
         use_default_image_token_count (bool): When True, will NOT make a GET request to the image URL and instead return the default image dimensions.
@@ -401,11 +402,13 @@ def calculate_img_tokens(
         return DEFAULT_IMAGE_TOKEN_COUNT
     if mode == "low":
         return base_tokens
-    if mode not in ("auto", "high"):
+    if mode not in ("auto", "high", "original"):
         return None
-    dimensions: Final = _auto_image_dimensions(data) if mode == "auto" else get_image_dimensions(data=data)
+    dimensions: Final = get_image_dimensions(data=data) if mode == "high" else _auto_image_dimensions(data)
     if dimensions is None:
         return base_tokens
+    if mode == "original":
+        return _original_detail_image_tokens(*dimensions)
     width, height = dimensions
     resized_width, resized_height = resize_image_high_res(width=width, height=height)
     tiles_needed_high_res = calculate_tiles_needed(resized_width=resized_width, resized_height=resized_height)
@@ -419,6 +422,8 @@ _JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _VOYAGE_PIXELS_PER_TOKEN: Final = 560
 _VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
+_ORIGINAL_DETAIL_MAX_DIMENSION: Final = 65_535
+_ORIGINAL_DETAIL_PATCH_MULTIPLIER: Final = 1.2
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
 )
@@ -558,6 +563,11 @@ def _image_patch_count(width: int, height: int, max_dimension: int, budget: int 
     resized_width: Final = max(1, math.floor(fitted_width * aligned_shrink))
     resized_height: Final = max(1, math.floor(fitted_height * aligned_shrink))
     return math.ceil(resized_width / 32) * math.ceil(resized_height / 32)
+
+
+def _original_detail_image_tokens(width: int, height: int) -> int:
+    patches: Final = min(_image_patch_count(width, height, _ORIGINAL_DETAIL_MAX_DIMENSION, None), _MAX_IMAGE_PATCHES)
+    return math.ceil(patches * _ORIGINAL_DETAIL_PATCH_MULTIPLIER)
 
 
 def _image_policy_model_name(model: str) -> str | None:
@@ -1871,8 +1881,8 @@ def _count_image_tokens(
     """
     if isinstance(image_url, dict):
         detail: Final = image_url.get("detail", "auto")
-        if detail not in ["low", "high", "auto"]:
-            raise ValueError(f"Invalid detail value: {detail}. Expected 'low', 'high', or 'auto'.")
+        if detail not in ("low", "high", "auto", "original"):
+            raise ValueError(f"Invalid detail value: {detail}. Expected 'low', 'high', 'auto', or 'original'.")
         url: Final = image_url.get("url")
         if not url:
             raise ValueError("Missing required key 'url' in image_url dict.")

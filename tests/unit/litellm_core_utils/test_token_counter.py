@@ -4088,6 +4088,31 @@ def test_auto_image_fallback_does_not_fetch_urls_or_raise(data: str) -> None:
     get.assert_not_called()
 
 
+def _original_detail_message(width: int, height: int) -> list[dict[str, object]]:
+    image_url: Final = {"url": _png_data_url(width, height), "detail": "original"}
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
+
+
+def test_original_detail_inline_image_is_counted_at_its_full_resolution() -> None:
+    large_image_tokens: Final = token_counter_new(model="gpt-4o", messages=_original_detail_message(4000, 3000))
+
+    assert large_image_tokens > high_detail_image_token_upper_bound()
+    assert token_counter_new(model="gpt-4o", messages=_original_detail_message(512, 512)) < large_image_tokens
+
+
+def test_original_detail_image_tokens_stop_growing_at_the_patch_cap() -> None:
+    capped: Final = calculate_img_tokens(_png_data_url(20_000, 20_000), mode="original")
+
+    assert calculate_img_tokens(_png_data_url(40_000, 40_000), mode="original") == capped
+    assert calculate_img_tokens(_png_data_url(4000, 3000), mode="original") < capped
+
+
+def test_original_detail_does_not_fetch_remote_images() -> None:
+    with patch("httpx.Client.get", side_effect=AssertionError("original counting must not fetch URLs")) as get:
+        assert calculate_img_tokens("https://example.com/image.png", mode="original") == 85
+    get.assert_not_called()
+
+
 def test_auto_image_decode_respects_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     counter = importlib.import_module("litellm.litellm_core_utils.token_counter")
     monkeypatch.setattr(counter, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 24 / (1024 * 1024))

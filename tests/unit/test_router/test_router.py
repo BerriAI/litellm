@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
     estimate_media_block_tokens,
+    high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
     inline_pdf_token_deltas,
 )
@@ -5242,6 +5243,33 @@ async def test_aresponses_enforces_context_window_pre_call_check():
         await router.aresponses(
             model="small-ctx",
             input="this responses input is definitely much longer than five tokens for sure",
+        )
+
+
+@pytest.mark.asyncio
+async def test_acompletion_counts_an_original_detail_image_against_the_context_window():
+    ihdr: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (4000).to_bytes(4, "big") * 2
+    large_image: Final = "data:image/png;base64," + base64.b64encode(ihdr + b"\x08\x06\x00\x00\x00").decode()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "vision",
+                "litellm_params": {"model": "gpt-5.5", "mock_response": "hi"},
+                "model_info": {"max_input_tokens": high_detail_image_token_upper_bound() * 2},
+            }
+        ],
+        enable_pre_call_checks=True,
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await router.acompletion(
+            model="vision",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": large_image, "detail": "original"}}],
+                }
+            ],
         )
 
 
