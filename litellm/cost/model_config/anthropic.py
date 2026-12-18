@@ -1,9 +1,10 @@
 from pydantic import StrictBool
 
-from litellm.cost.model_config.base import BaseModelConfig
+from litellm.cost.model_config.base import BaseModelCostMapConfig
+from litellm.cost.price_fields import Price
 
 
-class AnthropicModelConfig(BaseModelConfig):
+class AnthropicModelCostMapConfig(BaseModelCostMapConfig):
     """A cost map row's `anthropic_model_config`: what a Claude model does on every API that serves it.
 
     A default is what a new Claude model gets when its row leaves the key out. `model_fields_set` holds the keys
@@ -27,3 +28,7 @@ class AnthropicModelConfig(BaseModelConfig):
     supports_per_turn_effort: StrictBool | None = True
     thinking_always_on: StrictBool | None = None
     thinking_on_by_default: StrictBool | None = True
+
+    cache_creation_input_token_cost_above_1hr: Price | None = None
+    cache_creation_input_token_cost_above_1hr_above_100k_tokens: Price | None = None
+    cache_creation_input_token_cost_above_1hr_above_200k_tokens: Price | None = None

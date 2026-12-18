@@ -1,7 +1,7 @@
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 
-class BaseProviderConfig(BaseModel):
+class BaseProviderCostMapConfig(BaseModel):
     """The keys every provider's `<provider>_provider_config` shares: what depends on the API serving the model."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")

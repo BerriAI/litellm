@@ -3,38 +3,38 @@ from typing import Final
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from litellm.cost.model_config.anthropic import AnthropicModelConfig
-from litellm.cost.model_config.base import BaseModelConfig
-from litellm.cost.model_config.gemini import GeminiModelConfig
-from litellm.cost.model_config.openai import OpenAIModelConfig
-from litellm.cost.provider_config.anthropic import AnthropicProviderConfig
-from litellm.cost.provider_config.base import BaseProviderConfig
-from litellm.cost.provider_config.bedrock import BedrockProviderConfig
-from litellm.cost.provider_config.fireworks_ai import FireworksAIProviderConfig
-from litellm.cost.provider_config.gemini import GeminiProviderConfig
-from litellm.cost.provider_config.openai import OpenAIProviderConfig
-from litellm.cost.provider_config.vertex_ai import VertexAIProviderConfig
+from litellm.cost.model_config.anthropic import AnthropicModelCostMapConfig
+from litellm.cost.model_config.base import BaseModelCostMapConfig
+from litellm.cost.model_config.gemini import GeminiModelCostMapConfig
+from litellm.cost.model_config.openai import OpenAIModelCostMapConfig
+from litellm.cost.provider_config.anthropic import AnthropicProviderCostMapConfig
+from litellm.cost.provider_config.base import BaseProviderCostMapConfig
+from litellm.cost.provider_config.bedrock import BedrockProviderCostMapConfig
+from litellm.cost.provider_config.fireworks_ai import FireworksAIProviderCostMapConfig
+from litellm.cost.provider_config.gemini import GeminiProviderCostMapConfig
+from litellm.cost.provider_config.openai import OpenAIProviderCostMapConfig
+from litellm.cost.provider_config.vertex_ai import VertexAIProviderCostMapConfig
 
-MODEL_CONFIGS: Final = (AnthropicModelConfig, GeminiModelConfig, OpenAIModelConfig)
+MODEL_CONFIGS: Final = (AnthropicModelCostMapConfig, GeminiModelCostMapConfig, OpenAIModelCostMapConfig)
 PROVIDER_CONFIGS: Final = (
-    AnthropicProviderConfig,
-    BedrockProviderConfig,
-    FireworksAIProviderConfig,
-    GeminiProviderConfig,
-    OpenAIProviderConfig,
-    VertexAIProviderConfig,
+    AnthropicProviderCostMapConfig,
+    BedrockProviderCostMapConfig,
+    FireworksAIProviderCostMapConfig,
+    GeminiProviderCostMapConfig,
+    OpenAIProviderCostMapConfig,
+    VertexAIProviderCostMapConfig,
 )
 
 
 @pytest.mark.parametrize("config", MODEL_CONFIGS)
-def test_a_shared_model_flag_the_object_leaves_out_is_unset(config: type[BaseModelConfig]) -> None:
+def test_a_shared_model_flag_the_object_leaves_out_is_unset(config: type[BaseModelCostMapConfig]) -> None:
     read: Final = config.model_validate({"supports_vision": True})
 
     assert (read.supports_vision, read.supports_audio_input, read.default_reasoning_effort) == (True, None, None)
 
 
 @pytest.mark.parametrize("config", PROVIDER_CONFIGS)
-def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[BaseProviderConfig]) -> None:
+def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[BaseProviderCostMapConfig]) -> None:
     read: Final = config.model_validate({"supports_tool_choice": True})
 
     assert (read.supports_tool_choice, read.supports_native_streaming) == (True, None)
@@ -44,7 +44,7 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
     ("config", "defaults"),
     [
         (
-            AnthropicModelConfig,
+            AnthropicModelCostMapConfig,
             {
                 "supports_adaptive_thinking": True,
                 "supports_function_calling": True,
@@ -60,7 +60,7 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
             },
         ),
         (
-            GeminiModelConfig,
+            GeminiModelCostMapConfig,
             {
                 "supports_function_calling": True,
                 "supports_media_in_tool_response": True,
@@ -71,9 +71,9 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
                 "supports_vision": True,
             },
         ),
-        (OpenAIModelConfig, {"supports_reasoning": True}),
+        (OpenAIModelCostMapConfig, {"supports_reasoning": True}),
         (
-            AnthropicProviderConfig,
+            AnthropicProviderCostMapConfig,
             {
                 "supports_mid_conversation_system": True,
                 "supports_prompt_caching": True,
@@ -83,7 +83,7 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
             },
         ),
         (
-            GeminiProviderConfig,
+            GeminiProviderCostMapConfig,
             {
                 "supports_prompt_caching": True,
                 "supports_response_schema": True,
@@ -91,10 +91,10 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
                 "supports_web_search": True,
             },
         ),
-        (BedrockProviderConfig, {}),
-        (FireworksAIProviderConfig, {}),
-        (OpenAIProviderConfig, {}),
-        (VertexAIProviderConfig, {}),
+        (BedrockProviderCostMapConfig, {}),
+        (FireworksAIProviderCostMapConfig, {}),
+        (OpenAIProviderCostMapConfig, {}),
+        (VertexAIProviderCostMapConfig, {}),
     ],
 )
 def test_a_config_defaults_exactly_the_keys_a_new_model_of_its_type_gets_and_marks_none_as_written(
@@ -106,7 +106,7 @@ def test_a_config_defaults_exactly_the_keys_a_new_model_of_its_type_gets_and_mar
 
 
 def test_a_row_that_writes_null_for_a_defaulted_key_reads_unset_and_marks_the_key_as_written() -> None:
-    read: Final = AnthropicModelConfig.model_validate({"supports_reasoning": None, "supports_vision": False})
+    read: Final = AnthropicModelCostMapConfig.model_validate({"supports_reasoning": None, "supports_vision": False})
 
     assert (read.supports_reasoning, read.supports_vision, read.supports_pdf_input, read.model_fields_set) == (
         None,
@@ -117,7 +117,7 @@ def test_a_row_that_writes_null_for_a_defaulted_key_reads_unset_and_marks_the_ke
 
 
 def test_a_provider_specific_key_the_object_leaves_out_is_unset() -> None:
-    read: Final = GeminiModelConfig.model_validate({"native_audio": True})
+    read: Final = GeminiModelCostMapConfig.model_validate({"native_audio": True})
 
     assert (read.native_audio, read.uses_thinking_level) == (True, None)
 
@@ -125,17 +125,35 @@ def test_a_provider_specific_key_the_object_leaves_out_is_unset() -> None:
 @pytest.mark.parametrize(
     ("config", "written"),
     [
-        pytest.param(GeminiModelConfig, {"uses_thinking": True}, id="unknown_key"),
-        pytest.param(GeminiModelConfig, {"supports_tool_choice": True}, id="provider_key_in_model_config"),
-        pytest.param(GeminiProviderConfig, {"supports_vision": True}, id="model_key_in_provider_config"),
-        pytest.param(VertexAIProviderConfig, {"audio_api": "lyria"}, id="unknown_audio_api"),
-        pytest.param(GeminiModelConfig, {"default_reasoning_effort": "highest"}, id="unknown_effort"),
-        pytest.param(GeminiModelConfig, {"supports_vision": "yes"}, id="shared_flag_written_as_text"),
-        pytest.param(GeminiModelConfig, {"supports_vision": 1}, id="shared_flag_written_as_number"),
-        pytest.param(GeminiModelConfig, {"native_audio": "true"}, id="provider_flag_written_as_text"),
-        pytest.param(BedrockProviderConfig, {"converse_reasoning_signer": 7}, id="text_written_as_number"),
+        pytest.param(GeminiModelCostMapConfig, {"uses_thinking": True}, id="unknown_key"),
+        pytest.param(GeminiModelCostMapConfig, {"supports_tool_choice": True}, id="provider_key_in_model_config"),
+        pytest.param(GeminiProviderCostMapConfig, {"supports_vision": True}, id="model_key_in_provider_config"),
+        pytest.param(VertexAIProviderCostMapConfig, {"audio_api": "lyria"}, id="unknown_audio_api"),
+        pytest.param(GeminiModelCostMapConfig, {"default_reasoning_effort": "highest"}, id="unknown_effort"),
+        pytest.param(GeminiModelCostMapConfig, {"supports_vision": "yes"}, id="shared_flag_written_as_text"),
+        pytest.param(GeminiModelCostMapConfig, {"supports_vision": 1}, id="shared_flag_written_as_number"),
+        pytest.param(GeminiModelCostMapConfig, {"native_audio": "true"}, id="provider_flag_written_as_text"),
+        pytest.param(BedrockProviderCostMapConfig, {"converse_reasoning_signer": 7}, id="text_written_as_number"),
         pytest.param(
-            BedrockProviderConfig, {"token_count_model": {"region": "us-east-1"}}, id="count_model_without_model"
+            BedrockProviderCostMapConfig, {"token_count_model": {"region": "us-east-1"}}, id="count_model_without_model"
+        ),
+        pytest.param(AnthropicModelCostMapConfig, {"input_cost_per_token": -1e-6}, id="negative_price"),
+        pytest.param(AnthropicModelCostMapConfig, {"input_cost_per_token": "3e-6"}, id="price_written_as_text"),
+        pytest.param(AnthropicModelCostMapConfig, {"input_cost_per_token": True}, id="price_written_as_flag"),
+        pytest.param(
+            AnthropicModelCostMapConfig,
+            {"cache_creation_input_token_cost_above_12hr": 6e-6},
+            id="openai_price_on_anthropic",
+        ),
+        pytest.param(
+            OpenAIModelCostMapConfig,
+            {"cache_creation_input_token_cost_above_1hr": 6e-6},
+            id="anthropic_price_on_openai",
+        ),
+        pytest.param(OpenAIProviderCostMapConfig, {"input_cost_per_token": 1e-6}, id="model_price_in_provider_config"),
+        pytest.param(OpenAIProviderCostMapConfig, {"fedramp_uplift_multiplier": 0.9}, id="multiplier_below_one"),
+        pytest.param(
+            BedrockProviderCostMapConfig, {"guardrail_cost_per_unit": 0.00015}, id="guardrail_price_not_a_table"
         ),
     ],
 )
@@ -148,4 +166,47 @@ def test_a_key_or_value_the_object_does_not_declare_is_refused(
 
 def test_a_config_object_is_frozen() -> None:
     with pytest.raises(ValidationError):
-        setattr(GeminiModelConfig(), "supports_vision", True)
+        setattr(GeminiModelCostMapConfig(), "supports_vision", True)
+
+
+@pytest.mark.parametrize("config", MODEL_CONFIGS)
+def test_a_shared_price_reads_as_written_and_a_price_the_object_leaves_out_is_unset(
+    config: type[BaseModelCostMapConfig],
+) -> None:
+    read: Final = config.model_validate({"input_cost_per_token": 3e-6, "cache_read_input_token_cost": 0})
+
+    assert (read.input_cost_per_token, read.cache_read_input_token_cost, read.output_cost_per_token) == (3e-6, 0, None)
+
+
+def test_the_one_hour_cache_write_price_is_on_the_anthropic_model_config() -> None:
+    read: Final = AnthropicModelCostMapConfig.model_validate({"cache_creation_input_token_cost_above_1hr": 6e-6})
+
+    assert read.cache_creation_input_token_cost_above_1hr == 6e-6
+
+
+def test_the_twelve_hour_cache_write_price_is_on_the_openai_model_config() -> None:
+    read: Final = OpenAIModelCostMapConfig.model_validate({"cache_creation_input_token_cost_above_12hr": 4e-6})
+
+    assert read.cache_creation_input_token_cost_above_12hr == 4e-6
+
+
+def test_a_provider_only_price_reads_as_written_on_its_provider_config() -> None:
+    openai: Final = OpenAIProviderCostMapConfig.model_validate({"fedramp_uplift_multiplier": 1.1})
+    vertex_ai: Final = VertexAIProviderCostMapConfig.model_validate({"regional_endpoint_uplift_multiplier": 1.1})
+    bedrock: Final = BedrockProviderCostMapConfig.model_validate(
+        {"cost_per_second": 0.001, "guardrail_cost_per_unit": {"contentPolicyUnits": 0.00015}}
+    )
+
+    assert (
+        openai.fedramp_uplift_multiplier,
+        vertex_ai.regional_endpoint_uplift_multiplier,
+        bedrock.cost_per_second,
+        bedrock.guardrail_cost_per_unit,
+    ) == (1.1, 1.1, 0.001, {"contentPolicyUnits": 0.00015})
+
+
+@pytest.mark.parametrize("config", (*MODEL_CONFIGS, *PROVIDER_CONFIGS))
+def test_no_price_has_a_default(config: type[BaseModel]) -> None:
+    priced: Final = {name for name in config.model_fields if "cost" in name or "multiplier" in name}
+
+    assert config().model_dump(include=priced) == dict.fromkeys(priced)

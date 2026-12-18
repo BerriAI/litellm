@@ -1,9 +1,10 @@
 from pydantic import StrictBool
 
-from litellm.cost.model_config.base import BaseModelConfig
+from litellm.cost.model_config.base import BaseModelCostMapConfig
+from litellm.cost.price_fields import Price
 
 
-class OpenAIModelConfig(BaseModelConfig):
+class OpenAIModelCostMapConfig(BaseModelCostMapConfig):
     """A cost map row's `openai_model_config`: what an OpenAI model does on every API that serves it.
 
     A default is what a new OpenAI model gets when its row leaves the key out. `model_fields_set` holds the keys
@@ -14,3 +15,14 @@ class OpenAIModelConfig(BaseModelConfig):
 
     reasoning_contexts: tuple[str, ...] | None = None
     reasoning_modes: tuple[str, ...] | None = None
+
+    cache_creation_input_token_cost_above_12hr: Price | None = None
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens: Price | None = None
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches: Price | None = None
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex: Price | None = None
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority: Price | None = None
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast: Price | None = None
+    cache_creation_input_token_cost_above_12hr_batches: Price | None = None
+    cache_creation_input_token_cost_above_12hr_flex: Price | None = None
+    cache_creation_input_token_cost_above_12hr_priority: Price | None = None
+    cache_creation_input_token_cost_above_12hr_ultrafast: Price | None = None

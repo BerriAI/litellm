@@ -1,8 +1,10 @@
+from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-from litellm.cost.provider_config.base import BaseProviderConfig
+from litellm.cost.price_fields import Price
+from litellm.cost.provider_config.base import BaseProviderCostMapConfig
 
 
 class BedrockTokenCountModel(BaseModel):
@@ -15,7 +17,7 @@ class BedrockTokenCountModel(BaseModel):
     region: str | None = None
 
 
-class BedrockProviderConfig(BaseProviderConfig):
+class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
     """A cost map row's `bedrock_provider_config`: what depends on Amazon Bedrock serving the model."""
 
     converse_reasoning_signer: str | None = None
@@ -47,3 +49,6 @@ class BedrockProviderConfig(BaseProviderConfig):
     token_count_model: BedrockTokenCountModel | None = None
     token_count_tokenizer: Literal["kimi_k3"] | None = None
     use_openai_responses_path: StrictBool | None = None
+
+    cost_per_second: Price | None = None
+    guardrail_cost_per_unit: Mapping[str, Price] | None = None

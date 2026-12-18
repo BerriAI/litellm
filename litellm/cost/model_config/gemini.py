@@ -1,9 +1,9 @@
 from pydantic import StrictBool
 
-from litellm.cost.model_config.base import BaseModelConfig
+from litellm.cost.model_config.base import BaseModelCostMapConfig
 
 
-class GeminiModelConfig(BaseModelConfig):
+class GeminiModelCostMapConfig(BaseModelCostMapConfig):
     """A cost map row's `gemini_model_config`: what a Gemini model does on every API that serves it.
 
     A default is what a new Gemini model gets when its row leaves the key out. `model_fields_set` holds the keys

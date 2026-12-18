@@ -1,9 +1,9 @@
 from pydantic import StrictBool
 
-from litellm.cost.provider_config.base import BaseProviderConfig
+from litellm.cost.provider_config.base import BaseProviderCostMapConfig
 
 
-class AnthropicProviderConfig(BaseProviderConfig):
+class AnthropicProviderCostMapConfig(BaseProviderCostMapConfig):
     """A cost map row's `anthropic_provider_config`: what depends on the Anthropic API serving the model.
 
     A default is what a new model on the Anthropic API gets when its row leaves the key out. `model_fields_set` holds the keys

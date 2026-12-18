@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use litellm_cost::money::UnitPrice;
+use litellm_cost::money::{Multiplier, UnitPrice};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,9 +53,9 @@ attributes! {
     /// Other names this entry is served under.
     aliases: Vec<String>,
     /// What a Claude model does on every API that serves it.
-    anthropic_model_config: AnthropicModelConfig,
+    anthropic_model_config: AnthropicModelCostMapConfig,
     /// What depends on the Anthropic API serving the model.
-    anthropic_provider_config: AnthropicProviderConfig,
+    anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
@@ -63,20 +63,20 @@ attributes! {
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
-    bedrock_provider_config: BedrockProviderConfig,
+    bedrock_provider_config: BedrockProviderCostMapConfig,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
     /// What depends on Fireworks AI serving the model.
-    fireworks_ai_provider_config: FireworksAiProviderConfig,
+    fireworks_ai_provider_config: FireworksAiProviderCostMapConfig,
     gemini_audio_only_live: bool,
     /// What a Gemini model does on every API that serves it.
-    gemini_model_config: GeminiModelConfig,
+    gemini_model_config: GeminiModelCostMapConfig,
     gemini_native_audio: bool,
     /// What depends on Google AI Studio serving the model.
-    gemini_provider_config: GeminiProviderConfig,
+    gemini_provider_config: GeminiProviderCostMapConfig,
     gemini_requires_thought_signature: bool,
     gemini_supports_function_call_id: bool,
     gemini_supports_integer_enums: bool,
@@ -104,9 +104,9 @@ attributes! {
     /// Primary API surface / task type of the model.
     mode: Mode,
     /// What an OpenAI model does on every API that serves it.
-    openai_model_config: OpenaiModelConfig,
+    openai_model_config: OpenaiModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
-    openai_provider_config: OpenaiProviderConfig,
+    openai_provider_config: OpenaiProviderCostMapConfig,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -167,7 +167,7 @@ attributes! {
     uses_embed_content: bool,
     vertex_ai_audio_api: VertexAiAudioApi,
     /// What depends on Vertex AI serving the model.
-    vertex_ai_provider_config: VertexAiProviderConfig,
+    vertex_ai_provider_config: VertexAiProviderCostMapConfig,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
@@ -192,7 +192,8 @@ macro_rules! model_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $(#[$doc])*
         #[macro_rules_attribute::apply(crate::wire_type)]
-        #[derive(Default, Eq, Hash)]
+        #[derive(Default)]
+        #[allow(non_snake_case)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,6 +232,154 @@ macro_rules! model_config {
             pub supports_vision: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub supports_xhigh_reasoning_effort: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_above_100k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_above_200k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_above_272k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_above_272k_tokens_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_above_272k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_creation_input_token_cost_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_audio_token_cost: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_audio_token_cost_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_image_token_cost: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_100k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_200k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_200k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_272k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_272k_tokens_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_272k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_above_512k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub cache_read_input_token_cost_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub explicit_cache_read_input_token_cost: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_audio_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_audio_token_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_audio_token_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_character: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_image: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_image_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_image_token_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_pixel: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_query: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_second: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_100k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_200k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_200k_tokens_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_200k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_272k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_272k_tokens_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_272k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_above_512k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_token_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_video_per_second: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub input_cost_per_video_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub ocr_cost_per_page: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_audio_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_image: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_image_1K: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_image_2K: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_image_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_pixel: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_reasoning_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second_1080p: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second_2k: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second_480p: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second_4k: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_second_720p: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_100k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_200k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_200k_tokens_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_200k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_272k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_272k_tokens_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_272k_tokens_priority: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_above_512k_tokens: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_batches: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_flex: Option<UnitPrice>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub output_cost_per_token_priority: Option<UnitPrice>,
             $(
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$ty>,
@@ -245,7 +394,7 @@ macro_rules! provider_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $(#[$doc])*
         #[macro_rules_attribute::apply(crate::wire_type)]
-        #[derive(Default, Eq, Hash)]
+        #[derive(Default)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,7 +427,7 @@ macro_rules! provider_config {
 
 model_config! {
     /// A row's `gemini_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
-    GeminiModelConfig {
+    GeminiModelCostMapConfig {
         audio_only_live: bool,
         native_audio: bool,
         requires_thought_signature: bool,
@@ -298,7 +447,13 @@ model_config! {
 
 provider_config! {
     /// A row's `gemini_provider_config`. An absent key leaves that behavior to the row's flat field or the model name.
-    GeminiProviderConfig {
+    GeminiProviderCostMapConfig {
+        cache_read_input_token_cost_above_200k_tokens_flex: UnitPrice,
+        input_cost_per_audio_per_second_above_128k_tokens: UnitPrice,
+        input_cost_per_character_above_128k_tokens: UnitPrice,
+        input_cost_per_image_above_128k_tokens: UnitPrice,
+        input_cost_per_video_per_second_above_128k_tokens: UnitPrice,
+        output_cost_per_character_above_128k_tokens: UnitPrice,
         supports_logprobs: bool,
         supports_search_tools_with_functions: bool,
         supports_speech_metadata: bool,
@@ -309,8 +464,15 @@ provider_config! {
 
 provider_config! {
     /// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
-    VertexAiProviderConfig {
+    VertexAiProviderCostMapConfig {
         audio_api: VertexAiAudioApi,
+        input_cost_per_audio_token_above_200k_tokens: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_batches: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_flex: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_priority: UnitPrice,
+        input_cost_per_video_per_second_above_15s_interval: UnitPrice,
+        input_cost_per_video_per_second_above_8s_interval: UnitPrice,
+        regional_endpoint_uplift_multiplier: Multiplier,
         supported_audio_formats: Vec<AudioFormat>,
         supports_logprobs: bool,
         supports_search_tools_with_functions: bool,
@@ -322,7 +484,10 @@ provider_config! {
 
 model_config! {
     /// A row's `anthropic_model_config`. An absent key leaves that behavior to the row's flat field.
-    AnthropicModelConfig {
+    AnthropicModelCostMapConfig {
+        cache_creation_input_token_cost_above_1hr: UnitPrice,
+        cache_creation_input_token_cost_above_1hr_above_100k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_1hr_above_200k_tokens: UnitPrice,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -336,7 +501,7 @@ model_config! {
 
 provider_config! {
     /// A row's `anthropic_provider_config`. An absent key leaves that behavior to the row's flat field.
-    AnthropicProviderConfig {
+    AnthropicProviderCostMapConfig {
         supports_compaction: bool,
         supports_fast_mode: bool,
         supports_speed: bool,
@@ -346,9 +511,11 @@ provider_config! {
 
 provider_config! {
     /// A row's `bedrock_provider_config`. An absent key leaves that behavior to the row's flat field.
-    BedrockProviderConfig {
+    BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
         converse_supports_strict_tools: bool,
+        cost_per_second: UnitPrice,
+        guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
         invoke_takes_openai_chat_body: bool,
         output_config_effort_ceiling: EffortLevel,
         supports_all_json_schema_keywords: bool,
@@ -381,13 +548,23 @@ provider_config! {
 
 provider_config! {
     /// A row's `fireworks_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
-    FireworksAiProviderConfig {
+    FireworksAiProviderCostMapConfig {
     }
 }
 
 model_config! {
     /// A row's `openai_model_config`. An absent key leaves that behavior to the row's flat field.
-    OpenaiModelConfig {
+    OpenaiModelCostMapConfig {
+        cache_creation_input_token_cost_above_12hr: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_batches: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_flex: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_priority: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_ultrafast: UnitPrice,
         reasoning_contexts: Vec<String>,
         reasoning_modes: Vec<String>,
     }
@@ -395,7 +572,20 @@ model_config! {
 
 provider_config! {
     /// A row's `openai_provider_config`. An absent key leaves that behavior to the row's flat field.
-    OpenaiProviderConfig {
+    OpenaiProviderCostMapConfig {
+        cache_creation_input_token_cost_above_272k_tokens_batches: UnitPrice,
+        cache_creation_input_token_cost_above_272k_tokens_decisions: UnitPrice,
+        cache_creation_input_token_cost_decisions: UnitPrice,
+        cache_read_input_image_token_cost_batches: UnitPrice,
+        cache_read_input_token_cost_above_272k_tokens_decisions: UnitPrice,
+        cache_read_input_token_cost_decisions: UnitPrice,
+        fedramp_uplift_multiplier: Multiplier,
+        input_cost_per_token_above_272k_tokens_decisions: UnitPrice,
+        input_cost_per_token_decisions: UnitPrice,
+        output_cost_per_token_above_272k_tokens_decisions: UnitPrice,
+        output_cost_per_token_decisions: UnitPrice,
+        regional_processing_uplift_multiplier_eu: Multiplier,
+        regional_processing_uplift_multiplier_us: Multiplier,
     }
 }
 
@@ -641,6 +831,20 @@ mod tests {
     #[case::openai_provider_config("openai_provider_config", json!({"supports_native_streaming": false, "supports_tool_search": true}), true)]
     #[case::openai_provider_config_empty("openai_provider_config", json!({}), true)]
     #[case::openai_provider_config_not_a_flag("openai_provider_config", json!({"supports_web_search": 1}), false)]
+    #[case::anthropic_model_config_prices("anthropic_model_config", json!({"input_cost_per_token": 3e-6, "cache_creation_input_token_cost_above_1hr": 6e-6}), true)]
+    #[case::anthropic_model_config_price_written_as_whole_number("anthropic_model_config", json!({"input_cost_per_token": 0}), true)]
+    #[case::anthropic_model_config_negative_price("anthropic_model_config", json!({"input_cost_per_token": -1e-6}), false)]
+    #[case::anthropic_model_config_openai_price("anthropic_model_config", json!({"cache_creation_input_token_cost_above_12hr": 6e-6}), false)]
+    #[case::openai_model_config_prices("openai_model_config", json!({"output_cost_per_token_priority": 2e-5, "cache_creation_input_token_cost_above_12hr": 4e-6}), true)]
+    #[case::openai_model_config_anthropic_price("openai_model_config", json!({"cache_creation_input_token_cost_above_1hr": 6e-6}), false)]
+    #[case::gemini_model_config_prices("gemini_model_config", json!({"input_cost_per_token_above_200k_tokens": 4e-6, "output_cost_per_image_1K": 0.04}), true)]
+    #[case::gemini_model_config_provider_price("gemini_model_config", json!({"cache_read_input_token_cost_above_200k_tokens_flex": 1e-7}), false)]
+    #[case::openai_provider_config_prices("openai_provider_config", json!({"fedramp_uplift_multiplier": 1.1, "input_cost_per_token_decisions": 1e-6}), true)]
+    #[case::openai_provider_config_multiplier_below_one("openai_provider_config", json!({"fedramp_uplift_multiplier": 0.9}), false)]
+    #[case::openai_provider_config_model_price("openai_provider_config", json!({"input_cost_per_token": 1e-6}), false)]
+    #[case::vertex_ai_provider_config_prices("vertex_ai_provider_config", json!({"regional_endpoint_uplift_multiplier": 1.1}), true)]
+    #[case::bedrock_provider_config_prices("bedrock_provider_config", json!({"cost_per_second": 0.001, "guardrail_cost_per_unit": {"contentPolicyUnits": 0.00015}}), true)]
+    #[case::bedrock_provider_config_guardrail_price_not_a_table("bedrock_provider_config", json!({"guardrail_cost_per_unit": 0.00015}), false)]
     #[case::openai_provider_config_bedrock_key("openai_provider_config", json!({"use_openai_responses_path": true}), false)]
     #[case::gemini_model_config("gemini_model_config", json!({"native_audio": true, "uses_thinking_level": false}), true)]
     #[case::gemini_model_config_empty("gemini_model_config", json!({}), true)]
