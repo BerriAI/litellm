@@ -1,0 +1,65 @@
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from litellm.cost.model_config.anthropic import AnthropicModelConfig
+from litellm.cost.model_config.gemini import GeminiModelConfig
+from litellm.cost.model_config.openai import OpenAIModelConfig
+from litellm.cost.provider_config.anthropic import AnthropicProviderConfig
+from litellm.cost.provider_config.bedrock import BedrockProviderConfig
+from litellm.cost.provider_config.fireworks_ai import FireworksAIProviderConfig
+from litellm.cost.provider_config.gemini import GeminiProviderConfig
+from litellm.cost.provider_config.openai import OpenAIProviderConfig
+from litellm.cost.provider_config.vertex_ai import VertexAIProviderConfig
+
+MODEL_CONFIGS = (AnthropicModelConfig, GeminiModelConfig, OpenAIModelConfig)
+PROVIDER_CONFIGS = (
+    AnthropicProviderConfig,
+    BedrockProviderConfig,
+    FireworksAIProviderConfig,
+    GeminiProviderConfig,
+    OpenAIProviderConfig,
+    VertexAIProviderConfig,
+)
+
+
+@pytest.mark.parametrize("config", MODEL_CONFIGS)
+def test_a_shared_model_flag_the_object_leaves_out_is_false(config: type[BaseModel]):
+    read = config.model_validate({"supports_vision": True})
+
+    assert (read.supports_vision, read.supports_reasoning, read.default_reasoning_effort) == (True, False, None)
+
+
+@pytest.mark.parametrize("config", PROVIDER_CONFIGS)
+def test_a_shared_provider_flag_the_object_leaves_out_is_false(config: type[BaseModel]):
+    read = config.model_validate({"supports_tool_choice": True})
+
+    assert (read.supports_tool_choice, read.supports_web_search) == (True, False)
+
+
+def test_a_provider_specific_key_the_object_leaves_out_is_none():
+    read = GeminiModelConfig.model_validate({"native_audio": True})
+
+    assert (read.native_audio, read.uses_thinking_level) == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("config", "written"),
+    [
+        pytest.param(GeminiModelConfig, {"uses_thinking": True}, id="unknown_key"),
+        pytest.param(GeminiModelConfig, {"supports_tool_choice": True}, id="provider_key_in_model_config"),
+        pytest.param(GeminiProviderConfig, {"supports_vision": True}, id="model_key_in_provider_config"),
+        pytest.param(VertexAIProviderConfig, {"audio_api": "lyria"}, id="unknown_audio_api"),
+        pytest.param(GeminiModelConfig, {"default_reasoning_effort": "highest"}, id="unknown_effort"),
+        pytest.param(
+            BedrockProviderConfig, {"token_count_model": {"region": "us-east-1"}}, id="count_model_without_model"
+        ),
+    ],
+)
+def test_a_key_or_value_the_object_does_not_declare_is_refused(config: type[BaseModel], written: dict[str, object]):
+    with pytest.raises(ValidationError):
+        config.model_validate(written)
+
+
+def test_a_config_object_is_frozen():
+    with pytest.raises(ValidationError):
+        GeminiModelConfig().supports_vision = True  # type: ignore[misc]

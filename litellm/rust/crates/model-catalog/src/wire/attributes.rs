@@ -187,7 +187,7 @@ pub struct TokenCountModel {
 }
 
 /// Declares one provider's `<provider>_model_config` object: the keys every provider shares, then its own.
-/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+/// A shared flag the object leaves out is false. An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
 macro_rules! model_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $(#[$doc])*
@@ -199,38 +199,38 @@ macro_rules! model_config {
             pub default_reasoning_effort: Option<EffortLevel>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub reasoning_effort_levels: Option<Vec<EffortLevel>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_audio_input: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_audio_output: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_computer_use: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_function_calling: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_low_reasoning_effort: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_max_reasoning_effort: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_minimal_reasoning_effort: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_none_reasoning_effort: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_parallel_function_calling: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_pdf_input: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_reasoning: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_sampling_params: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_system_messages: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_video_input: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_vision: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_xhigh_reasoning_effort: Option<bool>,
+            #[serde(default)]
+            pub supports_audio_input: bool,
+            #[serde(default)]
+            pub supports_audio_output: bool,
+            #[serde(default)]
+            pub supports_computer_use: bool,
+            #[serde(default)]
+            pub supports_function_calling: bool,
+            #[serde(default)]
+            pub supports_low_reasoning_effort: bool,
+            #[serde(default)]
+            pub supports_max_reasoning_effort: bool,
+            #[serde(default)]
+            pub supports_minimal_reasoning_effort: bool,
+            #[serde(default)]
+            pub supports_none_reasoning_effort: bool,
+            #[serde(default)]
+            pub supports_parallel_function_calling: bool,
+            #[serde(default)]
+            pub supports_pdf_input: bool,
+            #[serde(default)]
+            pub supports_reasoning: bool,
+            #[serde(default)]
+            pub supports_sampling_params: bool,
+            #[serde(default)]
+            pub supports_system_messages: bool,
+            #[serde(default)]
+            pub supports_video_input: bool,
+            #[serde(default)]
+            pub supports_vision: bool,
+            #[serde(default)]
+            pub supports_xhigh_reasoning_effort: bool,
             $(
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$ty>,
@@ -240,7 +240,7 @@ macro_rules! model_config {
 }
 
 /// Declares one provider's `<provider>_provider_config` object: the keys every provider shares, then its own.
-/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+/// A shared flag the object leaves out is false. An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
 macro_rules! provider_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         $(#[$doc])*
@@ -248,26 +248,26 @@ macro_rules! provider_config {
         #[derive(Default, Eq, Hash)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_assistant_prefill: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_mid_conversation_system: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_native_streaming: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_native_structured_output: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_prompt_cache_breakpoint: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_prompt_caching: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_response_schema: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_tool_choice: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_tool_search: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            pub supports_web_search: Option<bool>,
+            #[serde(default)]
+            pub supports_assistant_prefill: bool,
+            #[serde(default)]
+            pub supports_mid_conversation_system: bool,
+            #[serde(default)]
+            pub supports_native_streaming: bool,
+            #[serde(default)]
+            pub supports_native_structured_output: bool,
+            #[serde(default)]
+            pub supports_prompt_cache_breakpoint: bool,
+            #[serde(default)]
+            pub supports_prompt_caching: bool,
+            #[serde(default)]
+            pub supports_response_schema: bool,
+            #[serde(default)]
+            pub supports_tool_choice: bool,
+            #[serde(default)]
+            pub supports_tool_search: bool,
+            #[serde(default)]
+            pub supports_web_search: bool,
             $(
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$ty>,
@@ -846,5 +846,31 @@ mod tests {
             ["reasoning", "non_reasoning"]
         );
         assert_eq!(attributes.reasoning_modes.unwrap(), ["none", "adaptive"]);
+    }
+
+    #[rstest]
+    fn a_shared_flag_a_config_object_leaves_out_is_false() {
+        let model: GeminiModelConfig =
+            serde_json::from_value(json!({"native_audio": true, "supports_vision": true})).unwrap();
+        let provider: VertexAiProviderConfig =
+            serde_json::from_value(json!({"supports_tool_choice": true})).unwrap();
+        assert_eq!(
+            (
+                model.supports_vision,
+                model.supports_reasoning,
+                model.native_audio,
+                model.audio_only_live,
+                model.default_reasoning_effort,
+            ),
+            (true, false, Some(true), None, None)
+        );
+        assert_eq!(
+            (
+                provider.supports_tool_choice,
+                provider.supports_web_search,
+                provider.audio_api,
+            ),
+            (true, false, None)
+        );
     }
 }
