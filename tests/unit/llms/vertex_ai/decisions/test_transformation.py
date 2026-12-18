@@ -2,6 +2,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Final, Literal
 
 import httpx
@@ -13,6 +14,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vertex_ai.decisions import transformation
 from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.proxy.route_llm_request import route_request
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 
 _ANSWER: Final = {
@@ -47,6 +49,8 @@ def _no_ambient_vertex_location(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VERTEX_LOCATION", raising=False)
     monkeypatch.setattr(litellm, "vertex_location", None)
     monkeypatch.delenv("VERTEXAI_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.setattr(litellm, "vertex_project", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -169,6 +173,34 @@ async def test_an_async_call_with_no_project_reads_it_from_the_credentials_witho
     sent: Final = route.calls.last.request
     assert sent.headers["authorization"] == "Bearer async-minted-token"
     assert sent.headers["x-goog-user-project"] == "credentials-project"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment_project", "project"), [(None, "key-file-project"), ("environment-project", "environment-project")]
+)
+async def test_an_async_call_with_no_project_reads_it_from_application_default_credentials(
+    environment_project: str | None,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+) -> None:
+    key_file: Final = tmp_path / "application_default_credentials.json"
+    key_file.write_text(json.dumps({"type": "service_account", "project_id": "key-file-project"}))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(key_file))
+    if environment_project is not None:
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", environment_project)
+    monkeypatch.setattr(transformation, "_AUTH", _SyncMintForbidden())
+    route: Final = respx_mock.post(
+        f"https://aiplatform.us.rep.googleapis.com/v1/projects/{project}/locations/us/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2", input="cracked mug", questions=_QUESTIONS, vertex_location="us"
+    )
+
+    assert route.call_count == 1
 
 
 def test_no_project_anywhere_is_a_clear_error_not_a_token_mint() -> None:
@@ -312,6 +344,34 @@ async def test_a_caller_api_base_needs_the_callers_own_token_so_the_deployment_t
         questions=_QUESTIONS,
         api_base="https://caller.example",
         api_key="caller-token",
+    )
+    assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_without_a_router_keeps_its_google_token_off_a_caller_api_base(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    monkeypatch.setattr(litellm, "vertex_project", "my-project")
+    caller_host: Final = respx_mock.post(
+        "https://caller.example/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+    request: Final = {
+        "model": "vertex_ai/gemini-decision-2",
+        "input": "cracked mug",
+        "questions": _QUESTIONS,
+        "api_base": "https://caller.example",
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="your own Google access token"):
+        await route_request(data=dict(request), llm_router=None, user_model=None, route_type="adecisions")
+    assert caller_host.call_count == 0
+
+    await (
+        await route_request(
+            data={**request, "api_key": "caller-token"}, llm_router=None, user_model=None, route_type="adecisions"
+        )
     )
     assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
 

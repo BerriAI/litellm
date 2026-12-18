@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -1116,6 +1116,11 @@ async def _route_request_single_attempt(
         )
 
     def direct_litellm_endpoint() -> Callable[..., Awaitable[object]]:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import validate_router_connection
+
+            request: Final = direct_litellm_kwargs()
+            validate_router_connection(str(request.get("model")), provider_for_generic_call(request), request)
         return without_global_fallbacks_around(_named_endpoint(litellm, route_type))
 
     team_id: Final = get_team_id_from_data(data)

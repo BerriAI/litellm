@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Mapping
 from typing import Final
 
@@ -65,8 +66,8 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         project: Final = self._project(litellm_params) or self._credentials_project(litellm_params)
         if project is None:
             raise ValueError(
-                "Vertex AI Decisions needs a project: set vertex_project, litellm.vertex_project or "
-                "VERTEXAI_PROJECT, or pass vertex_credentials that carry a project_id or quota_project_id"
+                "Vertex AI Decisions needs a project: set vertex_project, litellm.vertex_project, VERTEXAI_PROJECT "
+                "or GOOGLE_CLOUD_PROJECT, or use credentials that carry a project_id or quota_project_id"
             )
         return join_api_base(
             api_base or get_vertex_base_url(location),
@@ -133,10 +134,15 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
 
     @classmethod
     def _credentials_project(cls, litellm_params: Mapping[str, object]) -> str | None:
-        """The project named in the credentials JSON, read without minting a token, so the async path never blocks on auth."""
+        """The project the credentials or ADC name, read without minting a token, so the async path never blocks on auth."""
         credentials: Final = cls._credentials(litellm_params)
-        if credentials is None:
-            return None
+        if credentials is not None:
+            return cls._json_credentials_project(credentials)
+        key_file: Final = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        return os.environ.get("GOOGLE_CLOUD_PROJECT") or (cls._json_credentials_project(key_file) if key_file else None)
+
+    @staticmethod
+    def _json_credentials_project(credentials: str) -> str | None:
         source: Final = load_vertex_credentials_source(credentials)
         if not isinstance(source, VertexCredentialsJson):
             return None
