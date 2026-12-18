@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
 from litellm.types.llms.base import HiddenParams, LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -74,6 +75,9 @@ def validate_mcp_protocol_transport(protocol_version: MCPUpstreamProtocol, trans
 MCPAdvertisedVersion: TypeAlias = MCPLegacyVersion | Literal["2026-07-28"]
 MCPAdvertisedVersions: TypeAlias = Annotated[tuple[MCPAdvertisedVersion, ...], Field(min_length=1)]
 MCPDisableableCapability: TypeAlias = Literal["prompts", "resources"]
+
+MCPToolSearchRanking: TypeAlias = Literal["keyword", "embedding"]
+MCPToolSearchEmbeddingModel: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 MCPDisabledCapabilities: TypeAlias = tuple[MCPDisableableCapability, ...]
 MCPSpecVersionType = Literal[
     MCPSpecVersion.nov_2024,
@@ -140,6 +144,11 @@ class MCPToolSearchSettings(LiteLLMBaseModel):
     embedding_model: str | None = Field(
         default=None,
         description="Embedding model from model_list used to rank tools by meaning. Unset keeps keyword matching.",
+    )
+    rerank_model: str | None = Field(
+        default=None,
+        description="Rerank model from model_list that re-orders the best matches before top_k is applied. "
+        "Unset keeps the keyword or embedding order, which is also kept if the rerank call fails.",
     )
     top_k: int = Field(
         default=5,
@@ -377,11 +386,7 @@ def crosses_origin(configured: str, target: str) -> bool:
     b: Final = urlsplit(target)
     port_a: Final = a.port or _DEFAULT_PORTS.get(a.scheme)
     port_b: Final = b.port or _DEFAULT_PORTS.get(b.scheme)
-    if a.scheme == b.scheme and a.hostname == b.hostname and port_a == port_b:
-        return False
-    return not (
-        a.hostname == b.hostname and a.scheme == "http" and port_a == 80 and b.scheme == "https" and port_b == 443
-    )
+    return not redirect_keeps_credentials((a.scheme, a.hostname, port_a), (b.scheme, b.hostname, port_b))
 
 
 def custom_credential_slot(headers: Mapping[str, str] | None) -> str | None:

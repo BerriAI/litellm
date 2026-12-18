@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 from urllib.parse import unquote
 
+from openai.types.batch import Errors
+from openai.types.batch_error import BatchError
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
@@ -16,13 +18,18 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.types.llms.openai import BatchJobStatus, CreateBatchRequest
 from litellm.types.llms.vertex_ai import *
-from litellm.types.llms.vertex_ai import GenerateContentResponseBody, VertexPartnerProvider
+from litellm.types.llms.vertex_ai import GenerateContentResponseBody, VertexPartnerProvider, VertexRpcStatus
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 
 _NATIVE_VERTEX_RESPONSE: Final = TypeAdapter(GenerateContentResponseBody)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 VERTEX_ANTHROPIC_VERSION: Final = "vertex-2023-10-16"
 _ANTHROPIC_PUBLISHER_MODEL_PATH: Final = "publishers/anthropic/models/"
+
+
+def _batch_error_from_vertex_status(status: VertexRpcStatus) -> BatchError:
+    code: Final = status.get("code")
+    return BatchError(code=None if code is None else str(code), message=status.get("message"))
 
 
 def is_vertex_anthropic_batch_model(model: str) -> bool:
@@ -255,7 +262,15 @@ class VertexAIBatchTransformation:
             status=cls._get_batch_job_status_from_vertex_ai_batch_response(response),
             error_file_id=None,  # Vertex AI doesn't seem to have a direct equivalent
             output_file_id=cls._get_output_file_id_from_vertex_ai_batch_response(response),
+            errors=cls._get_errors_from_vertex_ai_batch_response(response),
         )
+
+    @classmethod
+    def _get_errors_from_vertex_ai_batch_response(cls, response: VertexBatchPredictionResponse) -> Errors | None:
+        error: Final = response.get("error")
+        if not error or cls._get_batch_job_status_from_vertex_ai_batch_response(response) != "failed":
+            return None
+        return Errors(object="list", data=[_batch_error_from_vertex_status(error)])
 
     @classmethod
     def transform_vertex_ai_batch_list_response_to_openai_list_response(

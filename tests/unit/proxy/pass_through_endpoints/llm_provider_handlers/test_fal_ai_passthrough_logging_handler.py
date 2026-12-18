@@ -146,3 +146,58 @@ def test_handler_without_url_values_returns_empty_image_response_and_no_cost():
     assert not handler_result["result"].data
     assert handler_result["kwargs"]["response_cost"] is None
     assert handler_result["kwargs"]["model"] == "fal-ai/no-such-model"
+
+
+_UNIT_PRICED_MODEL: Final = "synthetic/unit-priced-3d/text-to-3d"
+_UNIT_PRICED_APP: Final = "synthetic/unit-priced-3d"
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "settles_job", "expected"),
+    [
+        ("/text-to-3d", {}, False, None),
+        ("/requests/req-1/status", {"x-fal-billable-units": "20"}, True, None),
+        ("/requests/req-1/cancel", {"x-fal-billable-units": "20"}, True, None),
+        ("/requests/req-1", {}, True, None),
+        ("/requests/req-1", {"x-fal-billable-units": "20"}, True, 20 * 0.03),
+        ("/requests/req-1", {"x-fal-billable-units": "20"}, False, None),
+    ],
+)
+def test_handler_charges_a_unit_priced_model_only_when_the_proxy_settles_the_job_from_reported_units(
+    monkeypatch: pytest.MonkeyPatch, path: str, headers: dict[str, str], settles_job: bool, expected: float | None
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fal_ai/{_UNIT_PRICED_MODEL}",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
+    )
+    logging_obj: Final = _logging_obj()
+    handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+        response_body={"model_mesh": {"url": "https://fal.media/model.glb"}},
+        request_body={"model": _UNIT_PRICED_MODEL} if settles_job else {"prompt": "a chair"},
+        logging_obj=logging_obj,
+        url_route=f"https://queue.fal.run/{_UNIT_PRICED_APP}{path}",
+        kwargs={},
+        response_headers=headers,
+        settles_job=settles_job,
+    )
+    approx_expected: Final = None if expected is None else pytest.approx(expected)
+    assert handler_result["kwargs"]["model"] == (
+        _UNIT_PRICED_MODEL if path == "/text-to-3d" or settles_job else _UNIT_PRICED_APP
+    )
+    assert handler_result["kwargs"]["response_cost"] == approx_expected
+    assert handler_result["result"]._hidden_params["response_cost"] == approx_expected
+    assert logging_obj.model_call_details["response_cost"] == approx_expected
+
+
+def test_handler_keeps_a_submit_priced_model_free_on_a_result_that_reports_units() -> None:
+    handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+        response_body={"model_glb": {"url": "https://fal.media/model.glb"}},
+        request_body={},
+        logging_obj=_logging_obj(),
+        url_route="https://queue.fal.run/fal-ai/trellis-2/requests/req-1",
+        kwargs={},
+        response_headers={"x-fal-billable-units": "20"},
+        settles_job=True,
+    )
+    assert handler_result["kwargs"]["response_cost"] is None

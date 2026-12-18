@@ -1,0 +1,24 @@
+# A cache_params value litellm.Cache reads in a way the native app does not, like a ttl written as
+# text, leaves every request to Python, naming the key.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    cache: true
+    cache_params:
+      type: redis
+      host: localhost
+      ttl: "600"
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: litellm_settings.cache_params.ttl
