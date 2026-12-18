@@ -2550,6 +2550,41 @@ def test_stream_chunk_builder_multiple_tool_calls() -> None:
     ]
 
 
+def test_stream_chunk_builder_rebuilds_a_tool_call_whose_upstream_id_is_a_number() -> None:
+    response: Final = stream_chunk_builder(
+        chunks=[
+            {
+                "id": "chatcmpl-numeric-tool-call-id",
+                "created": 1,
+                "model": "openai/gpt-4o",
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": 12345,
+                                    "index": 0,
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+
+    assert response is not None
+    rebuilt_call: Final = response.choices[0].message.tool_calls[0]
+    assert (rebuilt_call.id, rebuilt_call.function.name) == (12345, "get_weather")
+    assert response.usage.completion_tokens > 0
+
+
 def test_stream_chunk_builder_counts_the_whole_tool_call_when_the_provider_sent_no_usage() -> None:
     tool_call: Final = ChatCompletionDeltaToolCall(
         id="toolu_weather_lookup_for_paris",

@@ -1811,6 +1811,15 @@ def _chunk_refusal(chunk: object) -> str:
     return refusal if isinstance(refusal, str) else ""
 
 
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
 def _locally_counted_output(response: ModelResponse) -> str:
     from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
 
@@ -1818,7 +1827,7 @@ def _locally_counted_output(response: ModelResponse) -> str:
         (choice.message.content or "")
         + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
         + "".join(
-            call.model_copy(update={"id": call.id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]}).model_dump_json(
+            _without_thought_signature(call).model_dump_json(
                 exclude={
                     "provider_specific_fields": {"thought_signature"},
                     "function": {"provider_specific_fields": {"thought_signature"}},
