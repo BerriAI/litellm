@@ -424,7 +424,7 @@ def test_malformed_default_models_refuse_the_upsert_without_creating_a_team(
             refused: Final = _control_chat(rig, model, rig.sign({"sub": subject, "dept": team_id}))
             admin: Final = _control_chat(rig, model, None)
 
-            assert (refused.status_code, team_models(team_id), admin.status_code) == (404, [], 200), (
+            assert (refused.status_code, team_models(team_id), admin.status_code) == (401, [], 200), (
                 refused.text,
                 admin.text,
             )
