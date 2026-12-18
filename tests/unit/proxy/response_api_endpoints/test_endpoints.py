@@ -7219,9 +7219,10 @@ class TestResponsesInputTokens:
         assert error["message"].startswith("tools: ")
         counter.assert_not_awaited()
 
-    def test_invalid_tools_are_dropped_under_drop_params(self) -> None:
+    @pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
+    def test_invalid_tools_are_dropped_under_drop_params(self, flag: str) -> None:
         response, counter = self._post_input_tokens(
-            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], "drop_params": True}
+            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], flag: True}
         )
 
         assert response.status_code == 200, response.text

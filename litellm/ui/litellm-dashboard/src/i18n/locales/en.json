@@ -2493,6 +2493,24 @@
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing"
     },
+    "autoRefresh": {
+      "title": "Automatic refresh",
+      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh, unless the proxy config sets a token for their Git host in general_settings.skill_hub_refresh_tokens.",
+      "intervalLabel": "Refresh every (hours)",
+      "schedule": "Schedule",
+      "cancel": "Turn off",
+      "notScheduled": "Automatic refresh is off",
+      "scheduledEvery": "Refreshing every {{hours}}h. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "lastResult": "Last result: {{refreshed}} refreshed, {{unchanged}} unchanged, {{skipped}} not refreshed",
+      "never": "Never",
+      "soon": "Within the next few minutes",
+      "loadFailed": "Could not load the automatic refresh schedule",
+      "toasts": {
+        "scheduled": "Skills will refresh from their sources every {{hours}}h",
+        "cancelled": "Automatic refresh turned off",
+        "failed": "Could not update the automatic refresh schedule"
+      }
+    },
     "refresh": {
       "button": "Refresh from source",
       "title": "Refresh skill from source",
@@ -3655,6 +3673,10 @@
       "searching": "Searching...",
       "createUser": "Create User",
       "searchHelp": "Search by email or user ID to find users"
+    },
+    "sendInviteEmail": {
+      "label": "Email the key to its owner",
+      "tooltip": "Sends the new key to the owner's email address. Requires email notifications to be set up on the proxy and an email on the user"
     },
     "agent": {
       "label": "Select Agent",
@@ -6330,6 +6352,11 @@
           "description": "Hides Aria from navigation, Usage, and its workspace for all users, including admins. Active dashboards check for changes every 30 seconds.",
           "managedByConfig": "Managed by the deployment configuration."
         },
+        "disableBlogPosts": {
+          "label": "Hide blog posts for everyone",
+          "description": "Hides the What's new cards, the Updates feed, and the Blog links in navigation for all users, including admins.",
+          "managedByConfig": "Managed by the deployment configuration."
+        },
         "disableModelAdd": {
           "label": "Disable model add for internal users"
         },
@@ -7653,6 +7680,7 @@
       "empty": {
         "models": "No models assigned to this group",
         "mcpServers": "No MCP servers assigned to this group",
+        "mcpServersBlocked": "Every MCP server this group granted was deleted, so the group grants none until you add one",
         "agents": "No agents assigned to this group",
         "skills": "No skills assigned to this group",
         "vectorStores": "No vector stores assigned to this group"
@@ -15698,6 +15726,7 @@
         "copied": "Copied!",
         "errorCode": "Error Code:",
         "errorMessage": "Message:",
+        "providerSpecificFields": "Provider Details:",
         "tags": "Tags",
         "maskedCount": "{{count}} masked"
       },
@@ -16932,6 +16961,7 @@
         "claudeCode": "Anthropic's coding agent",
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
+        "moyai": "Agent workspace and orchestration",
         "opencode": "Open-source terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
@@ -21038,7 +21068,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
-        "slashInName": "A budget cannot be set on a group whose name contains a slash"
+        "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
         "open": "Open budget actions for {{accessGroup}}",
