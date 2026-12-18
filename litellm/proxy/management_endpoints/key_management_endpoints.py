@@ -938,6 +938,13 @@ def _personal_key_membership_check(
     return True
 
 
+def enforce_personal_key_generation_policy(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """Raises the 400 `/key/generate` gives a caller whose role `personal_key_generation` does not allow."""
+    settings: Final = litellm.key_generation_settings
+    if settings is not None:
+        _personal_key_membership_check(user_api_key_dict, settings.get("personal_key_generation"))
+
+
 def _object_permission_to_dict(
     object_permission: LiteLLM_ObjectPermissionBase | None,
 ) -> ObjectPermissionDict | None:
@@ -1713,6 +1720,17 @@ def _enforce_duration_upperbound(
     user_duration: Final = float("inf") if value == "-1" else duration_in_seconds(duration=value)
     if user_duration > upperbound_duration:
         raise _over_upperbound_error(key, value, upperbound_value)
+
+
+def upperbound_key_duration(duration: str | None) -> str | None:
+    """How long a new credential lasts under `upperbound_key_generate_params.duration`. No ask gets the cap, and
+    an ask over the cap raises the 400 key generation raises."""
+    upperbound: Final = litellm.upperbound_key_generate_params
+    request: Final = GenerateKeyRequest(duration=duration)
+    _enforce_duration_upperbound(
+        request, "duration", duration, None if upperbound is None else upperbound.duration, fill_defaults=True
+    )
+    return request.duration
 
 
 def _enterprise_member_key_request(

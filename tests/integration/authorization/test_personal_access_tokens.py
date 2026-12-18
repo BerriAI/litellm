@@ -1,0 +1,437 @@
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import Final
+
+import httpx
+import pytest
+import yaml
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+
+from tests.integration._support.client import Gateway, Scenario, eventually, object_value, string_value
+from tests.integration._support.daily_activity import DAY, daily_rows, key_no_key_table_holds, user_row
+from tests.integration._support.database import read_rows
+from tests.integration._support.process import owned_proxy
+
+TOKENS: Final = "/management/v1/personal_access_tokens"
+TOKEN_PREFIX: Final = "sk-pat-"
+INFERENCE: Final = "inference.invoke"
+MODELS: Final = "models.read"
+USAGE: Final = "usage.read"
+ALL_SCOPES: Final = (INFERENCE, MODELS, USAGE)
+CONFIG: Final = TypeAdapter(dict[str, dict[str, JsonValue] | list[JsonValue]])
+
+
+class _Error(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    message: str
+    type: str
+    param: str | None
+    code: str
+
+
+class _ErrorResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error: _Error
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    token_id: str
+    secret: str
+
+
+def _digest(secret: str) -> str:
+    return sha256(secret.encode()).hexdigest()
+
+
+def _token_rows(gateway: Gateway, token_id: str) -> list[dict[str, JsonValue]]:
+    return gateway.rows(
+        'SELECT token_hash, user_id, grants FROM "LiteLLM_PersonalAccessToken" WHERE token_id=%s', (token_id,)
+    )
+
+
+def _revoke_if_present(gateway: Gateway, token_id: str) -> None:
+    response: Final = gateway.request("DELETE", f"{TOKENS}/{token_id}")
+    assert response.status_code in (204, 404), response.text
+    assert _token_rows(gateway, token_id) == []
+
+
+def _create(
+    gateway: Gateway, creator: str, scopes: Sequence[str] = ALL_SCOPES, duration: str | None = None
+) -> httpx.Response:
+    return gateway.request(
+        "POST",
+        TOKENS,
+        {
+            "name": f"integration-{uuid.uuid4().hex}",
+            "scopes": list(scopes),
+            **({} if duration is None else {"duration": duration}),
+        },
+        key=creator,
+    )
+
+
+def _mint(
+    gateway: Gateway,
+    scenario: Scenario,
+    creator: str,
+    scopes: Sequence[str] = ALL_SCOPES,
+    duration: str | None = None,
+) -> _Token:
+    response: Final = _create(gateway, creator, scopes, duration)
+    assert response.status_code == 201, response.text
+    body: Final = object_value(response.json())
+    token_id: Final = string_value(body["token_id"])
+    scenario.cleanups.callback(_revoke_if_present, gateway, token_id)
+    return _Token(token_id, string_value(body["token"]))
+
+
+def _chat(gateway: Gateway, model: str, credential: str, text: str, fallbacks: Sequence[str] = ()) -> httpx.Response:
+    return gateway.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": text}],
+            **({"fallbacks": list(fallbacks)} if fallbacks else {}),
+        },
+        key=credential,
+    )
+
+
+def _models(gateway: Gateway, credential: str, **params: str) -> httpx.Response:
+    return gateway.request("GET", "/v1/models", key=credential, params=params)
+
+
+def _listed(response: httpx.Response) -> tuple[str, ...]:
+    assert response.status_code == 200, response.text
+    entries: Final = response.json()["data"]
+    assert isinstance(entries, list), response.text
+    return tuple(sorted(string_value(object_value(entry)["id"]) for entry in entries))
+
+
+def _error(response: httpx.Response) -> _Error:
+    return _ErrorResponse.model_validate_json(response.content).error
+
+
+def _assert_denied(response: httpx.Response, message: str) -> None:
+    assert response.status_code == 403, response.text
+    assert _error(response) == _Error(message=message, type="auth_error", param=None, code="403"), response.text
+
+
+def _refused(gateway: Gateway, credential: str) -> httpx.Response:
+    return eventually(lambda: _models(gateway, credential), lambda response: response.status_code == 401, seconds=10)
+
+
+def _forget_upstream_requests(gateway: Gateway) -> None:
+    httpx.delete(f"{gateway.upstream_url}/__observations", timeout=5, trust_env=False).raise_for_status()
+
+
+def _upstream_requests(gateway: Gateway) -> list[JsonValue]:
+    response: Final = httpx.get(f"{gateway.upstream_url}/__observations", timeout=5, trust_env=False)
+    response.raise_for_status()
+    requests: Final = response.json()["requests"]
+    assert isinstance(requests, list)
+    return requests
+
+
+def _delete_user_if_present(gateway: Gateway, user_id: str) -> None:
+    if gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id=%s', (user_id,)):
+        assert gateway.request("POST", "/user/delete", {"user_ids": [user_id]}).status_code == 200
+
+
+def _usage_keys(response: httpx.Response) -> frozenset[str]:
+    assert response.status_code == 200, response.text
+    days: Final = response.json()["results"]
+    assert isinstance(days, list) and len(days) == 1, response.text
+    return frozenset(object_value(object_value(object_value(days[0])["breakdown"])["api_keys"]))
+
+
+def test_a_personal_access_token_serves_inference_billed_to_its_owner_under_its_own_hash(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        owner: Final = scenario.user(user_role="internal_user")
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner))
+        assert token.secret.startswith(TOKEN_PREFIX)
+        assert _token_rows(gateway, token.token_id) == [
+            {
+                "token_hash": _digest(token.secret),
+                "user_id": owner,
+                "grants": [{"action": scope, "target": {"user_id": owner}} for scope in ALL_SCOPES],
+            }
+        ]
+        response: Final = _chat(gateway, model, token.secret, f"personal access token {uuid.uuid4().hex}")
+        assert response.status_code == 200, response.text
+        assert response.json()["usage"]["total_tokens"] == 40
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT "user", api_key, spend FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                (string_value(response.json()["id"]),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert rows[0]["user"] == owner
+        assert rows[0]["api_key"] == _digest(token.secret)
+        assert float(str(rows[0]["spend"])) == pytest.approx(20 * 0.001 + 20 * 0.002)
+        eventually(
+            lambda: read_rows('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=%s', (owner,)),
+            lambda values: float(str(values[0]["spend"])) == pytest.approx(20 * 0.001 + 20 * 0.002),
+            seconds=70,
+        )
+
+
+def test_a_token_lists_and_calls_exactly_the_models_its_owners_personal_key_does(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        withheld: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user", models=[allowed])
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key)
+        assert _listed(_models(gateway, token.secret)) == _listed(_models(gateway, key)) == (allowed,)
+        _forget_upstream_requests(gateway)
+        refused_key: Final = _chat(gateway, withheld, key, "withheld from the key")
+        refused_token: Final = _chat(gateway, withheld, token.secret, "withheld from the token")
+        assert refused_key.status_code == 403, refused_key.text
+        assert (refused_token.status_code, _error(refused_token)) == (403, _error(refused_key)), refused_token.text
+        unserved: Final = (f"integration-unserved-{uuid.uuid4().hex}",)
+        unserved_key: Final = _chat(gateway, allowed, key, "the key names an unserved fallback", unserved)
+        unserved_token: Final = _chat(gateway, allowed, token.secret, "the token names an unserved fallback", unserved)
+        assert unserved_key.status_code >= 400, unserved_key.text
+        assert (unserved_token.status_code, unserved_token.json()) == (
+            unserved_key.status_code,
+            unserved_key.json(),
+        ), unserved_token.text
+        assert _upstream_requests(gateway) == []
+        assert _chat(gateway, allowed, token.secret, "allowed for the token").status_code == 200
+        assert len(_upstream_requests(gateway)) == 1
+
+
+def test_a_token_is_refused_every_route_outside_its_three_operations(gateway: Gateway) -> None:
+    refused_routes: Final[tuple[tuple[str, str, Mapping[str, JsonValue] | None], ...]] = (
+        ("POST", "/key/generate", {}),
+        ("GET", "/key/info", None),
+        ("GET", "/user/info", None),
+        ("GET", "/spend/logs", None),
+        ("GET", "/model/info", None),
+        ("GET", "/mcp-rest/tools/list", None),
+        ("GET", "/v1/responses/resp_integration", None),
+        ("POST", TOKENS, {"name": "minted by a token", "scopes": [MODELS]}),
+        ("GET", TOKENS, None),
+        ("DELETE", f"{TOKENS}/{uuid.uuid4().hex}", None),
+    )
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key)
+        for method, path, body in refused_routes:
+            _assert_denied(
+                gateway.request(method, path, body, key=token.secret),
+                f"Personal access tokens cannot call {method} {path}",
+            )
+        assert gateway.request("GET", "/key/info", key=key).status_code == 200
+        assert gateway.rows(
+            'SELECT count(*)::text AS keys FROM "LiteLLM_VerificationToken" WHERE user_id=%s', (owner,)
+        ) == [{"keys": "1"}]
+        assert gateway.rows(
+            'SELECT count(*)::text AS tokens FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (owner,)
+        ) == [{"tokens": "1"}]
+
+
+def test_a_token_granted_only_model_listing_cannot_call_a_model_or_read_usage(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user", models=[model])
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner), scopes=(MODELS,))
+        assert _listed(_models(gateway, token.secret)) == (model,)
+        _forget_upstream_requests(gateway)
+        _assert_denied(
+            _chat(gateway, model, token.secret, "not granted"),
+            f"This personal access token is not granted {INFERENCE}",
+        )
+        assert _upstream_requests(gateway) == []
+        _assert_denied(
+            gateway.request(
+                "GET", "/user/daily/activity", key=token.secret, params={"start_date": DAY, "end_date": DAY}
+            ),
+            f"This personal access token is not granted {USAGE}",
+        )
+
+
+def test_an_admins_token_reads_and_calls_only_what_an_internal_user_would(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        withheld: Final = scenario.model()
+        admin: Final = scenario.user(user_role="proxy_admin", models=[allowed])
+        bystander: Final = scenario.user(user_role="internal_user")
+        admin_key: Final = scenario.key(user_id=admin)
+        token: Final = _mint(gateway, scenario, admin_key)
+
+        assert withheld in _listed(_models(gateway, admin_key))
+        assert _listed(_models(gateway, token.secret)) == (allowed,)
+        assert _listed(_models(gateway, token.secret, scope="expand")) == (allowed,)
+        assert _chat(gateway, withheld, admin_key, "the admin key reaches it").status_code == 200
+        assert _chat(gateway, withheld, token.secret, "the admin token does not").status_code == 403
+
+        own_spend: Final = key_no_key_table_holds()
+        bystander_spend: Final = key_no_key_table_holds()
+        window: Final = {"start_date": DAY, "end_date": DAY}
+        with daily_rows((user_row(admin, own_spend, DAY), user_row(bystander, bystander_spend, DAY))):
+            everyone: Final = gateway.request("GET", "/user/daily/activity", key=admin_key, params=window)
+            assert {own_spend, bystander_spend} <= _usage_keys(everyone)
+            own: Final = gateway.request("GET", "/user/daily/activity", key=token.secret, params=window)
+            assert _usage_keys(own) == {own_spend}
+            assert _usage_keys(
+                gateway.request("GET", "/user/daily/activity", key=token.secret, params={**window, "user_id": admin})
+            ) == {own_spend}
+            _assert_denied(
+                gateway.request(
+                    "GET", "/user/daily/activity", key=token.secret, params={**window, "user_id": bystander}
+                ),
+                f"This personal access token is not granted {USAGE} for user {bystander}",
+            )
+
+        _assert_denied(
+            gateway.request("GET", "/user/list", key=token.secret), "Personal access tokens cannot call GET /user/list"
+        )
+        _assert_denied(
+            gateway.request("POST", "/key/generate", {}, key=token.secret),
+            "Personal access tokens cannot call POST /key/generate",
+        )
+
+
+def test_a_revoked_token_gets_the_unknown_key_refusal_on_both_proxies(gateway: Gateway, peer: Gateway) -> None:
+    unknown: Final = _models(gateway, f"sk-{uuid.uuid4().hex}")
+    assert unknown.status_code == 401, unknown.text
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key)
+        stranger_key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
+        assert [_models(proxy, token.secret).status_code for proxy in (gateway, peer)] == [200, 200]
+
+        assert gateway.request("DELETE", f"{TOKENS}/{token.token_id}", key=stranger_key).status_code == 404
+        assert _models(gateway, token.secret).status_code == 200
+        listed: Final = gateway.request("GET", TOKENS, key=key)
+        assert [entry["token_id"] for entry in listed.json()] == [token.token_id], listed.text
+        assert token.secret not in listed.text and _digest(token.secret) not in listed.text
+
+        revoked: Final = gateway.request("DELETE", f"{TOKENS}/{token.token_id}", key=key)
+        assert revoked.status_code == 204, revoked.text
+        assert _token_rows(gateway, token.token_id) == []
+        assert gateway.request("GET", TOKENS, key=key).json() == []
+        for proxy in (gateway, peer):
+            assert _error(_refused(proxy, token.secret)) == _error(unknown)
+
+
+def test_an_expired_token_is_refused_as_expired(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner), duration="1s")
+        refusal: Final = _error(_refused(gateway, token.secret))
+        assert refusal.message.startswith("Authentication Error - Expired personal access token. Expiry time "), refusal
+        assert (refusal.type, refusal.param, refusal.code) == ("expired_key", None, "401"), refusal
+
+
+def test_a_token_whose_owner_was_deleted_is_refused(gateway: Gateway) -> None:
+    owner: Final = f"integration-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        gateway.post("/user/new", {"user_id": owner, "user_role": "internal_user", "auto_create_key": False})
+        scenario.cleanups.callback(_delete_user_if_present, gateway, owner)
+        token: Final = _mint(gateway, scenario, string_value(gateway.post("/key/generate", {"user_id": owner})["key"]))
+        assert _models(gateway, token.secret).status_code == 200
+        assert gateway.request("POST", "/user/delete", {"user_ids": [owner]}).status_code == 200
+        assert _error(_refused(gateway, token.secret)) == _Error(
+            message=f"Authentication Error, User={owner} who owns this personal access token no longer exists.",
+            type="auth_error",
+            param=None,
+            code="401",
+        )
+
+
+def test_a_token_whose_owner_carries_the_scim_deactivation_mark_is_refused(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner))
+        assert _models(gateway, token.secret).status_code == 200
+        gateway.post("/user/update", {"user_id": owner, "metadata": {"scim_active": False}})
+        assert _error(_refused(gateway, token.secret)) == _Error(
+            message=(
+                f"Authentication Error, User={owner} has been deactivated via SCIM. "
+                "Personal access tokens owned by this user cannot be used."
+            ),
+            type="auth_error",
+            param=None,
+            code="401",
+        )
+
+
+def test_an_unknown_token_shaped_key_gets_the_same_refusal_as_any_unknown_key(gateway: Gateway) -> None:
+    unknown_key: Final = _models(gateway, f"sk-{uuid.uuid4().hex}")
+    unknown_token: Final = _models(gateway, f"{TOKEN_PREFIX}{uuid.uuid4().hex}")
+    assert unknown_key.status_code == 401, unknown_key.text
+    assert (unknown_token.status_code, unknown_token.json()) == (401, unknown_key.json()), unknown_token.text
+    assert _error(unknown_key).type == "token_not_found_in_db"
+
+
+def test_a_virtual_key_spelled_like_a_token_still_authenticates_as_a_virtual_key(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        key: Final = scenario.key(key=f"{TOKEN_PREFIX}{uuid.uuid4().hex}", models=[model])
+        for _ in range(2):
+            assert _chat(gateway, model, key, "a key spelled like a token").status_code == 200
+        assert gateway.request("GET", "/key/info", key=key).status_code == 200
+
+
+def test_a_view_only_user_cannot_create_a_token_or_a_key(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        viewer: Final = scenario.user(user_role="internal_user_viewer")
+        key: Final = scenario.key(user_id=viewer)
+        refused_key: Final = gateway.request("POST", "/key/generate", {}, key=key)
+        refused_token: Final = _create(gateway, key)
+        assert refused_key.status_code in (401, 403), refused_key.text
+        assert refused_token.status_code == refused_key.status_code, refused_token.text
+        assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (viewer,)) == []
+
+
+def test_the_personal_key_policy_and_the_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:
+    base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    litellm_settings: Final = base["litellm_settings"]
+    assert isinstance(litellm_settings, dict)
+    config: Final = tmp_path / "personal-key-policy.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "litellm_settings": {
+                    **litellm_settings,
+                    "key_generation_settings": {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+                    "upperbound_key_generate_params": {"duration": "1h"},
+                },
+            }
+        )
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        member_key: Final = scenario.key(user_id=member)
+        refused_key: Final = owned.request("POST", "/key/generate", {}, key=member_key)
+        refused_token: Final = _create(owned, member_key)
+        assert (refused_key.status_code, refused_token.status_code) == (400, 400), refused_token.text
+        assert "Personal key creation has been restricted by admin" in refused_token.text
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
+
+        admin_key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        over_the_cap: Final = _create(owned, admin_key, duration="2h")
+        assert over_the_cap.status_code == 400, over_the_cap.text
+        before: Final = datetime.now(timezone.utc)
+        capped: Final = _create(owned, admin_key)
+        assert capped.status_code == 201, capped.text
+        scenario.cleanups.callback(_revoke_if_present, owned, string_value(capped.json()["token_id"]))
+        expires_at: Final = datetime.fromisoformat(string_value(capped.json()["expires_at"]))
+        assert before + timedelta(hours=1) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=1)

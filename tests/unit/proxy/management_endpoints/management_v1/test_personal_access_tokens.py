@@ -1,0 +1,242 @@
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+from typing import Final
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import litellm
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth, hash_token
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.v2.authentication import Authenticated, authenticate
+from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget
+from litellm.proxy.auth.v2.token import PREFIX
+from litellm.proxy.deps.database import get_database
+from litellm.proxy.list_api.common import ManagementProblem, problem_response
+from litellm.proxy.management_endpoints.management_v1.personal_access_tokens import (
+    get_personal_access_tokens,
+    router,
+)
+from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
+from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
+from tests.unit.repositories.personal_access_token_table import FIRST_CREATED_AT, TokenDatabase
+
+TOKENS: Final = "/management/v1/personal_access_tokens"
+ALL_SCOPES: Final = ["inference.invoke", "models.read", "usage.read"]
+ALICE: Final = UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER)
+BOB: Final = UserAPIKeyAuth(user_id="bob", user_role=LitellmUserRoles.INTERNAL_USER)
+ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+USERLESS: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+
+
+def _app(caller: UserAPIKeyAuth) -> FastAPI:
+    app: Final = FastAPI()
+    app.add_exception_handler(ManagementProblem, lambda request, error: problem_response(error.problem))
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    return app
+
+
+def _client(caller: UserAPIKeyAuth, database: TokenDatabase) -> TestClient:
+    app: Final = _app(caller)
+    app.dependency_overrides[get_personal_access_tokens] = lambda: PersonalAccessTokenRepository(
+        database, use_writer=True
+    )
+    return TestClient(app)
+
+
+def _created(database: TokenDatabase, caller: UserAPIKeyAuth, name: str) -> Mapping[str, object]:
+    response: Final = _client(caller, database).post(TOKENS, json={"name": name, "scopes": ALL_SCOPES})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_creating_a_token_returns_the_secret_once_and_stores_only_its_hash_with_grants_on_the_caller() -> None:
+    database: Final = TokenDatabase()
+    response: Final = _client(ALICE, database).post(
+        TOKENS, json={"name": "laptop", "scopes": ["models.read", "inference.invoke"]}
+    )
+    assert response.status_code == 201, response.text
+    secret: Final = response.json()["token"]
+    assert secret.startswith(PREFIX)
+    assert {name: value for name, value in response.json().items() if name != "token"} == {
+        "token_id": "token-0",
+        "name": "laptop",
+        "grants": [
+            {"action": "models.read", "target": {"user_id": "alice"}},
+            {"action": "inference.invoke", "target": {"user_id": "alice"}},
+        ],
+        "expires_at": None,
+        "created_at": FIRST_CREATED_AT.isoformat().replace("+00:00", "Z"),
+    }
+    (stored,) = database.table.records
+    assert (stored.token_hash, stored.user_id, stored.name) == (hash_token(secret), "alice", "laptop")
+    assert secret not in repr(vars(stored))
+
+
+async def test_a_created_token_authenticates_as_its_creator_with_the_scopes_it_asked_for() -> None:
+    database: Final = TokenDatabase()
+    secret: Final = _created(database, ALICE, "laptop")["token"]
+
+    async def owners(user_id: str) -> LiteLLM_UserTable | None:
+        return LiteLLM_UserTable(user_id=user_id)
+
+    outcome: Final = await authenticate(
+        secret,
+        tokens=PersonalAccessTokenRepository(database, use_writer=True).find_by_hash,
+        owners=owners,
+        now=datetime(2026, 6, 1, tzinfo=timezone.utc),
+    )
+    assert isinstance(outcome, Authenticated)
+    assert outcome.user_id == "alice"
+    assert outcome.grants == tuple(Grant(action=action, target=UserTarget(user_id="alice")) for action in GrantAction)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"scopes": ALL_SCOPES},
+        {"name": "", "scopes": ALL_SCOPES},
+        {"name": "n" * 256, "scopes": ALL_SCOPES},
+        {"name": "laptop"},
+        {"name": "laptop", "scopes": []},
+        {"name": "laptop", "scopes": ["models.read", "models.read"]},
+        {"name": "laptop", "scopes": ["keys.write"]},
+        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "soon"},
+        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "0s"},
+        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "-1"},
+        {"name": "laptop", "scopes": ALL_SCOPES, "user_id": "bob"},
+    ],
+    ids=[
+        "no_name",
+        "blank_name",
+        "name_over_255_characters",
+        "no_scopes",
+        "empty_scopes",
+        "repeated_scope",
+        "unknown_scope",
+        "unparseable_duration",
+        "zero_duration",
+        "never_expires_sentinel",
+        "another_users_id",
+    ],
+)
+def test_a_malformed_create_request_is_rejected_and_stores_nothing(body: Mapping[str, object]) -> None:
+    database: Final = TokenDatabase()
+    assert _client(ALICE, database).post(TOKENS, json=dict(body)).status_code == 422
+    assert database.table.records == ()
+
+
+def test_a_credential_bound_to_no_user_cannot_create_or_list_tokens() -> None:
+    database: Final = TokenDatabase()
+    client: Final = _client(USERLESS, database)
+    created: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert (created.status_code, created.json()["type"]) == (400, "urn:litellm:error:caller-has-no-user")
+    assert client.get(TOKENS).status_code == 400
+    assert database.table.records == ()
+
+
+def test_the_personal_key_policy_decides_who_may_create_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+    database: Final = TokenDatabase()
+    refused: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert refused.status_code == 400, refused.text
+    assert "Personal key creation has been restricted by admin" in refused.text
+    assert database.table.records == ()
+    assert _client(ADMIN, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 201
+
+
+def test_a_policy_that_restricts_only_team_keys_leaves_token_creation_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"team_key_generation": {"allowed_team_member_roles": ["admin"]}}
+    )
+    assert (
+        _client(ALICE, TokenDatabase()).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 201
+    )
+
+
+def test_a_token_expires_after_the_duration_it_asked_for() -> None:
+    database: Final = TokenDatabase()
+    before: Final = datetime.now(timezone.utc)
+    response: Final = _client(ALICE, database).post(
+        TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30d"}
+    )
+    after: Final = datetime.now(timezone.utc)
+    assert response.status_code == 201, response.text
+    expires_at: Final = datetime.fromisoformat(response.json()["expires_at"])
+    assert before + timedelta(days=30) <= expires_at <= after + timedelta(days=30)
+
+
+def test_the_key_duration_cap_bounds_a_token_and_is_its_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
+    database: Final = TokenDatabase()
+    client: Final = _client(ALICE, database)
+    over: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "2h"})
+    assert over.status_code == 400, over.text
+    assert database.table.records == ()
+    before: Final = datetime.now(timezone.utc)
+    capped: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    after: Final = datetime.now(timezone.utc)
+    assert capped.status_code == 201, capped.text
+    expires_at: Final = datetime.fromisoformat(capped.json()["expires_at"])
+    assert before + timedelta(hours=1) <= expires_at <= after + timedelta(hours=1)
+    within: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"})
+    assert within.status_code == 201, within.text
+    assert datetime.fromisoformat(within.json()["expires_at"]) < expires_at
+
+
+def test_listing_shows_the_callers_tokens_newest_first_without_a_secret_or_a_hash() -> None:
+    database: Final = TokenDatabase()
+    older: Final = _created(database, ALICE, "older")
+    _created(database, BOB, "somebody else's")
+    newer: Final = _created(database, ALICE, "newer")
+    listed: Final = _client(ALICE, database).get(TOKENS)
+    assert listed.status_code == 200, listed.text
+    assert [(entry["token_id"], entry["name"]) for entry in listed.json()] == [
+        (newer["token_id"], "newer"),
+        (older["token_id"], "older"),
+    ]
+    assert set(listed.json()[0]) == {"token_id", "name", "grants", "expires_at", "created_at"}
+    for secret in (older["token"], newer["token"]):
+        assert secret not in listed.text and hash_token(secret) not in listed.text
+
+
+def test_only_a_proxy_admin_lists_another_users_tokens() -> None:
+    database: Final = TokenDatabase()
+    alices: Final = _created(database, ALICE, "laptop")
+    by_admin: Final = _client(ADMIN, database).get(TOKENS, params={"user_id": "alice"})
+    assert [entry["token_id"] for entry in by_admin.json()] == [alices["token_id"]]
+    by_bob: Final = _client(BOB, database).get(TOKENS, params={"user_id": "alice"})
+    assert (by_bob.status_code, by_bob.json()["type"]) == (403, "urn:litellm:error:forbidden")
+    by_alice: Final = _client(ALICE, database).get(TOKENS, params={"user_id": "alice"})
+    assert [entry["token_id"] for entry in by_alice.json()] == [alices["token_id"]]
+
+
+def test_a_token_is_revoked_by_its_owner_or_a_proxy_admin_and_is_a_404_to_anyone_else() -> None:
+    database: Final = TokenDatabase()
+    first: Final = _created(database, ALICE, "first")
+    second: Final = _created(database, ALICE, "second")
+    by_bob: Final = _client(BOB, database).delete(f"{TOKENS}/{first['token_id']}")
+    by_nobody: Final = _client(USERLESS, database).delete(f"{TOKENS}/{first['token_id']}")
+    assert (by_bob.status_code, by_nobody.status_code) == (404, 404)
+    assert by_bob.json()["type"] == "urn:litellm:error:personal-access-token-not-found"
+    assert len(database.table.records) == 2
+
+    by_alice: Final = _client(ALICE, database).delete(f"{TOKENS}/{first['token_id']}")
+    assert (by_alice.status_code, by_alice.content) == (204, b"")
+    assert [record.token_id for record in database.table.records] == [second["token_id"]]
+    assert _client(ALICE, database).delete(f"{TOKENS}/{first['token_id']}").status_code == 404
+
+    assert _client(ADMIN, database).delete(f"{TOKENS}/{second['token_id']}").status_code == 204
+    assert database.table.records == ()
+
+
+def test_token_routes_answer_503_without_a_database() -> None:
+    app: Final = _app(ALICE)
+    app.dependency_overrides[get_database] = lambda: None
+    unavailable: Final = TestClient(app).get(TOKENS)
+    assert (unavailable.status_code, unavailable.json()["type"]) == (503, "urn:litellm:error:database-unavailable")

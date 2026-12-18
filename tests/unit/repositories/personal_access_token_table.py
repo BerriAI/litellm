@@ -1,0 +1,52 @@
+"""An in-memory `LiteLLM_PersonalAccessToken` table behind the Prisma actions the repository calls."""
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Final
+
+FIRST_CREATED_AT: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class TokenTable:
+    def __init__(self) -> None:
+        self.records = ()
+        self.finds = 0
+        self.failure = None
+
+    def _matching(self, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
+        return tuple(
+            record for record in self.records if all(getattr(record, name) == value for name, value in where.items())
+        )
+
+    async def find_unique(self, where: Mapping[str, object]) -> SimpleNamespace | None:
+        self.finds += 1
+        if self.failure is not None:
+            raise self.failure
+        return next(iter(self._matching(where)), None)
+
+    async def find_many(self, where: Mapping[str, object], order: Mapping[str, str]) -> Sequence[SimpleNamespace]:
+        assert order == {"created_at": "desc"}
+        return sorted(self._matching(where), key=lambda record: record.created_at, reverse=True)
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        record: Final = SimpleNamespace(
+            **{**data, "grants": data["grants"].data},
+            token_id=f"token-{len(self.records)}",
+            created_at=FIRST_CREATED_AT + timedelta(minutes=len(self.records)),
+        )
+        self.records = (*self.records, record)
+        return record
+
+    async def delete(self, where: Mapping[str, object]) -> SimpleNamespace | None:
+        deleted: Final = self._matching(where)
+        self.records = tuple(record for record in self.records if record not in deleted)
+        return next(iter(deleted), None)
+
+
+class TokenDatabase:
+    """The Prisma client a repository is built over. Only the writer holds the table, as the repository is used."""
+
+    def __init__(self) -> None:
+        self.table = TokenTable()
+        self.writer_db = SimpleNamespace(litellm_personalaccesstoken=self.table)

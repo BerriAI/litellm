@@ -1,0 +1,277 @@
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
+from typing import Final
+
+import pytest
+from fastapi import Request
+from pydantic import JsonValue
+
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth, hash_token
+from litellm.proxy.auth.auth_utils import is_authentication_failure
+from litellm.proxy.auth.host.python import HttpCall, PythonAuthHost
+from litellm.proxy.auth.v2.authentication import Authenticated
+from litellm.proxy.auth.v2.bridge import authenticate_request, evict
+from litellm.proxy.auth.v2.token import mint
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+from tests.unit.repositories.personal_access_token_table import TokenDatabase
+
+ALL_ACTIONS: Final = ("inference.invoke", "models.read", "usage.read")
+LONG_AGO: Final = datetime(2000, 1, 1, tzinfo=timezone.utc)
+HostFactory = Callable[..., PythonAuthHost]
+
+
+def _owner_id() -> str:
+    return f"owner-{uuid.uuid4().hex}"
+
+
+def _request(method: str, path: str, query: str = "") -> Request:
+    return Request({"type": "http", "method": method, "path": path, "query_string": query.encode(), "headers": []})
+
+
+def _host(
+    auth_host: HostFactory, database: TokenDatabase | None, request: Request, *owners: LiteLLM_UserTable
+) -> PythonAuthHost:
+    host: Final = auth_host()
+    for owner in owners:
+        host.user_api_key_cache.set_cache(AuthObject.user(owner.user_id), owner, model_type=LiteLLM_UserTable)
+    return replace(
+        host,
+        prisma_client=database,
+        route=request.scope["path"],
+        http=HttpCall(request=request, request_data={}, start_time=LONG_AGO),
+    )
+
+
+async def _stored_token(
+    database: TokenDatabase, owner: str, *actions: str, expires_at: datetime | None = None, name: str = "laptop"
+) -> str:
+    secret: Final = mint()
+    grants: Final[JsonValue] = [{"action": action, "target": {"user_id": owner}} for action in actions]
+    await PersonalAccessTokenRepository(database, use_writer=True).create(
+        token_hash=hash_token(secret), name=name, user_id=owner, grants=grants, expires_at=expires_at
+    )
+    return secret
+
+
+async def _refusal(secret: str, request: Request, host: PythonAuthHost) -> ProxyException:
+    with pytest.raises(ProxyException) as refused:
+        await authenticate_request(secret, request, host)
+    return refused.value
+
+
+async def test_a_token_authenticates_as_an_internal_user_with_its_owners_limits_whatever_role_the_owner_holds(
+    auth_host: HostFactory,
+) -> None:
+    owner: Final = LiteLLM_UserTable(
+        user_id=_owner_id(),
+        user_role="proxy_admin",
+        tpm_limit=7,
+        rpm_limit=3,
+        max_budget=2.5,
+        user_email="a@example.com",
+    )
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS, name="work laptop")
+    request: Final = _request("POST", "/v1/chat/completions")
+    caller: Final = await authenticate_request(secret, request, _host(auth_host, database, request, owner))
+    assert isinstance(caller, UserAPIKeyAuth)
+    assert caller.user_role == LitellmUserRoles.INTERNAL_USER
+    assert (caller.user_id, caller.token, caller.api_key, caller.key_alias) == (
+        owner.user_id,
+        hash_token(secret),
+        hash_token(secret),
+        "work laptop",
+    )
+    assert (caller.team_id, caller.org_id, caller.models, caller.metadata, caller.max_budget) == (
+        None,
+        None,
+        [],
+        {},
+        None,
+    )
+    assert (caller.user_tpm_limit, caller.user_rpm_limit, caller.user_max_budget, caller.user_email) == (
+        7,
+        3,
+        2.5,
+        "a@example.com",
+    )
+    assert caller.via_virtual_key is True
+    assert request.state.requires_key_model_check is True
+    authenticated: Final = request.state.authv2
+    assert isinstance(authenticated, Authenticated)
+    assert (authenticated.user_id, authenticated.token_hash) == (owner.user_id, hash_token(secret))
+
+
+async def test_an_unknown_token_is_left_to_the_virtual_key_path_and_looked_up_once(auth_host: HostFactory) -> None:
+    database: Final = TokenDatabase()
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host(auth_host, database, request)
+    unknown: Final = mint()
+    assert await authenticate_request(unknown, request, host) is None
+    assert await authenticate_request(unknown, request, host) is None
+    assert database.table.finds == 1
+    assert not hasattr(request.state, "authv2")
+
+
+async def test_a_known_token_is_read_from_the_store_once_and_an_evicted_one_is_read_again(
+    auth_host: HostFactory,
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read")
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host(auth_host, database, request, owner)
+    assert await authenticate_request(secret, request, host) is not None
+    assert await authenticate_request(secret, request, host) is not None
+    assert database.table.finds == 1
+
+    await database.table.delete({"token_hash": hash_token(secret)})
+    assert await authenticate_request(secret, request, host) is not None
+    await evict(hash_token(secret))
+    assert await authenticate_request(secret, request, host) is None
+    assert database.table.finds == 2
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "query", "message"),
+    [
+        ("POST", "/v1/chat/completions", "", "This personal access token is not granted inference.invoke"),
+        ("GET", "/user/daily/activity", "", "This personal access token is not granted usage.read"),
+        ("GET", "/key/info", "", "Personal access tokens cannot call GET /key/info"),
+        ("POST", "/v1/models", "", "Personal access tokens cannot call POST /v1/models"),
+    ],
+    ids=["ungranted_inference", "ungranted_usage", "unsupported_route", "unsupported_method"],
+)
+async def test_a_request_outside_the_tokens_grants_is_a_403_of_an_authenticated_caller(
+    auth_host: HostFactory, method: str, path: str, query: str, message: str
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read")
+    request: Final = _request(method, path, query)
+    refused: Final = await _refusal(secret, request, _host(auth_host, database, request, owner))
+    assert (refused.code, refused.type, refused.param, refused.message) == ("403", "auth_error", None, message)
+    assert not is_authentication_failure(refused)
+    assert not hasattr(request.state, "authv2")
+
+
+async def test_usage_is_readable_for_the_owner_and_refused_for_anyone_else(auth_host: HostFactory) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "usage.read")
+    own: Final = _request("GET", "/user/daily/activity", f"user_id={owner.user_id}")
+    assert await authenticate_request(secret, own, _host(auth_host, database, own, owner)) is not None
+    other: Final = _request("GET", "/user/daily/activity", "user_id=somebody-else")
+    refused: Final = await _refusal(secret, other, _host(auth_host, database, other, owner))
+    assert (refused.code, refused.message) == (
+        "403",
+        "This personal access token is not granted usage.read for user somebody-else",
+    )
+
+
+async def test_an_expired_token_is_a_401_that_never_authenticated(auth_host: HostFactory) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS, expires_at=LONG_AGO)
+    request: Final = _request("GET", "/v1/models")
+    refused: Final = await _refusal(secret, request, _host(auth_host, database, request, owner))
+    assert (refused.code, refused.type, refused.param) == ("401", "expired_key", None)
+    assert refused.message.startswith(
+        f"Authentication Error - Expired personal access token. Expiry time {LONG_AGO.isoformat()} and current time "
+    )
+    assert is_authentication_failure(refused)
+
+
+async def test_a_token_of_a_scim_deactivated_owner_is_a_401_that_never_authenticated(auth_host: HostFactory) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id(), metadata={"scim_active": False})
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("GET", "/v1/models")
+    refused: Final = await _refusal(secret, request, _host(auth_host, database, request, owner))
+    assert (refused.code, refused.type, refused.param, refused.message) == (
+        "401",
+        "auth_error",
+        None,
+        f"Authentication Error, User={owner.user_id} has been deactivated via SCIM. "
+        "Personal access tokens owned by this user cannot be used.",
+    )
+    assert is_authentication_failure(refused)
+
+
+@pytest.fixture
+def rust_auth_stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
+    return install_rust_auth_stores(monkeypatch)
+
+
+async def test_a_token_whose_owner_has_no_row_is_a_401_that_never_authenticated(
+    auth_host: HostFactory, rust_auth_stores: RustAuthStores
+) -> None:
+    owner_id: Final = _owner_id()
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner_id, *ALL_ACTIONS)
+    request: Final = _request("GET", "/v1/models")
+    refused: Final = await _refusal(secret, request, _host(auth_host, database, request))
+    assert (refused.code, refused.type, refused.param, refused.message) == (
+        "401",
+        "auth_error",
+        None,
+        f"Authentication Error, User={owner_id} who owns this personal access token no longer exists.",
+    )
+    assert is_authentication_failure(refused)
+
+
+class _CacheThatForgetsAfterOneRead(UserApiKeyCache):
+    """Answers the first read of an owner and misses the next, as when the owner is deleted between the two."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+
+    async def async_get_cache(self, key: AuthObject, *, local_only: bool = False, model_type: object = None) -> object:
+        self.reads += 1
+        if self.reads > 1:
+            return None
+        return await super().async_get_cache(key, local_only=local_only, model_type=model_type)
+
+
+async def test_a_token_whose_owner_vanishes_while_the_request_authenticates_is_refused(
+    auth_host: HostFactory, rust_auth_stores: RustAuthStores
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("GET", "/v1/models")
+    cache: Final = _CacheThatForgetsAfterOneRead()
+    cache.set_cache(AuthObject.user(owner.user_id), owner, model_type=LiteLLM_UserTable)
+    host: Final = replace(_host(auth_host, database, request), user_api_key_cache=cache)
+    refused: Final = await _refusal(secret, request, host)
+    assert (refused.code, refused.message) == (
+        "401",
+        f"Authentication Error, User={owner.user_id} who owns this personal access token no longer exists.",
+    )
+    assert not hasattr(request.state, "authv2")
+
+
+async def test_a_store_that_cannot_answer_leaves_the_token_to_the_virtual_key_path_and_caches_nothing(
+    auth_host: HostFactory,
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read")
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host(auth_host, database, request, owner)
+    database.table.failure = ConnectionError("the database is down")
+    assert await authenticate_request(secret, request, host) is None
+    database.table.failure = None
+    assert await authenticate_request(secret, request, host) is not None
+
+
+async def test_a_proxy_without_a_database_leaves_every_token_to_the_virtual_key_path(auth_host: HostFactory) -> None:
+    request: Final = _request("GET", "/v1/models")
+    assert await authenticate_request(mint(), request, _host(auth_host, None, request)) is None

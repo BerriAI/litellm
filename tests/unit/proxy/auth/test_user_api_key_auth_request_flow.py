@@ -113,6 +113,9 @@ from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore
+from litellm.proxy.auth.v2.token import mint as mint_personal_access_token
+from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
+from tests.unit.repositories.personal_access_token_table import TokenDatabase
 
 
 @pytest.fixture
@@ -13395,3 +13398,74 @@ async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabl
         )
         is None
     )
+
+
+def _token_request(method: str, path: str) -> Request:
+    return Request({"type": "http", "method": method, "path": path, "query_string": b"", "headers": []})
+
+
+async def _authenticate_with_bearer(request: Request, credential: str) -> UserAPIKeyAuth:
+    return await user_api_key_auth_builder(
+        request=request,
+        api_key=f"Bearer {credential}",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+
+
+async def _proxy_holding_an_admins_token(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, AsyncMock, TokenDatabase]:
+    owner: Final = f"token-owner-{os.urandom(8).hex()}"
+    database: Final = TokenDatabase()
+    secret: Final = mint_personal_access_token()
+    await PersonalAccessTokenRepository(database, use_writer=True).create(
+        token_hash=proxy_utils.hash_token(secret),
+        name="laptop",
+        user_id=owner,
+        grants=[{"action": "models.read", "target": {"user_id": owner}}],
+        expires_at=None,
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        AuthObject.user(owner), LiteLLM_UserTable(user_id=owner, user_role="proxy_admin"), model_type=LiteLLM_UserTable
+    )
+    attrs: Final = _proxy_server_attrs_for_custom_auth(user_custom_auth=None)
+    for name, value in {**attrs, "prisma_client": database, "user_api_key_cache": cache}.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value, raising=False)
+    return secret, owner, attrs["proxy_logging_obj"].post_call_failure_hook, database
+
+
+async def test_a_personal_access_token_authenticates_through_the_builder_as_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret, owner, _, _ = await _proxy_holding_an_admins_token(monkeypatch)
+    caller: Final = await _authenticate_with_bearer(_token_request("GET", "/v1/models"), secret)
+    assert (caller.user_id, caller.user_role, caller.token) == (
+        owner,
+        LitellmUserRoles.INTERNAL_USER,
+        proxy_utils.hash_token(secret),
+    )
+
+
+async def test_a_personal_access_token_refused_a_route_reaches_the_failure_hook_hashed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret, _, failure_hook, _ = await _proxy_holding_an_admins_token(monkeypatch)
+    with pytest.raises(ProxyException) as refused:
+        await _authenticate_with_bearer(_token_request("GET", "/key/info"), secret)
+    assert (refused.value.code, refused.value.message) == ("403", "Personal access tokens cannot call GET /key/info")
+    assert failure_hook.await_args.kwargs["user_api_key_dict"].api_key == proxy_utils.hash_token(secret)
+    assert secret not in repr(failure_hook.await_args)
+
+
+@pytest.mark.parametrize(("prefix", "token_store_reads"), [("sk-", 0), ("sk-pat-", 1)], ids=["key", "token_shaped"])
+async def test_an_unknown_key_gets_the_virtual_key_refusal_and_only_a_token_shaped_one_reads_the_token_store(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, prefix: str, token_store_reads: int
+) -> None:
+    _, _, _, database = await _proxy_holding_an_admins_token(monkeypatch)
+    with pytest.raises(ProxyException) as refused:
+        await _authenticate_with_bearer(_token_request("GET", "/v1/models"), prefix + os.urandom(24).hex())
+    assert (refused.value.code, refused.value.type) == ("401", ProxyErrorTypes.token_not_found_in_db)
+    assert database.table.finds == token_store_reads

@@ -562,6 +562,7 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # lega
     user_api_key_auth_realtime_websocket,
     user_api_key_auth_websocket,
 )
+from litellm.proxy.auth.v2.bridge import TOKEN_CACHE as PERSONAL_ACCESS_TOKEN_CACHE
 from litellm.proxy.batches_endpoints.endpoints import router as batches_router
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 
@@ -9039,6 +9040,7 @@ class ProxyConfig:
                     mcp_state_cache.in_memory_cache,
                     jwks_cache.in_memory_cache,
                     ui_settings_cache.in_memory_cache,
+                    PERSONAL_ACCESS_TOKEN_CACHE,
                 ),
                 on_eviction=(user_api_key_cache.void_lease,),
             ),
