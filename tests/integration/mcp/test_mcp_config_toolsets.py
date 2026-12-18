@@ -1,3 +1,4 @@
+import json
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -6,6 +7,7 @@ from itertools import product
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, gateway_from_environment, object_value, string_value
@@ -14,6 +16,8 @@ from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool
 from integration._support.mcp_grants import create_toolset
 from integration._support.process import owned_proxy_process
 from integration._support.redis_process import owned_redis
+from integration._support.wire import wire_server
+from integration.mcp.test_mcp_llm_endpoints import AUTO, _fixed_turn, _model_double, _tool_names
 
 CONFIG_A: Final = "cfgts_a"
 CONFIG_B: Final = "cfgts_b"
@@ -365,3 +369,47 @@ def test_a_database_fault_denies_a_team_mixing_config_and_database_toolsets_unti
         assert recovered == (200, (f"{CONFIG_A}-add", f"{CONFIG_B}-multiply", f"{DB_SERVER_ALIAS}-add")), recovered
         assert served.ok and served.text == "9", served.raw
         assert len(tool_calls(rig.database_peer.drain())) == 1
+
+
+def test_the_llm_gateway_offers_a_config_toolset_by_name_and_never_runs_a_tool_outside_it(rig: Rig) -> None:
+    with wire_server(_model_double(_fixed_turn(f"{CONFIG_A}-add"))) as wire, rig.gateway.scenario() as scenario:
+        model: Final = scenario.model(model="openai/responses/gpt-4o-mini", api_base=wire.url + "/v1")
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [PINNED_ID]})
+        rig.first.drain()
+
+        response: Final = rig.gateway.client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "input": "add", "tools": [{**AUTO, "server_url": "litellm_proxy/mcp/incident"}]},
+            timeout=90,
+        )
+        offered: Final = tuple(
+            _tool_names(json.loads(request.body)) for request in wire.drain() if request.method == "POST"
+        )
+
+        assert offered and all(names == (f"{CONFIG_A}-multiply",) for names in offered), (offered, response.text)
+        assert tool_calls(rig.first.drain()) == (), response.text
+
+
+def _rest_call(rig: Rig, key: str, server_id: str, name: str) -> httpx.Response:
+    return rig.gateway.request(
+        "POST", "/mcp-rest/tools/call", {"server_id": server_id, "name": name, "arguments": ADD}, key=key
+    )
+
+
+def test_the_rest_routes_list_and_call_only_the_tools_of_a_config_toolset_named_in_the_request(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"mcp_toolsets": [PINNED_ID]})
+        first_id: Final = _config_server_id(rig, CONFIG_A)
+        rig.first.drain()
+
+        listed: Final = rig.gateway.request("GET", "/mcp-rest/tools/list", key=key, params={"toolset_name": "incident"})
+        served: Final = _rest_call(rig, key, first_id, f"{CONFIG_A}-multiply")
+        refused: Final = _rest_call(rig, key, first_id, f"{CONFIG_A}-add")
+
+        assert listed.status_code == 200, listed.text
+        assert [(tool["mcp_info"]["server_id"], tool["name"]) for tool in listed.json()["tools"]] == [
+            (first_id, "multiply")
+        ], listed.text
+        assert served.status_code == 200 and not refused.is_success, (served.text, refused.text)
+        assert [call["body"]["params"]["name"] for call in tool_calls(rig.first.drain())] == ["multiply"]
