@@ -49,7 +49,7 @@ def migrated_credentials(unseeded_database: None) -> None:
         )
 
 
-_ADMIN: Final = CredentialScope("alice", "red", "red")
+_ADMIN: Final = CredentialScope("alice", "red", "red", "north")
 _MEMBER: Final = CredentialScope("bob", "red")
 _PUBLISHER: Final = CredentialScope("alice", "red", "red", "north", "north")
 _COLLEAGUE: Final = CredentialScope("carol", "green", None, "north")
@@ -276,7 +276,7 @@ async def test_scoped_credentials_are_isolated_from_global_reads_and_writes(clie
     assert await store.update_by_name("openai-prod", {"display_name": "new"})
     assert await store.delete_by_name("openai-prod")
     await db.execute_raw('DELETE FROM "LiteLLM_UserTable"')
-    assert [row.id for row in await store.eligible(_ADMIN, None)] == [team]
+    assert {row.id for row in await store.eligible(_ADMIN, None)} == {team, organization}
 
 
 async def test_global_reencryption_preserves_a_concurrent_rotation(client_db: PrismaClient) -> None:
@@ -320,8 +320,11 @@ async def test_scoped_token_survives_key_migrations_outside_the_legacy_registry_
 def test_database_rejects_mixed_ownership_and_legacy_visible_values() -> None:
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
         owners: Final = ("user_id = 'alice', team_id = 'red'", "user_id = 'alice'", "organization_id = 'north'")
-        expiring: Final = """organization_id = 'north', credential_b64 = 'encrypted', credential_values = '{}',
-            expires_at = now(), credential_info = '{"kind": "exchange", "session_id": "chat"}'"""
-        for invalid in (*owners, "credential_b64 = 'encrypted'", expiring):
+        scoped_row: Final = "organization_id = 'north', credential_b64 = 'encrypted', credential_values = '{}'"
+        two_owners: Final = f"""{scoped_row}, team_id = 'red', credential_info = '{{"kind": "exchange"}}'"""
+        expiring: Final = (
+            f"""{scoped_row}, expires_at = now(), credential_info = '{{"kind": "exchange", "session_id": "s"}}'"""
+        )
+        for invalid in (*owners, "credential_b64 = 'encrypted'", two_owners, expiring):
             with pytest.raises(psycopg.errors.CheckViolation):
                 db.execute(f'UPDATE "LiteLLM_CredentialsTable" SET {invalid}')
