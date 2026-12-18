@@ -9,6 +9,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
 
@@ -366,8 +367,14 @@ def no_retry_headers_for_attribute_errors(exc: BaseException, answered_status: i
     return MappingProxyType({})
 
 
+def _answered_status(exc: BaseException) -> int:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    return error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 def caller_content_item_error(exc: BaseException, request: Mapping[str, object]) -> BadRequestError | None:
-    if error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR) < status.HTTP_500_INTERNAL_SERVER_ERROR:
+    if _answered_status(exc) < status.HTTP_500_INTERNAL_SERVER_ERROR:
         return None
     requested_model: Final = request.get("model")
     model: Final = requested_model if isinstance(requested_model, str) else None

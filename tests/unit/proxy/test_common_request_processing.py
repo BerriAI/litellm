@@ -5564,6 +5564,42 @@ class TestHandleLLMApiExceptionDictDetail:
         proxy_exc: Final = await self._invoke(limited, data=data)
         assert proxy_exc.code == "429"
 
+    async def test_a_callback_503_raised_while_handling_a_content_item_crash_answers_400_naming_it(self) -> None:
+        item: Final = "Say hi"
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [item]}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        unavailable: Final = HTTPException(status_code=503, detail="guardrail unavailable")
+        unavailable.__context__ = crash.value
+        proxy_exc: Final = await self._invoke(unavailable, data=data)
+        assert proxy_exc.code == "400"
+        assert "messages[0].content[0]" in proxy_exc.message
+
+    async def test_an_httpx_429_raised_while_handling_a_content_item_crash_keeps_its_429(self) -> None:
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        item: Final = "Say hi"
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        request: Final = httpx.Request("POST", "http://guardrail.invalid/check")
+        limited: Final = httpx.HTTPStatusError(
+            "slow down", request=request, response=httpx.Response(429, request=request, text="slow down")
+        )
+        limited.__context__ = crash.value
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [item]}]}
+        )
+        proxy_logging_obj: Final = MagicMock()
+        proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+        with pytest.raises(HTTPException) as answered:
+            await processor._handle_llm_api_exception(
+                e=limited,
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        assert answered.value.status_code == 429
+
     async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
         exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
         exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
