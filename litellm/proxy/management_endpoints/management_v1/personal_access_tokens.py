@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.auth.v2.bridge import evict
 from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget, parse_grants, store_grants
@@ -118,8 +118,10 @@ async def create_personal_access_token(
     """
     if caller.user_id is None:
         raise _problem(400, "caller-has-no-user", "Caller has no user", "This credential is not bound to a user.")
-    enforce_personal_key_generation_policy(caller)
     duration: Final = upperbound_key_duration(data.duration)
+    await enforce_personal_key_generation_policy(
+        caller, GenerateKeyRequest(user_id=caller.user_id, key_alias=data.name, duration=duration)
+    )
     secret: Final = mint()
     row: Final = await tokens.create(
         token_hash=hash_token(secret),

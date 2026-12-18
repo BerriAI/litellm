@@ -355,6 +355,38 @@ def test_a_token_whose_owner_was_deleted_is_refused(gateway: Gateway) -> None:
         )
 
 
+def test_a_deleted_owners_token_is_deleted_and_stays_refused_when_a_user_is_created_with_the_same_id(
+    gateway: Gateway, peer: Gateway
+) -> None:
+    owner: Final = f"integration-{uuid.uuid4().hex}"
+    user: Final[dict[str, JsonValue]] = {"user_id": owner, "user_role": "internal_user", "auto_create_key": False}
+    with gateway.scenario() as scenario:
+        gateway.post("/user/new", user)
+        scenario.cleanups.callback(_delete_user_if_present, gateway, owner)
+        old: Final = _mint(gateway, scenario, string_value(gateway.post("/key/generate", {"user_id": owner})["key"]))
+        assert [_models(proxy, old.secret).status_code for proxy in (gateway, peer)] == [200, 200]
+
+        assert gateway.request("POST", "/user/delete", {"user_ids": [owner]}).status_code == 200
+        assert _token_rows(gateway, old.token_id) == []
+        gateway.post("/user/new", user)
+        new: Final = _mint(gateway, scenario, string_value(gateway.post("/key/generate", {"user_id": owner})["key"]))
+
+        gone: Final = _Error(
+            message=f"Authentication Error, User={owner} who owns this personal access token no longer exists.",
+            type="auth_error",
+            param=None,
+            code="401",
+        )
+        at_once: Final = _models(gateway, old.secret)
+        assert at_once.status_code == 401, at_once.text
+        assert _error(at_once) == gone
+        assert _error(_refused(peer, old.secret)) == gone
+        listed: Final = gateway.request("GET", TOKENS, params={"user_id": owner})
+        assert [entry["token_id"] for entry in listed.json()] == [new.token_id], listed.text
+        assert [_models(proxy, new.secret).status_code for proxy in (gateway, peer)] == [200, 200]
+        assert [_models(proxy, old.secret).status_code for proxy in (gateway, peer)] == [401, 401]
+
+
 def test_a_token_whose_owner_carries_the_scim_deactivation_mark_is_refused(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         owner: Final = scenario.user(user_role="internal_user")
@@ -400,15 +432,23 @@ def test_a_view_only_user_cannot_create_a_token_or_a_key(gateway: Gateway) -> No
         assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (viewer,)) == []
 
 
-def test_the_personal_key_policy_and_the_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:
+def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:
     base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     litellm_settings: Final = base["litellm_settings"]
-    assert isinstance(litellm_settings, dict)
+    general_settings: Final = base["general_settings"]
+    assert isinstance(litellm_settings, dict) and isinstance(general_settings, dict)
+    refused_name: Final = f"integration-refused-{uuid.uuid4().hex}"
+    hook_message: Final = "This key name is refused by the operator hook"
+    (tmp_path / "key_generation_hook.py").write_text(
+        "async def refuse_one_name(data):\n"
+        f"    return {{'decision': data.key_alias != {refused_name!r}, 'message': {hook_message!r}}}\n"
+    )
     config: Final = tmp_path / "personal-key-policy.yaml"
     config.write_text(
         yaml.safe_dump(
             {
                 **base,
+                "general_settings": {**general_settings, "custom_key_generate": "key_generation_hook.refuse_one_name"},
                 "litellm_settings": {
                     **litellm_settings,
                     "key_generation_settings": {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
@@ -418,6 +458,21 @@ def test_the_personal_key_policy_and_the_duration_cap_govern_token_creation(gate
         )
     )
     with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        admin_key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        hook_refused: Final = (
+            owned.request("POST", "/key/generate", {"key_alias": refused_name}, key=admin_key),
+            owned.request(
+                "POST", "/key/service-account/generate", {"team_id": scenario.team(), "key_alias": refused_name}
+            ),
+            owned.request("POST", TOKENS, {"name": refused_name, "scopes": list(ALL_SCOPES)}, key=admin_key),
+        )
+        assert [(response.status_code, hook_message in response.text) for response in hook_refused] == [
+            (403, True),
+            (403, True),
+            (403, True),
+        ], hook_refused[2].text
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE name=%s', (refused_name,)) == []
+
         member: Final = scenario.user(user_role="internal_user")
         member_key: Final = scenario.key(user_id=member)
         refused_key: Final = owned.request("POST", "/key/generate", {}, key=member_key)
@@ -426,7 +481,6 @@ def test_the_personal_key_policy_and_the_duration_cap_govern_token_creation(gate
         assert "Personal key creation has been restricted by admin" in refused_token.text
         assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
 
-        admin_key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
         over_the_cap: Final = _create(owned, admin_key, duration="2h")
         assert over_the_cap.status_code == 400, over_the_cap.text
         before: Final = datetime.now(timezone.utc)

@@ -20,6 +20,7 @@ from litellm.proxy.auth.v2.token import mint
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRow
 
 NOW: Final = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+TOKEN_CREATED: Final = NOW - timedelta(days=1)
 OWN_INFERENCE: Final[JsonValue] = [{"action": "inference.invoke", "target": {"user_id": "owner"}}]
 
 
@@ -33,7 +34,7 @@ def _row(
         user_id="owner",
         grants=grants,
         expires_at=expires_at,
-        created_at=NOW - timedelta(days=1),
+        created_at=TOKEN_CREATED,
     )
 
 
@@ -93,6 +94,26 @@ async def test_a_token_whose_owner_has_no_row_is_refused_as_owner_gone() -> None
     secret: Final = mint()
     store: Final = _Store((_row(secret),), {})
     assert await authenticate(secret, tokens=store.token, owners=store.owner, now=NOW) == OwnerGone(user_id="owner")
+
+
+@pytest.mark.parametrize(
+    ("owner_created_at", "refused"),
+    [
+        (TOKEN_CREATED + timedelta(microseconds=1), True),
+        (TOKEN_CREATED, False),
+        (TOKEN_CREATED - timedelta(days=30), False),
+        (None, False),
+    ],
+    ids=["owner_row_newer_than_the_token", "same_instant", "owner_row_older", "owner_row_without_a_creation_time"],
+)
+async def test_a_token_older_than_its_owners_row_belongs_to_an_earlier_user_and_is_refused_as_owner_gone(
+    owner_created_at: datetime | None, refused: bool
+) -> None:
+    secret: Final = mint()
+    store: Final = _Store((_row(secret),), {"owner": LiteLLM_UserTable(user_id="owner", created_at=owner_created_at)})
+    outcome: Final = await authenticate(secret, tokens=store.token, owners=store.owner, now=NOW)
+    assert (outcome == OwnerGone(user_id="owner")) is refused
+    assert isinstance(outcome, Authenticated) is not refused
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth, hash_token
+from litellm.proxy import proxy_server
+from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth, hash_token
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.auth.v2.authentication import Authenticated, authenticate
 from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget
@@ -157,6 +158,45 @@ def test_a_policy_that_restricts_only_team_keys_leaves_token_creation_open(monke
     assert (
         _client(ALICE, TokenDatabase()).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 201
     )
+
+
+def test_a_required_key_param_refuses_a_token_that_does_not_carry_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"required_params": ["key_alias", "duration"]}}
+    )
+    database: Final = TokenDatabase()
+    client: Final = _client(ALICE, database)
+    unbounded: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert (unbounded.status_code, unbounded.json()) == (400, {"detail": "Required param duration not in data"})
+    assert database.table.records == ()
+    bounded: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30d"})
+    assert bounded.status_code == 201, bounded.text
+    monkeypatch.setattr(litellm, "key_generation_settings", {"personal_key_generation": {"required_params": ["tags"]}})
+    untagged: Final = client.post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES, "duration": "30d"})
+    assert (untagged.status_code, untagged.json()) == (400, {"detail": "Required param tags not in data"})
+    assert tuple(record.name for record in database.table.records) == ("laptop",)
+
+
+def test_the_operators_key_generate_hook_decides_on_the_personal_key_a_token_stands_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def only_alices_one_hour_laptop_key(data: GenerateKeyRequest) -> Mapping[str, object]:
+        return {
+            "decision": (data.user_id, data.key_alias, data.duration) == ("alice", "laptop", "1h"),
+            "message": "Only alice's one hour laptop key may be created",
+        }
+
+    monkeypatch.setattr(proxy_server, "user_custom_key_generate", only_alices_one_hour_laptop_key)
+    monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
+    database: Final = TokenDatabase()
+    refused: Final = _client(ALICE, database).post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES})
+    assert (refused.status_code, refused.json()) == (403, {"detail": "Only alice's one hour laptop key may be created"})
+    assert _client(BOB, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES}).status_code == 403
+    shorter: Final = {"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"}
+    assert _client(ALICE, database).post(TOKENS, json=shorter).status_code == 403
+    assert database.table.records == ()
+    allowed: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert allowed.status_code == 201, allowed.text
 
 
 def test_a_token_expires_after_the_duration_it_asked_for() -> None:

@@ -491,6 +491,21 @@ def _custom_key_generate_hook(
     return hooks.user_custom_key_generate
 
 
+async def _run_custom_key_generate_hook(hooks: _CustomKeyHooksModule, data: GenerateKeyRequest) -> None:
+    custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = _custom_key_generate_hook(
+        hooks
+    )
+    if custom_key_generate_hook is not None:
+        if inspect.iscoroutinefunction(custom_key_generate_hook):
+            result: Final = await custom_key_generate_hook(data)
+        else:
+            raise ValueError("user_custom_key_generate must be a coroutine")
+        decision: Final = result.get("decision", True)
+        message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
+        if not decision:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+
+
 def _custom_key_update_hook(
     hooks: _CustomKeyHooksModule,
 ) -> Callable[..., Awaitable[Mapping[str, object]]] | None:
@@ -938,13 +953,6 @@ def _personal_key_membership_check(
     return True
 
 
-def enforce_personal_key_generation_policy(user_api_key_dict: UserAPIKeyAuth) -> None:
-    """Raises the 400 `/key/generate` gives a caller whose role `personal_key_generation` does not allow."""
-    settings: Final = litellm.key_generation_settings
-    if settings is not None:
-        _personal_key_membership_check(user_api_key_dict, settings.get("personal_key_generation"))
-
-
 def _object_permission_to_dict(
     object_permission: LiteLLM_ObjectPermissionBase | None,
 ) -> ObjectPermissionDict | None:
@@ -979,6 +987,15 @@ def _personal_key_generation_check(user_api_key_dict: UserAPIKeyAuth, data: Gene
     )
 
     return True
+
+
+async def enforce_personal_key_generation_policy(user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest) -> None:
+    """Refuses a personal key request the way `/key/generate` does, with the 403 of the operator's
+    `custom_key_generate` hook or the 400 of `key_generation_settings.personal_key_generation`."""
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    await _run_custom_key_generate_hook(proxy_server, data)
+    _personal_key_generation_check(user_api_key_dict=user_api_key_dict, data=data)
 
 
 def key_generation_check(
@@ -2954,18 +2971,7 @@ async def generate_key_fn(
             )
         _validate_soft_budget_value(data.soft_budget)
 
-        custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = (
-            _custom_key_generate_hook(proxy_server)
-        )
-        if custom_key_generate_hook is not None:
-            if inspect.iscoroutinefunction(custom_key_generate_hook):
-                result: Final = await custom_key_generate_hook(data)
-            else:
-                raise ValueError("user_custom_key_generate must be a coroutine")
-            decision: Final = result.get("decision", True)
-            message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
-            if not decision:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+        await _run_custom_key_generate_hook(proxy_server, data)
 
         _check_allowed_routes_caller_permission(
             allowed_routes=data.allowed_routes,
@@ -3170,18 +3176,7 @@ async def generate_service_account_key_fn(
 
     verbose_proxy_logger.debug("entered /key/generate")
 
-    custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = _custom_key_generate_hook(
-        proxy_server
-    )
-    if custom_key_generate_hook is not None:
-        if inspect.iscoroutinefunction(custom_key_generate_hook):
-            result: Final = await custom_key_generate_hook(data)
-        else:
-            raise ValueError("user_custom_key_generate must be a coroutine")
-        decision: Final = result.get("decision", True)
-        message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
-        if not decision:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+    await _run_custom_key_generate_hook(proxy_server, data)
     team_table: LiteLLM_TeamTableCachedObj | None = None
     if data.team_id is not None:
         try:

@@ -62,6 +62,11 @@ TokenLookup: TypeAlias = Callable[[str], Awaitable[PersonalAccessTokenRow | None
 OwnerLookup: TypeAlias = Callable[[str], Awaitable[LiteLLM_UserTable | None]]
 
 
+def _predates(token: PersonalAccessTokenRow, owner: LiteLLM_UserTable) -> bool:
+    """A token older than its owner's row was minted for an earlier user with that id."""
+    return owner.created_at is not None and owner.created_at > token.created_at
+
+
 async def authenticate(secret: str, *, tokens: TokenLookup, owners: OwnerLookup, now: datetime) -> Authentication:
     token: Final = await tokens(hash_token(secret))
     if token is None:
@@ -69,7 +74,7 @@ async def authenticate(secret: str, *, tokens: TokenLookup, owners: OwnerLookup,
     if token.expires_at is not None and token.expires_at <= now:
         return Expired(expires_at=token.expires_at, now=now)
     owner: Final = await owners(token.user_id)
-    if owner is None:
+    if owner is None or _predates(token, owner):
         return OwnerGone(user_id=token.user_id)
     if deactivated(owner):
         return OwnerDeactivated(user_id=token.user_id)
