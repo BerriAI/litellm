@@ -139380,5 +139380,50 @@
         "supports_audio_output": true,
         "supports_function_calling": true,
         "supports_video_input": true
+    },
+    "runwayml/seedance2_6": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 32/72/117 credits per second at 720p/1080p/4K @ $0.01 per credit; input and reference video billed additionally at 16/36/61 credits per input second and the 128 credit minimum per generation are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.32,
+        "output_cost_per_second_1080p": 0.72,
+        "output_cost_per_second_4k": 1.17,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/krea_image_3": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"6 credits per image (any ratio, thinking mode or variant) @ $0.01 per credit = $0.06 per image"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
+    },
+    "runwayml/fish_s2_1_pro": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "runwayml/fish_drama_3": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
     }
 }
