@@ -1025,30 +1025,27 @@ def test_thinking_and_reasoning_effort_conflict_rejected():
         )
 
 
-def test_transform_messages_helper_rejects_file_blocks():
-    config = FireworksAIConfig()
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "file",
-                    "file": {
-                        "file_data": "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK",
-                        "filename": "tiny.pdf",
-                    },
-                },
-                {"type": "text", "text": "Describe this"},
-            ],
-        }
-    ]
+_TINY_PDF_FILE_BLOCK: Final = {
+    "type": "file",
+    "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK", "filename": "tiny.pdf"},
+}
 
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "user", "content": [_TINY_PDF_FILE_BLOCK, {"type": "text", "text": "Describe this"}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": [_TINY_PDF_FILE_BLOCK]},
+    ],
+    ids=["user", "tool"],
+)
+def test_transform_messages_helper_rejects_file_blocks(message):
     with pytest.raises(
         litellm.BadRequestError,
         match="Fireworks AI chat completions does not support file content blocks",
     ):
-        config._transform_messages_helper(
-            messages, model="accounts/fireworks/models/kimi-k2p6", litellm_params={}
+        FireworksAIConfig()._transform_messages_helper(
+            [message], model="accounts/fireworks/models/kimi-k2p6", litellm_params={}
         )
 
 

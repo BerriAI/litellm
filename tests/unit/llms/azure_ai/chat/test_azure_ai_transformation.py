@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     get_model_cost_map,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_MEDIA_BOUNDARY
 from litellm.llms.azure_ai.azure_model_router.transformation import (
     AzureModelRouterConfig,
 )
@@ -2474,6 +2475,55 @@ def test_azure_ai_reshapes_breakpoints_for_foundry_only_under_drop_params(
     )
 
     assert request["messages"][0]["content"] == [wire_part]
+
+
+def test_azure_ai_moves_a_tool_result_pdf_into_a_user_turn_and_keeps_its_image_in_the_tool_turn():
+    read_text: Final = {"type": "text", "text": "PDF file read: report.pdf"}
+    image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+    pdf_part: Final = {
+        "type": "file",
+        "file": {"filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQK"},
+    }
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="Llama-3.3-70B-Instruct",
+        messages=[
+            {"role": "user", "content": "What does report.pdf say?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [read_text, image_part, pdf_part]},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][2:] == [
+        {"role": "tool", "tool_call_id": "call_1", "content": [read_text, image_part]},
+        {"role": "user", "content": [{"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY}, pdf_part]},
+    ]
+
+
+def test_azure_ai_moves_no_user_turn_for_a_tool_result_text_file():
+    text_file_part: Final = {
+        "type": "file",
+        "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,UEVMSUNBTi00Mg=="},
+    }
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="Llama-3.3-70B-Instruct",
+        messages=[
+            {"role": "user", "content": "What does notes.txt say?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [text_file_part]},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["user", "assistant", "tool"]
 
 
 def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
