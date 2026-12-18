@@ -3343,7 +3343,7 @@ def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mo
         model="databricks/databricks-meta-llama-3-3-70b-instruct",
         messages=[{"role": "user", "content": "What is the weather in Paris?"}],
         api_base="https://example.databricks.test/serving-endpoints",
-        api_key="fake-databricks-api-key",
+        api_key="<API_KEY>",
         num_retries=0,
         tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
     )
