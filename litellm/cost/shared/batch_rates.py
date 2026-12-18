@@ -72,13 +72,17 @@ def derived_batch_rates(row: Mapping[str, object], *, input_rate_is_set: bool = 
     A row with no batch input rate bills every input token kind at the discount, audio at the text rate and a cache
     read it has no rate for at zero. A row with one keeps its standard cache rates and discounts only audio, and
     ``input_rate_is_set`` says a long-context batch input rate of the row is the one in force. A row whose
-    token rates are all zero carries none, since ``get_model_info`` fills an unpriced row's rates with zero"""
+    token rates, batch ones included, are all zero carries none, since ``get_model_info`` fills an unpriced row's rates with zero"""
     derived: Final = {
         **(_set_input_rates(row) if input_rate_is_set else _input_rates(row)),
         **_discounted(row, (_OUTPUT, _OUTPUT_IMAGE)),
     }
     is_priced: Final = any(
-        (*(_rate(row, field) for field in (_INPUT, _OUTPUT)), *(rate.rate for rate in derived.values()))
+        (
+            *(_rate(row, field) for field in (_INPUT, _OUTPUT)),
+            *(rate.rate for rate in derived.values()),
+            *(value for field, value in row.items() if field.endswith(_SUFFIX) and isinstance(value, (int, float))),
+        )
     )
     return MappingProxyType(derived if is_priced else {})
 

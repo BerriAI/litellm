@@ -75,7 +75,11 @@ def test_a_batch_bills_the_batch_rates_already_written_on_the_row() -> None:
     [
         pytest.param({"output_cost_per_token": OUTPUT}, {"output_cost_per_token_batches"}, id="output-only"),
         pytest.param(
-            {"input_cost_per_token": INPUT, "input_cost_per_token_batches": INPUT * 0.8, "output_cost_per_token": OUTPUT},
+            {
+                "input_cost_per_token": INPUT,
+                "input_cost_per_token_batches": INPUT * 0.8,
+                "output_cost_per_token": OUTPUT,
+            },
             {"output_cost_per_token_batches"},
             id="input-batch-rate-set",
         ),
@@ -141,6 +145,34 @@ def test_a_row_priced_at_zero_carries_no_batch_rates() -> None:
     row: Final[ModelInfo] = {"input_cost_per_token": 0, "output_cost_per_token": 0}
 
     assert with_batch_rates(row) == row
+
+
+@pytest.mark.parametrize(
+    ("batch_rates", "billed"),
+    [
+        pytest.param({"input_cost_per_token_batches": 0.001}, 700 * 0.001, id="free-audio-beside-a-batch-input-rate"),
+        pytest.param({"input_cost_per_audio_token_batches": 0.002}, 300 * 0.002, id="batch-audio-rate-alone"),
+    ],
+)
+def test_a_row_free_at_standard_rates_bills_the_batch_rates_it_sets(batch_rates: ModelInfo, billed: float) -> None:
+    row: Final[ModelInfo] = {
+        "input_cost_per_token": 0,
+        "output_cost_per_token": 0,
+        "input_cost_per_audio_token": 0,
+        **batch_rates,
+    }
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=0,
+        total_tokens=1000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=300, text_tokens=700),
+    )
+
+    prompt_cost, _ = batch_cost_calculator(
+        usage=usage, model="acme-unlisted-model", custom_llm_provider="openai", model_info=row
+    )
+
+    assert prompt_cost == pytest.approx(billed)
 
 
 def test_get_model_info_cache_info_counts_the_lookups_get_model_info_serves() -> None:

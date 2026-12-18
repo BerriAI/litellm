@@ -724,9 +724,8 @@ def batch_pricing_model_info(
             if deployment_model
             else custom_llm_provider
         )
-        return litellm.get_model_info(
-            model=priced_base_model,
-            custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
+        return litellm.utils.get_model_info_for_call(
+            priced_base_model, base_model_pricing_provider(priced_base_model, provider) or provider, None, None
         )
     except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
         return _published_pricing(priced_base_model)
