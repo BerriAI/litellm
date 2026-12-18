@@ -120,7 +120,7 @@ def test_a_keyword_added_to_the_configured_list_after_startup_is_banned(monkeypa
     keywords: Final = ["badword"]
     monkeypatch.setattr(litellm, "banned_keywords_list", keywords)
     hook: Final = ENTERPRISE_BannedKeywords()
-    keywords.append("later")
+    keywords.append("later")  # rebind-ok: the keyword has to be added after the hook is built
 
     with pytest.raises(HTTPException) as blocked:
         hook.test_violation("this has later in it")
