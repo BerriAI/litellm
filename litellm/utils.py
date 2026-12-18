@@ -1614,7 +1614,7 @@ def function_setup(
                 removed_async_items: list[int] = []
                 for index, callback in enumerate(litellm.input_callback):
                     if coroutine_checker.is_async_callable(callback):
-                        litellm._async_input_callback.append(callback)
+                        litellm.logging_callback_manager.add_litellm_input_callback(callback)
                         removed_async_items.append(index)
 
                 # Pop the async items from input_callback in reverse order to avoid index issues
