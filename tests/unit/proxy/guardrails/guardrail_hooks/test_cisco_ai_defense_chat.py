@@ -2122,6 +2122,192 @@ class TestCiscoAIDefenseToolDefinitions:
         assert data["tools"] is original_tools
 
 
+_CARD: Final = "4111 1111 1111 1111"
+_ENVIRONMENT: Final = "# Environment\nPrimary working directory: /repo"
+
+
+def _claude_code_turn(prompt: str) -> dict:
+    return {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            {"role": "system", "content": _ENVIRONMENT},
+        ]
+    }
+
+
+async def _mask_card_in_sent_messages(**kwargs: Any) -> Response:
+    sent: Final = kwargs["json"]["messages"]
+    return _redact_response(
+        sanitized_messages=[
+            {**message, "content": message["content"].replace(_CARD, "[REDACTED]")}
+            for message in sent
+        ]
+    )
+
+
+class TestCiscoAIDefenseInstructionOrder:
+
+    @pytest.mark.parametrize(
+        "data,call_type,expected",
+        [
+            pytest.param(
+                _claude_code_turn("hi"),
+                "anthropic_messages",
+                [
+                    {"role": "system", "content": _ENVIRONMENT},
+                    {"role": "user", "content": "hi"},
+                ],
+                id="claude-code-trailing-system",
+            ),
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "system", "content": "rules"},
+                        {"role": "user", "content": "first"},
+                        {"role": "assistant", "content": "answer"},
+                        {"role": "developer", "content": "late note"},
+                        {"role": "user", "content": "second"},
+                        {"role": "system", "content": "reminder"},
+                    ]
+                },
+                "completion",
+                [
+                    {"role": "system", "content": "rules"},
+                    {"role": "developer", "content": "late note"},
+                    {"role": "system", "content": "reminder"},
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "user", "content": "second"},
+                ],
+                id="chat-mid-and-trailing-instructions",
+            ),
+            pytest.param(
+                {
+                    "instructions": "be brief",
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hi"}],
+                        },
+                        {
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": "late note"}],
+                        },
+                    ],
+                },
+                "completion",
+                [
+                    {"role": "system", "content": "be brief"},
+                    {"role": "developer", "content": "late note"},
+                    {"role": "user", "content": "hi"},
+                ],
+                id="responses-trailing-developer",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_pre_call_sends_instructions_before_the_conversation(
+        self, data, call_type, expected
+    ):
+        g: Final = _make_guardrail(event_hook="pre_call")
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type=call_type,
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"] == expected
+
+    @pytest.mark.parametrize(
+        "data,masked",
+        [
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": f"card {_CARD}"},
+                        {"role": "system", "content": _ENVIRONMENT},
+                    ]
+                },
+                {
+                    "messages": [
+                        {"role": "user", "content": "card [REDACTED]"},
+                        {"role": "system", "content": _ENVIRONMENT},
+                    ]
+                },
+                id="chat-messages",
+            ),
+            pytest.param(
+                {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": f"card {_CARD}"}],
+                        },
+                        {
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": "late note"}],
+                        },
+                    ]
+                },
+                {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "card [REDACTED]"}],
+                        },
+                        {
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": "late note"}],
+                        },
+                    ]
+                },
+                id="responses-input",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_writes_sanitized_messages_back_in_request_order(
+        self, data, masked
+    ):
+        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        post_mock: Final = AsyncMock(side_effect=_mask_card_in_sent_messages)
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
+        assert {key: data[key] for key in masked} == masked
+
+    @pytest.mark.asyncio
+    async def test_mask_reply_that_cannot_be_mapped_back_blocks(self):
+        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
+        data: Final = _claude_code_turn(f"card {_CARD}")
+        cisco_resp: Final = _redact_response(
+            sanitized_messages=[{"role": "user", "content": "card [REDACTED]"}]
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="anthropic_messages",
+                )
+
+        assert exc.value.status_code == 400
+        assert data["messages"] == _claude_code_turn(f"card {_CARD}")["messages"]
+
+
 class TestCiscoAIDefenseTextCompletionOutputBypass:
 
     @pytest.mark.asyncio

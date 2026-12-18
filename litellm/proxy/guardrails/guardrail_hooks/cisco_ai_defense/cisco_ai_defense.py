@@ -106,6 +106,7 @@ class _ScanContext:
 
     surface: str
     direction: str
+    message_order: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,7 +799,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
-        payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
+        message_order: Final = self._instructions_first_order(messages)
+        payload: Final = self._build_chat_payload(
+            [messages[index] for index in message_order], request_data, user_api_key_dict
+        )
         start_time: Final = datetime.now()
         try:
             inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
@@ -818,7 +822,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=_ScanContext(surface="chat", direction=direction, message_order=message_order),
             start_time=start_time,
             response_obj=response_obj,
         )
@@ -1402,7 +1406,15 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+            sanitized_messages: Final = verdict.sanitized_messages
+            if not sanitized_messages:
+                return self._redact_chat_input(request_data, verdict.sanitized_text, sanitized_messages)
+            positions: Final = self._conversation_positions(context.message_order, len(sanitized_messages))
+            if positions is None:
+                return False
+            return self._redact_chat_input(
+                request_data, verdict.sanitized_text, [sanitized_messages[position] for position in positions]
+            )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
@@ -1530,6 +1542,24 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for message in messages
             if not (isinstance(message, dict) and cls._is_instruction_role(message.get("role")))
         ]
+
+    @staticmethod
+    def _instructions_first_order(messages: Sequence[Mapping[str, str]]) -> tuple[int, ...]:
+        """AI Defense reads a conversation ending in a system message as a model response and skips prompt rules."""
+        return tuple(
+            sorted(
+                range(len(messages)),
+                key=lambda index: not CiscoAIDefenseGuardrail._is_instruction_role(messages[index].get("role")),
+            )
+        )
+
+    @staticmethod
+    def _conversation_positions(message_order: tuple[int, ...], reply_length: int) -> tuple[int, ...] | None:
+        if message_order == tuple(range(len(message_order))):
+            return tuple(range(reply_length))
+        if len(message_order) != reply_length:
+            return None
+        return tuple(sorted(range(reply_length), key=message_order.__getitem__))
 
     @staticmethod
     def _is_instruction_role(role: object) -> bool:
