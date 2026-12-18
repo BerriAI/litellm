@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
@@ -650,6 +650,7 @@ class LiteLLMAnthropicMessagesAdapter:
             "output_format",
             "output_config",
             "stop_sequences",
+            "service_tier",
         ]
 
     def _is_web_search_tool(self, tool: Mapping[str, object]) -> bool:
@@ -1756,6 +1757,8 @@ class LiteLLMAnthropicMessagesAdapter:
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
         )
+        if "service_tier" in anthropic_message_request and anthropic_message_request["service_tier"] is not None:
+            new_kwargs["service_tier"] = openai_service_tier(anthropic_message_request["service_tier"])
         self._copy_untranslated_anthropic_params(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,

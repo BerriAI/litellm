@@ -487,6 +487,7 @@ describe("Alerts", () => {
     renderWithProviders(<Alerts />);
     await user.click(await screen.findByRole("button", { name: "Manage alerts" }));
     const toggle = await screen.findByRole("switch", { name: "Prompt cache alerts" });
+    expect(within(screen.getByRole("dialog")).getByText("Beta")).toBeVisible();
     expect(toggle).not.toBeChecked();
     await user.click(toggle);
     await waitFor(() => expect(toggle).toBeChecked());
