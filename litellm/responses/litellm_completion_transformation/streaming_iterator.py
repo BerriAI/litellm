@@ -698,7 +698,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
-            final_args = fn_args or self._tool_args_by_call_id.get(call_id, "")
+            final_args = (
+                fn_args
+                or self._tool_args_by_call_id.get(call_id, "")
+                or ("" if is_custom_tool_call(fn_name, self._custom_tool_names) else "{}")
+            )
 
             # Emit delta events for arguments that weren't streamed yet
             # This handles cases where Bedrock sends the complete tool call at the end
