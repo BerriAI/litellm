@@ -1617,6 +1617,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines": [{"name": "spoofed"}],
         "_pipeline_managed_guardrails": ["evaded"],
         "_failover_excluded_ids": ["pinned-deployment"],
+        "litellm_previous_response_ids": ["forged-turn"],
         "safe_user_metadata": "kept",
     }
     data = {
@@ -1680,6 +1681,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines",
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
+        "litellm_previous_response_ids",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
@@ -8288,6 +8290,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         ("GitHubCopilotChat/0.74.0", None, {"drop_params": True}, True),
         ("relay/1.0 (forwarding GitHubCopilotChat/0.74.0)", None, {}, None),
         ("opencode/latest/2.4.4/cli", None, {}, True),
+        ("opencode/latest/2.4.4/cli", None, {"best_effort": False}, None),
         ("opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", None, {}, True),
         ("opencode/latest/2.4.4/cli", False, {}, False),
         ("opencode/latest/2.4.4/cli", None, {"drop_params": False}, None),

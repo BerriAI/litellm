@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.token_counter import (
     _resolve_exact_count,
     _stated_capability,
     calculate_img_tokens,
+    deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
     has_only_text_content,
@@ -4146,6 +4147,87 @@ def test_image_estimate_uses_model_resolution_and_detail(
     model: str, width: int, height: int, detail: str, expected: int
 ) -> None:
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
+
+
+# Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
+# https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (_png_data_url(1024, 768), 1405),
+        (_png_data_url(100, 100), 90),
+        (_png_data_url(4000, 4000), 3572),
+        ("https://example.com/photo.png", 90),
+        ("data:image/png;base64,AAAA", 3572),
+    ],
+    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url", "unreadable_inline"],
+)
+def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
+    assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
+
+
+def _jpeg_data_url_behind_metadata(width: int, height: int, segments: int, segment_bytes: int = 65_533) -> str:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (width, height)).save(output, format="JPEG")
+    jpeg: Final = output.getvalue()
+    decoy_frame: Final = b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10"
+    payload: Final = (decoy_frame + b"\0" * segment_bytes)[:segment_bytes]
+    metadata: Final = (b"\xff\xe1" + (segment_bytes + 2).to_bytes(2, "big") + payload) * segments
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + metadata + jpeg[2:]).decode()
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+def test_image_estimate_reads_a_jpeg_size_behind_large_metadata(model: str) -> None:
+    behind_metadata: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=16)
+    assert estimate_image_tokens(model, behind_metadata) == estimate_image_tokens(model, _png_data_url(1024, 768))
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+@pytest.mark.parametrize("length", [3, 21], ids=["after_start_marker", "after_second_marker"])
+def test_image_estimate_treats_a_jpeg_cut_off_at_a_marker_as_unreadable(model: str, length: int) -> None:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1024, 768)).save(output, format="JPEG")
+    truncated: Final = "data:image/jpeg;base64," + base64.b64encode(output.getvalue()[:length]).decode()
+    assert estimate_image_tokens(model, truncated) == estimate_image_tokens(model, "data:image/png;base64,AAAA")
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "voyage/voyage-multimodal-3.5"},
+        {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"},
+    ],
+    ids=["prefixed_model", "bare_model_with_provider"],
+)
+def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_names_its_provider(
+    litellm_params: dict[str, str],
+) -> None:
+    deployment: Final = {"model_name": "photos", "litellm_params": {**litellm_params, "api_key": "k"}}
+    photo: Final = [{"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}]
+    counted: Final = deployment_input_tokens(None, photo, (deployment,))(deployment)
+    assert 1405 <= counted < 1405 + 50
+
+
+def test_routing_admits_a_remote_voyage_image_under_a_deployment_tpm_main_admitted() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k", "tpm": 2000},
+    }
+    remote: Final = [{"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]}]
+    counted: Final = deployment_input_tokens(None, remote, (deployment,))(deployment)
+    assert 90 <= counted < 90 + 50
+
+
+def test_routing_counts_a_voyage_content_photo_by_its_pixels_beside_a_text_that_starts_with_data() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k"},
+    }
+    label: Final = "data: a label"
+    photo: Final = {"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}
+    label_only: Final = deployment_input_tokens(None, [label], (deployment,))(deployment)
+    counted: Final = deployment_input_tokens(None, [label, photo], (deployment,))(deployment)
+    assert 1405 <= counted - label_only < 1405 + 50
 
 
 # Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, Bedrock
