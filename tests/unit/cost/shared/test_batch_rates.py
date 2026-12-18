@@ -151,6 +151,7 @@ def test_a_row_priced_at_zero_carries_no_batch_rates() -> None:
     ("batch_rates", "billed"),
     [
         pytest.param({"input_cost_per_token_batches": 0.001}, 700 * 0.001, id="free-audio-beside-a-batch-input-rate"),
+        pytest.param({"input_cost_per_token_batches": "0.001"}, 700 * 0.001, id="batch-input-rate-read-as-a-string"),
         pytest.param({"input_cost_per_audio_token_batches": 0.002}, 300 * 0.002, id="batch-audio-rate-alone"),
     ],
 )

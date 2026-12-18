@@ -81,7 +81,7 @@ def derived_batch_rates(row: Mapping[str, object], *, input_rate_is_set: bool = 
         (
             *(_rate(row, field) for field in (_INPUT, _OUTPUT)),
             *(rate.rate for rate in derived.values()),
-            *(value for field, value in row.items() if field.endswith(_SUFFIX) and isinstance(value, (int, float))),
+            *(_rate(row, field) for field in row if field.endswith(_SUFFIX)),
         )
     )
     return MappingProxyType(derived if is_priced else {})
