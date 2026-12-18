@@ -8,7 +8,7 @@ the objects: billing reads the flat price fields, which `scheduled_pricing` and 
 
 import logging
 from collections.abc import Iterator, Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, get_args, get_origin
@@ -28,12 +28,15 @@ from litellm.cost.provider_config.vertex_ai import VertexAIProviderCostMapConfig
 verbose_logger: Final = logging.getLogger("LiteLLM")
 
 
+_NO_RENAMES: Final[Mapping[str, str]] = MappingProxyType({})
+
+
 @dataclass(frozen=True, slots=True)
 class RowConfigType:
     """One config object a row may carry: its typed class and the flat names of the keys it spells differently."""
 
     config: type[BaseModel]
-    renamed: Mapping[str, str] = MappingProxyType({})
+    renamed: Mapping[str, str] = field(default_factory=lambda: _NO_RENAMES)
 
     def flat_name(self, key: str) -> str:
         return self.renamed.get(key, key)
@@ -123,7 +126,7 @@ def _holds_a_price(annotation: object) -> bool:
 
 def price_keys(config: type[BaseModel]) -> frozenset[str]:
     """The keys of a config class that hold a price or a price multiplier."""
-    return frozenset(key for key, field in config.model_fields.items() if _holds_a_price(field.annotation))
+    return frozenset(key for key, declared in config.model_fields.items() if _holds_a_price(declared.annotation))
 
 
 _PRICE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
