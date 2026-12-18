@@ -5,7 +5,9 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
+from litellm.types.router import Deployment
 
 
 def _limit(max_parallel_requests: int = 1) -> MaxParallelRequestsLimit:
@@ -128,3 +130,37 @@ async def test_router_without_any_concurrency_setting_has_no_limit():
     )
 
     assert await _concurrent_outcomes(router, 20) == ["ok"] * 20
+
+
+def _deployment(max_parallel_requests: int | None) -> dict[str, object]:
+    return {
+        "model_name": "gpt-5.6",
+        "litellm_params": {"model": "openai/gpt-5.6", "api_key": "k", "max_parallel_requests": max_parallel_requests},
+        "model_info": {"id": "deployment-1"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_updated_max_parallel_requests_applies_to_a_deployment_that_already_served_requests():
+    router: Final = Router(model_list=[_deployment(1)], num_retries=0)
+    admitted: Final = [(await _concurrent_outcomes(router, 8)).count("ok")]
+
+    for updated_limit in (5, 2, None):
+        _ = router.apply(ChangeSet(upsert=[Deployment(**_deployment(updated_limit))]))
+        admitted.append((await _concurrent_outcomes(router, 8)).count("ok"))
+
+    assert admitted == [1, 5, 2, 8]
+
+
+@pytest.mark.asyncio
+async def test_lowered_max_parallel_requests_counts_the_requests_already_in_flight():
+    router: Final = Router(model_list=[_deployment(3)], num_retries=0)
+    in_flight: Final = asyncio.create_task(_concurrent_outcomes(router, 3))
+    await asyncio.sleep(0.1)
+
+    _ = router.apply(ChangeSet(upsert=[Deployment(**_deployment(1))]))
+    while_busy: Final = await _concurrent_outcomes(router, 1)
+
+    assert await in_flight == ["ok"] * 3
+    assert "max_parallel_requests=1" in while_busy[0]
+    assert await _concurrent_outcomes(router, 2) == ["ok", while_busy[0]]
