@@ -17914,6 +17914,7 @@ async def _fetch_team_access_group_models(
     access_group_ids: Sequence[str],
     prisma_client: PrismaClient,
 ) -> tuple[str, ...]:
+    import httpx
     from prisma.errors import PrismaError
 
     try:
@@ -17922,7 +17923,7 @@ async def _fetch_team_access_group_models(
             "access_group_id",
             access_group_ids,
         )
-    except PrismaError as e:
+    except (PrismaError, httpx.TransportError) as e:
         verbose_proxy_logger.warning(
             "Could not read access groups %s for team %s, so their models are left out of its model info: %s",
             access_group_ids,

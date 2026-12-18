@@ -385,7 +385,11 @@ def _route_deployment_ids(route: str, llm_router: Router | None, team_id: str | 
 def _team_route_lists_names_the_key_routes_miss(
     route: str, key_wildcard_patterns: Sequence[str], route_deployment_ids: Callable[[str], frozenset[object]]
 ) -> bool:
-    if route in key_wildcard_patterns or not _can_list_a_name_matching(route, key_wildcard_patterns):
+    if (
+        "*" in key_wildcard_patterns
+        or route in key_wildcard_patterns
+        or not _can_list_a_name_matching(route, key_wildcard_patterns)
+    ):
         return False
     deployment_ids: Final = route_deployment_ids(route)
     deployment_ids_key_routes_list: Final = frozenset[object]().union(
@@ -395,7 +399,7 @@ def _team_route_lists_names_the_key_routes_miss(
 
 
 _GRANTS_EVERY_MODEL: Final = frozenset(
-    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value, "*")
+    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
 )
 
 
@@ -410,8 +414,15 @@ def _intersect_key_and_team_models(
     expand_wildcard_routes: bool = True,
     model_access_groups: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str, ...]:
-    if not _GRANTS_EVERY_MODEL.isdisjoint(team_models):
-        return tuple(key_models)
+    expand: Final = functools.partial(
+        _expand_wildcard_models,
+        return_wildcard_routes=return_wildcard_routes,
+        llm_router=llm_router,
+        team_id=team_id,
+        expand_wildcard_routes=expand_wildcard_routes,
+    )
+    if "*" in team_models or not _GRANTS_EVERY_MODEL.isdisjoint(team_models):
+        return expand(key_models)
 
     effective_key_models: Final = tuple(
         model for model in key_models if model != SpecialModelNames.no_default_models.value
@@ -423,37 +434,25 @@ def _intersect_key_and_team_models(
         return ()
 
     if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
-        return effective_team_models
+        return expand(effective_team_models)
 
     team_wildcard_patterns: Final = tuple(model for model in effective_team_models if "*" in model)
     key_wildcard_patterns: Final = tuple(model for model in effective_key_models if "*" in model)
 
-    expanded_key_models: Final = _expand_wildcard_models(
-        effective_key_models,
-        return_wildcard_routes=return_wildcard_routes,
-        llm_router=llm_router,
-        team_id=team_id,
-        expand_wildcard_routes=expand_wildcard_routes,
-    )
+    expanded_key_models: Final = expand(effective_key_models)
     route_deployment_ids: Final = functools.cache(
         functools.partial(_route_deployment_ids, llm_router=llm_router, team_id=team_id)
     )
     expanded_team_models: Final = (
-        _expand_wildcard_models(
-            (
-                tuple(
-                    model
-                    for model in effective_team_models
-                    if "*" not in model
-                    or _team_route_lists_names_the_key_routes_miss(model, key_wildcard_patterns, route_deployment_ids)
-                )
-                if expand_wildcard_routes
-                else effective_team_models
-            ),
-            return_wildcard_routes=return_wildcard_routes,
-            llm_router=llm_router,
-            team_id=team_id,
-            expand_wildcard_routes=expand_wildcard_routes,
+        expand(
+            tuple(
+                model
+                for model in effective_team_models
+                if "*" not in model
+                or _team_route_lists_names_the_key_routes_miss(model, key_wildcard_patterns, route_deployment_ids)
+            )
+            if expand_wildcard_routes
+            else effective_team_models
         )
         if key_wildcard_patterns
         else effective_team_models
@@ -609,6 +608,9 @@ def get_complete_model_list(
             if model in model_access_groups:
                 model_access_groups_to_return.append(model)
         return model_access_groups_to_return
+
+    if key_models and team_models and expand_wildcard_routes:
+        return unique_models
 
     all_wildcard_models: Final = _get_wildcard_models(
         unique_models=unique_models,

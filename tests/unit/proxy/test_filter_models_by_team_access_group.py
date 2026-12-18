@@ -10,6 +10,7 @@ auth_checks.py:model_in_access_group().
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from prisma.errors import PrismaError
 
@@ -281,7 +282,11 @@ async def test_filter_resolves_unified_access_group_ids():
 
 
 @pytest.mark.asyncio
-async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_read(caplog):
+@pytest.mark.parametrize(
+    "database_error",
+    [PrismaError("database unavailable"), httpx.ReadTimeout("database read timed out")],
+)
+async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_read(caplog, database_error):
     model_a = _make_model("model-A", "id-a")
     model_b = _make_model("model-B", "id-b")
     all_models = [model_a, model_b]
@@ -297,7 +302,7 @@ async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_r
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
-    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=PrismaError("database unavailable"))
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=database_error)
     mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
     with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):

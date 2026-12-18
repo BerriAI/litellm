@@ -3300,11 +3300,13 @@ def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildca
         (["hosted_vllm/*"], ["hosted_vllm/*"]),
         (["hosted_vllm/qwen-*"], ["hosted_vllm/*"]),
         (["hosted_vllm/*"], ["hosted_vllm/qwen-*"]),
+        (["*"], ["hosted_vllm/*"]),
     ],
 )
+@pytest.mark.parametrize("return_wildcard_routes", [False, True])
 @respx.mock
 def test_team_scoped_listing_asks_a_provider_catalog_only_as_often_as_the_keys_own_listing(
-    key_models: list[str], team_models: list[str]
+    key_models: list[str], team_models: list[str], return_wildcard_routes: bool
 ) -> None:
     from litellm.proxy.auth.model_checks import get_complete_model_list
 
@@ -3335,6 +3337,7 @@ def test_team_scoped_listing_asks_a_provider_catalog_only_as_often_as_the_keys_o
             user_model=None,
             infer_model_from_keys=False,
             llm_router=router,
+            return_wildcard_routes=return_wildcard_routes,
         )
         return catalog_route.call_count - calls_before
 
@@ -3396,16 +3399,32 @@ def _openai_wildcard_and_finetune_listing() -> Callable[[list[str], list[str]], 
     ("key_models", "team_models", "same_listing_as"),
     [
         (["openai/*"], ["*"], (["openai/*"], ["all-proxy-models"])),
-        (["*"], ["openai/*"], ([], ["openai/*"])),
         (["*"], ["*"], (["*"], ["all-proxy-models"])),
     ],
 )
-def test_team_scoped_listing_treats_a_bare_star_like_every_model(
+def test_team_scoped_listing_treats_a_bare_star_team_like_every_model(
     key_models: list[str], team_models: list[str], same_listing_as: tuple[list[str], list[str]]
 ) -> None:
     listing: Final = _openai_wildcard_and_finetune_listing()
 
     assert listing(key_models, team_models) == listing(*same_listing_as)
+
+
+@pytest.mark.parametrize("team_models", [["openai/*"], ["openai/gpt-*"]])
+def test_team_scoped_listing_of_a_star_key_is_its_own_listing_minus_what_the_team_refuses(
+    team_models: list[str],
+) -> None:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+
+    listing: Final = _openai_wildcard_and_finetune_listing()
+    own_listing_the_team_allows: Final = [
+        model
+        for model in listing(["*"], [])
+        if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_models)
+    ]
+
+    assert own_listing_the_team_allows
+    assert listing(["*"], team_models) == own_listing_the_team_allows
 
 
 def test_team_scoped_listing_adds_no_name_beyond_the_key_or_team_listing() -> None:
