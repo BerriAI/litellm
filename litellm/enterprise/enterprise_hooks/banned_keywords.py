@@ -105,9 +105,9 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             if not isinstance(choice, litellm.utils.Choices):
                 continue
             message = getattr(choice, "message", None)
-            content = getattr(message, "content", None)
-            if isinstance(content, str):
-                self.test_violation(test_str=content)
+            for text in (getattr(message, "content", None), getattr(message, "refusal", None)):
+                if isinstance(text, str):
+                    self.test_violation(test_str=text)
 
     async def async_post_call_streaming_hook(
         self,

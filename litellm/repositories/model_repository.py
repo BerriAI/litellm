@@ -35,6 +35,10 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         return _ProxyModelTableRepository(self._prisma_client).table
 
     @property
+    def writer_table(self) -> TableActions["prisma_models.LiteLLM_ProxyModelTable"]:
+        return _ProxyModelTableRepository(self._prisma_client, use_writer=True).table
+
+    @property
     def model_class(self) -> type[LiteLLM_ProxyModelTable]:
         return LiteLLM_ProxyModelTable
 

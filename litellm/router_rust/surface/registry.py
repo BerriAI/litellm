@@ -95,7 +95,6 @@ from litellm.litellm_core_utils.ptu_pricing import (
     ptu_config_error,
     ptu_identity_error,
     ptu_terms,
-    zeroed_ptu_pricing,
 )
 from litellm.litellm_core_utils.ptu_shares import ptu_capacity_warning
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -103,6 +102,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
+    warn_on_ignored_nested_model_info,
     warn_on_provider_credential_mismatch,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
@@ -154,6 +154,7 @@ from litellm.utils import (
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
     declares_foreign_provider,
+    deployment_row_registered_alone,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -367,8 +368,6 @@ def _inherited_service_tier_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
     """The service-tier rates a custom-priced entry inherits (``_inherit_builtin_service_tier_pricing``)."""
-    if ptu_terms(model_info) is not None and is_ptu_cost_attribution_enabled():
-        return {}
     if all(model_info.get(field) is None for field in ("input_cost_per_token", "output_cost_per_token")):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -656,6 +655,21 @@ def _catalog_backend_keys(
     )
 
 
+def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
+    """Replace a deployment's row with the one its current registration alone writes, so a price it no longer sets
+    is not billed. ``register_model`` only adds to the row it finds.
+
+    An id that names a catalog row shares the catalog's row, which keeps its fields."""
+    rows: Final = model_cost_table.published()
+    row: Final = rows.get(model_id)
+    if not isinstance(row, model_cost_table.AliasedCostEntry) or model_id in catalog_with_runtime_registrations():
+        return
+    alone: Final = deployment_row_registered_alone(model_id, registered)
+    model_cost_table.write(
+        rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
+    )
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -674,6 +688,7 @@ def register_deployment_in_model_cost(
     )
     register_model: Final = host.invoke("register_model")
     if model_id is not None:
+        row_before: Final = model_cost_table.published().get(model_id)
         register_model(
             model_cost={model_id: registered},
             persist_across_reloads=False,
@@ -681,6 +696,8 @@ def register_deployment_in_model_cost(
             custom_llm_provider=pricing_provider or custom_llm_provider,
             add_to_provider_model_sets=False,
         )
+        if row_before is not None and model_cost_table.published().get(model_id) is not row_before:
+            _forget_earlier_registrations(model_id, registered)
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
     catalog: Final = catalog_with_runtime_registrations()
     if declares_foreign_provider(registered, model, custom_llm_provider) and any(
@@ -991,12 +1008,10 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        group_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_model_group_info)
+        self._unconfigured_group_info: Final = model_cost_table.VersionCached(self._model_group_info_or_missing)
+        self._configured_group_info: model_cost_table.VersionCached[[str], ModelGroupInfo | None] | None = None
         deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
         tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
-        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
-            model_cost_table.ScheduleCheckedCache(group_info, group_info.cache_clear, group_info.cache_info)
-        )
         self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = (
             model_cost_table.ScheduleCheckedCache(
                 deployment_info, deployment_info.cache_clear, deployment_info.cache_info
@@ -1004,6 +1019,9 @@ class HostRegistry(HostModelInfo):
         )
         self.cached_deployment_tracks_usage: Callable[[str, str], bool] = model_cost_table.ScheduleCheckedCache(
             tracks_usage, tracks_usage.cache_clear, tracks_usage.cache_info
+        )
+        self._deployment_prices_version: model_cost_table.ModelCostVersion = model_cost_table.model_cost_version(
+            apply_due_prices=False
         )
         model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
@@ -1040,19 +1058,33 @@ class HostRegistry(HostModelInfo):
 
         deployments: Final = iter(tuple(self._core_model_list))
 
-        async def refresh_worker() -> None:
-            for raw_deployment in deployments:
-                try:
-                    await self._arefresh_deployment_model_info(raw_deployment, client=client)
-                except Exception:  # noqa: BLE001  # one invalid deployment must not prevent refreshing the others
-                    verbose_router_logger.debug("Could not refresh deployment model info")
+        async def refresh_worker() -> bool:
+            changed: Final = [
+                await self._arefresh_deployment_model_info_or_unchanged(raw_deployment, client=client)
+                for raw_deployment in deployments
+            ]
+            return any(changed)
 
-        _ = await asyncio.gather(*(refresh_worker() for _ in range(MODEL_INFO_REFRESH_CONCURRENCY)))
-        self._invalidate_model_group_info_cache()
+        workers_changed: Final = await asyncio.gather(
+            *(refresh_worker() for _ in range(MODEL_INFO_REFRESH_CONCURRENCY))
+        )
+        if any(workers_changed):
+            self._invalidate_model_group_info_cache()
+        elif self._deployment_prices_version != model_cost_table.model_cost_version():
+            self._invalidate_deployment_price_caches()
+
+    async def _arefresh_deployment_model_info_or_unchanged(
+        self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
+    ) -> bool:
+        try:
+            return await self._arefresh_deployment_model_info(raw_deployment, client=client)
+        except Exception:  # noqa: BLE001  # one invalid deployment must not prevent refreshing the others
+            verbose_router_logger.debug("Could not refresh deployment model info")
+            return False
 
     async def _arefresh_deployment_model_info(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
-    ) -> None:
+    ) -> bool:
         deployment: Final = Deployment.model_validate(raw_deployment)
         params: Final = LiteLLM_Params.model_validate(
             MappingProxyType(
@@ -1069,7 +1101,7 @@ class HostRegistry(HostModelInfo):
             model=params.model, litellm_params=params
         )
         if params.get("use_clientside_credentials"):  # pyright: ignore[reportUnknownMemberType]  # the params' untyped get
-            return
+            return False
         discovered: Final = await (
             self._adiscover_openrouter_model_info(
                 raw_deployment,
@@ -1091,13 +1123,34 @@ class HostRegistry(HostModelInfo):
         )
         model_id: Final = deployment.model_info.id
         if model_id is None or self._core_get_model_info(model_id) is not raw_deployment:
-            return
+            return False
+        seen: Final = self._live_discovered_model_info(model_id)
         latest: Final = discovered if discovered is not None else self._last_discovered_model_info(model_id)
+        kept: Final = latest if latest is not None and (latest.limits or latest.limits_by_model) else None
         self._discovered_model_info_cache.max_size_in_memory = max(len(self._core_model_list), 1)
         self._discovered_model_info_cache.delete_cache(model_id)
-        if latest is not None and (latest.limits or latest.limits_by_model):
-            self._discovered_model_info_cache.set_cache(model_id, latest)
-            self._has_wildcard_catalog = self._has_wildcard_catalog or bool(latest.limits_by_model)
+        if kept is not None:
+            self._discovered_model_info_cache.set_cache(model_id, kept)
+            self._has_wildcard_catalog = self._has_wildcard_catalog or bool(kept.limits_by_model)
+        return self._live_discovered_model_info(model_id) != seen
+
+    def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
+        configured: Final = model_group in self._core_model_names or model_group in (self._core_model_group_alias or {})
+        return (self._configured_group_info_cache() if configured else self._unconfigured_group_info)(model_group)
+
+    def _configured_group_info_cache(self) -> model_cost_table.VersionCached[[str], ModelGroupInfo | None]:
+        if self._configured_group_info is None:
+            self._configured_group_info = model_cost_table.VersionCached(
+                self._model_group_info_or_missing,
+                maxsize=max(len(self._core_model_names) + len(self._core_model_group_alias or {}), 1),
+            )
+        return self._configured_group_info
+
+    def _model_group_info_or_missing(
+        self, model_group: str
+    ) -> ModelGroupInfo | model_cost_table.FailedLookup[ModelGroupInfo | None]:
+        info: Final = self._core_get_model_group_info(model_group)
+        return model_cost_table.FailedLookup(None) if info is None else info
 
     def _last_discovered_model_info(self, model_id: str) -> DiscoveredDeploymentModelInfo | None:
         cached: Final[object] = self._discovered_model_info_cache.get_cache(model_id)
@@ -1207,12 +1260,20 @@ class HostRegistry(HostModelInfo):
 
     def _invalidate_model_group_info_cache(self) -> None:
         self._ptu_cache = None
-        self._cached_get_model_group_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
+        configured: Final = self._configured_group_info
+        self._configured_group_info = None
+        if configured is not None:
+            configured.cache_clear()
+        self._unconfigured_group_info.cache_clear()
+        self._invalidate_deployment_price_caches()
+        self._group_members_cache.clear()
+        self._routing_group_rows = None
+
+    def _invalidate_deployment_price_caches(self) -> None:
+        self._deployment_prices_version = model_cost_table.model_cost_version(apply_due_prices=False)
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
-        self._group_members_cache.clear()
-        self._routing_group_rows = None
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""
@@ -1465,14 +1526,11 @@ class HostRegistry(HostModelInfo):
         )
         if capacity_warning is not None:
             verbose_router_logger.warning(capacity_warning)
-        zeroed_pricing: Final = zeroed_ptu_pricing(model_info, litellm_params) if config_sourced else None
-        merged_params: Final[Mapping[str, object]] = (
-            litellm_params if zeroed_pricing is None else MappingProxyType({**litellm_params, **zeroed_pricing})
-        )
-        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**merged_params))
+        params: Final[LiteLLM_Params] = validate_litellm_params_strictly(LiteLLM_Params, dict(**litellm_params))
         declared_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(litellm_params)
         warn_on_provider_credential_mismatch(model_name=model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(model_name=model_name, model_info=model_info)
         deployment: Final = without_model_capability_flags(
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
@@ -1511,6 +1569,7 @@ class HostRegistry(HostModelInfo):
         declared_params: Final = deployment.litellm_params.model_dump(exclude_none=True)
         warn_on_provider_credential_mismatch(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_ignored_model_capability_flags(model_name=deployment.model_name, litellm_params=declared_params)
+        warn_on_ignored_nested_model_info(model_name=deployment.model_name, litellm_params=declared_params)
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
@@ -1754,6 +1813,7 @@ class HostRegistry(HostModelInfo):
             self.changes_runner(changes)
             self._core_model_list.refresh()
             self._drop_removed_live_values()
+        self._invalidate_model_group_info_cache()
 
     def _drop_removed_live_values(self) -> None:
         """Forget the live values of ids no deployment carries any more, so a router that rotates
@@ -1775,7 +1835,6 @@ class HostRegistry(HostModelInfo):
         """Remove the deployment at the id map's position for ``model_id``, every index shifted
         (``_update_deployment_indices_after_removal``, in router-core)."""
         self._hand_changes({"remove": model_id})
-        self._invalidate_model_group_info_cache()
         self._invalidate_access_groups_cache()
 
     # -- the indexes (router-core's, read back as live views) -------------------------------------

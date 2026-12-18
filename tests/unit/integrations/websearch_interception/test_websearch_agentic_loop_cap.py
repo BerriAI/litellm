@@ -1246,6 +1246,30 @@ class TestACappedTurnEndsWithTheModelAnswer:
         assert perplexity_search.call_count == 2
 
     @pytest.mark.asyncio
+    async def test_a_claude_on_google_cloud_turn_also_ends_with_the_model_answer(
+        self, monkeypatch, respx_mock, anthropic_messages_upstream, perplexity_search
+    ):
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [WebSearchInterceptionLogger(enabled_providers=["anthropic_google_cloud"], max_agentic_loops=2)],
+        )
+        respx_mock.route(url__startswith=anthropic_messages_upstream.api_base).pass_through()
+
+        response = await litellm.anthropic_interface.messages.acreate(
+            model="anthropic_google_cloud/claude-sonnet-5-5",
+            api_base=anthropic_messages_upstream.api_base,
+            api_key="<GOOGLE_ACCESS_TOKEN>",
+            messages=[{"role": "user", "content": "What's the latest AI news?"}],
+            max_tokens=1024,
+            tools=[get_litellm_web_search_tool(), WEATHER_TOOL],
+        )
+
+        assert [block.get("text") for block in response["content"] if block["type"] == "text"] == [FINAL_ANSWER]
+        assert response["stop_reason"] == "end_turn"
+        assert offered_tool_names(anthropic_messages_upstream.bodies[-1]) == ["get_weather"]
+
+    @pytest.mark.asyncio
     async def test_the_refused_search_gets_the_limit_result_and_one_last_call_without_search(
         self, anthropic_messages_upstream, perplexity_search
     ):
@@ -1281,10 +1305,35 @@ class TestACappedTurnEndsWithTheModelAnswer:
 
         bodies = anthropic_messages_upstream.bodies
         assert [body.get("tool_choice") for body in bodies] == [
-            *[{"type": "tool", "name": INTERNAL_TOOL_NAME}] * 3,
-            {"type": "auto"},
+            {"type": "tool", "name": INTERNAL_TOOL_NAME},
+            *[{"type": "auto"}] * 3,
         ]
         assert offered_tool_names(bodies[-1]) == ["get_weather"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_choice", "follow_up_tool_choice"),
+        [
+            ({"type": "tool", "name": INTERNAL_TOOL_NAME}, {"type": "auto"}),
+            ({"type": "any"}, {"type": "auto"}),
+            (
+                {"type": "tool", "name": INTERNAL_TOOL_NAME, "disable_parallel_tool_use": True},
+                {"type": "auto", "disable_parallel_tool_use": True},
+            ),
+            ({"type": "tool", "name": "get_weather"}, {"type": "tool", "name": "get_weather"}),
+            ({"type": "auto"}, {"type": "auto"}),
+        ],
+        ids=["forcing the search", "forcing some tool", "forcing one search at a time", "forcing a client tool", "auto"],
+    )
+    async def test_a_forced_choice_the_search_satisfied_does_not_force_the_call_that_reads_the_results(
+        self, anthropic_messages_upstream, perplexity_search, tool_choice, follow_up_tool_choice
+    ):
+        await self._ask(tools=[get_litellm_web_search_tool(), WEATHER_TOOL], tool_choice=tool_choice)
+
+        assert [body.get("tool_choice") for body in anthropic_messages_upstream.bodies[:2]] == [
+            tool_choice,
+            follow_up_tool_choice,
+        ]
 
     @pytest.mark.asyncio
     async def test_a_choice_naming_a_client_tool_survives(self, anthropic_messages_upstream, perplexity_search):
