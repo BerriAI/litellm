@@ -848,10 +848,33 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
         pytest.param({}, {"voice": {"id": "voice_custom"}}, {"id": "voice_custom"}, id="custom-voice-object"),
         pytest.param({}, {}, "alloy", id="no-voice-anywhere"),
         pytest.param({"health_check_voice": ""}, {"voice": ""}, "alloy", id="empty-voices"),
+        pytest.param(
+            {"health_check_model": "dashscope/qwen3-tts-flash"}, {"voice": "Puck"}, "Puck", id="same-health-check-model"
+        ),
+        pytest.param(
+            {"health_check_model": "openai/gpt-4o-mini-tts"},
+            {"voice": "Puck"},
+            "alloy",
+            id="deployment-voice-skipped-for-other-model",
+        ),
+        pytest.param(
+            {"health_check_params": {"model": "openai/gpt-4o-mini-tts"}},
+            {"voice": "Puck"},
+            "alloy",
+            id="deployment-voice-skipped-for-params-model",
+        ),
+        pytest.param(
+            {"health_check_model": "openai/gpt-4o-mini-tts", "health_check_params": {"voice": "sage"}},
+            {"voice": "Puck"},
+            "sage",
+            id="params-voice-follows-other-model",
+        ),
     ],
 )
-def test_audio_speech_probe_keeps_the_configured_voice(model_info, litellm_params, expected_voice):
-    updated = update_litellm_params_for_health_check(
+def test_audio_speech_probe_keeps_the_configured_voice(
+    model_info: dict[str, object], litellm_params: dict[str, object], expected_voice: str | dict[str, str]
+) -> None:
+    updated: Final = update_litellm_params_for_health_check(
         {"mode": "audio_speech", **model_info},
         {"model": "dashscope/qwen3-tts-flash", **litellm_params},
     )
