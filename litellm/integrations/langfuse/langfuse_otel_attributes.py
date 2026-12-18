@@ -17,6 +17,7 @@ from litellm.integrations.opentelemetry_utils.base_otel_llm_obs_attributes impor
     safe_set_attribute,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import EmbeddingResponse
@@ -77,7 +78,7 @@ class LangfuseLLMObsOTELAttributes(BaseLLMObsOTELAttributes):
     @staticmethod
     @override
     def set_messages(span: "Span", kwargs: Mapping[str, object]):
-        prompt: Final = {"messages": kwargs.get("messages")}
+        prompt: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
         optional_params: Final = kwargs.get("optional_params", {})
         functions: Final = require_attributes(optional_params, _SupportsGet, "get").get("functions")
         tools: Final = require_attributes(optional_params, _SupportsGet, "get").get("tools")

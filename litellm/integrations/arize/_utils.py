@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     subscript,
 )
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
@@ -82,7 +83,7 @@ class ArizeOTELAttributes(BaseLLMObsOTELAttributes):
     @staticmethod
     @override
     def set_messages(span: "Span", kwargs: Mapping[str, object]):
-        messages: Final = kwargs.get("messages")
+        messages: Final = logged_request_messages(kwargs.get("messages"))
 
         # for /chat/completions
         # https://docs.arize.com/arize/large-language-models/tracing/semantic-conventions

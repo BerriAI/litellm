@@ -2613,3 +2613,29 @@ async def test_same_size_base64_documents_pin_their_own_deployment_while_loggers
     logged_sources: Final = [logged[0][0]["content"][0]["source"]["data"] for logged in probe.logged_messages]
     assert len(logged_sources) == 10
     assert all(source.startswith("[base64_data truncated: ") for source in logged_sources), logged_sources
+
+
+@pytest.mark.asyncio
+async def test_base64_documents_still_pin_their_deployment_when_logs_drop_attachments(monkeypatch):
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", False)
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    probe: Final = _LoggedMessagesProbe()
+    monkeypatch.setattr(litellm, "callbacks", [probe])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": MODEL_GROUP_ALIAS,
+                "litellm_params": {"model": "anthropic/claude-opus-4-6", "api_key": "sk-fake"},
+                "model_info": {"id": model_id},
+            }
+            for model_id in ("dep-1", "dep-2")
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+
+    served_by, pin, later = await _pinned_and_later_deployments(router, _base64_document_messages("QUJD" * 4096))
+
+    assert pin == {"model_id": served_by}
+    assert later == (served_by,) * 4
+    await _eventually(lambda: len(probe.logged_messages) == 5)
+    assert [[part["type"] for part in logged[0][0]["content"]] for logged in probe.logged_messages] == [["text"]] * 5

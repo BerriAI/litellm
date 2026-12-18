@@ -1672,3 +1672,69 @@ def test_parse_passthrough_response_reads_only_json_objects_from_text(
     raw: object, coerced: object, kwargs: dict[str, object], expected: dict[str, object] | None
 ):
     assert _parse_passthrough_response(raw, coerced, kwargs) == expected
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_URL: Final = "data:image/png;base64,QUJD"
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": _CHART_URL}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_CONTENT_WITH_ATTACHMENTS: Final = [
+    _CHART_QUESTION,
+    _CHART_IMAGE,
+    {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+]
+_CONTENT_WITHOUT_ATTACHMENTS: Final = [
+    _CHART_QUESTION,
+    {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+]
+
+
+@pytest.mark.parametrize(
+    ("strip", "exported_content", "image_contents"),
+    [
+        (True, _CONTENT_WITHOUT_ATTACHMENTS, {}),
+        (
+            False,
+            _CONTENT_WITH_ATTACHMENTS,
+            {
+                "llm.input_messages.0.message.contents.1.message_content.type": "image",
+                "llm.input_messages.0.message.contents.1.message_content.image.image.url": _CHART_URL,
+            },
+        ),
+    ],
+    ids=["strip_on", "strip_off"],
+)
+def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    strip: bool,
+    exported_content: list[dict[str, object]],
+    image_contents: dict[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    span: Final = TracerProvider().get_tracer("arize-tests").start_span("litellm_request")
+
+    ArizeLogger.set_arize_attributes(
+        span,
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": _CONTENT_WITH_ATTACHMENTS}],
+            "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "completion"},
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+        },
+        ModelResponse(model="gpt-4o"),
+    )
+
+    assert {
+        key: value
+        for key, value in (span.attributes or {}).items()
+        if key == SpanAttributes.INPUT_VALUE or key.startswith(SpanAttributes.LLM_INPUT_MESSAGES)
+    } == {
+        SpanAttributes.INPUT_VALUE: str(exported_content),
+        "llm.input_messages.0.message.role": "user",
+        "llm.input_messages.0.message.content": str(exported_content),
+        "llm.input_messages.0.message.contents.0.message_content.type": "text",
+        "llm.input_messages.0.message.contents.0.message_content.text": "What does this chart show?",
+        **image_contents,
+    }
