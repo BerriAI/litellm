@@ -26,6 +26,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
@@ -380,12 +381,6 @@ class _PiiProcessor:
         values: Final = await self.parts(tuple(_TextPart(token.value, token.before, token.is_key) for token in tokens))
         return _with_json_values(text, tokens, values)
 
-    async def text_kept_json(self, text: str) -> str:
-        processed: Final = await self.text(text)
-        if not _is_json_container_or_string(text) or _is_json_container_or_string(processed):
-            return processed
-        return await self.json(text)
-
 
 @dataclass(frozen=True, slots=True)
 class _JsonToken:
@@ -409,8 +404,30 @@ def _is_json_scalar_or_cut_scalar(raw: str) -> bool:
 def _is_json_container_or_string(text: str) -> bool:
     try:
         return isinstance(json.loads(text, strict=False), (dict, list, str))
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
+
+
+def _json_tokens_of_broken_json(text: str, masked: str) -> tuple[_JsonToken, ...]:
+    if not _is_json_container_or_string(text) or _is_json_container_or_string(masked):
+        return ()
+    return _json_tokens(text)
+
+
+_KEEPS_JSON: Final[ContextVar[bool]] = ContextVar("presidio_keeps_json", default=False)
+_PII_TOKEN_KEYS: Final = ("pii_tokens", "presidio_reused_tokens")
+
+
+def _saved_pii_tokens(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = cast("Mapping[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
+    return {key: copy.copy(metadata[key]) for key in _PII_TOKEN_KEYS if key in metadata}
+
+
+def _restore_pii_tokens(request_data: Mapping[str, object], saved: Mapping[str, object]) -> None:
+    metadata: Final = cast("dict[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
+    for key in _PII_TOKEN_KEYS:
+        metadata.pop(key, None)
+    metadata.update(saved)
 
 
 def _is_json_or_cut_json(text: str, tokens: Sequence[_JsonToken]) -> bool:
@@ -1509,6 +1526,26 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: the guardrail trace is recorded on the request dict
     ) -> tuple[str, ...]:
+        async def masked(parts: Sequence[_TextPart]) -> tuple[_Detections, tuple[str, ...]]:
+            found: Final = await _with_cut_keys_detected(
+                parts, await detections("".join(part.before + part.text for part in parts)), detections
+            )
+            return found, await _anonymized_parts(parts, found, anonymized)
+
+        async def masked_keeping_json() -> tuple[_Detections, tuple[str, ...]]:
+            saved_pii_tokens: Final = _saved_pii_tokens(request_data)
+            whole: Final = await masked(parts)
+            text: Final = "".join(part.text for part in parts)
+            json_tokens: Final = _json_tokens_of_broken_json(text, "".join(whole[1])) if _KEEPS_JSON.get() else ()
+            if not json_tokens:
+                return whole
+            _restore_pii_tokens(request_data, saved_pii_tokens)
+            masked_entity_count.clear()
+            found, values = await masked(
+                tuple(_TextPart(token.value, token.before, token.is_key) for token in json_tokens)
+            )
+            return found, (_with_json_values(text, json_tokens, values),)
+
         async def anonymized(text: str, results: _Detections) -> str:
             return await self.anonymize_text(
                 text=text,
@@ -1536,13 +1573,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if self.mock_redacted_text is not None:
                 redacted_text: Final = self.mock_redacted_text
             else:
-                # First get analysis results
-                analyze_results = await _with_cut_keys_detected(
-                    parts, await detections("".join(part.before + part.text for part in parts)), detections
-                )
-
-                # Then anonymize the text using the analysis results
-                return await _anonymized_parts(parts, analyze_results, anonymized)
+                masked_parts: Final = await masked_keeping_json()
+                analyze_results = masked_parts[0]
+                return masked_parts[1]
             return tuple(redacted_text["text"] for _ in parts)
         except Exception as e:
             status = "guardrail_failed_to_respond"
@@ -2426,10 +2459,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {
-            **inputs,
-            "texts": [await masker.text_kept_json(text) for text in texts],
-        }
+        keeps_json: Final = _KEEPS_JSON.set(True)
+        try:
+            scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
+        finally:
+            _KEEPS_JSON.reset(keeps_json)
         tool_calls: Final = inputs.get("tool_calls")
         masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
         if not masks_tool_calls or not tool_calls:

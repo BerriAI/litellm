@@ -3946,6 +3946,39 @@ async def test_a_text_that_masking_does_not_break_is_masked_whole(text: str):
     assert result.get("texts") == [_NAME_AND_THE_CHARACTER_AFTER_IT.sub("<PERSON>", text)]
 
 
+@pytest.mark.asyncio
+async def test_a_json_text_masked_value_by_value_is_recorded_as_one_run_with_only_the_tokens_it_sent():
+    request_data: Final = {"metadata": {}}
+
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
+    ) as guardrail:
+        guardrail.output_parse_pii = True
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [json.dumps({"output": 'John Smith" said hello'})]},
+            request_data=request_data,
+            input_type="request",
+        )
+
+    metadata: Final = request_data["metadata"]
+    recorded: Final = metadata["standard_logging_guardrail_information"]
+    assert [json.loads(scanned) for scanned in result.get("texts", [])] == [{"output": "<PERSON_1> said hello"}]
+    assert metadata["pii_tokens"] == {"<PERSON_1>": 'John Smith"'}
+    assert [entry["masked_entity_count"] for entry in recorded] == [{"PERSON": 1}]
+
+
+@pytest.mark.asyncio
+async def test_a_text_nested_too_deep_to_parse_is_masked_whole():
+    text: Final = "[" * 100_000 + "John Smith" + "]" * 100_000
+
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
+    ) as guardrail:
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+    assert result.get("texts") == [_NAME_AND_THE_CHARACTER_AFTER_IT.sub("<PERSON>", text)]
+
+
 _PHONE_NUMBERS_MASKED: Final = {"PHONE_NUMBER": "MASK"}
 
 
