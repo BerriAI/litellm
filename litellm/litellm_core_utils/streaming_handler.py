@@ -289,7 +289,7 @@ def _sibling_choice_with_its_upstream_delta(upstream_chunk: object, index: int) 
         ),
         None,
     )
-    return StreamingChoices(
+    sibling: Final = StreamingChoices(
         index=index,
         delta=(
             Delta(**_keyword_fields(upstream_delta.model_dump(exclude_none=True)))
@@ -297,6 +297,8 @@ def _sibling_choice_with_its_upstream_delta(upstream_chunk: object, index: int) 
             else Delta(content=None)
         ),
     )
+    _apply_choice_fields(sibling, _upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
+    return sibling
 
 
 def _upstream_first_choice(upstream_chunk: object) -> BaseModel | None:
