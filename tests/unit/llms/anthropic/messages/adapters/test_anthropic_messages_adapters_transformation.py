@@ -7211,3 +7211,41 @@ def test_chat_route_passthrough_keeps_defer_loading_on_the_deferred_tool():
         "mcp__weather__get_forecast": True,
     }
     assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("model", ["openai/local-test", "anthropic/claude-sonnet-4-5"])
+def test_unknown_thinking_type_is_rejected_before_dispatch(drop_params: bool, model: str) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            anthropic_message_request=AnthropicMessagesRequest(
+                model=model,
+                max_tokens=16,
+                messages=[{"role": "user", "content": "hello"}],
+                thinking={"type": "invalid-mode"},
+            ),
+            drop_params=drop_params,
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "thinking,expected",
+    [
+        ({"type": "disabled"}, "none"),
+        ({"type": "between_tools"}, None),
+        ({}, "none"),
+    ],
+)
+def test_known_thinking_types_still_translate(thinking: dict, expected: object) -> None:
+    result: Final = LiteLLMAnthropicMessagesAdapter.translate_anthropic_thinking_to_reasoning_effort(
+        thinking, model="openai/local-test"
+    )
+    assert result == expected
+
+
+def test_adaptive_thinking_type_still_translates() -> None:
+    result: Final = LiteLLMAnthropicMessagesAdapter.translate_anthropic_thinking_to_reasoning_effort(
+        {"type": "adaptive"}, model="openai/local-test"
+    )
+    assert result is not None
