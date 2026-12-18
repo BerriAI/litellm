@@ -7637,7 +7637,9 @@ def get_max_tokens(model: str) -> int | None:
 
     try:
         entry: Final = litellm.model_cost.get(model)
-        if entry is not None and ("max_output_tokens" in entry or entry.get("litellm_provider") == "coreweave"):
+        if entry is not None and (
+            "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb")
+        ):
             return entry.get("max_output_tokens")
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
