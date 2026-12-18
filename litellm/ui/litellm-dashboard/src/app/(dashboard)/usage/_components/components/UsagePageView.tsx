@@ -9,6 +9,7 @@
 import { AlertTriangle, BarChart3, Check, ChevronDown, Download, Link2, Search, X } from "lucide-react";
 import { useQueryStates } from "nuqs";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
+import BetaBadge from "@/components/BetaBadge";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
@@ -446,7 +447,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   );
 
   const overflowTabs = useMemo(() => {
-    const items: Array<{ value: UsageTab; label: string; disabled?: boolean; tooltip?: string }> = [
+    const items: Array<{ value: UsageTab; label: string; disabled?: boolean; tooltip?: string; beta?: boolean }> = [
       { value: "mcp", label: t("usage.pageView.tabs.mcpServerActivity") },
       { value: "endpoints", label: t("usage.pageView.tabs.endpointActivity") },
     ];
@@ -460,6 +461,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
       items.push(errorsTab, {
         value: "reconciliation",
         label: t("usage.pageView.tabs.providerCostReconciliation"),
+        beta: true,
       });
     }
     return items;
@@ -595,6 +597,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                                 })}
                               </Badge>
                             )}
+                            <BetaBadge />
                           </span>
                         </TabsTrigger>
                         <TabsTrigger value="keys" className="flex-none px-3">
@@ -607,13 +610,21 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       <DropdownMenu>
                         <DropdownMenuTrigger
                           className={cn(
-                            "relative inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-sm font-medium whitespace-nowrap transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 after:absolute after:inset-x-0 after:bottom-[-5px] after:h-0.5 after:bg-foreground after:transition-opacity",
+                            "relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-sm font-medium whitespace-nowrap transition-colors outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 after:absolute after:inset-x-0 after:bottom-[-5px] after:h-0.5 after:bg-foreground after:transition-opacity",
                             activeOverflowTab
                               ? "text-foreground after:opacity-100"
                               : "text-foreground/60 after:opacity-0 dark:text-muted-foreground",
                           )}
                         >
-                          <span>{activeOverflowTab ? activeOverflowTab.label : t("usage.pageView.tabs.more")}</span>
+                          <span>
+                            {activeOverflowTab ? activeOverflowTab.label : t("usage.pageView.tabs.more")}
+                          </span>
+                          {activeOverflowTab?.beta && (
+                            <>
+                              {" "}
+                              <BetaBadge />
+                            </>
+                          )}
                           <ChevronDown className="size-3.5" />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="start" className="w-auto min-w-52">
@@ -625,7 +636,15 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                                 onClick={() => void setUrlParams(usageTabPatch(item.value))}
                                 className="justify-between gap-3"
                               >
-                                <span>{item.label}</span>
+                                <span className="inline-flex items-center gap-2">
+                                  <span>{item.label}</span>
+                                  {item.beta && (
+                                    <>
+                                      {" "}
+                                      <BetaBadge />
+                                    </>
+                                  )}
+                                </span>
                                 {selectedTab === item.value && <Check className="size-3.5 text-primary" />}
                               </DropdownMenuItem>
                             );

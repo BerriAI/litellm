@@ -1722,7 +1722,7 @@ describe("UsagePage", () => {
       expect(await screen.findByRole("menuitem", { name: "MCP Server Activity" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Endpoint Activity" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
-      expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation (Beta)" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
     });
 
     it("does not render the Wrapped banner on Usage", async () => {

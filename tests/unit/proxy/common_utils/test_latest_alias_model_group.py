@@ -1,4 +1,5 @@
 import logging
+from typing import Final
 
 import meteorjson
 import pytest
@@ -98,6 +99,29 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     entries: tuple[tuple[str, str], ...], requested: str, expected: tuple[str, ...]
 ) -> None:
     assert latest_alias_versioned_models(requested, _router(*entries)) == expected
+
+
+def _router_aliasing(alias: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}},
+            {"model_name": "pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+        ],
+        model_group_alias={alias: "ours"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [ALIAS, ALIAS.split("/", 1)[1]], ids=["provider name", "bare name"])
+async def test_a_latest_name_the_model_group_alias_maps_is_left_to_the_alias(
+    monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    router: Final = _router_aliasing(alias)
+    other: Final = ALIAS if alias != ALIAS else ALIAS.split("/", 1)[1]
+    key: Final = UserAPIKeyAuth(token="t")
+    assert latest_alias_versioned_models(alias, router) == ()
+    assert await _model_auth_sees(monkeypatch, router, alias, key) == alias
+    assert await _model_auth_sees(monkeypatch, router, other, key) == expand_model_latest_alias(other)[1]
 
 
 @pytest.mark.asyncio
