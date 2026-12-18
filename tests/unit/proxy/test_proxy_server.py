@@ -4,6 +4,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
 
@@ -49,6 +50,8 @@ from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
@@ -4909,6 +4912,187 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+_PROXY_BOOT_FINE_TUNING_JOB: Final = MappingProxyType(
+    {
+        "id": "ftjob-proxy-boot",
+        "object": "fine_tuning.job",
+        "created_at": 1700000000,
+        "model": "gpt-4.1-nano-2025-04-14",
+        "organization_id": "org-test",
+        "result_files": [],
+        "seed": 42,
+        "status": "validating_files",
+        "training_file": "file-abc123",
+        "hyperparameters": {"n_epochs": 3},
+    }
+)
+
+
+class _AzureApiVersionSecretManager(CustomSecretManager):
+    def __init__(self, api_version: str) -> None:
+        super().__init__(secret_manager_name="azure-api-version")
+        self.api_version: Final = api_version
+
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        return self.sync_read_secret(secret_name)
+
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        return self.api_version if secret_name == "AZURE_API_VERSION" else None
+
+
+async def _boot_proxy_and_create_azure_fine_tuning_job(
+    api_version_is_cli_default: bool,
+    api_base: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    before_boot: Callable[[], None] = lambda: None,
+    after_boot: Callable[[], None] = lambda: None,
+) -> str:
+    from litellm.proxy.proxy_server import initialize
+
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
+    monkeypatch.setattr(litellm, "azure_api_version_proxy_default", None)
+    monkeypatch.setattr(litellm, "api_version", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    create_route: Final = respx_mock.post(url__startswith=f"{api_base}/openai/fine_tuning/jobs").respond(
+        200, json=dict(_PROXY_BOOT_FINE_TUNING_JOB)
+    )
+
+    before_boot()
+    with patch("litellm.proxy.proxy_server.generate_feedback_box"):
+        await initialize(
+            api_version=litellm.AZURE_DEFAULT_API_VERSION,
+            api_version_is_cli_default=api_version_is_cli_default,
+            request_timeout=None,
+            drop_params=False,
+            add_function_to_prompt=False,
+        )
+    after_boot()
+    await litellm.acreate_fine_tuning_job(
+        model="gpt-4.1-nano-2025-04-14",
+        training_file="file-abc123",
+        custom_llm_provider="azure",
+        api_base=api_base,
+        api_key="proxy-boot-key",
+    )
+    return create_route.calls.last.request.url.params["api-version"]
+
+
+def _load_config_environment_variables(environment_variables: Mapping[str, str]) -> Callable[[], None]:
+    return lambda: ProxyConfig()._load_environment_variables({"environment_variables": dict(environment_variables)})
+
+
+@pytest.mark.parametrize(
+    ("api_version_is_cli_default", "config_environment", "sent_api_version"),
+    [
+        (True, {}, "2025-04-01-preview"),
+        (False, {}, litellm.AZURE_DEFAULT_API_VERSION),
+        (True, {"AZURE_API_VERSION": litellm.AZURE_DEFAULT_API_VERSION}, litellm.AZURE_DEFAULT_API_VERSION),
+    ],
+    ids=["cli-default", "operator-pinned", "config-pins-the-default"],
+)
+async def test_azure_fine_tuning_honors_an_api_version_the_operator_pinned_at_proxy_boot(
+    api_version_is_cli_default: bool,
+    config_environment: Mapping[str, str],
+    sent_api_version: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_base: Final = f"https://proxy-boot-{request.node.callspec.id}.openai.azure.test"
+
+    assert (
+        await _boot_proxy_and_create_azure_fine_tuning_job(
+            api_version_is_cli_default,
+            api_base,
+            respx_mock,
+            monkeypatch,
+            before_boot=_load_config_environment_variables(config_environment),
+        )
+        == sent_api_version
+    )
+
+
+@pytest.mark.parametrize("saved_version", ["2024-10-21", litellm.AZURE_DEFAULT_API_VERSION])
+@pytest.mark.parametrize("source", ["db", "config", "secret-manager"])
+async def test_azure_fine_tuning_uses_an_azure_api_version_saved_after_proxy_boot(
+    source: str,
+    saved_version: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def save_api_version() -> None:
+        match source:
+            case "db":
+                ProxyConfig()._apply_db_environment_variables(
+                    {"AZURE_API_VERSION": saved_version}, revision=None, environment_before_db={}, read=1
+                )
+            case "config":
+                _load_config_environment_variables({"AZURE_API_VERSION": saved_version})()
+            case _:
+                monkeypatch.setattr(litellm, "secret_manager_client", _AzureApiVersionSecretManager(saved_version))
+                monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+                monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    api_base: Final = f"https://saved-after-boot-{request.node.callspec.id}.openai.azure.test"
+
+    assert (
+        await _boot_proxy_and_create_azure_fine_tuning_job(
+            True, api_base, respx_mock, monkeypatch, after_boot=save_api_version
+        )
+        == saved_version
+    )
+
+
+async def test_azure_fine_tuning_goes_back_to_its_own_api_version_once_a_saved_azure_api_version_is_deleted(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_config: Final = ProxyConfig()
+
+    def save_then_delete_api_version() -> None:
+        environment_before_db: Final = proxy_config._captured_environment_before_db()
+        proxy_config._apply_db_environment_variables(
+            {"AZURE_API_VERSION": "2024-10-21"}, revision=1, environment_before_db=environment_before_db, read=1
+        )
+        proxy_config._apply_db_environment_variables({}, revision=2, environment_before_db=environment_before_db, read=2)
+
+    sent_api_version: Final = await _boot_proxy_and_create_azure_fine_tuning_job(
+        True,
+        "https://saved-then-deleted.openai.azure.test",
+        respx_mock,
+        monkeypatch,
+        after_boot=save_then_delete_api_version,
+    )
+
+    assert sent_api_version == "2025-04-01-preview"
+
+
+async def test_azure_fine_tuning_on_the_proxy_ignores_a_changed_azure_default_api_version_as_chat_does(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent_api_version: Final = await _boot_proxy_and_create_azure_fine_tuning_job(
+        True,
+        "https://changed-azure-default.openai.azure.test",
+        respx_mock,
+        monkeypatch,
+        after_boot=lambda: monkeypatch.setattr(litellm, "AZURE_DEFAULT_API_VERSION", "2023-05-15"),
+    )
+
+    assert sent_api_version == "2025-04-01-preview"
 
 
 @pytest.mark.parametrize(

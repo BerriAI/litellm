@@ -56,6 +56,7 @@ from litellm._logging import suppress_startup_output as suppress_startup_output
 from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
+    AZURE_DEFAULT_API_VERSION as _SHIPPED_AZURE_DEFAULT_API_VERSION,
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL_SECONDS,
     ROUTER_MAX_FALLBACKS,
@@ -358,7 +359,7 @@ enable_azure_ad_token_refresh: Optional[bool] = False
 # Proxy Authentication - auto-obtain/refresh OAuth2/JWT tokens for LiteLLM Proxy
 proxy_auth: _ProxyAuthHandlerType | None = None
 ### DEFAULT AZURE API VERSION ###
-AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"  # this is updated to the latest
+AZURE_DEFAULT_API_VERSION = _SHIPPED_AZURE_DEFAULT_API_VERSION
 ### DEFAULT WATSONX API VERSION ###
 WATSONX_DEFAULT_API_VERSION = "2024-03-13"
 ### COHERE EMBEDDINGS DEFAULT TYPE ###
@@ -632,6 +633,7 @@ def identify(event_details):
 api_base: Optional[str] = None
 headers = None
 api_version: Optional[str] = None
+azure_api_version_proxy_default: Optional[str] = None
 organization = None
 project = None
 config_path = None

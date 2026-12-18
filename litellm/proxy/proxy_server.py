@@ -5620,6 +5620,16 @@ def _config_row_revision(row: object) -> int | None:
     return revision if isinstance(revision, int) and not isinstance(revision, bool) else None
 
 
+def _forget_azure_api_version_proxy_default(written_keys: Collection[str]) -> None:
+    if "AZURE_API_VERSION" in written_keys:
+        litellm.azure_api_version_proxy_default = None
+
+
+def _restore_azure_api_version_proxy_default(restored_keys: Collection[str], default_before_db: str | None) -> None:
+    if "AZURE_API_VERSION" in restored_keys:
+        litellm.azure_api_version_proxy_default = default_before_db
+
+
 def _restore_environment(keys: frozenset[str], values: Mapping[str, str]) -> None:
     for key in keys:
         if (value := values.get(key)) is None:
@@ -5913,6 +5923,7 @@ class ProxyConfig:
         self.litellm_settings: Final[SettingsStore] = SettingsStore("litellm_settings")
         self.environment_variables: Final[SettingsStore] = SettingsStore("environment_variables")
         self._environment_before_db: Mapping[str, str] | None = None
+        self._azure_api_version_proxy_default_before_db: str | None = None
         self._db_environment_revision: int | None = None
         self._environment_read_numbers: Final = itertools.count(1)
         self._latest_applied_environment_read: int = 0
@@ -6774,6 +6785,7 @@ class ProxyConfig:
                 key,
             )
         os.environ[key] = value
+        _forget_azure_api_version_proxy_default((key,))
 
     def _warn_on_misplaced_jwt_keys(self, config: dict) -> tuple[str, ...]:
         misplaced_jwt_keys = tuple(key for key in ("enable_jwt_auth", "litellm_jwtauth") if key in config)
@@ -8790,6 +8802,7 @@ class ProxyConfig:
         )
         applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
         os.environ.update(applied)
+        _forget_azure_api_version_proxy_default(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
             self._db_environment_keys = self._db_environment_keys | frozenset(applied)
@@ -8798,6 +8811,7 @@ class ProxyConfig:
             still_stored: Final = stored | frozenset(key.upper() for key in stored)
             removed: Final = previous_keys - still_stored
             _restore_environment(removed - _SSO_ENVIRONMENT_VARIABLES, environment_before_db)
+            _restore_azure_api_version_proxy_default(removed, self._azure_api_version_proxy_default_before_db)
             self._sso_environment_removals = (
                 self._sso_environment_removals | (removed & _SSO_ENVIRONMENT_VARIABLES)
             ) - still_stored
@@ -8838,6 +8852,7 @@ class ProxyConfig:
     def _captured_environment_before_db(self) -> Mapping[str, str]:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
+            self._azure_api_version_proxy_default_before_db = litellm.azure_api_version_proxy_default
         return self._environment_before_db
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
@@ -10025,6 +10040,7 @@ async def initialize(
     use_queue: object = False,
     config=None,
     attach_coordination_redis: bool = True,
+    api_version_is_cli_default: object = False,
 ):
     global \
         user_model, \
@@ -10120,7 +10136,11 @@ async def initialize(
         user_api_base = api_base
         dynamic_config[user_model]["api_base"] = api_base
     if api_version:
+        config_set_the_same_api_version: Final = os.environ.get("AZURE_API_VERSION") == api_version
         os.environ["AZURE_API_VERSION"] = api_version  # set this for azure - litellm can read this from the env
+        litellm.azure_api_version_proxy_default = (
+            api_version if api_version_is_cli_default is True and not config_set_the_same_api_version else None
+        )
     if max_tokens:  # model-specific param
         dynamic_config[user_model]["max_tokens"] = max_tokens
     if temperature:  # model-specific param
