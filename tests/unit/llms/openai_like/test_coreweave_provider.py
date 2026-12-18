@@ -85,6 +85,31 @@ def test_coreweave_chat_preserves_model_namespace_and_bills_cached_input(respx_m
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_unlisted_coreweave_adapter_keeps_tools(respx_mock: respx.MockRouter, drop_params: bool) -> None:
+    adapter: Final = "wandb-artifact:///team/project/adapter:v0"
+    messages: Final = [{"role": "user", "content": "Call ping."}]
+    tools: Final = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json=litellm.ModelResponse(model=adapter).model_dump()
+    )
+    litellm.completion(
+        model=f"coreweave/{adapter}",
+        api_key="explicit",
+        messages=messages,
+        tools=tools,
+        tool_choice="auto",
+        drop_params=drop_params,
+    )
+    assert json.loads(route.calls.last.request.content) == {
+        "model": adapter,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_coreweave_wildcard_lists_prefixed_models() -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
