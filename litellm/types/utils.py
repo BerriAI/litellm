@@ -587,6 +587,7 @@ class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
 
     supported_openai_params: Required[list[str] | None]
+    batch_pricing_from_base_model: ReadOnly[bool]
 
 
 class GenericStreamingChunk(TypedDict, total=False):
