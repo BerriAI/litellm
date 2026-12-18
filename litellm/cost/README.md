@@ -16,7 +16,7 @@ This is the order a call's price is taken from. It is written as the target orde
 
 The whole cost of a call is settled by the first of these that applies.
 
-1. Free. A cache hit costs 0.
+1. Free. A cache hit costs 0. So does a call the deployment's reserved PTU capacity served (`call_is_covered_by_ptu` in `shared/ptu.py`), because the reservation's hourly cost already pays for it. A call Azure spilled over to pay-as-you-go capacity, and every call while PTU cost attribution is off, is not free and is priced by the levels below.
 2. Request price. A price passed for this one request (`custom_cost_per_token`, `custom_cost_per_second`, or `requested_model_info_override` on `completion_cost`, which the SDK and the proxy fill from the pricing fields on the request itself through `per_call_model_info` in `litellm/litellm_core_utils/per_call_pricing.py`) prices the call and beats a cost the provider returned.
 3. Provider returned cost. A total the provider stated, in the `llm_provider-x-litellm-response-cost` response header or in the usage block (`billed_usage_cost` in `litellm/litellm_core_utils/core_helpers.py`), is billed. It beats a deployment's custom price and the cost map row.
 
@@ -37,7 +37,7 @@ Upgrade note. A deployment that has a custom price on a provider that returns a 
 
 Two things are not covered by the setting. A request price always beats the provider's total. The image and video routes keep their own rule, where a deployment's price beats the cost xAI or a video provider reports.
 
-A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header is billed over a `base_model`. A total in the usage block is not always billed over one. `_cost_request` counts a `base_model` that prices the call as a set price (`caller_set_prices`), so a direct `completion_cost(base_model=...)` call skips the usage block total and prices from the base model's row, as it did before the setting existed. Through the proxy an OpenRouter deployment with only a `base_model` was billed OpenRouter's total, with the setting on and off.
+A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header or in the usage block is billed over a `base_model`, with the setting on and off. A deployment that has both a custom price and a `base_model` follows the custom price rule above.
 
 A custom price counts as the deployment's only when a Router deployment served the call (`router_model_id` is set). On a call no deployment served, such as `litellm.completion(..., input_cost_per_token=...)`, the price was passed for that request and beats the provider's total.
 
@@ -49,7 +49,7 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 
 `completion_cost` in `entry.py` runs these steps in order.
 
-1. A cache hit returns 0.
+1. A cache hit returns 0, and so does a call its deployment's reserved PTU capacity served.
 2. A cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is, unless a price passed for this request or a deployment's custom price overrides it (see [Price order](#price-order)).
 3. The call type is inferred from the response when it was not passed (`infer_call_type` in `shared/response_usage.py`), and it defaults to `completion`.
 4. A Responses WebSocket session is priced per service tier and returns early.

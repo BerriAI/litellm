@@ -8290,6 +8290,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         ("GitHubCopilotChat/0.74.0", None, {"drop_params": True}, True),
         ("relay/1.0 (forwarding GitHubCopilotChat/0.74.0)", None, {}, None),
         ("opencode/latest/2.4.4/cli", None, {}, True),
+        ("opencode/latest/2.4.4/cli", None, {"best_effort": False}, None),
         ("opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", None, {}, True),
         ("opencode/latest/2.4.4/cli", False, {}, False),
         ("opencode/latest/2.4.4/cli", None, {"drop_params": False}, None),
