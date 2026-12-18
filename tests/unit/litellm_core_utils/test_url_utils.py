@@ -743,7 +743,7 @@ def test_validate_outbound_url_allows_public_idp_and_opt_outs(monkeypatch: pytes
         "getaddrinfo",
         lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
-    url_utils.validate_outbound_url("https://api.notion.com/v1/oauth/token")
+    assert url_utils.validate_outbound_url("https://api.notion.com/v1/oauth/token") == ("93.184.216.34",)
 
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["keycloak.internal:8443"])
     monkeypatch.setattr(
@@ -751,11 +751,14 @@ def test_validate_outbound_url_allows_public_idp_and_opt_outs(monkeypatch: pytes
         "getaddrinfo",
         lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))],
     )
-    url_utils.validate_outbound_url("https://keycloak.internal:8443/realms/main/protocol/openid-connect/token")
+    assert (
+        url_utils.validate_outbound_url("https://keycloak.internal:8443/realms/main/protocol/openid-connect/token")
+        == ()
+    )
 
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
     monkeypatch.setattr(litellm, "user_url_validation", False)
-    url_utils.validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+    assert url_utils.validate_outbound_url("http://169.254.169.254/latest/meta-data/") == ()
 
 
 @pytest.mark.asyncio
@@ -1300,4 +1303,3 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
-

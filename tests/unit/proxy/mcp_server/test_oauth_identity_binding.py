@@ -706,6 +706,6 @@ async def test_discovered_jwks_on_the_issuer_origin_is_fetched_like_the_issuer(
             if fetched:
                 assert await _fetch_issuer_jwks(binding) == [_PUBLIC_JWK]
             else:
-                with pytest.raises(SSRFError, match="keys.internal") as refused:
+                with pytest.raises(SSRFError, match=r"keys\.internal") as refused:
                     await _fetch_issuer_jwks(binding)
                 assert "10.0.0.8" not in str(refused.value)
