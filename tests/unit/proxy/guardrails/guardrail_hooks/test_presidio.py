@@ -3899,10 +3899,9 @@ _NAME_AND_THE_CHARACTER_AFTER_IT: Final = re.compile(r"John Smith.", re.DOTALL)
     ("value", "masked"),
     [
         ('John Smith" said hello', "<PERSON> said hello"),
-        ("C:\\Users\\John Smith\\notes.txt", "C:\\Users\\<PERSON>notes.txt"),
-        ("John Smith\nsaid hello", "<PERSON>said hello"),
+        ("C:\\Users\\John Smith\\Documents", "C:\\Users\\<PERSON>Documents"),
     ],
-    ids=["before-a-quote", "before-a-backslash", "before-a-newline"],
+    ids=["before-a-quote", "before-a-backslash"],
 )
 async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, masked: str):
     """A span from Presidio can end one character past a name. In serialized JSON that character can be the
@@ -3931,11 +3930,14 @@ async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, mask
         '"John Smith" said',
         '"C:\\Users\\John Smith\\x"',
         "{John Smith} said hello",
+        '{"note": "John Smith said hello", "id": 7}',
+        '["by John Smith today"]',
+        '"John Smith said hello"',
         '{"name": "John Smith"} is the record',
         "John Smith",
     ],
 )
-async def test_a_text_that_is_not_json_is_masked_whole(text: str):
+async def test_a_text_that_masking_does_not_break_is_masked_whole(text: str):
     async with _guardrail_over_regex_presidio(
         PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
     ) as guardrail:

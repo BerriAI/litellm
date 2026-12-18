@@ -344,7 +344,6 @@ _JSON_NUMBER: Final = re.compile(r"-?[0-9]*(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?")
 _JSON_LITERALS: Final = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_ESCAPE: Final = re.compile(r'\\(?:u(?P<code>[0-9a-fA-F]{4})|(?P<char>["\\/bfnrt]))')
 _JSON_ESCAPED_CHARS: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
-_JSON_WHITESPACE: Final = "\ufeff \t\r\n"
 _SEPARATORS: Final = range(0xE000, sys.maxunicode + 1)
 
 
@@ -381,8 +380,11 @@ class _PiiProcessor:
         values: Final = await self.parts(tuple(_TextPart(token.value, token.before, token.is_key) for token in tokens))
         return _with_json_values(text, tokens, values)
 
-    async def json_or_text(self, text: str) -> str:
-        return await (self.json if _is_json_container_or_string(text) else self.text)(text)
+    async def text_kept_json(self, text: str) -> str:
+        processed: Final = await self.text(text)
+        if not _is_json_container_or_string(text) or _is_json_container_or_string(processed):
+            return processed
+        return await self.json(text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,11 +407,8 @@ def _is_json_scalar_or_cut_scalar(raw: str) -> bool:
 
 
 def _is_json_container_or_string(text: str) -> bool:
-    content: Final = text.strip(_JSON_WHITESPACE)
-    if not content.startswith('"'):
-        return content.startswith(("{", "["))
     try:
-        return isinstance(json.loads(content), str)
+        return isinstance(json.loads(text, strict=False), (dict, list, str))
     except ValueError:
         return False
 
@@ -418,7 +417,7 @@ def _is_json_or_cut_json(text: str, tokens: Sequence[_JsonToken]) -> bool:
     """Whether the tokens hold all the text's content, with only JSON punctuation around them."""
     if not all(token.is_string or _is_json_scalar_or_cut_scalar(token.raw) for token in tokens):
         return False
-    content: Final = text.strip(_JSON_WHITESPACE)
+    content: Final = text.strip("\ufeff \t\r\n")
     return content.startswith(("{", "[")) or (len(tokens) == 1 and content in (tokens[0].raw, f'"{tokens[0].raw}"'))
 
 
@@ -2429,7 +2428,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {
             **inputs,
-            "texts": [await masker.json_or_text(text) for text in texts],
+            "texts": [await masker.text_kept_json(text) for text in texts],
         }
         tool_calls: Final = inputs.get("tool_calls")
         masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
