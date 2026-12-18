@@ -382,6 +382,7 @@ def completion_cost(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
+        request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
     )
