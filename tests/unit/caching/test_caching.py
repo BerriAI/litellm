@@ -3134,6 +3134,38 @@ def test_excluded_call_types_leave_the_callers_lists_and_later_defaults_intact()
     assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 
 
+def test_editing_one_caches_call_types_leaves_other_and_later_default_caches_intact() -> None:
+    edited: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    untouched: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+
+    assert untouched.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+    assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
+@pytest.mark.parametrize("configure_cache", [enable_cache, update_cache], ids=["enable_cache", "update_cache"])
+def test_editing_a_cache_from_a_setup_helper_leaves_the_helpers_next_default_intact(
+    monkeypatch: pytest.MonkeyPatch, configure_cache: Callable[..., None]
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "input_callback", list(litellm.input_callback))
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback))
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm._async_success_callback))
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+    edited: Final = litellm.cache
+    assert edited is not None
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+    monkeypatch.setattr(litellm, "cache", None)
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+
+    assert litellm.cache is not None
+    assert litellm.cache.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
 class _FloatConversionFails:
     def __init__(self, error: type[Exception]) -> None:
         self.error = error
