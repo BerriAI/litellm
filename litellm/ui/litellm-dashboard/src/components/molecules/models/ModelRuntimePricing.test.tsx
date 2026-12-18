@@ -76,6 +76,17 @@ describe("ModelRuntimePricing", () => {
     expect(screen.getByText(notice)).toBeInTheDocument();
   });
 
+  it("names the setting that bills these prices instead only on a model with its own prices", () => {
+    const setting = /custom_pricing_overrides_provider_returned_cost/;
+    const { rerender } = render(
+      <ModelRuntimePricing pricing={{ ...costMapPriced, provider_cost_beats_custom_price: true }} />,
+    );
+    expect(screen.getByText(/that total is billed instead of these prices/)).toBeInTheDocument();
+    expect(screen.queryByText(setting)).not.toBeInTheDocument();
+    rerender(<ModelRuntimePricing pricing={{ ...deploymentPriced, provider_cost_beats_custom_price: true }} />);
+    expect(screen.getByText(setting)).toBeInTheDocument();
+  });
+
   it("says a model with no resolved price bills from the response or at $0", () => {
     render(
       <ModelRuntimePricing pricing={{ ...costMapPriced, billed_from: "unresolved", cost_map_key: null, prices: [] }} />,

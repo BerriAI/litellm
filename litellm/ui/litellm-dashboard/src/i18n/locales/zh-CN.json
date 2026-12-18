@@ -21366,6 +21366,7 @@
     "billedFromCostMap": "按成本表条目 {{row}} 计费。",
     "requestDependent": "该条目可能随提供商在响应中返回的模型、区域或服务层级而变化。",
     "providerCostBeatsCustomPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费，图像和视频调用除外。在 litellm_settings 下设置 custom_pricing_overrides_provider_returned_cost: true 可改为按这些价格计费。",
+    "providerCostBeatsListedPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费。",
     "unresolved": "在调用之前无法确定此模型的价格。其调用按响应所指的成本表条目计费，若没有条目为其定价则按 $0 计费。",
     "baseModel": "base_model: {{value}}",
     "pricingProvider": "pricing_provider: {{value}}",
