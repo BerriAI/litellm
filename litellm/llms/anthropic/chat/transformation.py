@@ -3092,9 +3092,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         }
         self._apply_output_config(
             data=request_body,
-            model=self._effort_capability_model(model, litellm_params),
+            model=model,
             optional_params=optional_params,
-            drop_params=drop_params,
+            drop_model=self._effort_drop_model(model, litellm_params) if drop_params else None,
         )
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
@@ -3119,7 +3119,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return admitted
 
     def _apply_output_config(
-        self, data: dict[str, object], model: str, optional_params: dict[str, object], drop_params: bool
+        self, data: dict[str, object], model: str, optional_params: dict[str, object], drop_model: str | None
     ) -> None:
         """Validate and apply output_config to the request data.
 
@@ -3134,7 +3134,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if not output_config or not isinstance(output_config, dict):
             return
         sent: Final = self._output_config_to_send(
-            model, _OUTPUT_CONFIG_ADAPTER.validate_python(output_config), drop_params
+            model, _OUTPUT_CONFIG_ADAPTER.validate_python(output_config), drop_model
         )
         if sent is None:
             optional_params.pop("output_config", None)
@@ -3143,29 +3143,27 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         optional_params["output_config"] = sent  # rebind-ok: out-param store
         data["output_config"] = sent  # rebind-ok: out-param store
 
-    def _effort_capability_model(self, model: str, litellm_params: Mapping[str, object]) -> str:
-        match litellm_params.get("base_model"):
-            case str(base_model) if base_model:
-                return base_model.removeprefix(f"{self._resolved_provider}/")
-            case _:
-                return model
-
     @staticmethod
-    def _may_drop_effort(model: str) -> bool:
-        return litellm.drop_params is True or AnthropicModelInfo.is_mapped_model(model)
+    def _effort_drop_model(model: str, litellm_params: Mapping[str, object]) -> str | None:
+        if litellm.drop_params is True or AnthropicModelInfo.is_mapped_model(model):
+            return model
+        match litellm_params.get("base_model"):
+            case str(base_model):
+                declared: Final = base_model.rpartition("/")[2]
+                return declared if AnthropicModelInfo.is_mapped_model(declared) else None
+            case _:
+                return None
 
     def _drops_unsupported_output_config(self, model: str, output_config: Mapping[str, object]) -> bool:
-        if all(key == "format" for key in output_config):
-            return False
-        if self._model_supports_effort_param(model, self._resolved_provider):
-            return False
-        return self._may_drop_effort(model)
+        return any(key != "format" for key in output_config) and not self._model_supports_effort_param(
+            model, self._resolved_provider
+        )
 
     def _output_config_to_send(
-        self, model: str, output_config: Mapping[str, object], drop_params: bool
+        self, model: str, output_config: Mapping[str, object], drop_model: str | None
     ) -> Mapping[str, object] | None:
-        if drop_params and self._drops_unsupported_output_config(model, output_config):
-            litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, model)
+        if drop_model is not None and self._drops_unsupported_output_config(drop_model, output_config):
+            litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, drop_model)
             preserved_format: Final = output_config.get("format")
             return None if preserved_format is None else {"format": preserved_format}
         effort: Final = output_config.get("effort")
@@ -3176,18 +3174,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        gate_error: Final = self._validate_effort_for_model(model, valid_effort, self._resolved_provider)
+        gate_error: Final = self._validate_effort_for_model(drop_model or model, valid_effort, self._resolved_provider)
         if gate_error is None:
             return output_config
-        if not drop_params:
+        if drop_model is None:
             raise litellm.exceptions.BadRequestError(
                 message=gate_error,
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        if not self._may_drop_effort(model):
-            return output_config
-        litellm.verbose_logger.warning(DROP_UNSUPPORTED_EFFORT_WARNING, model, gate_error)
+        litellm.verbose_logger.warning(DROP_UNSUPPORTED_EFFORT_WARNING, drop_model, gate_error)
         return {key: value for key, value in output_config.items() if key != "effort"} or None
 
     def _resolve_json_mode_non_streaming(

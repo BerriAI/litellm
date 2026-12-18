@@ -2421,7 +2421,6 @@ def test_anthropic_chat_request_drop_params_drops_an_effort_level_the_model_lack
     ("global_drop_params", "litellm_params", "effort", "sent"),
     [
         pytest.param(False, {"drop_params": True}, "high", {"effort": "high"}, id="call_drop_params_keeps_effort"),
-        pytest.param(False, {"drop_params": True}, "xhigh", {"effort": "xhigh"}, id="call_drop_params_keeps_level"),
         pytest.param(True, {}, "high", None, id="global_drop_params_drops_effort"),
         pytest.param(True, {}, "xhigh", None, id="global_drop_params_drops_level"),
     ],
@@ -2446,10 +2445,35 @@ def test_anthropic_chat_request_drop_params_on_an_unmapped_model_name(
     assert result.get("output_config") == sent
 
 
+def _claude_model_with_xhigh() -> str:
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+
+def test_anthropic_chat_request_call_drop_params_keeps_the_level_error_on_an_unmapped_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="effort='xhigh' is not supported"):
+        AnthropicConfig().transform_request(
+            model="claude-sonnet-4-6-prod",
+            messages=[{"role": "user", "content": "Hello"}],
+            optional_params={"output_config": {"effort": "xhigh"}},
+            litellm_params={"drop_params": True},
+            headers={},
+        )
+
+
 @pytest.mark.parametrize(
     ("base_model", "output_config", "sent"),
     [
         pytest.param("claude-haiku-4-5", {"effort": "low"}, None, id="effort_dropped"),
+        pytest.param("claude-sonnet-4-6", {"effort": "low"}, {"effort": "low"}, id="effort_kept"),
+        pytest.param("claude-house-alias", {"effort": "low"}, {"effort": "low"}, id="unmapped_base_model_ignored"),
         pytest.param(
             "anthropic/claude-sonnet-4-6",
             {"effort": "xhigh", "format": _OBJECT_OUTPUT_FORMAT},
@@ -2475,6 +2499,45 @@ def test_anthropic_chat_request_drop_params_reads_the_deployment_base_model(
     )
 
     assert result.get("output_config") == sent
+
+
+def test_anthropic_chat_request_drop_params_keeps_a_level_the_deployment_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="house-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params={"drop_params": True, "base_model": _claude_model_with_xhigh()},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "effort"),
+    [
+        pytest.param({"drop_params": True, "base_model": "claude-haiku-4-5"}, "low", id="drop_params"),
+        pytest.param({"base_model": "claude-sonnet-4-6"}, "xhigh", id="no_drop_params"),
+    ],
+)
+def test_anthropic_chat_request_on_a_mapped_model_name_ignores_the_deployment_base_model(
+    litellm_params: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=_claude_model_with_xhigh(),
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
 
 
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():
