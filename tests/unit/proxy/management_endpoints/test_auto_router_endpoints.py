@@ -1415,7 +1415,7 @@ class TestAutoRouterSession:
     async def test_a_caller_without_a_key_gets_a_404_without_a_lookup(self, monkeypatch: pytest.MonkeyPatch):
         from litellm.proxy.management_endpoints.auto_router_endpoints import get_auto_router_session
 
-        lookups = self._rig(monkeypatch, [{**self.ROW, "api_key": "sk-other", "session_id": "sess-1"}])
+        lookups: Final = self._rig(monkeypatch, [{**self.ROW, "api_key": "sk-other", "session_id": "sess-1"}])
         with pytest.raises(HTTPException) as err:
             await get_auto_router_session(user_api_key_dict=UserAPIKeyAuth(user_id="u1"), session_id="sess-1")
         assert err.value.status_code == 404
