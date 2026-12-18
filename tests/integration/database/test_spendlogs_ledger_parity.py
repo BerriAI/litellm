@@ -2999,7 +2999,9 @@ async def test_a_tier_reset_starts_unspent_rows_only_where_a_charge_can_still_ar
 ) -> None:
     from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
     from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
+    from litellm.proxy.spend_tracking.spend_logs_ledger_setting import note_spend_logs_delivery_stored
 
+    note_spend_logs_delivery_stored()()
     closed_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
     with psycopg.connect(parity_database, autocommit=True) as connection:
         connection.execute(
