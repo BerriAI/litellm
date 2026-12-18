@@ -10,6 +10,7 @@ import asyncio
 import re
 import threading
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final, List, Optional, Tuple
 
 import pytest
@@ -253,8 +254,8 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_SINGLE_SEGMENT_PASSTHROUGH_PREFIXES: Final = tuple(
-    prefix for prefix in LiteLLMRoutes.mapped_pass_through_routes.value if prefix.count("/") == 1
+_SINGLE_SEGMENT_BILLABLE_PASSTHROUGH_PREFIXES: Final = tuple(
+    prefix for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1
 )
 
 
@@ -263,7 +264,7 @@ def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
     return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
 
 
-@pytest.mark.parametrize("provider_prefix", _SINGLE_SEGMENT_PASSTHROUGH_PREFIXES)
+@pytest.mark.parametrize("provider_prefix", _SINGLE_SEGMENT_BILLABLE_PASSTHROUGH_PREFIXES)
 def test_provider_scoped_routes_count_like_the_route_that_serves_them(provider_prefix: str) -> None:
     from litellm.proxy.proxy_server import app as proxy_app
 
@@ -276,14 +277,18 @@ def test_provider_scoped_routes_count_like_the_route_that_serves_them(provider_p
         _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in provider_scoped_routes
     )
 
+    paths_and_their_neighbours: Final = frozenset(
+        chain.from_iterable((path, f"{path}/", f"{path}/file_abc") for path in unscoped_post_paths)
+    )
+
     assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
-    assert {path: classify_billable_request(f"{provider_prefix}{path}") for path in unscoped_post_paths} == {
+    assert {path: classify_billable_request(f"{provider_prefix}{path}") for path in paths_and_their_neighbours} == {
         path: (
             classify_billable_request(path)
             if _first_route_serving(proxy_app, f"{provider_prefix}{path}") in provider_scoped_routes
             else (BillableCategory.LLM, provider_prefix)
         )
-        for path in unscoped_post_paths
+        for path in paths_and_their_neighbours
     }
 
 

@@ -97,10 +97,11 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
-const NATIVE_FILE_AND_BATCH_ROUTES: [&str; 2] = ["v1/files", "v1/batches"];
 /// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
 /// `/{provider}/v1/batches`, so its file and batch calls stay pass-through calls.
 const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
+const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
+const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
 const MCP_MANAGEMENT_PREFIX: &str = "/v1/mcp";
 /// The REST wrapper's tool call executes a tool and logs like the `/mcp` transport; its list and
@@ -129,15 +130,20 @@ fn is_dynamic_mcp_transport(path: &str) -> bool {
         })
 }
 
-fn is_provider_scoped_file_or_batch_route(path: &str) -> bool {
+/// Matched on the raw path like the router does, so a trailing slash or a deeper path still
+/// reaches the provider's pass-through route.
+fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
     path.strip_prefix('/')
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(provider, route)| {
             !provider.is_empty()
                 && provider != PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES
-                && NATIVE_FILE_AND_BATCH_ROUTES
-                    .into_iter()
-                    .any(|native| route == native || below(route, native).is_some())
+                && (route == "v1/files"
+                    || route == "v1/batches"
+                    || route
+                        .strip_prefix(NATIVE_BATCH_CANCEL_PREFIX)
+                        .and_then(|batch| batch.strip_suffix(NATIVE_BATCH_CANCEL_SUFFIX))
+                        .is_some())
         })
 }
 
@@ -177,7 +183,6 @@ fn llm_route(path: &str) -> Option<&'static str> {
             PASSTHROUGH_PREFIXES
                 .into_iter()
                 .find(|prefix| below(path, prefix).is_some())
-                .filter(|_| !is_provider_scoped_file_or_batch_route(path))
         })
 }
 
@@ -185,6 +190,7 @@ fn llm_route(path: &str) -> Option<&'static str> {
 /// does not count. MCP and A2A count on any method, an inference route only on `POST`: non-POST
 /// calls that log (pass-through reads) never count, so any drift is an undercount.
 pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
+    let served_by_native_handler = is_native_provider_scoped_file_or_batch_route(path);
     let path = match path.trim_end_matches('/') {
         "" => "/",
         trimmed => trimmed,
@@ -195,7 +201,7 @@ pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
     if let Some(route) = a2a_route(path) {
         return Some((Category::A2a, route));
     }
-    if !method.eq_ignore_ascii_case("POST") {
+    if !method.eq_ignore_ascii_case("POST") || served_by_native_handler {
         return None;
     }
     llm_route(path).map(|route| (Category::Llm, route))
@@ -233,6 +239,18 @@ mod tests {
     #[case::provider_scoped_file_upload("/azure/v1/files", None)]
     #[case::provider_scoped_batch_create("/azure/v1/batches", None)]
     #[case::provider_scoped_batch_cancel("/openai/v1/batches/batch_abc/cancel", None)]
+    #[case::passthrough_with_trailing_slash(
+        "/openai/v1/batches/",
+        Some((Category::Llm, "/openai"))
+    )]
+    #[case::passthrough_below_provider_scoped_files(
+        "/anthropic/v1/files/file_abc",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::passthrough_below_provider_scoped_cancel(
+        "/azure/v1/batches/batch_abc/cancel/extra",
+        Some((Category::Llm, "/azure"))
+    )]
     #[case::openai_passthrough_batch_create(
         "/openai_passthrough/v1/batches",
         Some((Category::Llm, "/openai_passthrough"))
