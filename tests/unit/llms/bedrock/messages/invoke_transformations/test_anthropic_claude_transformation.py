@@ -2863,6 +2863,31 @@ def test_bedrock_messages_forwards_output_config_format_natively(local_model_cos
     assert "zebra_count" not in json.dumps(result["messages"])
 
 
+@pytest.mark.parametrize("base_model", ["anthropic.claude-opus-5", "bedrock/us.anthropic.claude-opus-5"])
+def test_bedrock_messages_profile_arn_takes_native_output_from_its_base_model(local_model_cost_map, base_model):
+    from litellm.types.router import GenericLiteLLMParams
+
+    schema_format: Final = {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {"zebra_count": {"type": "integer"}},
+            "required": ["zebra_count"],
+            "additionalProperties": False,
+        },
+    }
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=BEDROCK_PROFILE_ARN,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "count the zebras"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 100, "output_config": {"format": schema_format}},
+        litellm_params=GenericLiteLLMParams(base_model=base_model),
+        headers={},
+    )
+
+    assert result.get("output_config", {}).get("format") == schema_format
+    assert "zebra_count" not in json.dumps(result["messages"])
+
+
 def test_bedrock_messages_inlines_schema_for_a_profile_without_native_output(set_native_structured_output):
     """On a profile without native structured output the schema falls back to the
     inline-text path instead of a deterministic 400."""

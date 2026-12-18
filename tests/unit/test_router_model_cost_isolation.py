@@ -1323,6 +1323,59 @@ def _live_box_router(backend_model: str, deployments: tuple[tuple[str, bool | No
         router.retire()
 
 
+def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    bare_model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    backend_model: Final = f"bedrock/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-out-id", "sibling-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-out",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-out-id", "supports_native_structured_output": False},
+                },
+                {
+                    "model_name": "native-default",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "sibling-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(bare_model, "bedrock", {"id": "sibling-id"}) is True
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_an_anthropic_native_output_opt_out_still_reaches_its_own_calls() -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    bare_model: Final = "claude-sonnet-4-5-20250929"
+    backend_model: Final = f"anthropic/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("anthropic-opted-out-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "anthropic-opt-out",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "anthropic-opted-out-id", "supports_native_structured_output": False},
+                },
+            ],
+        )
+
+        assert AnthropicConfig().uses_native_structured_output(bare_model) is False
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 @pytest.mark.parametrize(
     ("catalog_box", "true_sibling_stays", "change", "shared_flag"),
     (
