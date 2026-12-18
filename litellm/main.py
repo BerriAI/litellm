@@ -177,13 +177,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
-from litellm.llms.bedrock.application_inference_profile import (
-    ThinkingProfileLookup,
-    await_first_profile_lookup,
-    claude_model_for_thinking_request,
-    mark_first_lookup_awaited,
-    thinking_profile_lookup,
-)
+from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -195,7 +189,6 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
-    is_bedrock_application_inference_profile_arn,
     is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
@@ -542,138 +535,6 @@ def _supplemental_provider_params(kwargs: Mapping[str, object], model: str) -> _
             message=parsed.message, model=model, llm_provider=None, body={"param": parsed.param}
         )
     return parsed
-
-
-@dataclass(frozen=True, slots=True)
-class _ChatRoute:
-    requested_model: str
-    model: str
-    custom_llm_provider: str
-    dynamic_api_key: str | None
-    api_base: str | None
-
-    def api_key(self, requested_api_key: str | None) -> str | None:
-        return self.dynamic_api_key if self.dynamic_api_key is not None else requested_api_key
-
-
-def _requested_chat_model(model: str, deployment_id: str | None) -> str:
-    return deployment_id if deployment_id is not None else litellm.model_alias_map.get(model, model)
-
-
-def _chat_route(
-    model: str,
-    *,
-    custom_llm_provider: str | None,
-    deployment_id: str | None,
-    routes_to_azure: bool,
-    base_url: str | None,
-    api_base: str | None,
-    api_key: str | None,
-    provider_params: GenericLiteLLMParams,
-) -> _ChatRoute:
-    requested_model: Final = _requested_chat_model(model, deployment_id)
-    routed_model, routed_provider, dynamic_api_key, routed_api_base = get_llm_provider(
-        model=requested_model,
-        custom_llm_provider="azure" if routes_to_azure or deployment_id is not None else custom_llm_provider,
-        api_base=base_url if base_url is not None else api_base,
-        api_key=api_key,
-        litellm_params=provider_params,
-        azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(provider_params),
-    )
-    return _ChatRoute(requested_model, routed_model, routed_provider, dynamic_api_key, routed_api_base)
-
-
-def _requested_base_model(request_kwargs: Mapping[str, object]) -> object:
-    model_info: Final = str_keyed_mapping(request_kwargs.get("model_info"))
-    return request_kwargs.get("base_model") or (model_info.get("base_model") if model_info is not None else None)
-
-
-def _sets_effort(output_config: object) -> bool:
-    fields: Final = as_str_mapping(output_config)
-    return fields is not None and "effort" in fields
-
-
-def _asks_for_thinking_or_effort(
-    reasoning_effort: object, thinking: object, request_kwargs: Mapping[str, object]
-) -> bool:
-    extra_body: Final = as_str_mapping(request_kwargs.get("extra_body")) or {}
-    return (
-        reasoning_effort is not None
-        or thinking is not None
-        or _sets_effort(request_kwargs.get("output_config"))
-        or _sets_effort(extra_body.get("output_config"))
-    )
-
-
-def _thinking_profile_lookup(
-    model: str,
-    route: _ChatRoute,
-    *,
-    api_key: str | None,
-    reasoning_effort: object,
-    thinking: object,
-    request_kwargs: Mapping[str, object],
-) -> ThinkingProfileLookup | None:
-    if (
-        request_kwargs.get("mock_response") is not None
-        or request_kwargs.get("mock_tool_calls")
-        or request_kwargs.get("mock_timeout")
-    ):
-        return None
-    base_model: Final = _requested_base_model(request_kwargs)
-    return thinking_profile_lookup(
-        model,
-        custom_llm_provider=route.custom_llm_provider,
-        base_model=base_model if isinstance(base_model, str) else None,
-        asks_for_thinking_or_effort=_asks_for_thinking_or_effort(reasoning_effort, thinking, request_kwargs),
-        request_kwargs=request_kwargs,
-        api_key=route.api_key(api_key),
-    )
-
-
-def _optional_str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _first_thinking_profile_lookup(completion_call: Mapping[str, object]) -> ThinkingProfileLookup | None:
-    model: Final = completion_call.get("model")
-    deployment_id: Final = _optional_str(completion_call.get("deployment_id"))
-    reasoning_effort: Final = completion_call.get("reasoning_effort")
-    thinking: Final = completion_call.get("thinking")
-    if (
-        not isinstance(model, str)
-        or not _asks_for_thinking_or_effort(reasoning_effort, thinking, completion_call)
-        or not is_bedrock_application_inference_profile_arn(_requested_chat_model(model, deployment_id))
-    ):
-        return None
-    request_kwargs: Final = {key: value for key, value in completion_call.items() if key not in _COMPLETION_PARAMETERS}
-    supplemental: Final = _supplemental_provider_params(
-        {**request_kwargs, "extra_headers": completion_call.get("extra_headers")}, model
-    )
-    api_key: Final = _optional_str(completion_call.get("api_key"))
-    route: Final = _chat_route(
-        model,
-        custom_llm_provider=_optional_str(request_kwargs.get("custom_llm_provider")),
-        deployment_id=deployment_id,
-        routes_to_azure=request_kwargs.get("azure", False) is True,
-        base_url=_optional_str(completion_call.get("base_url")),
-        api_base=_optional_str(request_kwargs.get("api_base")),
-        api_key=api_key,
-        provider_params=supplemental.params,
-    )
-    return _thinking_profile_lookup(
-        route.model,
-        route,
-        api_key=api_key,
-        reasoning_effort=reasoning_effort,
-        thinking=thinking,
-        request_kwargs={key: value for key, value in request_kwargs.items() if key not in supplemental.dropped_keys},
-    )
-
-
-async def _await_first_thinking_profile_lookup(completion_call: Mapping[str, object]) -> str | None:
-    lookup: Final = _first_thinking_profile_lookup(completion_call)
-    return None if lookup is None else await await_first_profile_lookup(lookup.model, lookup.aws_params)
 
 
 PROVIDERS_WITHOUT_DOCUMENT_INPUT: Final = frozenset({"ollama", "ollama_chat"})
@@ -1230,12 +1091,9 @@ async def acompletion(
             **{**completion_kwargs, **prompt_overrides},
             **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
         )
-        awaited_profile_lookup: Final = await _await_first_thinking_profile_lookup(func.keywords)
 
         # Add the context to the function
         ctx: Final = contextvars.copy_context()
-        if awaited_profile_lookup is not None:
-            ctx.run(mark_first_lookup_awaited, awaited_profile_lookup)
         func_with_context: Final = partial(ctx.run, func)
 
         init_response: Final = await loop.run_in_executor(None, func_with_context)
@@ -5077,7 +4935,7 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
-        return _complete_bedrock_attempt(ctx)
+        return complete_with_profile_thinking_retry(ctx, _complete_bedrock_attempt)
 
     def retry() -> _CompletionDispatchResult:
         verbose_logger.warning(
@@ -5086,20 +4944,29 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         ctx.logging.record_dropped_service_tier()
         without_tier: Final = without(params, "service_tier", "serviceTier")
 
-        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+        def remap_without_tier(
+            model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None
+        ) -> dict[str, object]:
+            return without(
+                ctx.optional_params_for_model_info(model_info, profile_model=profile_model),
+                "service_tier",
+                "serviceTier",
+            )
 
-        return _complete_bedrock_attempt(
+        return complete_with_profile_thinking_retry(
             replace(
                 ctx,
                 optional_params=without_tier,
                 unnarrowed_optional_params=without_tier,
                 optional_params_for_model_info=remap_without_tier,
-            )
+            ),
+            _complete_bedrock_attempt,
         )
 
     try:
-        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+        initial: Final = complete_with_profile_thinking_retry(
+            replace(ctx, unnarrowed_optional_params=dict(params)), _complete_bedrock_attempt
+        )
     except BedrockError as error:
         if not is_bedrock_service_tier_rejection(error, requested_tier):
             raise
@@ -6828,7 +6695,15 @@ def completion(
     preset_cache_key: Final = kwargs.get("preset_cache_key", None)
     hf_model_name: Final = cast(str | None, kwargs.get("hf_model_name", None))  # cast-ok: read from untyped kwargs
     supports_system_message: Final = kwargs.get("supports_system_message", None)
-    base_model: Final = cast(str | None, _requested_base_model(kwargs))  # cast-ok: read from untyped kwargs
+    base_model: Final = cast(  # cast-ok: read from untyped kwargs
+        str | None,
+        kwargs.get("base_model", None)
+        or (
+            cast(dict[str, object], model_info).get("base_model")  # cast-ok: isinstance leaves the dict untyped
+            if isinstance(model_info, dict)
+            else None
+        ),
+    )
     ### DISABLE FLAGS ###
     disable_add_transform_inline_image_block: Final = kwargs.get("disable_add_transform_inline_image_block", None)
     ### TEXT COMPLETION CALLS ###
@@ -6864,6 +6739,7 @@ def completion(
         AnthropicCacheControlHook,
         routed_model_info,
     )
+    from litellm.types.llms.openai import AllMessageValues
 
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
@@ -6911,6 +6787,8 @@ def completion(
 
     reasoning_drop_warnings: Final = DeferredReasoningDropWarnings(logger=verbose_logger)
     try:
+        if base_url is not None:
+            api_base = base_url
         is_router_call: Final = any(
             "model_group" in cast("Collection[object]", kwargs.get(k) or ())  # cast-ok: read from untyped kwargs
             for k in ("metadata", "litellm_metadata")
@@ -6931,24 +6809,27 @@ def completion(
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
                 deployments=deployments_for(model_list, model), **args
             )
+        if litellm.model_alias_map and model in litellm.model_alias_map:
+            model = litellm.model_alias_map[
+                model
+            ]  # update the model to the actual value if an alias has been passed in
         model_response: Final = ModelResponse()
         setattr(model_response, "usage", litellm.Usage())
-        chat_route: Final = _chat_route(
-            model,
+        if (
+            kwargs.get("azure", False) is True
+        ):  # don't remove flag check, to remain backwards compatible for repos like Codium
+            custom_llm_provider = "azure"
+        if deployment_id is not None:  # azure llms
+            model = deployment_id
+            custom_llm_provider = "azure"
+        requested_model: Final = model
+        model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
+            model=model,
             custom_llm_provider=custom_llm_provider,
-            deployment_id=deployment_id,
-            routes_to_azure=kwargs.get("azure", False) is True,
-            base_url=base_url,
             api_base=api_base,
             api_key=api_key,
-            provider_params=supplemental_params.params,
-        )
-        requested_model: Final = chat_route.requested_model
-        model, custom_llm_provider, dynamic_api_key, api_base = (
-            chat_route.model,
-            chat_route.custom_llm_provider,
-            chat_route.dynamic_api_key,
-            chat_route.api_base,
+            litellm_params=supplemental_params.params,
+            azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
         _record_agentic_loop_params(
             logging_obj=logging,
@@ -7192,31 +7073,17 @@ def completion(
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
         )
 
-        mapping_args: Final = MappingProxyType(
-            {
-                **optional_param_args,
-                "reasoning_effort": provider_reasoning_effort,
-                "base_model": claude_model_for_thinking_request(
-                    _thinking_profile_lookup(
-                        model,
-                        chat_route,
-                        api_key=api_key,
-                        reasoning_effort=reasoning_effort,
-                        thinking=thinking,
-                        request_kwargs=kwargs,
-                    )
-                )
-                or base_model,
-            }
-        )
+        mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
         def optional_params_for_model_info(
             deployment_info: Mapping[str, object] | None,
             reasoning_drop_logger: WarningLogger = verbose_logger,
+            *,
+            profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,

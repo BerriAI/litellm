@@ -14,10 +14,7 @@ UNRESOLVED_ARN_THINKING_HINT: Final = (
     "adaptive thinking and sends budget thinking (`thinking.type: enabled`). Set `model_info.base_model` on the "
     "deployment, in config.yaml or in the model's Model Info JSON in the Admin UI, to "
     f"{UNRESOLVED_ARN_BASE_MODEL_TARGET}. {UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE} LiteLLM then sends adaptive "
-    "thinking and prices the call at that model. On the Converse route, LiteLLM also looks a Claude model up itself "
-    "to pick the thinking shape when the deployment's AWS credentials have `bedrock:GetInferenceProfile` on the "
-    "profile, though only `base_model` prices the call. A permission granted later takes effect after the proxy "
-    "restarts, and the proxy log says why a lookup fails or times out."
+    "thinking and prices the call at that model."
 )
 
 

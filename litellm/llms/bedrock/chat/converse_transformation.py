@@ -1358,16 +1358,7 @@ class AmazonConverseConfig(BaseConfig):
         drops_unsupported_effort: bool,
     ) -> Mapping[str, object] | None:
         if is_bedrock_application_inference_profile_arn(model):
-            profile_model: Final = found_claude_profile_model(model)
-            if profile_model is None:
-                return output_config
-            return AmazonConverseConfig._anthropic_output_config_to_send(
-                model=profile_model,
-                base_model=BedrockModelInfo.get_base_model(profile_model),
-                output_config=output_config,
-                already_normalized=already_normalized,
-                drops_unsupported_effort=drops_unsupported_effort,
-            )
+            return output_config
         if not base_model.startswith("anthropic"):
             return None
         model_lists_effort: Final = AnthropicConfig.model_supports_effort_param(model, "bedrock")
@@ -2260,7 +2251,7 @@ class AmazonConverseConfig(BaseConfig):
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
         return bedrock_native_output_retry_requested(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
+            bedrock_capability_model(model, litellm_params.get("base_model") or found_claude_profile_model(model)),
             optional_params,
             self.custom_llm_provider or "bedrock_converse",
             deployment_model_info(litellm_params),

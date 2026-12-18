@@ -467,6 +467,8 @@ def _application_inference_profile_lookup() -> ApplicationInferenceProfileLookup
         "us-east-1",
         {},
         HTTPHandler(),
+        "https://bedrock.us-east-1.amazonaws.com",
+        None,
     )
 
 

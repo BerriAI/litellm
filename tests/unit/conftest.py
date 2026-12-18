@@ -170,6 +170,7 @@ from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same 
 from litellm.llms.bedrock.application_inference_profile import (  # noqa: E402  # same import-time dependency
     FOUND_PROFILE_MODELS,
     PROFILE_LOOKUPS,
+    PROFILES_REJECTING_BUDGET_THINKING,
 )
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
@@ -353,6 +354,7 @@ def _flush_client_caches() -> None:
     image_handling_module.pdf_probe_verdicts.flush_cache()
     PROFILE_LOOKUPS.flush_cache()
     FOUND_PROFILE_MODELS.flush_cache()
+    PROFILES_REJECTING_BUDGET_THINKING.flush_cache()
     litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 

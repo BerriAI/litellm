@@ -1,0 +1,148 @@
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import replace
+from types import MappingProxyType
+from typing import Final, TypeAlias
+
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
+from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.bedrock.application_inference_profile import (
+    aclaude_model_behind_profile,
+    claude_model_behind_profile,
+    rejects_budget_thinking,
+    remember_budget_thinking_rejection,
+)
+from litellm.llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult, NativeOutputResponse
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import is_bedrock_enabled_thinking_rejection
+from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
+    deployment_model_info,
+    is_bedrock_application_inference_profile_arn,
+    strip_bedrock_routing_prefix,
+)
+from litellm.types.completion import CompletionDispatchContext
+
+BedrockAttempt: TypeAlias = Callable[[CompletionDispatchContext], NativeOutputAttemptResult]
+
+_REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
+
+
+def complete_with_profile_thinking_retry(
+    ctx: CompletionDispatchContext, attempt: BedrockAttempt
+) -> NativeOutputAttemptResult:
+    profile: Final = _converse_profile_without_base_model(ctx)
+    if profile is None:
+        return attempt(ctx)
+    lookup_params: Final = _lookup_params(ctx)
+    if rejects_budget_thinking(profile) and _sends_budget_thinking(ctx.optional_params):
+        return _retry_for(ctx, attempt, profile, lookup_params)
+    try:
+        first: Final = attempt(ctx)
+    except BaseLLMException as error:
+        if not is_bedrock_enabled_thinking_rejection(error):
+            raise
+        remember_budget_thinking_rejection(profile)
+        return _retry_for(ctx, attempt, profile, lookup_params)
+    if isinstance(first, Coroutine):
+        return _await_or_retry(first, ctx, attempt, profile, lookup_params)
+    return first
+
+
+def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str | None:
+    profile: Final = strip_bedrock_routing_prefix(ctx.model)
+    if (
+        ctx.litellm_params.get("base_model")
+        or BedrockModelInfo.get_bedrock_route(ctx.model) != "converse"
+        or not is_bedrock_application_inference_profile_arn(profile)
+    ):
+        return None
+    return profile
+
+
+def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **{key: value for key, value in ctx.optional_params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS},
+            **{key: value for key, value in ctx.litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
+            "api_key": ctx.api_key,
+            "api_base": ctx.api_base,
+        }
+    )
+
+
+def _sends_budget_thinking(params: Mapping[str, object]) -> bool:
+    thinking: Final = as_str_mapping(params.get("thinking"))
+    return thinking is not None and thinking.get("type") == "enabled"
+
+
+def _retry_for(
+    ctx: CompletionDispatchContext, attempt: BedrockAttempt, profile: str, lookup_params: Mapping[str, object]
+) -> NativeOutputAttemptResult:
+    if ctx.acompletion:
+        return _aretry(ctx, attempt, profile, lookup_params)
+    return attempt(_retry_context(ctx, profile, claude_model_behind_profile(profile, lookup_params)))
+
+
+async def _aretry(
+    ctx: CompletionDispatchContext, attempt: BedrockAttempt, profile: str, lookup_params: Mapping[str, object]
+) -> NativeOutputResponse:
+    retried: Final = attempt(_retry_context(ctx, profile, await aclaude_model_behind_profile(profile, lookup_params)))
+    return await retried if isinstance(retried, Coroutine) else retried
+
+
+async def _await_or_retry(
+    first: Coroutine[object, object, NativeOutputResponse],
+    ctx: CompletionDispatchContext,
+    attempt: BedrockAttempt,
+    profile: str,
+    lookup_params: Mapping[str, object],
+) -> NativeOutputResponse:
+    try:
+        return await first
+    except BaseLLMException as error:
+        if not is_bedrock_enabled_thinking_rejection(error):
+            raise
+    remember_budget_thinking_rejection(profile)
+    return await _aretry(ctx, attempt, profile, lookup_params)
+
+
+def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: str | None) -> CompletionDispatchContext:
+    verbose_logger.debug(
+        "Bedrock application inference profile %s rejects budget thinking, so the request is sent again as %s",
+        profile,
+        claude_model or "adaptive thinking",
+    )
+
+    def remap(model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None) -> Mapping[str, object]:
+        mapped_as: Final = profile_model or claude_model
+        if mapped_as is not None:
+            return ctx.optional_params_for_model_info(model_info, profile_model=mapped_as)
+        return _with_adaptive_thinking(ctx.optional_params_for_model_info(model_info), ctx.request_params)
+
+    params: Final = remap(deployment_model_info(ctx.litellm_params))
+    return replace(
+        ctx,
+        optional_params=dict(params),
+        unnarrowed_optional_params=dict(params),
+        optional_params_for_model_info=remap,
+    )
+
+
+def _with_adaptive_thinking(params: Mapping[str, object], request_params: Mapping[str, object]) -> Mapping[str, object]:
+    if not _sends_budget_thinking(params):
+        return params
+    effort: Final = _output_config_effort(request_params.get("reasoning_effort"))
+    output_config: Final = as_str_mapping(params.get("output_config")) or {}
+    return {
+        **params,
+        "thinking": {"type": "adaptive"},
+        **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
+    }
+
+
+def _output_config_effort(reasoning_effort: object) -> str | None:
+    fields: Final = as_str_mapping(reasoning_effort)
+    effort: Final = fields.get("effort") if fields is not None else reasoning_effort
+    return REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(effort) if isinstance(effort, str) else None

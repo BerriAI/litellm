@@ -1,11 +1,9 @@
 import asyncio
 import json
-from collections.abc import Iterator
 from typing import Final
 
 import httpx
 import pytest
-import respx
 
 import litellm
 from litellm.llms.bedrock.chat.converse_transformation import UNRESOLVED_ARN_BASE_MODEL_EXAMPLE
@@ -33,15 +31,6 @@ _ANSWER: Final = (
     '{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn",'
     '"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15},"metrics":{"latencyMs":1}}'
 )
-
-
-@pytest.fixture(autouse=True)
-def _profile_lookup_denied() -> Iterator[None]:
-    with respx.mock(assert_all_called=False) as aws:
-        aws.get(host="bedrock.us-east-1.amazonaws.com").respond(
-            403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
-        )
-        yield
 
 
 def _bedrock_answering(body: str, status: int = 400) -> httpx.MockTransport:
@@ -96,7 +85,6 @@ def test_profile_arn_without_base_model_names_base_model_when_bedrock_rejects_en
     assert error.message.endswith(f"\n\n{UNRESOLVED_ARN_THINKING_HINT}")
     assert "Set `model_info.base_model` on the deployment" in error.message
     assert "Model Info JSON in the Admin UI" in error.message
-    assert "`bedrock:GetInferenceProfile` on the profile" in error.message
     assert error.litellm_response_headers["x-amzn-requestid"] == _REQUEST_ID
 
 

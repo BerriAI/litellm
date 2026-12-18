@@ -7562,19 +7562,13 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
         ),
     ],
 )
-@pytest.mark.respx(assert_all_called=False)
 async def test_bedrock_application_inference_profile_gets_the_effort_without_thinking_only_when_its_base_model_takes_it(
     _converse_route: respx.Route,
-    respx_mock: respx.MockRouter,
     thinking: Mapping[str, object] | None,
     drop_params: bool,
     deployment_kwargs: Mapping[str, object],
     forwards_effort: bool,
 ) -> None:
-    respx_mock.get(host="bedrock.us-east-1.amazonaws.com").respond(
-        403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
-    )
-
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE}",
         max_tokens=2048,

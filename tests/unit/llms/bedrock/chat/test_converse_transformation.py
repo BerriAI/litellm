@@ -1616,13 +1616,9 @@ def test_application_profile_arn_drops_disabled_thinking_when_base_model_always_
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_application_profile_arn_without_base_model_or_profile_access_warns_when_adaptive_becomes_a_budget(
+def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking_becomes_a_budget(
     respx_mock: respx.Router, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    respx_mock.get(host="bedrock.us-east-1.amazonaws.com").respond(
-        403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"}
-    )
-
     with caplog.at_level("WARNING"):
         fields: Final = _routed_profile_request_fields(respx_mock, {}, {}, {"type": "adaptive"})
 
@@ -8338,102 +8334,6 @@ def test_converse_gates_an_arn_effort_on_its_base_model_under_drop_params(local_
     litellm_params: Final[dict[str, object]] = {"drop_params": True, "base_model": base_model}
 
     assert _converse_output_config(_APPLICATION_INFERENCE_PROFILE_ARN, {"effort": "high"}, litellm_params) == expected
-
-
-_SONNET_4_6: Final = "us.anthropic.claude-sonnet-4-6"
-_SONNET_4_6_BEHIND_A_PROFILE: Final = (
-    pytest.param(f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", {}, id="found_model"),
-    pytest.param(
-        f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", {"base_model": _SONNET_4_6}, id="base_model"
-    ),
-    pytest.param(
-        f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE_ARN}",
-        {"model_info": {"base_model": _SONNET_4_6}},
-        id="model_info_base_model",
-    ),
-)
-
-
-_XHIGH_EFFORT: Final = (
-    pytest.param({"reasoning_effort": "xhigh"}, id="reasoning_effort"),
-    pytest.param({"output_config": {"effort": "xhigh"}}, id="output_config_effort"),
-    pytest.param({"extra_body": {"output_config": {"effort": "xhigh"}}}, id="extra_body_output_config_effort"),
-)
-_CONTROL_PLANE_HOST: Final = "bedrock.us-east-1.amazonaws.com"
-
-
-def _profile_lookups(respx_mock: respx.Router) -> int:
-    return sum(1 for call in respx_mock.calls if call.request.url.host == _CONTROL_PLANE_HOST)
-
-
-def _sonnet_4_6_xhigh_request(
-    respx_mock: respx.Router, model: str, effort: Mapping[str, object], **params: object
-) -> Mapping[str, object]:
-    respx_mock.get(host=_CONTROL_PLANE_HOST).respond(
-        200,
-        json={
-            "inferenceProfileArn": _APPLICATION_INFERENCE_PROFILE_ARN,
-            "models": [{"modelArn": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6"}],
-        },
-    )
-    converse: Final = respx_mock.post(host="bedrock-runtime.us-east-1.amazonaws.com").respond(
-        200, json=_converse_reply("ok")
-    )
-    litellm.completion(
-        model=model,
-        messages=[{"role": "user", "content": "hi"}],
-        max_tokens=16000,
-        aws_access_key_id="AKIAPROFILEKEY",
-        aws_secret_access_key="profile-secret",
-        aws_region_name="us-east-1",
-        client=HTTPHandler(),
-        **effort,
-        **params,
-    )
-    return json.loads(converse.calls.last.request.content)
-
-
-@pytest.mark.parametrize("effort", _XHIGH_EFFORT)
-@pytest.mark.parametrize(("model", "params"), _SONNET_4_6_BEHIND_A_PROFILE)
-@pytest.mark.respx(assert_all_called=False)
-def test_profile_arn_with_a_model_drops_an_effort_that_model_cannot_take_like_the_named_model(
-    respx_mock: respx.Router,
-    local_model_cost_map: None,
-    model: str,
-    params: Mapping[str, object],
-    effort: Mapping[str, object],
-) -> None:
-    through_named_model: Final = _sonnet_4_6_xhigh_request(
-        respx_mock, f"bedrock/converse/{_SONNET_4_6}", effort, drop_params=True
-    )
-    on_a_fresh_worker: Final = _sonnet_4_6_xhigh_request(respx_mock, model, effort, drop_params=True, **params)
-    on_a_warm_worker: Final = _sonnet_4_6_xhigh_request(respx_mock, model, effort, drop_params=True, **params)
-
-    assert "effort" not in through_named_model.get("additionalModelRequestFields", {}).get("output_config", {})
-    assert on_a_fresh_worker == on_a_warm_worker == through_named_model
-    assert _profile_lookups(respx_mock) == (0 if params else 1)
-
-
-@pytest.mark.parametrize("effort", _XHIGH_EFFORT)
-@pytest.mark.parametrize(("model", "params"), _SONNET_4_6_BEHIND_A_PROFILE)
-@pytest.mark.respx(assert_all_called=False)
-def test_profile_arn_with_a_model_refuses_an_effort_that_model_cannot_take_like_the_named_model(
-    respx_mock: respx.Router,
-    local_model_cost_map: None,
-    model: str,
-    params: Mapping[str, object],
-    effort: Mapping[str, object],
-) -> None:
-    with pytest.raises(litellm.BadRequestError) as through_named_model:
-        _sonnet_4_6_xhigh_request(respx_mock, f"bedrock/converse/{_SONNET_4_6}", effort)
-    with pytest.raises(litellm.BadRequestError) as through_profile:
-        _sonnet_4_6_xhigh_request(respx_mock, model, effort, **params)
-
-    named_model_error: Final = str(through_named_model.value).partition(" Got model: ")[0]
-    profile_error, _, checked_model = str(through_profile.value).partition(" Got model: ")
-    assert "effort='xhigh' is not supported by this model" in named_model_error
-    assert type(through_profile.value) is type(through_named_model.value)
-    assert (profile_error, checked_model.endswith("anthropic.claude-sonnet-4-6")) == (named_model_error, True)
 
 
 def test_converse_refuses_a_reasoning_effort_tier_the_model_cannot_take(local_model_cost_map):
