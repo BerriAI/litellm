@@ -58,19 +58,29 @@ mod tests {
                 INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('bob') ON CONFLICT DO NOTHING
             ), owner_team AS (
                 INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES ('red') ON CONFLICT DO NOTHING
+            ), owner_budget AS (
+                INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by)
+                VALUES ('north', 'admin', 'admin') ON CONFLICT DO NOTHING
+            ), owner_organization AS (
+                INSERT INTO "LiteLLM_OrganizationTable" (
+                    organization_id, organization_alias, budget_id, created_by, updated_by
+                )
+                VALUES ('north', 'North', 'north', 'admin', 'admin') ON CONFLICT DO NOTHING
             )
             INSERT INTO "LiteLLM_CredentialsTable" (
                 credential_id, credential_name, credential_values, credential_info, user_id, team_id,
-                credential_b64, created_by, updated_by
+                organization_id, credential_b64, created_by, updated_by
             )
             VALUES ('credential-1', 'openai-shared', '{"api_key": "encrypted-key"}',
-                    '{"custom_llm_provider": "openai"}', NULL, NULL, NULL, 'admin', 'admin'),
+                    '{"custom_llm_provider": "openai"}', NULL, NULL, NULL, NULL, 'admin', 'admin'),
                    ('credential-2', 'azure-shared', '{"api_key": "encrypted-azure", "api_base": "encrypted-base"}',
-                    NULL, NULL, NULL, NULL, 'admin', 'admin'),
+                    NULL, NULL, NULL, NULL, NULL, 'admin', 'admin'),
                    ('credential-3', 'scoped/credential-3', '{}',
-                    '{"kind": "exchange", "target": "orders"}', 'bob', NULL, 'encrypted-user', 'bob', 'bob'),
+                    '{"kind": "exchange", "target": "orders"}', 'bob', NULL, NULL, 'encrypted-user', 'bob', 'bob'),
                    ('credential-4', 'scoped/credential-4', '{}',
-                    '{"kind": "exchange", "target": "orders"}', NULL, 'red', 'encrypted-team', 'alice', 'alice')
+                    '{"kind": "exchange", "target": "orders"}', NULL, 'red', NULL, 'encrypted-team', 'alice', 'alice'),
+                   ('credential-5', 'scoped/credential-5', '{}', '{"kind": "exchange", "target": "orders"}',
+                    NULL, NULL, 'north', 'encrypted-organization', 'alice', 'alice')
             "#,
         )
         .execute(&mut **tx)

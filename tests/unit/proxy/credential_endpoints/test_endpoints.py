@@ -3165,6 +3165,7 @@ class TestCredentialDisplayName:
             "credential_name": "openai-prod",
             "user_id": None,
             "team_id": None,
+            "organization_id": None,
         }
         assert table.update.await_args.kwargs["data"]["display_name"] == display_name
 

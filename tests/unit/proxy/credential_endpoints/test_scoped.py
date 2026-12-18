@@ -12,10 +12,11 @@ from opensandbox.resolver_auth import CredentialVaultCallerAuth, VerifyError
 from pydantic import ValidationError
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.credential_endpoints import exchange, scoped
 from litellm.proxy.credential_endpoints.exchange import Destination, Exchange, Outbound, check_destination, router
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets, resolver_endpoint
+from litellm.proxy.management.teams.authz import TeamAccess
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.repositories.credentials_repository import CredentialScope
 
@@ -60,6 +61,30 @@ async def test_only_admins_can_manage_the_selected_team(
         with pytest.raises(HTTPException) as failure:
             await scoped.member(auth, user, unavailable, get_team_access())
         assert failure.value.status_code == 403
+
+
+class _NorthAdmins:
+    async def is_org_admin(self, user_id: str, organization_id: str) -> bool:
+        return organization_id == "north"
+
+
+@pytest.mark.parametrize(
+    ("role", "organization", "managed_organization"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, "south", None),
+        (LitellmUserRoles.INTERNAL_USER, "north", "north"),
+        (LitellmUserRoles.PROXY_ADMIN, "south", "south"),
+    ],
+)
+async def test_only_organization_and_proxy_admins_can_manage_the_selected_teams_organization(
+    role: LitellmUserRoles, organization: str, managed_organization: str | None
+) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="bob", user_role=role, team_id="red")
+    user: Final = LiteLLM_UserTable(user_id="bob", teams=["red"])
+    team_admin: Final = [Member(user_id="bob", role="admin")]
+    team: Final = LiteLLM_TeamTable(team_id="red", organization_id=organization, members_with_roles=team_admin)
+    scope: Final = await scoped.member(auth, user, team, TeamAccess(_NorthAdmins()))
+    assert scope == CredentialScope("bob", "red", "red", organization, managed_organization)
 
 
 def test_exchange_requires_a_configured_verifier_and_matching_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:

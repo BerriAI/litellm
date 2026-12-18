@@ -250,8 +250,10 @@ model LiteLLM_CredentialsTable {
   sandbox_grants Json @default("{}")
   user LiteLLM_UserTable? @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
   team LiteLLM_TeamTable? @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  organization LiteLLM_OrganizationTable? @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
   user_id String?
   team_id String?
+  organization_id String?
   expires_at DateTime? @client.Timestamptz(3)
   created_at    DateTime               @default(now()) @map("created_at")
   created_by String
@@ -260,6 +262,7 @@ model LiteLLM_CredentialsTable {
 
   @@index([user_id])
   @@index([team_id])
+  @@index([organization_id])
   @@index([expires_at])
   @@index([sandbox_grants], type: Gin)
 }
@@ -378,6 +381,7 @@ model LiteLLM_OrganizationTable {
     users LiteLLM_UserTable[]
     keys LiteLLM_VerificationToken[]
     members LiteLLM_OrganizationMembership[] @relation("OrganizationToMembership")
+    scoped_credentials LiteLLM_CredentialsTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
 }
 

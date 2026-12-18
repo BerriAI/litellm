@@ -14,7 +14,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helpe
 from litellm.proxy.credential_endpoints.targets import Target, registered_targets, resolver_endpoint
 from litellm.proxy.db.scheduled_job_runs import IntervalSchedule, JobResult, ScheduledJob
 from litellm.proxy.deps.database import DatabaseDep
-from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, TeamAccess
+from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, TeamAccess, TeamRole
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id
 from litellm.repositories.credentials_repository import (
@@ -43,6 +43,7 @@ class NewCredential(Value):
     name: str = Field(min_length=1, max_length=100)
     target: str
     team_id: str | None = Field(default=None, min_length=1, max_length=128)
+    organization_id: str | None = Field(default=None, min_length=1, max_length=128)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -62,6 +63,7 @@ class SandboxGrants(_Body):
 class CredentialList(_Body):
     resolver: str | None
     teams: tuple[str, ...]
+    organizations: tuple[str, ...]
     targets: tuple[Target, ...]
     credentials: tuple[CredentialSummary, ...]
 
@@ -78,6 +80,7 @@ class GrantResult(_Body):
 
 
 _Auth: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+_ORGANIZATION_ADMIN_ONLY: Final[frozenset[TeamRole]] = frozenset({"proxy_admin", "org_admin"})
 
 
 async def user_record(auth: _Auth) -> LiteLLM_UserTable | str | None:
@@ -114,7 +117,14 @@ async def member(
     if team is None or team.blocked or auth.team_id not in user.teams:
         raise HTTPException(403, "Team unavailable")
     manage: Final = await access.allows(auth, team, TEAM_ADMIN_ONLY)
-    return CredentialScope(user.user_id, auth.team_id, auth.team_id if manage else None)
+    publish: Final = await access.allows(auth, team, _ORGANIZATION_ADMIN_ONLY)
+    return CredentialScope(
+        user.user_id,
+        auth.team_id,
+        auth.team_id if manage else None,
+        team.organization_id,
+        team.organization_id if publish else None,
+    )
 
 
 _Member: TypeAlias = Annotated[CredentialScope, Depends(member)]
@@ -140,6 +150,7 @@ async def list_scoped_credentials(
     return CredentialList(
         resolver=resolver_endpoint(),
         teams=(caller.managed,) if caller.managed else (),
+        organizations=(caller.managed_organization,) if caller.managed_organization else (),
         targets=tuple(registered_targets().values()),
         credentials=tuple(row for row in rows if current_target(row)),
     )
@@ -150,8 +161,13 @@ async def create_scoped_credential(body: NewCredential, caller: _Member, store: 
     target: Final = registered_targets().get(body.target)
     if target is None:
         raise HTTPException(400, "Unregistered credential target")
-    if body.team_id and (body.session_id or body.team_id != caller.managed):
-        raise HTTPException(403, "Only an admin on the team can save a credential for it.")
+    allowed: Final = (
+        (None, None, body.session_id),
+        (caller.managed, None, None),
+        (None, caller.managed_organization, None),
+    )
+    if (body.team_id, body.organization_id, body.session_id) not in allowed:
+        raise HTTPException(403, "Only an admin can save a credential for a team or an organization.")
     created: Final = await store.create_scoped(
         caller.user,
         name=body.name,
@@ -159,6 +175,7 @@ async def create_scoped_credential(body: NewCredential, caller: _Member, store: 
         policy=target.revision,
         encrypted=encrypt(body.value),
         team=body.team_id,
+        organization=body.organization_id,
         session=body.session_id,
     )
     verbose_proxy_logger.info("Scoped credential created id=%s target=%s by=%s", created, target.id, caller.user)

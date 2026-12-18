@@ -36,11 +36,13 @@ class CredentialScope:
     user: str
     team: str | None = None
     managed: str | None = None
+    organization: str | None = None
+    managed_organization: str | None = None
 
     def owned(self, credential_id: str) -> Mapping[str, object]:
-        personal: Final = {"user_id": self.user}
-        owner: Final = {"OR": [personal, {"team_id": self.managed}]} if self.managed else personal
-        return {"credential_id": credential_id, "credential_b64": {"not": None}, **owner}
+        shared: Final = {"team_id": self.managed, "organization_id": self.managed_organization}
+        owners: Final = [{"user_id": self.user}, *({column: owner} for column, owner in shared.items() if owner)]
+        return {"credential_id": credential_id, "credential_b64": {"not": None}, "OR": owners}
 
 
 class CredentialTarget(BaseModel):
@@ -53,6 +55,7 @@ class CredentialTarget(BaseModel):
 class CredentialSummary(CredentialTarget):
     name: str
     team_id: str | None
+    organization_id: str | None
     expires: str | None
     manage: bool
 
@@ -67,6 +70,7 @@ _TARGET: Final = (
     "c.credential_id AS id, c.credential_info ->> 'target' AS target, c.credential_info ->> 'policy' AS policy"
 )
 _SCOPED: Final = "c.credential_b64 IS NOT NULL"
+_GLOBAL: Final[Mapping[str, None]] = {"user_id": None, "team_id": None, "organization_id": None}
 _LIVE: Final = "(c.expires_at IS NULL OR c.expires_at > now())"
 _IDS: Final = TypeAdapter(tuple[str, ...])
 
@@ -90,10 +94,10 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
 
     @staticmethod
     def _global_name(name: str) -> Mapping[str, str | None]:
-        return {"credential_name": name, "user_id": None, "team_id": None}
+        return {"credential_name": name, **_GLOBAL}
 
     async def find_all(self) -> Sequence["prisma_models.LiteLLM_CredentialsTable"]:
-        return await self.table.find_many(where={"user_id": None, "team_id": None})
+        return await self.table.find_many(where=_GLOBAL)
 
     async def create(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_CredentialsTable":
         return await self.table.create(data=data)
@@ -146,6 +150,7 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
         policy: str,
         encrypted: str,
         team: str | None = None,
+        organization: str | None = None,
         session: str | None = None,
     ) -> str:
         from prisma import Json
@@ -161,8 +166,9 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
                 "credential_info": Json(
                     {"kind": "exchange", "target": target, "policy": policy, "session_id": session}
                 ),
-                "user_id": None if team else user,
+                "user_id": None if team or organization else user,
                 "team_id": team,
+                "organization_id": organization,
                 "expires_at": datetime.now(timezone.utc) + timedelta(days=1) if session else None,
                 "created_by": user,
                 "updated_by": user,
@@ -175,10 +181,10 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
     ) -> tuple[CredentialSummary, ...]:
         rows: Final = await self._writer.query_raw(
             f"""
-            SELECT {_TARGET}, c.display_name AS name, c.team_id, c.expires_at::text AS expires,
-                   (c.user_id IS NOT NULL OR c.team_id IS NOT DISTINCT FROM $4::text) AS manage
+            SELECT {_TARGET}, c.display_name AS name, c.team_id, c.organization_id, c.expires_at::text AS expires,
+                   (c.user_id IS NOT NULL OR c.team_id = $4::text OR c.organization_id = $7::text) IS TRUE AS manage
             FROM "LiteLLM_CredentialsTable" c
-            WHERE {_SCOPED} AND (c.user_id = $1 OR c.team_id = $2) AND {_LIVE}
+            WHERE {_SCOPED} AND (c.user_id = $1 OR c.team_id = $2 OR c.organization_id = $6) AND {_LIVE}
               AND (c.credential_info ->> 'session_id' IS NULL OR c.credential_info ->> 'session_id' = $3::text)
               AND ($5::text[] IS NULL OR c.credential_id = ANY($5::text[]))
             ORDER BY c.created_at DESC
@@ -188,6 +194,8 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
             session,
             scope.managed,
             list(ids) if ids is not None else None,
+            scope.organization,
+            scope.managed_organization,
         )
         return tuple(CredentialSummary.model_validate(row) for row in rows)
 
@@ -254,7 +262,9 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
               AND (c.sandbox_grants -> $1::text ->> 'expires_at')::timestamptz > now()
               AND (c.sandbox_grants -> $1::text -> 'revoked') IS NULL
               AND (u.metadata -> 'scim_active') IS DISTINCT FROM 'false'::jsonb
-              AND (c.user_id = u.user_id OR (t.blocked IS FALSE AND c.team_id = ANY(u.teams)))
+              AND (c.user_id = u.user_id OR (t.blocked IS FALSE AND c.team_id = ANY(u.teams))
+                   OR EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" o WHERE o.organization_id = c.organization_id
+                              AND o.blocked IS FALSE AND o.team_id = ANY(u.teams)))
             """,
             sandbox,
             credential_id,
