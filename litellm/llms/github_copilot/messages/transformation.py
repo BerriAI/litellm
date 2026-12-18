@@ -37,6 +37,13 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _MESSAGES_PROXY_API_VERSION: Final = "2026-06-01"
+_MESSAGES_PROXY_HEADERS: Final = MappingProxyType(
+    {
+        "openai-intent": "messages-proxy",
+        "x-interaction-type": "messages-proxy",
+        "x-github-api-version": _MESSAGES_PROXY_API_VERSION,
+    }
+)
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
@@ -311,18 +318,22 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
             user_session.integration_id if user_session is not None else None,
         )
 
-        headers["openai-intent"] = "messages-proxy"
-        headers["x-interaction-type"] = "messages-proxy"
-        headers["x-github-api-version"] = _MESSAGES_PROXY_API_VERSION
-
-        if "anthropic-version" not in headers:
-            headers["anthropic-version"] = "2023-06-01"
-
-        headers = self._update_headers_with_anthropic_beta(
-            headers, optional_params, custom_llm_provider="github_copilot", messages=messages
+        messages_proxy_headers: Final = {
+            **{name: value for name, value in caller_headers.items() if name.lower() not in _MESSAGES_PROXY_HEADERS},
+            **_MESSAGES_PROXY_HEADERS,
+        }
+        versioned_headers: Final = (
+            messages_proxy_headers
+            if any(name.lower() == "anthropic-version" for name in messages_proxy_headers)
+            else {**messages_proxy_headers, "anthropic-version": "2023-06-01"}
         )
 
-        return headers, dynamic_api_base
+        return (
+            self._update_headers_with_anthropic_beta(
+                versioned_headers, optional_params, custom_llm_provider="github_copilot", messages=messages
+            ),
+            dynamic_api_base,
+        )
 
     def get_complete_url(
         self,
