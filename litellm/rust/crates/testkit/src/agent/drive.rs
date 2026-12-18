@@ -48,9 +48,7 @@ pub trait Drive {
     fn parse(&self, version: &Version, stdout: &str) -> Outcome;
 }
 
-pub(crate) fn json_lines<'a, T: serde::de::DeserializeOwned + 'a>(
-    stdout: &'a str,
-) -> impl Iterator<Item = T> + 'a {
+pub(crate) fn json_lines<T: serde::de::DeserializeOwned>(stdout: &str) -> impl Iterator<Item = T> {
     stdout
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
