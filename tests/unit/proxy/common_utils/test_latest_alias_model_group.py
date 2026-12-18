@@ -127,8 +127,11 @@ async def test_a_latest_name_the_model_group_alias_maps_is_left_to_the_alias(
 
 
 @pytest.mark.asyncio
-async def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    router: Final = _router_aliasing(ALIAS, "")
+@pytest.mark.parametrize("target", ["", {"model": "", "hidden": False}], ids=["blank string", "blank item"])
+async def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on(
+    monkeypatch: pytest.MonkeyPatch, target: str | RouterModelGroupAliasItem
+) -> None:
+    router: Final = _router_aliasing(ALIAS, target)
     assert latest_alias_versioned_models(ALIAS, router) == expand_model_latest_alias(ALIAS)[1:]
     assert await _model_auth_sees(monkeypatch, router, ALIAS, UserAPIKeyAuth(token="t")) == VERSIONED
 
