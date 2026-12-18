@@ -13,11 +13,12 @@ from .exceptions import UnauthorizedError
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-_BARE_PERCENT: Final = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_PERCENT_ESCAPE: Final = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
 def _name_in_path(credential_name: str) -> str:
-    return quote(_BARE_PERCENT.sub("%25", credential_name), safe="/%")
+    every_percent_is_an_escape: Final = len(_PERCENT_ESCAPE.findall(credential_name)) == credential_name.count("%")
+    return quote(credential_name, safe="/%" if every_percent_is_an_escape else "/")
 
 
 class CredentialsManagementClient:
