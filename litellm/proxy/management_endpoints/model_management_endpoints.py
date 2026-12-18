@@ -1569,17 +1569,15 @@ def _prices_typed_on_model_info(
     cost_map_entries: Sequence[Mapping[str, object]],
     sent_litellm_params: Mapping[str, object],
 ) -> Mapping[str, int | float]:
-    """Prices a caller set on ``model_info``, to be stored on ``litellm_params`` where a deployment bills from.
+    """Prices a caller set on ``model_info``, which stay there for the runtime hierarchy to price from.
 
     Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
     sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
     same display value from a client that dropped the markers. Storing either would freeze the deployment at
-    that day's price. A request that sets any price on ``litellm_params`` is priced from there alone, so
-    its ``model_info`` prices are not mixed in field by field.
+    that day's price. A field the request also sets on ``litellm_params`` is left to that price, which wins
+    at runtime, so the caller writes an edit to a field already priced on ``litellm_params`` there.
     """
     if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
-        return MappingProxyType({})
-    if any(is_server_derived_pricing_key(k) and v is not None for k, v in sent_litellm_params.items()):
         return MappingProxyType({})
     return MappingProxyType(
         {
@@ -1657,18 +1655,20 @@ def update_db_model(
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
                 del merged_model_info[k]
-        merged_litellm_params.update(
-            _prices_typed_on_model_info(
-                incoming_model_info,
-                (
-                    *cost_map_entries,
-                    _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
-                    *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
-                    _requested_model_entry(updated_patch.litellm_params),
-                ),
-                updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
-            )
+        typed_prices: Final = _prices_typed_on_model_info(
+            incoming_model_info,
+            (
+                *cost_map_entries,
+                _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
+                *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+                _requested_model_entry(updated_patch.litellm_params),
+            ),
+            updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
         )
+        for k, v in typed_prices.items():
+            (merged_litellm_params if k in merged_litellm_params else merged_model_info)[k] = v
+        if any(is_server_derived_pricing_key(k) for k in merged_model_info):
+            merged_model_info.pop(COST_MAP_LOOKUP_KEY, None)
 
     # Honor explicit-null clears LAST, after both merges, so a model_info blob a client
     # passes through cannot silently undo a litellm_params clear via .update().
@@ -1694,7 +1694,9 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
     if updated_patch.model_info:
         for field in updated_patch.model_info.model_fields_set:
-            if field not in SPECIAL_MODEL_INFO_PARAMS or getattr(updated_patch.model_info, field) is not None:
+            if getattr(updated_patch.model_info, field) is not None or not (
+                field in SPECIAL_MODEL_INFO_PARAMS or is_server_derived_pricing_key(field)
+            ):
                 continue
             merged_model_info.pop(field, None)
             if updated_patch.litellm_params is None or field not in updated_patch.litellm_params.model_fields_set:
@@ -3540,17 +3542,19 @@ async def add_new_model(
         )
 
         new_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
-        model_params.litellm_params = model_params.litellm_params.model_copy(  # rebind-ok: same object as below
-            update=_prices_typed_on_model_info(
-                new_model_info,
-                (
-                    _cost_map_entry(model_params, new_model_info),
-                    _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
+        clean_model_info: Final = ModelInfo.model_validate(
+            {
+                **without_server_derived_pricing(new_model_info),
+                **_prices_typed_on_model_info(
+                    new_model_info,
+                    (
+                        _cost_map_entry(model_params, new_model_info),
+                        _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
+                    ),
+                    model_params.litellm_params.model_dump(exclude_none=True),
                 ),
-                model_params.litellm_params.model_dump(exclude_none=True),
-            )
+            }
         )
-        clean_model_info: Final = ModelInfo.model_validate(dict(without_server_derived_pricing(new_model_info)))
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
             if member_write is not None

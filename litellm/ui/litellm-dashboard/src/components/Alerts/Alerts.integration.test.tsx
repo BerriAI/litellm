@@ -498,7 +498,7 @@ describe("Alerts", () => {
       expect.objectContaining({ path: "/alerts/monitoring", body: { model_deprecations_enabled: false } }),
     ]);
     expect(screen.getByRole("switch", { name: "Performance monitoring" })).toBeChecked();
-    expect(screen.getByText(/Opt in to Performance Alerts in email or Slack settings/)).toBeInTheDocument();
+    expect(screen.getByText(/Opt in to All, Service, or Spend Alerts in Slack settings/)).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(await screen.findByRole("button", { name: /Spend on Research agent/ })).toBeInTheDocument();
   });
