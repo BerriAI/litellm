@@ -24,6 +24,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "apply_user_budget_to_team_keys",
     "background_health_check_model_groups",
     "background_health_checks",
+    "bill_all_guardrail_entries_on_failure",
     "blocked_file_extensions",
     "cancel_on_disconnect",
     "claude_code_gateway_managed_settings",

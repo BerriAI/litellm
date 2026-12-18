@@ -13,6 +13,7 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm._internal_context import nested_tool_call_failure
 from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
@@ -253,7 +254,9 @@ def _recovered_stream_failure() -> Mapping[str, object]:
 
 
 def _guardrail_only_failure(cost_in_spend: bool) -> Mapping[str, object]:
-    entry: Final = {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    entry: Final = proxy_recorded(
+        {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    )
     return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
 
 

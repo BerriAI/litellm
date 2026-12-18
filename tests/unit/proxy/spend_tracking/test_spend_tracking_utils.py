@@ -9699,7 +9699,7 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
         "model": 123,
         "metadata": {"agent_actor_chain": "forged-actor", "caller_key": "kept"},
     }
-    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions")
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions", ())
     params: Final = failure_request["litellm_params"]
     assert isinstance(params, dict)
     logged_metadata: Final = params["metadata"]
