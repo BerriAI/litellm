@@ -1,4 +1,3 @@
-import json
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
@@ -6,15 +5,30 @@ from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, gateway_from_environment
+from integration._support.client import Gateway, gateway_from_environment
 from integration._support.database import write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import AuthorizationServer, oauth_server
-from integration._support.process import owned_proxy
-from pydantic import TypeAdapter
+from integration._support.process import OwnedState, owned_proxy
+from pydantic import JsonValue, TypeAdapter
 
 _SERVER: Final = "tickets-stable"
 _PLAIN: Final = "archive-stable"
+_DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+_ENV: Final = {"TEST_MACHINE_SECRET": "stub-machine", "TEST_INTERACTIVE_SECRET": "stub-interactive"}
+
+
+def _archive(peer: McpPeer, issuer: AuthorizationServer) -> dict[str, object]:
+    return {
+        **peer.registration(),
+        "server_id": _PLAIN,
+        "alias": "archive",
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "client_id": "ordinary",
+        "client_secret": "os.environ/TEST_MACHINE_SECRET",
+        "token_url": issuer.issuer + "/token",
+    }
 
 
 @pytest.fixture(scope="module")
@@ -44,31 +58,35 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
                 ],
             },
             "archive": {
-                **peer.registration(),
-                **machine,
-                "server_id": _PLAIN,
-                "alias": "archive",
-                "client_id": "ordinary",
+                **_archive(peer, issuer),
+                "additional_auth": [{**machine, "id": "Reader", "client_id": "reader"}],
             },
         }
-        defaults: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
-        config.write_text(defaults.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
-        environment: Final = {"TEST_MACHINE_SECRET": "stub-machine", "TEST_INTERACTIVE_SECRET": "stub-interactive"}
-        with issuer.lock:
-            issuer.clients.update(dict.fromkeys(("reader", "writer", "ordinary"), environment["TEST_MACHINE_SECRET"]))
-        with owned_proxy(gateway, directory, environment, config=config, workers=2) as active:
+        config.write_text(_DEFAULTS.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
+        with owned_proxy(gateway, directory, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as active:
             yield active, peer, issuer
 
 
-def _existing_key(scenario: Scenario, server: str, profile: str) -> str:
-    key: Final = scenario.key(object_permission={"mcp_servers": [server]})
-    write_rows(
-        'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles=%s::jsonb '
-        'WHERE object_permission_id=(SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token=%s)',
-        (json.dumps({server: profile}), sha256(key.encode()).hexdigest()),
-        database_url=scenario.gateway.database_url,
+def _permission(server: str, profile: str) -> dict[str, JsonValue]:
+    return {"mcp_servers": [server], "mcp_auth_profiles": {server: profile}}
+
+
+def _saved_grant(gateway: Gateway, key: str) -> list[dict[str, JsonValue]]:
+    return gateway.rows(
+        'SELECT p.mcp_auth_profiles, b.soft_budget FROM "LiteLLM_VerificationToken" k '
+        'JOIN "LiteLLM_ObjectPermissionTable" p USING (object_permission_id) '
+        'LEFT JOIN "LiteLLM_BudgetTable" b USING (budget_id) WHERE k.token=%s',
+        (sha256(key.encode()).hexdigest(),),
     )
-    return key
+
+
+def _row_counts(gateway: Gateway) -> list[dict[str, JsonValue]]:
+    return gateway.rows(
+        'SELECT (SELECT count(*) FROM "LiteLLM_VerificationToken") AS keys, '
+        '(SELECT count(*) FROM "LiteLLM_ObjectPermissionTable") AS permissions, '
+        '(SELECT count(*) FROM "LiteLLM_BudgetTable") AS budgets',
+        (),
+    )
 
 
 def _upstream_client(peer: McpPeer, issuer: AuthorizationServer) -> str:
@@ -82,30 +100,154 @@ def _upstream_client(peer: McpPeer, issuer: AuthorizationServer) -> str:
         return issuer.access_tokens[token]["client_id"]
 
 
-def test_existing_grant_selects_a_configured_machine_on_an_interactive_server(
+def test_each_key_selects_its_own_machine_on_the_interactive_server(
     tickets: tuple[Gateway, McpPeer, AuthorizationServer],
 ) -> None:
     gateway, peer, issuer = tickets
     with gateway.scenario() as scenario:
-        key: Final = _existing_key(scenario, _SERVER, "reader")
+        reader: Final = scenario.key(object_permission=_permission(_SERVER, "reader"))
+        writer: Final = scenario.key(object_permission=_permission(_SERVER, "Writer"))
+        assert _saved_grant(gateway, reader) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": None}]
+        assert _saved_grant(gateway, writer) == [{"mcp_auth_profiles": {_SERVER: "Writer"}, "soft_budget": None}]
         peer.drain()
-        response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
+        for key, expected in ((reader, "reader"), (writer, "writer"), (reader, "reader")):
+            response = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
+            assert response.status_code == 200, response.text
+            assert _upstream_client(peer, issuer) == expected
+
+
+@pytest.mark.parametrize("grants", [{}, {"mcp_auth_profiles": None}, {"mcp_auth_profiles": {}}])
+def test_unpinned_keys_keep_the_original_identity_and_soft_budget(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer], grants: dict[str, JsonValue]
+) -> None:
+    gateway, peer, issuer = tickets
+    with gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"mcp_servers": [_PLAIN], **grants}, soft_budget=10)
+        assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": None, "soft_budget": 10}]
+        peer.drain()
+        response: Final = call_tool(gateway, key, _PLAIN, "archive-add", {"a": 2, "b": 3})
         assert response.status_code == 200, response.text
-        assert _upstream_client(peer, issuer) == "reader"
+        assert _upstream_client(peer, issuer) == "ordinary"
+
+
+@pytest.mark.parametrize("profile", ["", "Missing"])
+def test_unknown_profile_leaves_no_key_permission_or_soft_budget(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer], profile: str
+) -> None:
+    gateway, _, _ = tickets
+    before: Final = _row_counts(gateway)
+    result: Final = gateway.request("POST", "/key/generate", {"object_permission": _permission(_SERVER, profile)})
+    assert result.status_code == 400, result.text
+    assert _row_counts(gateway) == before
+
+
+def test_every_grant_requires_an_explicit_server_on_the_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    before: Final = _row_counts(gateway)
+    permission: Final[dict[str, JsonValue]] = {
+        "mcp_servers": [_PLAIN],
+        "mcp_auth_profiles": {_PLAIN: "Reader", _SERVER: "Writer"},
+    }
+    response: Final = gateway.request("POST", "/key/generate", {"object_permission": permission})
+    assert response.status_code == 400, response.text
+    assert "mcp_servers" in response.text
+    assert _row_counts(gateway) == before
+
+
+def test_profile_grant_cannot_exceed_team_scope(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+    gateway, _, _ = tickets
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(object_permission={"mcp_servers": [_PLAIN]})
+        before: Final = _row_counts(gateway)
+        response: Final = gateway.request(
+            "POST",
+            "/key/generate",
+            {"team_id": team, "object_permission": _permission(_SERVER, "Reader")},
+        )
+        assert response.status_code == 403, response.text
+        assert _row_counts(gateway) == before
+
+
+@pytest.mark.parametrize("option", [{"soft_budget": 12}, {"access_group_ids": ["group"]}])
+def test_unsupported_options_leave_no_granted_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer], option: dict[str, JsonValue]
+) -> None:
+    gateway, _, _ = tickets
+    before: Final = _row_counts(gateway)
+    response: Final = gateway.request(
+        "POST", "/key/generate", {"object_permission": _permission(_SERVER, "Reader"), **option}
+    )
+    assert response.status_code == 400, response.text
+    assert _row_counts(gateway) == before
+
+
+def test_skipped_grant_update_rolls_back_permission(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+    gateway, _, _ = tickets
+    before: Final = _row_counts(gateway)
+    assert gateway.database_url is not None
+    write_rows(
+        "CREATE FUNCTION skip_grant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$",
+        (),
+        database_url=gateway.database_url,
+    )
+    try:
+        write_rows(
+            'CREATE TRIGGER skip_grant BEFORE UPDATE OF mcp_auth_profiles ON "LiteLLM_ObjectPermissionTable" '
+            "FOR EACH ROW EXECUTE FUNCTION skip_grant()",
+            (),
+            database_url=gateway.database_url,
+        )
+        response: Final = gateway.request(
+            "POST", "/key/generate", {"object_permission": _permission(_SERVER, "Writer")}
+        )
+        assert response.status_code == 409, response.text
+        assert _row_counts(gateway) == before
+    finally:
+        write_rows("DROP FUNCTION skip_grant() CASCADE", (), database_url=gateway.database_url)
+
+
+def test_duplicate_key_rolls_back_its_new_permission_and_budget(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    with gateway.scenario() as scenario:
+        original: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"))
+        before: Final = _row_counts(gateway)
+        duplicate: Final = gateway.request(
+            "POST",
+            "/key/generate",
+            {"key": original, "object_permission": _permission(_SERVER, "Writer")},
+        )
+        assert duplicate.status_code == 409, duplicate.text
+        assert _row_counts(gateway) == before
+        assert _saved_grant(gateway, original) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": None}]
 
 
 def test_missing_last_profile_stops_dispatch_even_when_the_server_has_a_working_default(
     tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+    tmp_path: Path,
 ) -> None:
     gateway, peer, issuer = tickets
     with gateway.scenario() as scenario:
-        default: Final = _existing_key(scenario, _PLAIN, "default")
-        reader: Final = _existing_key(scenario, _PLAIN, "Reader")
+        default: Final = scenario.key(object_permission=_permission(_PLAIN, "default"))
+        reader: Final = scenario.key(object_permission=_permission(_PLAIN, "Reader"))
         peer.drain()
-        allowed: Final = call_tool(gateway, default, _PLAIN, "archive-add", {"a": 2, "b": 3})
-        assert allowed.status_code == 200, allowed.text
-        assert _upstream_client(peer, issuer) == "ordinary"
-        refused: Final = call_tool(gateway, reader, _PLAIN, "archive-add", {"a": 2, "b": 3})
-        assert refused.status_code == 500, refused.text
-        assert "Reader" in refused.text and "does not exist" in refused.text
-        assert not tool_calls(peer.drain())
+        initial: Final = call_tool(gateway, reader, _PLAIN, "archive-add", {"a": 2, "b": 3})
+        assert initial.status_code == 200, initial.text
+        assert _upstream_client(peer, issuer) == "reader"
+
+        config: Final = tmp_path / "config.yaml"
+        removed: Final = {"mcp_servers": {"archive": _archive(peer, issuer)}}
+        config.write_text(_DEFAULTS.read_text() + "\n" + yaml.safe_dump(removed))
+        assert gateway.database_url is not None
+        environment: Final = {**_ENV, "DATABASE_URL": gateway.database_url}
+        with owned_proxy(gateway, tmp_path, environment, config=config, workers=2) as updated:
+            allowed: Final = call_tool(updated, default, _PLAIN, "archive-add", {"a": 2, "b": 3})
+            assert allowed.status_code == 200, allowed.text
+            assert _upstream_client(peer, issuer) == "ordinary"
+            refused: Final = call_tool(updated, reader, _PLAIN, "archive-add", {"a": 2, "b": 3})
+            assert refused.status_code == 500, refused.text
+            assert "Reader" in refused.text and "does not exist" in refused.text
+            assert not tool_calls(peer.drain())

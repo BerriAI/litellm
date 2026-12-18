@@ -1,0 +1,99 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
+
+from fastapi import HTTPException
+
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.proxy.management_helpers.object_permission_utils import (
+    ObjectPermissionUpsert,
+    prepare_object_permission_upsert,
+)
+from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, NewKeyPermission
+
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
+    from litellm.proxy.utils import PrismaClient
+
+
+def requested_grants(data: GenerateKeyRequest, caller: UserAPIKeyAuth) -> Mapping[str, str] | None:
+    permission: Final = data.object_permission
+    grants: Final = permission.mcp_auth_profiles if isinstance(permission, NewKeyPermission) else None
+    if grants and caller.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+        raise HTTPException(status_code=403, detail="Only a proxy admin can set mcp_auth_profiles.")
+    return grants
+
+
+@dataclass(frozen=True, slots=True)
+class GrantedKeyWriter:
+    client: "PrismaClient"
+    permission: ObjectPermissionUpsert
+    grants: Mapping[str, str]
+
+    async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
+        from prisma.errors import UniqueViolationError
+
+        try:
+            async with self.client.writer_db.tx() as tx:
+                row: Final = await tx.litellm_objectpermissiontable.create(data=self.permission.record)
+                # Prisma ignores this JSON column. The permission and its key must commit together.
+                written: Final = await tx.execute_raw(
+                    'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = $1::jsonb WHERE object_permission_id = $2',
+                    safe_dumps(self.grants),
+                    row.object_permission_id,
+                )
+                if written != 1:
+                    raise HTTPException(status_code=409, detail="Could not save MCP grants. Retry key creation.")
+                return await tx.litellm_verificationtoken.create(
+                    data={**data, "object_permission_id": row.object_permission_id},
+                    include={"litellm_budget_table": True},
+                )
+        except UniqueViolationError as exc:
+            raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
+
+
+async def granted_key_writer(
+    client: "PrismaClient | None",
+    data: GenerateKeyRequest,
+    fields: Mapping[str, object],
+    grants: Mapping[str, str],
+    team_org_id: str | None,
+) -> GrantedKeyWriter:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    if client is None:
+        raise HTTPException(status_code=503, detail="MCP grants require a database.")
+    if data.object_permission is None or not grants.keys() <= set(data.object_permission.mcp_servers or ()):
+        raise HTTPException(status_code=400, detail="List each MCP grant's server ID in mcp_servers.")
+    permission: Final = await prepare_object_permission_upsert(fields, None, client)
+    holder: Final = UserAPIKeyAuth(
+        user_id=data.user_id,
+        team_id=data.team_id,
+        org_id=data.organization_id or team_org_id,
+        agent_id=data.agent_id,
+        object_permission=LiteLLM_ObjectPermissionTable.model_validate(
+            {**fields, "object_permission_id": permission.object_permission_id}
+        ),
+    ).model_copy(update={"requires_fresh_policy": True})
+    access: Final = await MCPRequestHandler.get_mcp_server_access(holder, require_readable_team_policy=True)
+
+    def profile_id(server_id: str) -> str:
+        server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
+        if server is None or server_id in global_mcp_server_manager.registry or server_id not in access.server_ids:
+            raise HTTPException(status_code=400, detail="MCP grants require an accessible config server ID.")
+        selected: Final = select_auth_profile(server, (grants,))
+        if selected is None:
+            return RESERVED_PROFILE_ID
+        if isinstance(selected, ClientCredentialsAuthProfile):
+            return selected.id
+        raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
+
+    canonical: Final = {server_id: profile_id(server_id) for server_id in grants}
+    return GrantedKeyWriter(client, permission, canonical)
