@@ -170,3 +170,24 @@ def test_projected_cost_of_messages_from_a_generator_matches_the_same_messages_i
     generated: Final = manager.projected_cost(model=_MODEL, messages=(message for message in messages), user="reader")
 
     assert generated == listed > _CURRENT_COST
+
+
+def _file_message(file_data: str) -> list[AllMessageValues]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe the image."},
+                {"type": "file", "file": {"file_data": file_data}},
+            ],
+        }
+    ]
+
+
+def test_projected_cost_grows_with_the_size_of_an_image_sent_as_inline_file_data(
+    manager: litellm.BudgetManager,
+) -> None:
+    small: Final = manager.projected_cost(model=_MODEL, messages=_file_message(_inline_png(64)), user="reader")
+    large: Final = manager.projected_cost(model=_MODEL, messages=_file_message(_inline_png(2048)), user="reader")
+
+    assert large > small > _CURRENT_COST

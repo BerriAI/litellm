@@ -39,22 +39,23 @@ def _text(message: Mapping[str, object]) -> str:
     return str(message.get("content"))
 
 
-def _image_url(block: object) -> object:
-    image: Final = (as_str_mapping(block) or {}).get("image_url")
-    return (as_str_mapping(image) or {"url": image}).get("url")
+def _mentions_remote_url(value: object) -> bool:
+    if isinstance(value, str):
+        return value.startswith(("http://", "https://"))
+    mapping: Final = as_str_mapping(value)
+    return any(map(_mentions_remote_url, mapping.values() if mapping is not None else as_object_list(value) or ()))
 
 
-def _is_inline_image(block: object) -> bool:
-    url: Final = _image_url(block)
-    return isinstance(url, str) and not url.startswith(("http://", "https://"))
+def _is_local_media(block: object) -> bool:
+    return (as_str_mapping(block) or {}).get("type") != "text" and not _mentions_remote_url(block)
 
 
-def _inline_images(message: Mapping[str, object]) -> Sequence[object]:
-    return tuple(filter(_is_inline_image, as_object_list(message.get("content")) or ()))
+def _local_media(message: Mapping[str, object]) -> Sequence[object]:
+    return tuple(filter(_is_local_media, as_object_list(message.get("content")) or ()))
 
 
-def _tokens_above_default(model: str, image: object) -> int:
-    alone: Final[Sequence[AllMessageValues]] = [{"role": "user", "content": [image]}]  # pyright: ignore[reportAssignmentType]  # any image block
+def _tokens_above_default(model: str, block: object) -> int:
+    alone: Final[Sequence[AllMessageValues]] = [{"role": "user", "content": [block]}]  # pyright: ignore[reportAssignmentType]  # any media block
     try:
         return _count_tokens(model, messages=alone) - _count_tokens(
             model, messages=alone, use_default_image_token_count=True
@@ -66,9 +67,9 @@ def _tokens_above_default(model: str, image: object) -> int:
 def _projected_prompt_tokens(model: str, messages: Sequence[AllMessageValues]) -> int:
     if all(map(_is_plain_text, messages)):
         return _count_tokens(model, text="".join(map(_text, messages)))
-    images: Final = chain.from_iterable(map(_inline_images, messages))
+    media: Final = chain.from_iterable(map(_local_media, messages))
     return _count_tokens(model, messages=messages, use_default_image_token_count=True) + sum(
-        _tokens_above_default(model, image) for image in images
+        _tokens_above_default(model, block) for block in media
     )
 
 
