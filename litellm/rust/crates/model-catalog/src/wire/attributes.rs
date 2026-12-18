@@ -52,17 +52,25 @@ attributes! {
     alias_of: String,
     /// Other names this entry is served under.
     aliases: Vec<String>,
+    /// What a Claude model does on every API that serves it.
+    anthropic_model_config: AnthropicModelConfig,
+    /// What depends on the Anthropic API serving the model.
+    anthropic_provider_config: AnthropicProviderConfig,
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
+    /// What depends on Amazon Bedrock serving the model.
+    bedrock_provider_config: BedrockProviderConfig,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
+    /// What depends on Fireworks AI serving the model.
+    fireworks_ai_provider_config: FireworksAiProviderConfig,
     gemini_audio_only_live: bool,
     /// What a Gemini model does on every API that serves it.
     gemini_model_config: GeminiModelConfig,
@@ -95,6 +103,10 @@ attributes! {
     min_billed_input_tokens: u64 as Count,
     /// Primary API surface / task type of the model.
     mode: Mode,
+    /// What an OpenAI model does on every API that serves it.
+    openai_model_config: OpenaiModelConfig,
+    /// What depends on the OpenAI API serving the model.
+    openai_provider_config: OpenaiProviderConfig,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -308,6 +320,85 @@ provider_config! {
     }
 }
 
+model_config! {
+    /// A row's `anthropic_model_config`. An absent key leaves that behavior to the row's flat field.
+    AnthropicModelConfig {
+        supports_adaptive_thinking: bool,
+        supports_between_tools_thinking: bool,
+        supports_forced_tool_use: bool,
+        supports_legacy_thinking: bool,
+        supports_output_config: bool,
+        supports_per_turn_effort: bool,
+        thinking_always_on: bool,
+        thinking_on_by_default: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `anthropic_provider_config`. An absent key leaves that behavior to the row's flat field.
+    AnthropicProviderConfig {
+        supports_compaction: bool,
+        supports_fast_mode: bool,
+        supports_speed: bool,
+        supports_thinking_cache_preservation: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `bedrock_provider_config`. An absent key leaves that behavior to the row's flat field.
+    BedrockProviderConfig {
+        converse_reasoning_signer: String,
+        converse_supports_strict_tools: bool,
+        invoke_takes_openai_chat_body: bool,
+        output_config_effort_ceiling: EffortLevel,
+        supports_all_json_schema_keywords: bool,
+        supports_chat_completions_minimal_reasoning_effort: bool,
+        supports_compaction: bool,
+        supports_converse_cache_point: bool,
+        supports_converse_reasoning_effort_block: bool,
+        supports_converse_tool_result_images: bool,
+        supports_embedding_image_input: bool,
+        supports_image_input: bool,
+        supports_invoke_messages: bool,
+        supports_invoke_prompt: bool,
+        supports_logit_bias: bool,
+        supports_native_structured_output_by_default: bool,
+        supports_openai_prompt_cache_breakpoint: bool,
+        supports_parallel_tool_use_config: bool,
+        supports_regex_lookaround: bool,
+        supports_runtime_chat_completions_inline_reasoning: bool,
+        supports_runtime_chat_completions_response_format: bool,
+        supports_runtime_chat_completions_tools_with_reasoning: bool,
+        supports_stop_sequences: bool,
+        supports_thinking_cache_preservation: bool,
+        supports_tool_cache_point: bool,
+        supports_tool_schema_defs: bool,
+        token_count_model: TokenCountModel,
+        token_count_tokenizer: TokenCountTokenizer,
+        use_openai_responses_path: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `fireworks_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    FireworksAiProviderConfig {
+    }
+}
+
+model_config! {
+    /// A row's `openai_model_config`. An absent key leaves that behavior to the row's flat field.
+    OpenaiModelConfig {
+        reasoning_contexts: Vec<String>,
+        reasoning_modes: Vec<String>,
+    }
+}
+
+provider_config! {
+    /// A row's `openai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    OpenaiProviderConfig {
+    }
+}
+
 /// Free grounded search requests per period, shared across the models of one group.
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Eq, Hash)]
@@ -518,6 +609,39 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::anthropic_model_config("anthropic_model_config", json!({"supports_vision": true, "default_reasoning_effort": "medium", "thinking_always_on": false}), true)]
+    #[case::anthropic_model_config_empty("anthropic_model_config", json!({}), true)]
+    #[case::anthropic_model_config_provider_key("anthropic_model_config", json!({"supports_mid_conversation_system": true}), false)]
+    #[case::anthropic_model_config_openai_key("anthropic_model_config", json!({"reasoning_modes": ["pro"]}), false)]
+    #[case::anthropic_model_config_not_a_flag("anthropic_model_config", json!({"supports_output_config": "yes"}), false)]
+    #[case::anthropic_model_config_unknown_effort("anthropic_model_config", json!({"default_reasoning_effort": "highest"}), false)]
+    #[case::anthropic_model_config_not_an_object("anthropic_model_config", json!(true), false)]
+    #[case::anthropic_provider_config("anthropic_provider_config", json!({"supports_compaction": true, "supports_mid_conversation_system": false, "supports_prompt_caching": true}), true)]
+    #[case::anthropic_provider_config_empty("anthropic_provider_config", json!({}), true)]
+    #[case::anthropic_provider_config_flat_name("anthropic_provider_config", json!({"supports_anthropic_compaction": true}), false)]
+    #[case::anthropic_provider_config_model_key("anthropic_provider_config", json!({"supports_vision": true}), false)]
+    #[case::bedrock_provider_config("bedrock_provider_config", json!({"converse_reasoning_signer": "oai", "output_config_effort_ceiling": "high", "supports_tool_cache_point": true, "supports_tool_choice": true, "token_count_model": {"model": "claude-x"}, "token_count_tokenizer": "kimi_k3", "use_openai_responses_path": true}), true)]
+    #[case::bedrock_provider_config_empty("bedrock_provider_config", json!({}), true)]
+    #[case::bedrock_provider_config_unknown_effort("bedrock_provider_config", json!({"output_config_effort_ceiling": "highest"}), false)]
+    #[case::bedrock_provider_config_unknown_tokenizer("bedrock_provider_config", json!({"token_count_tokenizer": "other"}), false)]
+    #[case::bedrock_provider_config_count_model_without_a_model("bedrock_provider_config", json!({"token_count_model": {"region": "us-east-1"}}), false)]
+    #[case::bedrock_provider_config_flat_name("bedrock_provider_config", json!({"supports_bedrock_tool_cache_point": true}), false)]
+    #[case::bedrock_provider_config_model_key("bedrock_provider_config", json!({"supports_vision": true}), false)]
+    #[case::bedrock_provider_config_not_an_object("bedrock_provider_config", json!("converse"), false)]
+    #[case::fireworks_ai_provider_config("fireworks_ai_provider_config", json!({"supports_mid_conversation_system": false, "supports_tool_choice": true}), true)]
+    #[case::fireworks_ai_provider_config_empty("fireworks_ai_provider_config", json!({}), true)]
+    #[case::fireworks_ai_provider_config_not_a_flag("fireworks_ai_provider_config", json!({"supports_mid_conversation_system": 0}), false)]
+    #[case::fireworks_ai_provider_config_other_key("fireworks_ai_provider_config", json!({"supports_fast_mode": true}), false)]
+    #[case::openai_model_config("openai_model_config", json!({"supports_vision": true, "reasoning_effort_levels": ["low", "high"], "reasoning_modes": ["standard", "pro"]}), true)]
+    #[case::openai_model_config_empty("openai_model_config", json!({}), true)]
+    #[case::openai_model_config_provider_key("openai_model_config", json!({"supports_prompt_cache_breakpoint": true}), false)]
+    #[case::openai_model_config_anthropic_key("openai_model_config", json!({"thinking_always_on": true}), false)]
+    #[case::openai_model_config_mode_not_a_list("openai_model_config", json!({"reasoning_modes": "pro"}), false)]
+    #[case::openai_model_config_unknown_effort_level("openai_model_config", json!({"reasoning_effort_levels": ["highest"]}), false)]
+    #[case::openai_provider_config("openai_provider_config", json!({"supports_native_streaming": false, "supports_tool_search": true}), true)]
+    #[case::openai_provider_config_empty("openai_provider_config", json!({}), true)]
+    #[case::openai_provider_config_not_a_flag("openai_provider_config", json!({"supports_web_search": 1}), false)]
+    #[case::openai_provider_config_bedrock_key("openai_provider_config", json!({"use_openai_responses_path": true}), false)]
     #[case::gemini_model_config("gemini_model_config", json!({"native_audio": true, "uses_thinking_level": false}), true)]
     #[case::gemini_model_config_empty("gemini_model_config", json!({}), true)]
     #[case::gemini_model_config_unknown_key("gemini_model_config", json!({"uses_thinking": false}), false)]
