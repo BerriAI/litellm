@@ -994,16 +994,17 @@ def _image_request_timeout(
 ) -> dict[str, float | None]:
     answer: Final = _GEMINI_IMAGE_ANSWER if model.startswith("gemini/") else _OPENAI_IMAGE_ANSWER
     route: Final = respx_mock.post(url__regex=r"https://.*").mock(return_value=httpx.Response(200, json=answer))
-    if operation == "generation":
-        response = litellm.image_generation(model=model, prompt="a red dot", api_key="synthetic-image-key", **timeout)
-    else:
-        response = litellm.image_edit(
+    response: Final = (
+        litellm.image_generation(model=model, prompt="a red dot", api_key="synthetic-image-key", **timeout)
+        if operation == "generation"
+        else litellm.image_edit(
             model=model,
             image=b"\x89PNG\r\n\x1a\nfakepng",
             prompt="make the dot blue",
             api_key="synthetic-image-key",
             **timeout,
         )
+    )
     assert response.data[0].b64_json == _PNG_B64
     return route.calls.last.request.extensions["timeout"]
 
