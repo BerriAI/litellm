@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -27,6 +28,33 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import ModelResponse
 
 _BUDGET_SERVER_REPLY: Final = TypeAdapter(object)
+
+
+def _string_content(message: Mapping[str, object]) -> str | None:
+    content: Final[object] = message.get("content")
+    return content if isinstance(content, str) else None
+
+
+def _projected_prompt_tokens(model: str, messages: Sequence[AllMessageValues]) -> int:
+    text: Final = tuple(content for content in map(_string_content, messages) if content is not None)
+    if len(text) == len(messages):
+        return _count_tokens(model, text="".join(text))
+    try:
+        return _count_tokens(model, messages=messages)
+    except ValueError:
+        return _count_tokens(model, messages=messages, use_default_image_token_count=True)
+
+
+def _count_tokens(
+    model: str,
+    *,
+    text: str | None = None,
+    messages: Sequence[AllMessageValues] | None = None,
+    use_default_image_token_count: bool = False,
+) -> int:
+    return litellm.token_counter(
+        model=model, text=text, messages=messages, use_default_image_token_count=use_default_image_token_count
+    )
 
 
 class BudgetManager:
@@ -105,8 +133,8 @@ class BudgetManager:
         self._save_data_thread()  # [Non-Blocking] Update persistent storage without blocking execution
         return self.user_dict[user]
 
-    def projected_cost(self, model: str, messages: list[AllMessageValues], user: str):
-        prompt_tokens: Final = litellm.token_counter(model=model, messages=messages, use_default_image_token_count=True)
+    def projected_cost(self, model: str, messages: Sequence[AllMessageValues], user: str):
+        prompt_tokens: Final = _projected_prompt_tokens(model, messages)
         prompt_cost, _ = litellm.cost_per_token(model=model, prompt_tokens=prompt_tokens, completion_tokens=0)
         current_cost: Final = self.user_dict[user].get("current_cost", 0)
         projected_cost: Final = prompt_cost + current_cost

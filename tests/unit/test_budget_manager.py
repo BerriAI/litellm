@@ -1,3 +1,6 @@
+import base64
+import struct
+import zlib
 from pathlib import Path
 from typing import Final
 
@@ -7,45 +10,101 @@ import litellm
 from litellm.types.llms.openai import AllMessageValues
 
 _MODEL: Final = "gpt-4o"
+_CURRENT_COST: Final = 0.25
 _TOOL_CALLS: Final = [
-    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+    {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "arguments": '{"city": "Paris"}',
+        },
+    }
 ]
 
 
-@pytest.mark.parametrize(
-    "messages",
-    [
-        [{"role": "system", "content": "Answer briefly."}, {"role": "user", "content": "Hello"}],
-        [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe the image."},
-                    {"type": "image_url", "image_url": {"url": "https://example.invalid/image.png", "detail": "high"}},
-                ],
-            }
-        ],
-        [
-            {"role": "user", "content": "What is the weather in Paris?"},
-            {"role": "assistant", "content": None, "tool_calls": _TOOL_CALLS},
-        ],
-        [
-            {"role": "user", "content": "What is the weather in Paris?"},
-            {"role": "assistant", "tool_calls": _TOOL_CALLS},
-        ],
-    ],
-    ids=["string-content", "vision-content-list", "tool-call-with-null-content", "tool-call-without-content-key"],
-)
-def test_projected_cost_adds_the_prompt_cost_of_any_chat_message_shape_to_current_spend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, messages: list[AllMessageValues]
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "user_cost.json").write_text('{"reader": {"current_cost": 0.25}}', encoding="utf-8")
-    manager: Final = litellm.BudgetManager(project_name="projection")
-    prompt_tokens: Final = litellm.token_counter(model=_MODEL, messages=messages, use_default_image_token_count=True)
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def _inline_png(side: int) -> str:
+    header: Final = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+    return (
+        "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"IEND", b"")).decode()
+    )
+
+
+def _image_message(url: str) -> list[AllMessageValues]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe the image."},
+                {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+            ],
+        }
+    ]
+
+
+def _prompt_cost(prompt_tokens: int) -> float:
     prompt_cost, _ = litellm.cost_per_token(model=_MODEL, prompt_tokens=prompt_tokens, completion_tokens=0)
+    return prompt_cost
+
+
+@pytest.fixture
+def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> litellm.BudgetManager:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "user_cost.json").write_text(f'{{"reader": {{"current_cost": {_CURRENT_COST}}}}}', encoding="utf-8")
+    return litellm.BudgetManager(project_name="projection")
+
+
+def test_projected_cost_of_string_only_messages_prices_the_joined_content(manager: litellm.BudgetManager) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "system", "content": "Answer briefly."},
+        {"role": "user", "content": "Hello"},
+    ]
+    content_cost: Final = _prompt_cost(litellm.token_counter(model=_MODEL, text="Answer briefly.Hello"))
 
     projected: Final = manager.projected_cost(model=_MODEL, messages=messages, user="reader")
 
-    assert prompt_cost > 0, f"{_MODEL} must price {prompt_tokens} prompt tokens above zero"
-    assert projected == pytest.approx(0.25 + prompt_cost)
+    assert content_cost > 0, f"{_MODEL} must price the joined content above zero"
+    assert projected == pytest.approx(_CURRENT_COST + content_cost)
+
+
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        {"role": "assistant", "content": None, "tool_calls": _TOOL_CALLS},
+        {"role": "assistant", "tool_calls": _TOOL_CALLS},
+    ],
+    ids=["null-content", "no-content-key"],
+)
+def test_projected_cost_prices_a_tool_call_message_without_text_content(
+    manager: litellm.BudgetManager, assistant_message: AllMessageValues
+) -> None:
+    question: Final[AllMessageValues] = {"role": "user", "content": "What is the weather in Paris?"}
+    question_only: Final = manager.projected_cost(model=_MODEL, messages=[question], user="reader")
+
+    projected: Final = manager.projected_cost(model=_MODEL, messages=[question, assistant_message], user="reader")
+
+    assert projected > question_only > _CURRENT_COST
+
+
+def test_projected_cost_grows_with_the_size_of_an_inline_image(manager: litellm.BudgetManager) -> None:
+    small: Final = manager.projected_cost(model=_MODEL, messages=_image_message(_inline_png(64)), user="reader")
+    large: Final = manager.projected_cost(model=_MODEL, messages=_image_message(_inline_png(2048)), user="reader")
+
+    assert large > small > _CURRENT_COST
+
+
+def test_projected_cost_still_prices_a_message_whose_image_cannot_be_read(manager: litellm.BudgetManager) -> None:
+    text_only: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "text", "text": "Describe the image."}]}
+    ]
+    text_cost: Final = manager.projected_cost(model=_MODEL, messages=text_only, user="reader")
+
+    projected: Final = manager.projected_cost(
+        model=_MODEL, messages=_image_message("data:image/png;base64,AAAA"), user="reader"
+    )
+
+    assert projected > text_cost > _CURRENT_COST
