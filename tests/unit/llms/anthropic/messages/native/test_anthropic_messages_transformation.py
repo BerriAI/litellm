@@ -1036,6 +1036,9 @@ ADVISOR_ROUTER_MODELS: Final = (
     {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
     {"model_name": "mixed-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
     {"model_name": "mixed-opus", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "gpt-4o"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "claude-opus-4-8"}},
+    {"model_name": "bare-gpt", "litellm_params": {"model": "gpt-4o"}},
 )
 
 
@@ -1047,6 +1050,8 @@ ADVISOR_ROUTER_MODELS: Final = (
         ("bare-opus", "claude-opus-4-8"),
         ("wild/claude-opus-4-8", "claude-opus-4-8"),
         ("mixed-opus", "claude-opus-4-8"),
+        ("bare-mixed-opus", "claude-opus-4-8"),
+        ("bare-gpt", "bare-gpt"),
         ("bedrock-opus", "bedrock-opus"),
         ("claude-opus-4-8", "claude-opus-4-8"),
         ("claude-not-in-the-router", "claude-not-in-the-router"),

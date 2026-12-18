@@ -5801,7 +5801,7 @@ def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_p
     )
 
     returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
-        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}  # type: ignore
+        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}
     )
 
     assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}

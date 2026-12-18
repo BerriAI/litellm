@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,10 +35,11 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    attribute_or_none,
     drops_unsupported_params,
     lax_bool,
 )
-from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider, inferred_provider
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -2043,7 +2045,7 @@ def _native_advisor_upstream(model: object, provider: object) -> str | None:
         return None
     declared: Final = declared_provider(model, provider if isinstance(provider, str) else None)
     if declared is None:
-        return model
+        return model if inferred_provider(model) in ADVISOR_NATIVE_PROVIDERS else None
     return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
 
 
@@ -2053,11 +2055,12 @@ def resolve_native_advisor_model(advisor_model: str) -> str:
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
     Names the proxy router doesn't serve from an Anthropic deployment are returned as written.
     """
-    try:
-        from litellm.proxy.proxy_server import llm_router
-    except (ImportError, ModuleNotFoundError):
-        return advisor_model
+    llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
+        return advisor_model
+    from litellm.router import Router
+
+    if not isinstance(llm_router, Router):
         return advisor_model
     deployments: Final = llm_router.registry().deployments(advisor_model) or ()
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
