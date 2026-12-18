@@ -190,6 +190,16 @@ def _table(
     return repository.table
 
 
+def _persist_user_name() -> bool:
+    from litellm.proxy.proxy_server import proxy_config
+
+    match proxy_config.config:
+        case {"scim_settings": {"persist_user_name": True}}:
+            return True
+        case _:
+            return False
+
+
 class UserProvisionerHelpers:
     """Helper methods for user provisioning operations."""
 
@@ -198,6 +208,7 @@ class UserProvisionerHelpers:
         prisma_client: PrismaClient,
         new_user_request: NewUserRequest,
         admin_group: str | None = None,
+        persist_user_name: bool = False,
     ) -> SCIMUser | None:
         """
         Check if a user with the given email already exists and update them if found.
@@ -220,6 +231,7 @@ class UserProvisionerHelpers:
             prisma_client: Database client
             new_user_request: New user request data
             admin_group: Configured SCIM admin group, or None to leave role untouched
+            persist_user_name: Return the saved SCIM username when enabled.
 
         Returns:
             SCIMUser if user was updated, None if no existing user found
@@ -265,6 +277,8 @@ class UserProvisionerHelpers:
             },
         )
 
+        if persist_user_name:
+            return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user, persist_user_name=True)
         return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
 
 
@@ -379,14 +393,16 @@ def _build_scim_metadata(
     enterprise: SCIMEnterpriseUser | None = None,
     entitlements: list[SCIMMultiValuedAttribute] | None = None,
     roles: list[SCIMMultiValuedAttribute] | None = None,
+    user_name: str | None = None,
+    persist_user_name: bool = False,
 ) -> dict[str, object]:
     """Build metadata dictionary with SCIM data."""
-    metadata: Final[dict[str, object]] = {
-        "scim_metadata": LiteLLM_UserScimMetadata(
-            givenName=given_name,
-            familyName=family_name,
-        ).model_dump()
-    }
+    names: Final = (
+        ScimMetadataWithUserName(givenName=given_name, familyName=family_name, userName=user_name)
+        if persist_user_name
+        else LiteLLM_UserScimMetadata(givenName=given_name, familyName=family_name)
+    )
+    metadata: Final[dict[str, object]] = {"scim_metadata": names.model_dump()}
 
     if active is not None:
         metadata["scim_active"] = active
@@ -1803,6 +1819,23 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
             )
 
 
+async def _remember_scim_user_name(
+    prisma_client: PrismaClient, user: LiteLLM_UserTable, user_name: str
+) -> LiteLLM_UserTable:
+    stored_metadata: Final[object] = TypeAdapter(object).validate_python(user.model_dump().get("metadata"))
+    metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(stored_metadata) if isinstance(stored_metadata, dict) else {}
+    stored_scim_metadata: Final = metadata.get("scim_metadata")
+    scim_metadata: Final = (
+        _JSON_OBJECT_ADAPTER.validate_python(stored_scim_metadata) if isinstance(stored_scim_metadata, dict) else {}
+    )
+    if scim_metadata.get("userName") == user_name:
+        return user
+    return await _table(UserRepository(prisma_client)).update(
+        where={"user_id": user.user_id},
+        data={"metadata": safe_dumps({**metadata, "scim_metadata": {**scim_metadata, "userName": user_name}})},
+    )
+
+
 # User Endpoints
 @scim_router.get(
     "/Users",
@@ -1825,6 +1858,7 @@ async def get_users(
         count,
         filter,
     )
+    persist: Final = _persist_user_name()
     where_conditions, matched_user_name = _user_filter_conditions(filter)
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
@@ -1839,14 +1873,18 @@ async def get_users(
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
-        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
+        matched: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
 
-        # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
         for user in users:
-            scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
+            row = (
+                await _remember_scim_user_name(prisma_client, user, matched)
+                if persist and matched is not None
+                else user
+            )
+            scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(row, persist_user_name=persist)
             scim_users.append(
-                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
+                scim_user if persist or matched is None else scim_user.model_copy(update={"userName": matched})
             )
 
         return SCIMListResponse(
@@ -1877,7 +1915,9 @@ async def get_user(
         user: Final = await _check_user_exists(user_id)
 
         # Convert to SCIM format
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            user, persist_user_name=_persist_user_name()
+        )
         return scim_user
 
     except Exception as e:
@@ -1914,12 +1954,15 @@ async def create_user(
 
         # Create user in database
         user_id: Final = user.userName or str(uuid.uuid4())
+        persist: Final = _persist_user_name()
         metadata: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
+            persist_user_name=persist,
         )
 
         default_role: Final = _default_scim_user_role()
@@ -1941,6 +1984,7 @@ async def create_user(
             prisma_client=prisma_client,
             new_user_request=new_user_request,
             admin_group=admin_group,
+            persist_user_name=persist,
         )
 
         if existing_user_scim:
@@ -1951,7 +1995,9 @@ async def create_user(
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(user=created_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            user=created_user, persist_user_name=persist
+        )
         return scim_user
     except HTTPException as e:  # allow exceptions like SCIMUserAlreadyExists to be raised
         raise e
@@ -1994,6 +2040,7 @@ async def update_user(
         client_set_active: Final = "active" in user.model_fields_set
         scim_active_for_metadata: Final = user_data["active"] if client_set_active else prev_active
 
+        persist: Final = _persist_user_name()
         metadata: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
@@ -2001,6 +2048,8 @@ async def update_user(
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
+            user_name=user.userName,
+            persist_user_name=persist,
         )
 
         # SCIM User.groups is readOnly (RFC 7643 4.1.2): IdPs sync membership via /Groups and send
@@ -2044,7 +2093,9 @@ async def update_user(
                 await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
         # Convert back to SCIM format
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            updated_user, persist_user_name=persist
+        )
 
         return scim_user
 
@@ -2291,18 +2342,20 @@ def _handle_active_update(op_type: str, value: object, metadata: dict[str, objec
         metadata["scim_active"] = bool_val
 
 
+_SCIM_NAME_METADATA_KEYS: Final = MappingProxyType(
+    {"name.givenname": "givenName", "name.familyname": "familyName", "username": "userName"}
+)
+
+
 def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: dict[str, object]) -> None:
-    """Handle name field updates (givenName, familyName)."""
-    if path == "name.givenname":
-        if op_type == "remove":
-            scim_metadata.pop("givenName", None)
-        else:
-            scim_metadata["givenName"] = str(value)
-    elif path == "name.familyname":
-        if op_type == "remove":
-            scim_metadata.pop("familyName", None)
-        else:
-            scim_metadata["familyName"] = str(value)
+    """Handle updates of the names kept in SCIM metadata (givenName, familyName, userName)."""
+    key: Final = _SCIM_NAME_METADATA_KEYS.get(path)
+    if key is None:
+        return
+    if op_type == "remove":
+        scim_metadata.pop(key, None)
+    else:
+        scim_metadata[key] = str(value)
 
 
 def _is_group_path(path: str | None) -> bool:
@@ -2600,6 +2653,7 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
 def _apply_patch_ops(
     existing_user: LiteLLM_UserTable,
     patch_ops: SCIMPatchOp,
+    persist_user_name: bool = False,
 ) -> tuple[dict[str, object], tuple[str, ...]]:
     """Apply patch operations and return update data and the final teams in order."""
     update_data: Final[dict[str, object]] = {}
@@ -2638,6 +2692,8 @@ def _apply_patch_ops(
                     _handle_displayname_update(op_type, val, update_data)
                 elif key_lower == "externalid":
                     _handle_externalid_update(op_type, val, update_data)
+                elif key_lower == "username" and persist_user_name:
+                    _handle_name_update("username", op_type, val, scim_metadata)
                 elif key_lower in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
                     _handle_multi_valued_attribute_update(key_lower, op_type, val, metadata)
                 elif key_lower == "name" and isinstance(val, dict):
@@ -2658,7 +2714,7 @@ def _apply_patch_ops(
             _handle_externalid_update(op_type, value, update_data)
         elif path == "active":
             _handle_active_update(op_type, value, metadata)
-        elif path in ("name.givenname", "name.familyname"):
+        elif path in ("name.givenname", "name.familyname") or (path == "username" and persist_user_name):
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
             _handle_multi_valued_attribute_update(path, op_type, value, metadata)
@@ -2853,9 +2909,11 @@ async def patch_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
+        persist: Final = _persist_user_name()
         update_data, final_teams = _apply_patch_ops(
             existing_user=existing_user,
             patch_ops=patch_ops,
+            persist_user_name=persist,
         )
 
         patched_metadata: Final = update_data.get("metadata")
@@ -2893,7 +2951,9 @@ async def patch_user(
         if new_active is not None and new_active != (True if prev_active is None else prev_active):
             await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            updated_user, persist_user_name=persist
+        )
 
         return scim_user
 

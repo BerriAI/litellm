@@ -72,6 +72,12 @@ class LiteLLM_UserScimMetadata(LiteLLMBaseModel):
     familyName: str | None = None
 
 
+class ScimMetadataWithUserName(LiteLLM_UserScimMetadata):
+    model_config = ConfigDict(frozen=True)
+
+    userName: str | None = None
+
+
 # SCIM Resource Models
 class SCIMResource(LiteLLMBaseModel):
     schemas: list[str]

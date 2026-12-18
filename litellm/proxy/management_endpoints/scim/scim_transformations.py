@@ -25,6 +25,8 @@ class ScimTransformations:
     @staticmethod
     async def transform_litellm_user_to_scim_user(
         user: LiteLLM_UserTable | NewUserResponse,
+        *,
+        persist_user_name: bool = False,
     ) -> SCIMUser:
         from litellm.proxy.proxy_server import prisma_client
 
@@ -67,11 +69,19 @@ class ScimTransformations:
             user, SCIM_ROLES_METADATA_KEY, SCIM_MULTI_VALUED_LIST_ADAPTER.validate_python
         )
 
+        display_name: Final = ScimTransformations._get_scim_user_name(user)
+        stored: Final = (
+            ScimTransformations._parse_directory_metadata(
+                user, "scim_metadata", ScimMetadataWithUserName.model_validate
+            )
+            if persist_user_name
+            else None
+        )
         return SCIMUser(
             schemas=schemas,
             id=user.user_id,
-            userName=ScimTransformations._get_scim_user_name(user),
-            displayName=ScimTransformations._get_scim_user_name(user),
+            userName=stored.userName if stored and stored.userName else display_name,
+            displayName=display_name,
             name=SCIMUserName(
                 familyName=ScimTransformations._get_scim_family_name(user),
                 givenName=ScimTransformations._get_scim_given_name(user),
@@ -119,7 +129,7 @@ class ScimTransformations:
         """
         SCIM requires a display name with length > 0
 
-        We use the same userName and displayName for SCIM users
+        The display name also supplies the legacy SCIM username.
         """
         if user.user_email and len(user.user_email) > 0:
             return user.user_email
