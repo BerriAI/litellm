@@ -1516,9 +1516,9 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
 
 
 class ResponsesAPIAllowedToolsToolChoice(TypedDict):
-    type: ReadOnly[Literal["allowed_tools"]]
-    mode: ReadOnly[Literal["auto", "required"]]
-    tools: ReadOnly[Sequence[Mapping[str, builtins.object]]]
+    type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[Mapping[str, builtins.object]]  # writable-ok: pydantic warns on ReadOnly in a response model
 
 
 ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
