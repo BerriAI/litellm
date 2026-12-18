@@ -1568,6 +1568,27 @@ class TestFunctionCallTransformation:
         )
         assert [json.loads(tool_call["function"]["arguments"]) for tool_call in tool_calls] == [expected_arguments]
 
+    def test_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        """Responses API clients parse a function_call item's arguments as JSON."""
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        items: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+            chat_completion_response=ModelResponse(
+                choices=[
+                    Choices(
+                        message=Message(
+                            content=None,
+                            tool_calls=[
+                                {"id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}}
+                            ],
+                        )
+                    )
+                ]
+            ),
+        )
+
+        assert [json.loads(item.arguments) for item in items] == [{}]
+
     def test_cached_tool_call_without_arguments_is_sent_as_valid_json(self):
         """A tool call the model made with no arguments is replayed from the cache on the next turn."""
         tool_call_id: Final = "call_cached_without_arguments"
@@ -5603,6 +5624,31 @@ class TestEnsureOutputItemContentPartAdded:
         assert "".join(event.delta for event in delta_events) == '{"message":"hello world"}'
         assert done.item.name == "spawn_agent"
         assert done.item.namespace == "collaboration"
+
+    def test_streaming_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        iterator: Final = self._make_iterator()
+        complete_response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    message=Message(
+                        content=None,
+                        tool_calls=[
+                            {"id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}}
+                        ],
+                    )
+                )
+            ]
+        )
+
+        iterator._queue_final_tool_call_done_events(complete_response)
+
+        arguments_done: Final = iterator._pending_tool_events[-2]
+        item_done: Final = iterator._pending_tool_events[-1]
+        assert arguments_done.type == "response.function_call_arguments.done"
+        assert json.loads(arguments_done.arguments) == {}
+        assert json.loads(item_done.item.arguments) == {}
 
     def test_streaming_final_only_tool_call_keeps_its_provider_specific_fields(self):
         from litellm.types.utils import Choices, Message, ModelResponse

@@ -781,6 +781,18 @@ def test_normalize_redacted_arguments_skips_custom_tool_calls():
     assert message.tool_calls[1].function.arguments == "{}"
 
 
+def test_stored_tool_call_without_arguments_is_replayed_as_an_empty_json_object():
+    """A previous_response_id turn replays the stored assistant tool call to the provider."""
+    message: Final = Message(
+        content=None,
+        tool_calls=[{"id": "call_f", "type": "function", "function": {"name": "list_files", "arguments": ""}}],
+    )
+
+    _normalize_redacted_tool_call_arguments(message)
+
+    assert json.loads(message.tool_calls[0].function.arguments) == {}
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel

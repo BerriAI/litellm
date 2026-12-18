@@ -83,17 +83,17 @@ def _normalize_redacted_function_arguments(tool_call: object) -> None:
     if function is None:
         return
     carrier: Final = require_attributes(function, _CarriesArguments, "arguments")
-    if carrier.arguments == REDACTED_BY_LITELLM:
+    if carrier.arguments in (REDACTED_BY_LITELLM, "", None):
         carrier.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
 
 
 def _normalize_redacted_tool_call_arguments(message: Message) -> None:
-    """Redaction stores the bare sentinel (invalid JSON) in tool-call arguments;
-    normalize replayed history to "{}" so provider converters can parse it."""
+    """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
+    empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it."""
     for tool_call in message.tool_calls or []:
         _normalize_redacted_function_arguments(tool_call)
     function_call: Final = message.function_call
-    if function_call is not None and function_call.arguments == REDACTED_BY_LITELLM:
+    if function_call is not None and function_call.arguments in (REDACTED_BY_LITELLM, "", None):
         function_call.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
 
 

@@ -3820,7 +3820,7 @@ class LiteLLMCompletionResponsesConfig:
 
                     output_tool_call: ResponseFunctionToolCall = ResponseFunctionToolCall(
                         name=tool_name,
-                        arguments=tool_arguments,
+                        arguments=tool_arguments or "{}",
                         call_id=tool_id,
                         id=openai_shaped_tool_call_item_id("function_call", tool_id),
                         type="function_call",
