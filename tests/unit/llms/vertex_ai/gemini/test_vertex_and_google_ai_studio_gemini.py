@@ -9307,6 +9307,48 @@ def test_ai_studio_service_tier_header_outranks_traffic_type(
     assert getattr(response, "service_tier", None) == served_tier
 
 
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("body_tier", "served_tier"), [("priority", "priority"), ("flex", "flex"), ("standard", "default")]
+)
+def test_ai_studio_stream_reports_and_prices_the_served_tier_from_usage_metadata(
+    respx_mock: respx.MockRouter, body_tier: str, served_tier: str
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                **_GENERATE_CONTENT_RESPONSE,
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "candidatesTokenCount": 1000,
+                    "totalTokenCount": 2000,
+                    "serviceTier": body_tier,
+                },
+            }
+        )
+    )
+
+    chunks: Final = list(
+        completion(
+            model=model,
+            messages=messages,
+            service_tier=body_tier,
+            stream=True,
+            stream_options={"include_usage": True},
+            api_key="test-api-key",
+            client=HTTPHandler(),
+        )
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(chunks, messages=messages)
+
+    assert getattr(chunks[-1], "service_tier", None) == served_tier
+    assert litellm.completion_cost(rebuilt) == pytest.approx(
+        sum(litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000, service_tier=body_tier))
+    )
+
 def test_vertex_ai_usage_metadata_with_video_tokens_in_prompt():
     """Test promptTokensDetails with VIDEO modality for video inputs.
 
