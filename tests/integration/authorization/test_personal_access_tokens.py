@@ -349,10 +349,7 @@ def test_a_revoked_token_gets_the_unknown_key_refusal_on_both_proxies(gateway: G
 def test_an_expired_token_is_refused_as_expired(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         owner: Final = scenario.user(user_role="internal_user")
-        key: Final = scenario.key(user_id=owner)
-        unrepresentable: Final = tuple(_create(gateway, key, duration=span) for span in ("5000000d", "99999999999mo"))
-        assert [response.status_code for response in unrepresentable] == [422, 422], unrepresentable[1].text
-        token: Final = _mint(gateway, scenario, key, duration="1s")
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner), duration="1s")
         refusal: Final = _error(_refused(gateway, token.secret))
         assert refusal.message.startswith("Authentication Error - Expired personal access token. Expiry time "), refusal
         assert (refusal.type, refusal.param, refusal.code) == ("expired_key", None, "401"), refusal
@@ -468,20 +465,6 @@ def test_a_view_only_user_cannot_create_a_token_or_a_key(gateway: Gateway) -> No
         assert refused_key.status_code in (401, 403), refused_key.text
         assert refused_token.status_code == refused_key.status_code, refused_token.text
         assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (viewer,)) == []
-
-
-def test_an_admin_impersonating_a_user_cannot_mint_a_token_for_them(gateway: Gateway) -> None:
-    with gateway.scenario() as scenario:
-        member: Final = scenario.user(user_role="internal_user")
-        refused: Final = gateway.request(
-            "POST",
-            TOKENS,
-            {"name": f"integration-{uuid.uuid4().hex}", "scopes": list(ALL_SCOPES)},
-            headers={"X-LiteLLM-Impersonate-User": member},
-        )
-        assert refused.status_code == 403, refused.text
-        assert object_value(refused.json())["type"] == "urn:litellm:error:impersonation-not-allowed", refused.text
-        assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
 
 
 def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:

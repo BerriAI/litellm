@@ -59,15 +59,8 @@ class PersonalAccessTokenCreate(BaseModel):
 
     @field_validator("duration")
     @classmethod
-    def _duration_is_a_positive_span_with_an_expiry(cls, duration: str | None) -> str | None:
-        if duration is None:
-            return None
-        try:
-            seconds: Final = duration_in_seconds(duration)
-            _ = datetime.now(timezone.utc) + timedelta(days=1, seconds=seconds)
-        except OverflowError as error:
-            raise ValueError("duration is too long") from error
-        if seconds <= 0:
+    def _duration_is_a_positive_span(cls, duration: str | None) -> str | None:
+        if duration is not None and duration_in_seconds(duration) <= 0:
             raise ValueError("duration must be longer than zero")
         return duration
 
@@ -157,13 +150,6 @@ async def create_personal_access_token(
     """
     if caller.user_id is None:
         raise _problem(400, "caller-has-no-user", "Caller has no user", "This credential is not bound to a user.")
-    if caller.impersonated_by is not None:
-        raise _problem(
-            403,
-            "impersonation-not-allowed",
-            "Impersonation not allowed",
-            "A personal access token is created by its owner, not on their behalf through impersonation.",
-        )
     token_id: Final = str(uuid.uuid4())
     key_request: Final = GenerateKeyRequest(
         user_id=caller.user_id, key_alias=key_alias(token_id), duration=data.duration

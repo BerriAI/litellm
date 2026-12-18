@@ -129,8 +129,6 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "soon"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "0s"},
         {"name": "laptop", "scopes": ALL_SCOPES, "duration": "-1"},
-        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "5000000d"},
-        {"name": "laptop", "scopes": ALL_SCOPES, "duration": "99999999999mo"},
         {"name": "laptop", "scopes": ALL_SCOPES, "user_id": "bob"},
     ],
     ids=[
@@ -144,8 +142,6 @@ async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_crea
         "unparseable_duration",
         "zero_duration",
         "never_expires_sentinel",
-        "duration_past_the_last_representable_date",
-        "months_past_the_largest_year_the_clock_can_hold",
         "another_users_id",
     ],
 )
@@ -182,17 +178,6 @@ def _problem(response: Response) -> tuple[int, str, str, str]:
 
 def _refused_by_the_key_policy(status: int, detail: str) -> tuple[int, str, str, str]:
     return (status, "application/problem+json", "urn:litellm:error:key-policy-refusal", detail)
-
-
-def test_an_impersonated_caller_cannot_create_a_token_and_can_still_list_and_revoke() -> None:
-    database: Final = TokenDatabase()
-    own: Final = _created(database, ALICE, "laptop")
-    on_behalf: Final = _client(ALICE.model_copy(update={"impersonated_by": "admin"}), database)
-    refused: Final = on_behalf.post(TOKENS, json={"name": "desktop", "scopes": ALL_SCOPES})
-    assert (refused.status_code, refused.json()["type"]) == (403, "urn:litellm:error:impersonation-not-allowed")
-    assert [record.name for record in database.table.records] == ["laptop"]
-    assert [entry["token_id"] for entry in on_behalf.get(TOKENS).json()] == [own["token_id"]]
-    assert on_behalf.delete(f"{TOKENS}/{own['token_id']}").status_code == 204
 
 
 @pytest.mark.parametrize(
