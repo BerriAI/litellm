@@ -17,6 +17,7 @@ from pydantic import Field, ValidationInfo, field_validator
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
 from litellm.types.mcp_server.mcp_server_manager import (
+    JwtClaimPath,
     MCPInfo,
     MCPOAuthIdentityBinding,
     MCPServerEventsConfig,
@@ -109,6 +110,10 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False

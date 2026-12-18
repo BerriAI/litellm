@@ -20,6 +20,7 @@ import importlib
 import json
 import os
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -219,6 +220,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
         McpInvalidIdentityBinding,
+        McpInvalidTokenClaims,
         McpServerWriteFailure,
         approve_mcp_server,
         create_draft_mcp_server,
@@ -355,7 +357,10 @@ if MCP_AVAILABLE:
             if isinstance(failure, McpIdentifierConflict)
             else failure.detail
         )
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+        status_code: Final = (
+            failure.status_code if isinstance(failure, McpInvalidTokenClaims) else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
 
     def warn_if_id_jag_server_outruns_sso(server_id: str | None, auth_type: MCPAuth | str | None) -> None:
         """Registering an ``oauth2_id_jag`` server under an SSO provider that captures no IdP
@@ -843,6 +848,10 @@ if MCP_AVAILABLE:
         sanitized.audience = None
         sanitized.subject_token_type = None
         sanitized.token_exchange_profile = None
+        sanitized.accepted_audiences = ()
+        sanitized.accepted_scopes = ()
+        sanitized.required_scopes = ()
+        sanitized.scopes_jwt_field = None
         # Drop env vars entirely rather than only blanking global values: the
         # names alone (DB_PASSWORD, GITHUB_API_KEY, ...) leak what secrets the
         # admin configured. Non-admins get the per-user vars they must fill in
@@ -892,6 +901,10 @@ if MCP_AVAILABLE:
         sanitized.audience = None
         sanitized.subject_token_type = None
         sanitized.token_exchange_profile = None
+        sanitized.accepted_audiences = ()
+        sanitized.accepted_scopes = ()
+        sanitized.required_scopes = ()
+        sanitized.scopes_jwt_field = None
 
         sanitized.health_check_error = None
         sanitized.last_health_check = None
@@ -1085,6 +1098,10 @@ if MCP_AVAILABLE:
             authorization_url=payload.authorization_url,
             token_url=payload.token_url,
             registration_url=payload.registration_url,
+            accepted_audiences=payload.accepted_audiences,
+            accepted_scopes=payload.accepted_scopes,
+            required_scopes=payload.required_scopes,
+            scopes_jwt_field=payload.scopes_jwt_field,
             allow_all_keys=payload.allow_all_keys,
             available_on_public_internet=payload.available_on_public_internet,
             timeout=payload.timeout,
@@ -3363,6 +3380,36 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _mcp_token_claims_update_failure(
+        payload: UpdateMCPServerRequest,
+        fields_set: AbstractSet[str],
+        stored: LiteLLM_MCPServerTable | None,
+        read_failed: bool,
+    ) -> McpInvalidTokenClaims | None:
+        if not {"accepted_audiences", "accepted_scopes", "required_scopes"}.intersection(fields_set):
+            return None
+        if read_failed:
+            return McpInvalidTokenClaims(
+                detail="Cannot validate MCP configuration while stored state is unavailable",
+                status_code=503,
+            )
+        if stored is None:
+            return None
+        effective_audiences: Final = (
+            payload.accepted_audiences if "accepted_audiences" in fields_set else stored.accepted_audiences
+        )
+        effective_accepted_scopes: Final = (
+            payload.accepted_scopes if "accepted_scopes" in fields_set else stored.accepted_scopes
+        )
+        effective_required_scopes: Final = (
+            payload.required_scopes if "required_scopes" in fields_set else stored.required_scopes
+        )
+        if (effective_accepted_scopes or effective_required_scopes) and not effective_audiences:
+            return McpInvalidTokenClaims(
+                detail="accepted_scopes and required_scopes require at least one accepted_audiences entry.",
+            )
+        return None
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3437,6 +3484,11 @@ if MCP_AVAILABLE:
             old_server_record_read_failed = True
 
         _validate_mcp_protocol_update(payload, payload_fields_set, old_server_record, old_server_record_read_failed)
+        token_claims_failure: Final = _mcp_token_claims_update_failure(
+            payload, payload_fields_set, old_server_record, old_server_record_read_failed
+        )
+        if token_claims_failure is not None:
+            raise_mcp_write_failure(token_claims_failure)
 
         if payload.per_server_oauth_discovery and (old_server_record is not None or old_server_record_read_failed):
             relay_eligible: Final = old_server_record is not None and is_per_server_oauth_discovery_eligible(
