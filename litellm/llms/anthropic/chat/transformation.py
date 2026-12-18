@@ -910,21 +910,26 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
-def _names_of_openai_tools_requesting_strict(tools: object) -> frozenset[str]:
-    def names(tool: object, nested: bool) -> Iterator[str]:
-        fields: Final = object_mapping(tool) or {}
-        if fields.get("type") == "namespace":
-            for nested_tool in validated_object_list(fields.get("tools")) or ():
-                yield from names(nested_tool, nested=True)
-            return
-        if "input_schema" in fields:
-            return
-        function: Final = object_mapping(fields.get("function")) or (fields if nested else {})
-        name: Final = function.get("name")
-        if function.get("strict") is True and isinstance(name, str):
-            yield name
+def _strict_openai_tool_name(tool: Mapping[str, object], nested: bool) -> str | None:
+    if "input_schema" in tool:
+        return None
+    function: Final = object_mapping(tool.get("function")) or (tool if nested else {})
+    name: Final = function.get("name")
+    return name if function.get("strict") is True and isinstance(name, str) else None
 
-    return frozenset(chain.from_iterable(names(tool, nested=False) for tool in validated_object_list(tools) or ()))
+
+def _names_of_openai_tools_requesting_strict(tools: object) -> frozenset[str]:
+    top_level: Final = tuple(
+        fields for tool in validated_object_list(tools) or () if (fields := object_mapping(tool)) is not None
+    )
+    nested: Final = chain.from_iterable(
+        validated_object_list(tool.get("tools")) or () for tool in top_level if tool.get("type") == "namespace"
+    )
+    candidates: Final = chain(
+        (_strict_openai_tool_name(tool, nested=False) for tool in top_level if tool.get("type") != "namespace"),
+        (_strict_openai_tool_name(object_mapping(tool) or {}, nested=True) for tool in nested),
+    )
+    return frozenset(name for name in candidates if name is not None)
 
 
 def _with_strict_input_schema(tool: Mapping[str, object]) -> Mapping[str, object] | None:
