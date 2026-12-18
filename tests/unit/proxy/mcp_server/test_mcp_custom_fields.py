@@ -107,8 +107,9 @@ class TestMCPCustomFields:
         assert mcp_info["metadata"] == {"source": "database"}
         assert mcp_info["version"] == "1.0.0"
 
-    async def test_updated_description_is_listed_when_mcp_info_description_is_null(
-        self, config_only_mcp_manager_factory
+    @pytest.mark.parametrize("unset_description", [None, ""])
+    async def test_updated_description_is_listed_when_mcp_info_description_is_unset(
+        self, config_only_mcp_manager_factory, unset_description
     ):
         manager = config_only_mcp_manager_factory()
         server = LiteLLM_MCPServerTable(
@@ -118,7 +119,7 @@ class TestMCPCustomFields:
             url="http://localhost:3000",
             transport="http",
             auth_type=MCPAuth.none,
-            mcp_info={"server_name": "Test Server", "description": None},
+            mcp_info={"server_name": "Test Server", "description": unset_description},
         )
 
         await manager.add_server(server)
@@ -200,8 +201,9 @@ class TestMCPCustomFields:
         assert mcp_info["description"] == "Config level description"
         assert mcp_info["custom_field"] == "custom_value"
 
-    async def test_config_description_fallback_when_mcp_info_description_is_null(
-        self, config_only_mcp_manager_factory
+    @pytest.mark.parametrize("unset_description", [None, ""])
+    async def test_config_description_fallback_when_mcp_info_description_is_unset(
+        self, config_only_mcp_manager_factory, unset_description
     ):
         manager = config_only_mcp_manager_factory()
 
@@ -211,7 +213,7 @@ class TestMCPCustomFields:
                     "url": "http://localhost:3000",
                     "transport": "http",
                     "description": "Config level description",
-                    "mcp_info": {"description": None},
+                    "mcp_info": {"description": unset_description},
                 }
             }
         )
