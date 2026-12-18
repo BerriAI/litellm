@@ -463,4 +463,13 @@ def test_models_update_refuses_info_id_for_another_model(cli_runner):
     result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", "model=openai/gpt-4", "-i", "id=other-model"])
 
     assert result.exit_code == 2, result.output
-    assert "model_info id 'other-model' does not match model_id 'model-123'" in result.output
+    assert "--info id=other-model does not match MODEL_ID model-123" in result.output
+
+
+def test_models_update_reports_a_non_json_proxy_reply_as_a_failure_not_a_usage_error(mock_client, cli_runner):
+    mock_client.return_value.models.update.side_effect = json.JSONDecodeError("Expecting value", "<html>", 0)
+
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", "model=openai/gpt-4"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, json.JSONDecodeError)
