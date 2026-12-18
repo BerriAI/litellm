@@ -13794,8 +13794,10 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_max_completion_tokens": false,
         "supports_native_streaming": true,
-        "supports_pdf_input": false
+        "supports_pdf_input": false,
+        "supports_stream_options": false
     },
     "azure_ai/FLUX-1.1-pro": {
         "successor_model": "azure_ai/flux.2-pro",
@@ -14941,7 +14943,9 @@
         "output_cost_per_token": 4e-08,
         "source": "https://marketplace.microsoft.com/en/marketplace/apps/000-000.ministral-3b-2410-offer?tab=Overview",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-large-latest": {
@@ -14953,7 +14957,9 @@
         "output_cost_per_token": 6e-06,
         "source": "https://marketplace.microsoft.com/en/marketplace/apps/000-000.mistral-ai-large-2407-offer?tab=Overview",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-large-3": {
@@ -14965,7 +14971,9 @@
         "output_cost_per_token": 1.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -14981,7 +14989,9 @@
         "output_cost_per_token": 2e-06,
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true
     },
     "azure_ai/mistral-nemo": {
@@ -14996,7 +15006,9 @@
         "output_cost_per_token": 1.5e-07,
         "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
         "supports_function_calling": true,
-        "supports_pdf_input": false
+        "supports_max_completion_tokens": false,
+        "supports_pdf_input": false,
+        "supports_stream_options": false
     },
     "azure_ai/mistral-small-2503": {
         "deprecation_date": "2027-02-15",
@@ -15009,7 +15021,9 @@
         "mode": "chat",
         "output_cost_per_token": 3e-07,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": false,
         "supports_pdf_input": false,
+        "supports_stream_options": false,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -36644,7 +36658,7 @@
         "web_search_billing_unit": "per_query"
     },
     "gemini/gemini-2.5-flash-preview-tts": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
         "input_cost_per_token": 5e-07,
@@ -37835,7 +37849,7 @@
     },
     "gemini/gemini-2.5-pro-preview-tts": {
         "cache_read_input_token_cost": 1.25e-07,
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
         "input_cost_per_audio_token": 7e-07,
@@ -49389,6 +49403,94 @@
             "high"
         ],
         "source": "https://docs.mistral.ai/models/mistral-large-4-0",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "mistral/mistral-5-flash": {
+        "cache_read_input_token_cost": 2.5e-08,
+        "input_cost_per_token": 2.1e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/mistral-5-flash",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "mistral/mistral-5-0-flash": {
+        "cache_read_input_token_cost": 2.5e-08,
+        "input_cost_per_token": 2.1e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/mistral-5-flash",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "mistral/mistral-5-nano": {
+        "cache_read_input_token_cost": 1.25e-08,
+        "input_cost_per_token": 1.05e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/mistral-5-nano",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "mistral/mistral-5-0-nano": {
+        "cache_read_input_token_cost": 1.25e-08,
+        "input_cost_per_token": 1.05e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/mistral-5-nano",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -68044,7 +68146,7 @@
         "supports_reasoning": true
     },
     "gemini/gemini-3.1-flash-tts-preview": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
         "input_cost_per_token": 1e-06,
@@ -68116,7 +68218,7 @@
         ]
     },
     "gemini-2.5-flash-preview-tts": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
         "input_cost_per_token": 5e-07,
@@ -79145,8 +79247,10 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_max_completion_tokens": true,
         "supports_pdf_input": false,
         "supports_response_schema": true,
+        "supports_stream_options": true,
         "supports_vision": true
     },
     "azure_ai/deepseek-r1": {
@@ -113503,9 +113607,11 @@
         "source": "https://docs.mistral.ai/models/mistral-large-4-0",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_max_completion_tokens": true,
         "supports_pdf_input": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
+        "supports_stream_options": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
