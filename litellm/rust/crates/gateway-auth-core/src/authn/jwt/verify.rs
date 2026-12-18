@@ -707,7 +707,7 @@ fn newest(copies: &[Option<(Value, f64)>; 2]) -> Option<&(Value, f64)> {
     copies
         .iter()
         .flatten()
-        .max_by(|(_, at), (_, other)| at.total_cmp(other))
+        .reduce(|newest, copy| if copy.1 > newest.1 { copy } else { newest })
 }
 
 #[derive(Clone, Copy)]
