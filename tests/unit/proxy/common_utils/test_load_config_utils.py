@@ -559,10 +559,14 @@ class TestLastGoodBucketConfig:
         assert list(fallback["litellm_settings"]) == ["guardrails", "callbacks", "cache"]
 
     @pytest.mark.asyncio
-    async def test_a_runtime_read_that_only_reorders_the_config_replaces_the_saved_order(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("other_settings", ["{}", "model_group_alias: {2026-01-01: dated-model}"])
+    async def test_a_runtime_read_that_only_reorders_the_config_replaces_the_saved_order(
+        self, monkeypatch, tmp_path, other_settings
+    ):
         store = _store(tmp_path)
-        loaded = {"litellm_settings": {"guardrails": ["guard"], "callbacks": ["my_callback"]}}
-        reordered = {"litellm_settings": {"callbacks": ["my_callback"], "guardrails": ["guard"]}}
+        other = yaml.safe_load(other_settings)
+        loaded = {**other, "litellm_settings": {"guardrails": ["guard"], "callbacks": ["my_callback"]}}
+        reordered = {**other, "litellm_settings": {"callbacks": ["my_callback"], "guardrails": ["guard"]}}
         save_last_good_bucket_config(store, FreshBucketConfig(loaded, read_started_ns=1))
 
         save_synced_bucket_config(store, RunningBucketConfig(loaded), FreshBucketConfig(reordered, read_started_ns=2))

@@ -2,7 +2,6 @@ import asyncio
 import atexit
 import contextlib
 import hashlib
-import json
 import os
 import posixpath
 import re
@@ -325,11 +324,17 @@ def _saved_config_files(store: LastGoodBucketConfigStore) -> tuple[str, ...]:
     return tuple(sorted((name for name in names if _SAVED_CONFIG_FILE.fullmatch(name)), reverse=True))
 
 
-def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBucketConfig) -> None:
+def _as_saved(config: Mapping[str, object]) -> bytes | yaml.YAMLError:
     try:
-        dumped: Final = yaml.safe_dump(dict(read.config), sort_keys=False).encode()
+        return yaml.safe_dump(dict(config), sort_keys=False).encode()
     except yaml.YAMLError as e:
-        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        return e
+
+
+def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBucketConfig) -> None:
+    dumped: Final = _as_saved(read.config)
+    if isinstance(dumped, yaml.YAMLError):
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, dumped)
         return
     _write_encrypted(store, f"config-{read.read_started_ns:020d}.yaml", dumped)
     for older in _saved_config_files(store)[1:]:
@@ -337,25 +342,12 @@ def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBu
             os.unlink(os.path.join(store.directory, older))
 
 
-def _in_key_order(config: Mapping[str, object]) -> str | None:
-    try:
-        return json.dumps(dict(config), default=str)
-    except (TypeError, ValueError):
-        return None
-
-
 def save_synced_bucket_config(
     store: LastGoodBucketConfigStore | None, running: RunningBucketConfig, synced: FreshBucketConfig
 ) -> None:
     if store is None:
         return
-    synced_in_key_order: Final = _in_key_order(synced.config)
-    changed: Final = (
-        synced.config != running.config
-        if synced_in_key_order is None
-        else synced_in_key_order != _in_key_order(running.config)
-    )
-    if changed:
+    if _as_saved(synced.config) != _as_saved(running.config):
         save_last_good_bucket_config(store, synced)
 
 
