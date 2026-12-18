@@ -29,24 +29,34 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import invalidate_team_member_spend_state
-from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
+from litellm.proxy.auth.auth_utils import (
+    enforce_batch_limits_are_admin_only,
+    enforce_vector_store_index_grants_are_admin_only,
+    key_config_model_list_denial,
+)
 from litellm.proxy.auth.litellm_license import LicenseCheck
+from litellm.proxy.common_utils.callback_config_validation import credential_reference_rejection
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
-from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_endpoints.common_utils import (
+    opted_out_global_guardrails_denial,
+    validate_budget_duration,
+)
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _update_internal_new_user_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # /user/new defaults; result validated below
     check_if_default_team_set,
+    enforce_user_semantic_cache_admin,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage]  # same permission check /user/new uses
     generate_key_helper_fn,  # pyright: ignore[reportUnknownVariableType]  # legacy untyped helper; result validated by _KEY_RESPONSE
     metadata_json_with_limits,
+    resolve_key_allowed_ips,
 )
 from litellm.proxy.management_endpoints.organization_endpoints import organization_member_add
 from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
@@ -68,6 +78,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     BulkNewUserResponse,
     UserCreateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 if TYPE_CHECKING:
@@ -80,7 +91,7 @@ BULK_NEW_USER_CONCURRENCY: Final = 10
 
 TeamRole: TypeAlias = Literal["user", "admin"]
 KeyGenerator: TypeAlias = Callable[..., Awaitable[object]]
-_T: Final = TypeVar("_T")
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +108,7 @@ class _PendingUser:
     request: BulkNewUserItem
     user_id: str
     teams: tuple[NewUserRequestTeam, ...]
+    teams_are_defaults: bool
 
 
 class _UserRow(LiteLLMBaseModel):
@@ -147,6 +159,7 @@ _USER_ROW: Final = TypeAdapter(_UserRow)
 class _PreparedUser:
     pending: _PendingUser
     row: _UserRow
+    allowed_ips: tuple[str, ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +168,7 @@ class _TeamAssignment:
     user_email: str | None
     role: TeamRole
     max_budget_in_team: float | None
+    from_default_teams: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,14 +228,28 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
             "Only proxy admins can create administrative users (proxy_admin, proxy_admin_viewer). "
             f"Attempted to create user with role: {item.user_role}. Your role: {user_api_key_dict.user_role}"
         )
+    if item.auto_create_key and (config_denial := key_config_model_list_denial(item.config, None, user_api_key_dict)):
+        return config_denial
     try:
+        enforce_user_semantic_cache_admin(user_api_key_dict, item.metadata, None)
         validate_budget_duration(item.budget_duration)
         check_permissions_caller_permission(data=item, user_api_key_dict=user_api_key_dict)
         if item.auto_create_key:
             enforce_batch_limits_are_admin_only(item, None, user_api_key_dict, "key")
+            enforce_vector_store_index_grants_are_admin_only(item, None, None, user_api_key_dict, "key")
+            denial: Final = opted_out_global_guardrails_denial(item.metadata, user_api_key_dict)
+            if denial is not None:
+                return denial
     except Exception as exc:  # noqa: BLE001  # any validation failure is reported on this row only
         return _error_message(exc)
-    return None
+    rejection: Final = (
+        credential_reference_rejection(
+            item.metadata, None, is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+        )
+        if item.auto_create_key
+        else None
+    )
+    return None if rejection is None else rejection.message
 
 
 def _normalized_email(email: str | None) -> str | None:
@@ -254,7 +282,9 @@ def _partition_rows(
         error: Final = _row_error(item, user_api_key_dict)
         if error is not None:
             return _RowFailure(index, user_id, item.user_email, error)
-        return _PendingUser(index, item, user_id, _requested_teams(item))
+        return _PendingUser(
+            index, item, user_id, _requested_teams(item), teams_are_defaults=item.team_id is None and item.teams is None
+        )
 
     outcomes: Final = tuple(classify(index, item) for index, item in enumerate(users))
     return (
@@ -340,15 +370,28 @@ def _db_failure(
     return None
 
 
-async def _prepare_user(user: _PendingUser, prisma_client: PrismaClient) -> _PreparedUser | _RowFailure:
+async def _prepare_user(
+    user: _PendingUser, prisma_client: PrismaClient, caller: UserAPIKeyAuth
+) -> _PreparedUser | _RowFailure:
     try:
         dumped: Final = user.request.model_dump(exclude={"user_id"})
         data: Final = {**dumped, "user_id": user.user_id}
         data_json: Final = _JSON_OBJECT.validate_python(_update_internal_new_user_params(data, user.request))
-        with_permission: Final = _JSON_OBJECT.validate_python(
-            await set_object_permission(data_json=data_json, prisma_client=prisma_client)
+        allowed_ips: Final = (
+            resolve_key_allowed_ips(GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips")), caller)
+            if user.request.auto_create_key
+            else None
         )
-        return _PreparedUser(user, _USER_ROW.validate_python(with_permission))
+        with_permission: Final = _JSON_OBJECT.validate_python(
+            await set_object_permission(
+                data_json=data_json,
+                prisma_client=prisma_client,
+                can_grant_apps=caller.user_role == LitellmUserRoles.PROXY_ADMIN,
+            )
+        )
+        return _PreparedUser(
+            user, _USER_ROW.validate_python(with_permission), None if allowed_ips is None else tuple(allowed_ips)
+        )
     except Exception as exc:  # noqa: BLE001  # any preparation failure is reported on this row only
         verbose_proxy_logger.warning("/user/bulk_new: could not prepare row %d - %s", user.index, type(exc).__name__)
         return _RowFailure(user.index, user.user_id, user.request.user_email, _error_message(exc))
@@ -480,7 +523,13 @@ def _assignments_by_team(created: Sequence[_PreparedUser]) -> Mapping[str, tuple
     return MappingProxyType(
         {
             team_id: tuple(
-                _TeamAssignment(user.pending.user_id, user.row.user_email, team.user_role, team.max_budget_in_team)
+                _TeamAssignment(
+                    user.pending.user_id,
+                    user.row.user_email,
+                    team.user_role,
+                    team.max_budget_in_team,
+                    from_default_teams=user.pending.teams_are_defaults,
+                )
                 for user in created
                 for team in user.pending.teams
                 if team.team_id == team_id
@@ -540,16 +589,21 @@ async def _write_team_roster(
                 raise ValueError(f"Team id={team.team_id} does not exist")
             already_present: Final = frozenset(member.user_id for member in roster if member.user_id)
             new_members: Final = tuple(member for member in members if member.user_id not in already_present)
+            default_budget_id: Final = _default_member_budget_id(team)
             budget_ids: Final = tuple(
                 [
                     await _resolve_member_budget_id(
                         prisma_client=prisma_client,
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
-                        max_budget_in_team=member.max_budget_in_team,
+                        max_budget_in_team=(
+                            None
+                            if member.from_default_teams and default_budget_id is not None
+                            else member.max_budget_in_team
+                        ),
                         allowed_models=team.default_team_member_models or None,
                         budget_duration=None,
-                        default_team_budget_id=_default_member_budget_id(team),
+                        default_team_budget_id=default_budget_id,
                         tx=tx,  # pyright: ignore[reportArgumentType]  # MemberWriteTx lags the generated Prisma signatures, same as /team/member_add
                     )
                     for member in new_members
@@ -675,7 +729,10 @@ _KEY_FIELDS: Final = MappingProxyType(
 async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator) -> str:
     response: Final = _KEY_RESPONSE.validate_python(
         await generate_key(
-            request_type="key", table_name="key", **prepared.row.model_dump(include=_KEY_FIELDS, exclude_none=True)
+            request_type="key",
+            table_name="key",
+            allowed_ips=None if prepared.allowed_ips is None else list(prepared.allowed_ips),
+            **prepared.row.model_dump(include=_KEY_FIELDS, exclude_none=True),
         )
     )
     return response.token
@@ -802,7 +859,9 @@ async def bulk_create_users(
             )
         )
 
-    prepared_outcomes: Final = tuple([await _prepare_user(user, prisma_client) for user in creatable])
+    prepared_outcomes: Final = tuple(
+        [await _prepare_user(user, prisma_client, user_api_key_dict) for user in creatable]
+    )
     prepare_failures: Final = tuple(o for o in prepared_outcomes if isinstance(o, _RowFailure))
     created, insert_failures = await _insert_users(
         prisma_client, tuple(o for o in prepared_outcomes if isinstance(o, _PreparedUser))
@@ -820,7 +879,9 @@ async def bulk_create_users(
     await _publish_team_writes(tuple(team_writes.values()), user_api_key_cache)
 
     keys: Final = await _run_per_user(
-        created, lambda user: user.pending.request.auto_create_key, lambda user: _generate_key(user, generate_key)
+        created,
+        lambda user: user.pending.request.auto_create_key,
+        lambda user: _generate_key(user, generate_key),
     )
     org_outcomes: Final = await _run_per_user(
         created,

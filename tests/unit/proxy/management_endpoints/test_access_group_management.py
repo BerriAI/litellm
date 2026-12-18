@@ -2,6 +2,7 @@
 Test access group management endpoints
 """
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -74,7 +75,6 @@ async def test_create_duplicate_access_group_fails():
         patch("litellm.proxy.proxy_server.llm_router", mock_router),
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
     ):
-
         # Should raise 409 Conflict
         with pytest.raises(HTTPException) as exc_info:
             await create_model_group(data=request_data, user_api_key_dict=mock_user)
@@ -103,9 +103,7 @@ async def test_create_access_group_with_model_ids_tags_only_specific_deployments
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
-        return_value=deploy_a
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=deploy_a)
     mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
 
     mock_user = UserAPIKeyAuth(
@@ -126,15 +124,11 @@ async def test_create_access_group_with_model_ids_tags_only_specific_deployments
             new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
         ),
     ):
-        response = await create_model_group(
-            data=request_data, user_api_key_dict=mock_user
-        )
+        response = await create_model_group(data=request_data, user_api_key_dict=mock_user)
 
     assert response.models_updated == 1
     assert response.model_ids == ["deploy-A"]
-    mock_prisma.db.litellm_proxymodeltable.find_unique.assert_called_once_with(
-        where={"model_id": "deploy-A"}
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_unique.assert_called_once_with(where={"model_id": "deploy-A"})
     assert mock_prisma.db.litellm_proxymodeltable.update.call_count == 1
     update_call = mock_prisma.db.litellm_proxymodeltable.update.call_args
     assert update_call.kwargs["where"] == {"model_id": "deploy-A"}
@@ -169,9 +163,7 @@ async def test_create_access_group_with_model_names_tags_all_deployments():
     )
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
-        side_effect=[[], [deploy_a, deploy_b, deploy_c]]
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=[[], [deploy_a, deploy_b, deploy_c]])
     mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
 
     mock_user = UserAPIKeyAuth(
@@ -179,9 +171,7 @@ async def test_create_access_group_with_model_names_tags_all_deployments():
         user_role=LitellmUserRoles.PROXY_ADMIN,
     )
 
-    request_data = NewModelGroupRequest(
-        access_group="production-models", model_names=["gpt-4o"]
-    )
+    request_data = NewModelGroupRequest(access_group="production-models", model_names=["gpt-4o"])
 
     with (
         patch("litellm.proxy.proxy_server.llm_router", mock_router),
@@ -191,9 +181,7 @@ async def test_create_access_group_with_model_names_tags_all_deployments():
             new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
         ),
     ):
-        response = await create_model_group(
-            data=request_data, user_api_key_dict=mock_user
-        )
+        response = await create_model_group(data=request_data, user_api_key_dict=mock_user)
 
     assert response.models_updated == 3
     assert response.model_names == ["gpt-4o"]
@@ -217,9 +205,7 @@ async def test_create_access_group_model_ids_takes_priority_over_model_names():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
-        return_value=deploy_a
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=deploy_a)
     mock_prisma.db.litellm_proxymodeltable.update = AsyncMock()
 
     mock_user = UserAPIKeyAuth(
@@ -241,14 +227,10 @@ async def test_create_access_group_model_ids_takes_priority_over_model_names():
             new=AsyncMock(return_value=ReconcileOutcome(still_desired=None, live_after=None)),
         ),
     ):
-        response = await create_model_group(
-            data=request_data, user_api_key_dict=mock_user
-        )
+        response = await create_model_group(data=request_data, user_api_key_dict=mock_user)
 
     assert response.models_updated == 1
-    mock_prisma.db.litellm_proxymodeltable.find_unique.assert_called_once_with(
-        where={"model_id": "deploy-A"}
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_unique.assert_called_once_with(where={"model_id": "deploy-A"})
 
 
 @pytest.mark.asyncio
@@ -367,7 +349,6 @@ async def test_create_access_group_surfaces_dropped_models():
     assert "deploy-A" in str(exc_info.value.detail)
 
 
-
 @pytest.mark.asyncio
 async def test_create_access_group_trusts_reload_snapshot_over_post_lock_fresh_read():
     """A concurrent reconcile sampled after the lock is released must not make this
@@ -396,9 +377,7 @@ async def test_create_access_group_trusts_reload_snapshot_over_post_lock_fresh_r
         patch(
             "litellm.proxy.management_endpoints.model_access_group_management_endpoints.clear_cache",
             new=AsyncMock(
-                return_value=ReconcileOutcome(
-                    still_desired=frozenset({"deploy-A"}), live_after=frozenset({"deploy-A"})
-                )
+                return_value=ReconcileOutcome(still_desired=frozenset({"deploy-A"}), live_after=frozenset({"deploy-A"}))
             ),
         ),
     ):
@@ -576,6 +555,7 @@ async def test_create_access_group_model_missing_everywhere_still_400s():
     assert exc_info.value.status_code == 400
     assert model_name in str(exc_info.value.detail)
 
+
 @dataclass
 class _FakeBudgetRow:
     budget_id: str
@@ -583,6 +563,16 @@ class _FakeBudgetRow:
     soft_budget: float | None = None
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
+
+    def model_dump(self) -> Mapping[str, object]:
+        return {
+            "budget_id": self.budget_id,
+            "max_budget": self.max_budget,
+            "soft_budget": self.soft_budget,
+            "budget_duration": self.budget_duration,
+            "budget_reset_at": self.budget_reset_at,
+            "budget_limits": None,
+        }
 
 
 @dataclass
@@ -611,6 +601,9 @@ class _FakeBudgetTable:
         self.update_calls: list[tuple[str, dict]] = []
         self.deleted_ids: list[str] = []
         self._sequence = 0
+
+    async def find_unique(self, where: Mapping[str, str]) -> _FakeBudgetRow | None:
+        return self.rows.get(where["budget_id"])
 
     async def create(self, data, include=None):
         self._sequence += 1
@@ -714,7 +707,12 @@ class _FakeModelTable:
 
     async def find_many(self, where=None, **kwargs):
         model_names = (where or {}).get("model_name", {}).get("in")
-        return [d for d in self.deployments if model_names is None or d.model_name in model_names]
+        model_ids = (where or {}).get("model_id", {}).get("in")
+        return [
+            d
+            for d in self.deployments
+            if (model_names is None or d.model_name in model_names) and (model_ids is None or d.model_id in model_ids)
+        ]
 
     def lock_group(self, wait):
         if not self.group_locked_by_another_session:
@@ -781,7 +779,9 @@ class _FakeModelTableBatch:
     async def __aexit__(self, exc_type, exc, tb):
         if exc_type is not None:
             return False
-        failing = [where["model_id"] for where, _ in self.queued if where["model_id"] in self.model_table.failing_model_ids]
+        failing = [
+            where["model_id"] for where, _ in self.queued if where["model_id"] in self.model_table.failing_model_ids
+        ]
         if failing:
             raise RuntimeError(f"batch write to {failing} failed, nothing applied")
         for where, data in self.queued:
@@ -830,10 +830,14 @@ class _FakePrismaClient:
         self.model_table = _FakeModelTable(journal, deployments, failing_model_ids)
         self.db = SimpleNamespace(
             litellm_budgettable=self.budget_table,
+            litellm_customermembertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+            litellm_customerteamtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+            litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
             litellm_modelaccessgroupbudgettable=self.access_group_budget_table,
             litellm_proxymodeltable=self.model_table,
             tx=lambda timeout=None: _FakeModelTableTx(journal, self.model_table),
         )
+        self.writer_db = self.db
 
     def jsonify_object(self, data):
         return dict(data)
@@ -911,14 +915,11 @@ def _serve_model_groups(router, model_groups):
 
 def _eviction_journal(access_group):
     """Both auth cache keys, in the order a write path has to evict them."""
-    from litellm.proxy.common_utils.user_api_key_cache import (
-        model_access_group_cache_key,
-        model_access_group_registry_cache_key,
-    )
+    from litellm.redis.stores.auth_cache import AuthObject
 
     return [
-        f"auth_cache.delete:{model_access_group_cache_key(access_group)}",
-        f"auth_cache.delete:{model_access_group_registry_cache_key()}",
+        f"auth_cache.delete:{AuthObject.model_access_group(access_group).key}",
+        f"auth_cache.delete:{AuthObject.model_access_group_registry().key}",
     ]
 
 
@@ -1254,9 +1255,7 @@ async def test_deleting_the_access_group_strips_deployments_before_dropping_the_
     cache = _FakeAuthCache()
 
     with _proxy_with_stubbed_reload(prisma):
-        response = await delete_access_group(
-            access_group="prod-models", user_api_key_dict=_admin(), auth_cache=cache
-        )
+        response = await delete_access_group(access_group="prod-models", user_api_key_dict=_admin(), auth_cache=cache)
 
     assert response.models_updated == 1
     assert prisma.access_group_budget_table.rows == {}
@@ -1408,9 +1407,7 @@ async def test_deleting_an_access_group_that_never_had_a_budget_still_evicts():
     cache = _FakeAuthCache(journal)
 
     with _proxy_with_stubbed_reload(prisma):
-        response = await delete_access_group(
-            access_group="prod-models", user_api_key_dict=_admin(), auth_cache=cache
-        )
+        response = await delete_access_group(access_group="prod-models", user_api_key_dict=_admin(), auth_cache=cache)
 
     assert response.models_updated == 1
     assert prisma.access_group_budget_table.rows == {}
@@ -1452,8 +1449,7 @@ async def test_updating_an_access_group_writes_only_the_deployments_that_join_or
         )
 
     written_access_groups = {
-        where["model_id"]: json.loads(data["model_info"])["access_groups"]
-        for where, data in prisma.model_table.updates
+        where["model_id"]: json.loads(data["model_info"])["access_groups"] for where, data in prisma.model_table.updates
     }
     assert written_access_groups == {"joins": ["prod-models"], "leaves": []}
     assert response.models_updated == 2
@@ -1719,8 +1715,7 @@ async def test_an_access_group_update_goes_through_while_another_session_holds_a
         )
 
     written_access_groups = {
-        where["model_id"]: json.loads(data["model_info"])["access_groups"]
-        for where, data in prisma.model_table.updates
+        where["model_id"]: json.loads(data["model_info"])["access_groups"] for where, data in prisma.model_table.updates
     }
     assert written_access_groups == {"joins": ["prod-models"], "leaves": []}
     assert response.models_updated == 2
@@ -2017,3 +2012,184 @@ async def test_updating_an_access_group_with_a_model_name_only_the_config_serves
 
     assert raised.value.status_code == 400
     assert prisma.model_table.updates == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsafe_name",
+    [
+        "/",
+        "/team/prod",
+        "team/prod/",
+        "team//prod",
+        ".",
+        "..",
+        "team/./prod",
+        "team/../prod",
+    ],
+)
+async def test_create_access_group_rejects_unsafe_path_segments(unsafe_name: str):
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        create_model_group,
+    )
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import (
+        NewModelGroupRequest,
+    )
+
+    prisma = _FakePrismaClient([], deployments=[_deployment(model_id="m1", model_name="gpt-4", access_groups=())])
+
+    with _proxy_with_stubbed_reload(prisma), pytest.raises(HTTPException) as raised:
+        await create_model_group(
+            data=NewModelGroupRequest(access_group=unsafe_name, model_ids=["m1"]),
+            user_api_key_dict=_admin(),
+        )
+
+    assert raised.value.status_code == 400
+    assert prisma.model_table.updates == []
+
+
+def test_slash_access_group_routes_dispatch_raw_and_percent_encoded_names():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        _auth_cache,
+        router,
+    )
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = _admin
+    app.dependency_overrides[_auth_cache] = lambda: MagicMock()
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="m1", model_name="gpt-4", access_groups=("team/prod",)),
+            _deployment(model_id="m2", model_name="gpt-4o", access_groups=()),
+        ],
+    )
+
+    with (
+        _proxy_with_stubbed_reload(prisma),
+        patch(
+            "litellm.proxy.management_endpoints.model_access_group_management_endpoints._evict_model_access_group_cache_keys",
+            new=AsyncMock(),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.model_access_group_management_endpoints.publish_model_rows_written",
+            new=AsyncMock(),
+        ),
+    ):
+        client = TestClient(app)
+
+        listed = client.get("/access_group/list")
+        assert listed.status_code == 200, listed.text
+        assert [g["access_group"] for g in listed.json()["access_groups"]] == ["team/prod"]
+
+        for path in (
+            "/access_group/team/prod/info",
+            "/access_group/team%2Fprod/info",
+        ):
+            info = client.get(path)
+            assert info.status_code == 200, f"{path}: {info.text}"
+            assert info.json()["access_group"] == "team/prod"
+
+        for path in (
+            "/access_group/team/prod/budget",
+            "/access_group/team%2Fprod/budget",
+        ):
+            budget = client.get(path)
+            assert budget.status_code == 200, f"{path}: {budget.text}"
+            assert budget.json()["access_group"] == "team/prod"
+
+        updated = client.put("/access_group/team/prod/update", json={"model_ids": ["m2"]})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["access_group"] == "team/prod"
+
+        deleted = client.delete("/access_group/team%2Fprod/delete")
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["access_group"] == "team/prod"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_model_names", [None, ["gpt-b", "gpt-skipped"], ["does-not-exist"]])
+async def test_creating_an_access_group_by_model_ids_reports_the_model_names_it_tagged(sent_model_names):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import create_model_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import NewModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="b-1", model_name="gpt-b", access_groups=()),
+            _deployment(model_id="a-1", model_name="gpt-a", access_groups=()),
+            _deployment(model_id="a-2", model_name="gpt-a", access_groups=()),
+            _deployment(model_id="skipped", model_name="gpt-skipped", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        response = await create_model_group(
+            data=NewModelGroupRequest(
+                access_group="prod-models", model_ids=["b-1", "a-1", "a-2"], model_names=sent_model_names
+            ),
+            user_api_key_dict=_admin(),
+        )
+
+    assert sorted(where["model_id"] for where, _ in prisma.model_table.updates) == ["a-1", "a-2", "b-1"]
+    assert response.model_names == ["gpt-a", "gpt-b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_model_names", [None, ["gpt-stays", "gpt-skipped"], ["does-not-exist"]])
+async def test_updating_an_access_group_by_model_ids_reports_the_model_names_it_holds(sent_model_names):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import update_access_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import UpdateModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="stays", model_name="gpt-stays"),
+            _deployment(model_id="leaves", model_name="gpt-leaves"),
+            _deployment(model_id="joins", model_name="gpt-joins", access_groups=()),
+            _deployment(model_id="skipped", model_name="gpt-skipped", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        response = await update_access_group(
+            access_group="prod-models",
+            data=UpdateModelGroupRequest(model_ids=["stays", "joins"], model_names=sent_model_names),
+            user_api_key_dict=_admin(),
+        )
+
+    assert response.model_names == ["gpt-joins", "gpt-stays"]
+
+
+@pytest.mark.asyncio
+async def test_an_access_group_set_by_model_names_alone_reports_those_names_in_the_order_sent():
+    import litellm.proxy.proxy_server as proxy_server
+
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import update_access_group
+    from litellm.types.proxy.management_endpoints.model_management_endpoints import UpdateModelGroupRequest
+
+    prisma = _FakePrismaClient(
+        [],
+        deployments=[
+            _deployment(model_id="stays", model_name="gpt-stays"),
+            _deployment(model_id="joins", model_name="gpt-joins", access_groups=()),
+        ],
+    )
+
+    with _proxy_with_stubbed_reload(prisma):
+        _serve_model_groups(proxy_server.llm_router, ["gpt-stays", "gpt-joins"])
+        response = await update_access_group(
+            access_group="prod-models",
+            data=UpdateModelGroupRequest(model_names=["gpt-stays", "gpt-joins"]),
+            user_api_key_dict=_admin(),
+        )
+
+    assert response.model_names == ["gpt-stays", "gpt-joins"]
