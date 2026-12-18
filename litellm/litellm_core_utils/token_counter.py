@@ -437,6 +437,7 @@ _TILE_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
 _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
     {
         "gpt-6-astra": 1.2,
+        "gpt-6-luna": 1.2,
         "gpt-5.6-sol": 1.2,
         "gpt-5.6-terra": 1.2,
         "gpt-5.6-luna": 1.2,
@@ -531,14 +532,23 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
 def _patch_image_limits(model: str, detail: str) -> tuple[int, int | None] | None:
     if model in ("gpt-5.2", "gpt-4.1-mini"):
         return None if detail == "original" else (2048, 6144)
-    original_default: Final = model in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5")
+    original_default: Final = model in (
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.5",
+    )
     effective_detail: Final = ("original" if original_default else "high") if detail == "auto" else detail
     if effective_detail == "low":
         return (2048, 6144) if model in ("gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano") else (512, None)
     if effective_detail == "high":
         return (65_535 if model == "gpt-6-astra" else 2048, 2500)
     return (
-        (65_535, None) if model in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna") else (6000, 10_000)
+        (65_535, None)
+        if model in ("gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
+        else (6000, 10_000)
     )
 
 

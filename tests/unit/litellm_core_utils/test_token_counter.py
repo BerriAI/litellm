@@ -4085,6 +4085,7 @@ def test_original_detail_image_follows_the_model_patch_budget() -> None:
 
     assert token_counter_new(model="gpt-5.5", messages=oversized) == at_budget
     assert token_counter_new(model="gpt-5.6-sol", messages=oversized) > at_budget
+    assert token_counter_new(model="azure/gpt-6-luna", messages=oversized) > at_budget
 
 
 def test_original_detail_does_not_fetch_remote_images() -> None:
