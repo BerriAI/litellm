@@ -1170,6 +1170,49 @@ async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_toke
 
 
 @pytest.mark.asyncio
+async def test_post_call_stream_guardrail_serves_no_choice_left_empty_by_the_token_id_drop(monkeypatch):
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    class PassesEachChunkThrough(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [PassesEachChunkThrough(guardrail_name="pass-through", event_hook="post_call", default_on=True)],
+    )
+
+    def choice(index: int, content: str | None, token_ids: list[int], finish_reason: str | None = None):
+        streamed = StreamingChoices(index=index, delta=Delta(content=content), finish_reason=finish_reason)
+        setattr(streamed, "token_ids", token_ids)
+        return streamed
+
+    async def packed_stream():
+        yield ModelResponseStream(choices=[choice(0, "the zebra", [1, 2]), choice(1, "a", [8])])
+        yield ModelResponseStream(choices=[choice(0, None, [3]), choice(1, None, [9], finish_reason="length")])
+        yield ModelResponseStream(choices=[choice(0, " runs", [4], finish_reason="stop")])
+
+    served = [
+        served_chunk
+        async for served_chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=packed_stream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
+            request_data={"model": "gpt-4o-mini", "metadata": {}},
+        )
+    ]
+
+    served_choices = [served_choice for served_chunk in served for served_choice in served_chunk.choices]
+    assert [
+        served_choice.index
+        for served_choice in served_choices
+        if not served_choice.delta.content and served_choice.finish_reason is None
+    ] == [], served
+    assert "length" in [served_choice.finish_reason for served_choice in served_choices if served_choice.index == 1]
+
+
+@pytest.mark.asyncio
 async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeypatch):
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText

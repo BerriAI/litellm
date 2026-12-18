@@ -13085,6 +13085,48 @@ def test_openai_stream_sends_no_empty_choice_for_packed_token_ids_under_post_cal
     ] == [], emitted
 
 
+@pytest.mark.parametrize(
+    ("upstream_chunks", "choices_with_text"),
+    [
+        pytest.param(
+            (
+                [{"index": 0, "delta": {"role": "assistant", "content": "t0"}, "finish_reason": None}],
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [11]},
+                    {"index": 1, "delta": {"role": "assistant"}, "finish_reason": None, "token_ids": [20]},
+                ],
+                [{"index": 1, "delta": {"content": "b"}, "finish_reason": None, "token_ids": [21]}],
+                [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop", "token_ids": [12]}],
+                [{"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [22]}],
+            ),
+            (0, 1),
+            id="later_choice_packed_second",
+        ),
+        pytest.param(
+            (
+                [
+                    {"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [1002]},
+                    {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "token_ids": [1000]},
+                ],
+                [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None, "token_ids": [1001]}],
+                [{"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [1003]}],
+            ),
+            (0,),
+            id="choice_0_packed_behind_a_later_finish",
+        ),
+    ],
+)
+def test_openai_stream_gives_a_packed_choice_its_role_once(
+    logging_obj: Logging, upstream_chunks: tuple[list[dict[str, object]], ...], choices_with_text: tuple[int, ...]
+) -> None:
+    emitted: Final = _openai_chat_stream(logging_obj, tuple(_openai_chat_chunk(chunk) for chunk in upstream_chunks))
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    role_carriers: Final = [choice.index for choice in choices if choice.delta.role == "assistant"]
+    assert len(role_carriers) == len(set(role_carriers)), emitted
+    assert set(choices_with_text) <= set(role_carriers), emitted
+
+
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
     logging_obj: Logging,
 ) -> None:

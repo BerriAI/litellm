@@ -2721,13 +2721,15 @@ class CustomStreamWrapper:
         )
 
     def _sibling_choice(self, upstream_chunk: object, index: int) -> StreamingChoices:
-        return _sibling_choice_from_upstream(
+        sibling: Final = _sibling_choice_from_upstream(
             upstream_chunk,
             index,
             self._take_carried_choice_fields_at(
                 index, _non_null_fields(_upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
             ),
         )
+        set_extra_attribute(sibling.delta, "role", "assistant" if self._claim_role_for_choice(index) else None)
+        return sibling
 
     def _take_carried_chunk_choice_fields(
         self, response_obj: Mapping[str, object], chunk_choice_fields: Mapping[str, object]
