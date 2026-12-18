@@ -1,7 +1,7 @@
 import json
+from typing import Final
 
 import pytest
-
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure, strip_null_bytes
 
@@ -268,7 +268,7 @@ def test_integer_limit_clamps_both_signs_and_leaves_bools_and_floats_alone() -> 
 
 
 def test_non_ascii_text_is_escaped_unless_the_caller_turns_ensure_ascii_off() -> None:
-    data = {"content": "Какая погода в Токио? 東京"}
+    data: Final = {"content": "Какая погода в Токио? 東京"}
 
     assert safe_dumps(data) == json.dumps(data)
     assert safe_dumps(data, ensure_ascii=False) == '{"content": "Какая погода в Токио? 東京"}'
@@ -276,9 +276,9 @@ def test_non_ascii_text_is_escaped_unless_the_caller_turns_ensure_ascii_off() ->
 
 @pytest.mark.parametrize("malformed", ["\ud83d", "\ude00 low", "\ud83d\ude00 pair"])
 def test_surrogates_stay_escaped_with_ensure_ascii_off_so_the_text_encodes_as_utf8(malformed: str) -> None:
-    data = {"content": f"東京 {malformed} 晴れ"}
+    data: Final = {"content": f"東京 {malformed} 晴れ"}
 
-    dumped = safe_dumps(data, ensure_ascii=False)
+    dumped: Final = safe_dumps(data, ensure_ascii=False)
 
     assert dumped.encode("utf-8").decode("utf-8") == dumped
     assert dumped.startswith('{"content": "東京 \\u')
