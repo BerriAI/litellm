@@ -6513,7 +6513,10 @@ class _LoggedResponsesStream:
 
 
 async def _log_a_streamed_responses_reply(
-    is_async: bool, guardrail: CustomLogger, event: ResponseCompletedEvent | ResponseIncompleteEvent
+    is_async: bool,
+    guardrail: CustomLogger,
+    event: ResponseCompletedEvent | ResponseIncompleteEvent,
+    served_as_chat: bool = False,
 ) -> _LoggedResponsesStream:
     logged: Final[list[_LoggedSuccess]] = []
     later_hook_saw: Final[list[object]] = []
@@ -6552,11 +6555,12 @@ async def _log_a_streamed_responses_reply(
         LaterLoggingHook(),
         RecordingLogger(),
     ]
+    async_call_type, sync_call_type = ("acompletion", "completion") if served_as_chat else ("aresponses", "responses")
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
         stream=True,
-        call_type="aresponses" if is_async else "responses",
+        call_type=async_call_type if is_async else sync_call_type,
         start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
         litellm_call_id="streamed-responses-masking",
         function_id="streamed-responses-masking",
@@ -6564,6 +6568,8 @@ async def _log_a_streamed_responses_reply(
         dynamic_async_success_callbacks=callbacks if is_async else None,
     )
     logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    if served_as_chat:
+        logging_obj.record_bridged_chat_request({"stream": True}, {})
 
     if is_async:
         await logging_obj.async_success_handler(result=event)
@@ -6593,6 +6599,23 @@ async def test_a_logging_only_guardrail_masks_a_streamed_responses_api_reply_and
     assert type(handed_on) is event_class
     assert isinstance(handed_on, event_class)
     assert handed_on.response.output_text == _phone_masked(_REPLY_WITH_PHONE)
+    assert event.response.output_text == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_terminal_event_masks_a_chat_stream_served_by_the_responses_api(
+    is_async: bool,
+) -> None:
+    event: Final = _responses_terminal_event(ResponseCompletedEvent, "response.completed")
+
+    stream: Final = await _log_a_streamed_responses_reply(
+        is_async, _phone_masking_guardrail(masks=True), event, served_as_chat=True
+    )
+
+    assert _reply_text(stream.logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+    assert stream.logged.streamed_reply_texts == (_phone_masked(_REPLY_WITH_PHONE),)
+    assert _reply_text(stream.logged.response_obj) == _phone_masked(_REPLY_WITH_PHONE)
     assert event.response.output_text == _REPLY_WITH_PHONE
 
 

@@ -3170,9 +3170,8 @@ async def test_apply_to_output_streaming_anthropic_sse_tool_input_without_pii_is
     assert collected == list(upstream)
 
 
-@pytest.mark.asyncio
-async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal_event_and_hands_back_the_event():
-    event: Final = ResponseCompletedEvent(
+def _responses_completed_event_with_phone() -> ResponseCompletedEvent:
+    return ResponseCompletedEvent(
         type="response.completed",
         response=ResponsesAPIResponse.model_validate(
             {
@@ -3191,8 +3190,23 @@ async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal
         ),
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "kwargs"),
+    [
+        ("aresponses", {"input": "hi"}),
+        ("acompletion", {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+    ids=["responses_stream", "chat_stream_served_by_the_responses_api"],
+)
+async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal_event_and_hands_back_the_event(
+    call_type: str, kwargs: dict[str, object]
+):
+    event: Final = _responses_completed_event_with_phone()
+
     async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
-        _, logged = await guardrail.async_logging_hook(kwargs={"input": "hi"}, result=event, call_type="aresponses")
+        _, logged = await guardrail.async_logging_hook(kwargs=kwargs, result=event, call_type=call_type)
 
     assert isinstance(logged, ResponseCompletedEvent)
     assert logged.response.output_text == "Call <PHONE_NUMBER>."
