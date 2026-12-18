@@ -571,6 +571,21 @@ class TestLastGoodBucketConfig:
         assert list((await self._read(store))["litellm_settings"]) == ["callbacks", "guardrails"]
 
     @pytest.mark.asyncio
+    async def test_a_config_with_a_date_key_is_saved_again_only_when_it_changes(self, monkeypatch, tmp_path):
+        store = _store(tmp_path)
+        loaded = yaml.safe_load("model_group_alias:\n  2026-01-01: dated-model\n")
+        changed = yaml.safe_load("model_group_alias:\n  2026-01-01: other-model\n")
+        save_last_good_bucket_config(store, FreshBucketConfig(loaded, read_started_ns=1))
+        saved_before = sorted(os.listdir(tmp_path))
+
+        save_synced_bucket_config(store, RunningBucketConfig(loaded), FreshBucketConfig(dict(loaded), 2))
+        assert sorted(os.listdir(tmp_path)) == saved_before
+
+        save_synced_bucket_config(store, RunningBucketConfig(loaded), FreshBucketConfig(changed, read_started_ns=3))
+        self._serve(monkeypatch, {})
+        assert await self._read(store) == changed
+
+    @pytest.mark.asyncio
     async def test_a_worker_whose_saved_copy_is_replaced_while_it_reads_starts_from_the_newer_one(
         self, monkeypatch, tmp_path
     ):

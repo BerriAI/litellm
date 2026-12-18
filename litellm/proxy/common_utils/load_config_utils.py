@@ -350,7 +350,12 @@ def save_synced_bucket_config(
     if store is None:
         return
     synced_in_key_order: Final = _in_key_order(synced.config)
-    if synced_in_key_order is None or synced_in_key_order != _in_key_order(running.config):
+    changed: Final = (
+        synced.config != running.config
+        if synced_in_key_order is None
+        else synced_in_key_order != _in_key_order(running.config)
+    )
+    if changed:
         save_last_good_bucket_config(store, synced)
 
 
