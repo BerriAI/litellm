@@ -4,7 +4,7 @@ from typing import Final
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias, is_model_latest_alias
 from litellm.router_api import RegistryReader, RouterRegistry
 
 
@@ -119,6 +119,12 @@ def latest_alias_versioned_models(
             underlying == target for _, underlying in _underlying_models(registry.deployments(name, team_id=team_id))
         )
     )
+
+
+def alias_target_models(target: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
+    if llm_router is None or not is_model_latest_alias(target):
+        return (target,)
+    return latest_alias_versioned_models(target, llm_router, team_id) or (target,)
 
 
 def latest_alias_config_models(llm_router: RegistryReader) -> Mapping[str, tuple[str, ...]]:
