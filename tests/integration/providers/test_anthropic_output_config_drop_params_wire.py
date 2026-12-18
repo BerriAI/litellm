@@ -7,7 +7,6 @@ import json
 import uuid
 from typing import Final
 
-import pytest
 from integration._support.client import Gateway
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
@@ -39,7 +38,6 @@ def _anthropic_reply(identity: str) -> bytes:
 
 
 def test_deployment_drop_params_removes_output_config_effort_before_anthropic(gateway: Gateway) -> None:
-    pytest.skip("BUG: a deployment's drop_params does not drop output_config.effort, only litellm.drop_params does")
     identity: Final = f"haiku-effort-{uuid.uuid4().hex}"
 
     def respond(request: Request) -> Reply:

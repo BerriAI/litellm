@@ -2367,6 +2367,31 @@ def test_anthropic_chat_drops_only_a_non_object_output_format_and_only_under_dro
     assert result.get("output_format") == (output_format if forwarded else None)
 
 
+@pytest.mark.parametrize(
+    ("output_config", "sent"),
+    [
+        pytest.param({"effort": "low"}, None, id="effort_dropped"),
+        pytest.param(
+            {"effort": "low", "format": _OBJECT_OUTPUT_FORMAT}, {"format": _OBJECT_OUTPUT_FORMAT}, id="format_kept"
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_drops_an_effort_the_model_lacks(
+    output_config: dict[str, object], sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():
     """``drop_params=True`` strips unsupported ``output_config`` for pre-4.5 models."""
     config = AnthropicConfig()
