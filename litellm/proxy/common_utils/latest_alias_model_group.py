@@ -43,7 +43,7 @@ def latest_alias_versioned_models(
     The models a request for ``model`` is served and counted as, in config order. A config model whose every
     deployment points at one latest alias becomes the config models that point only at the alias's versioned
     model, and stays itself when there are none. A latest alias no config model is named after becomes its
-    versioned name. A name the router's ``model_group_alias`` maps stays itself: the operator's alias wins.
+    versioned name. A name the router's ``model_group_alias`` maps stays itself, so the operator's alias decides.
     """
     registry: Final = llm_router.registry()
     if registry.resolve(model, kind="alias") is not None:

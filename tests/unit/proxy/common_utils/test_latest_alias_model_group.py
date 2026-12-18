@@ -102,38 +102,35 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     assert latest_alias_versioned_models(requested, _router(*entries)) == expected
 
 
-def _aliased_router(alias: str, target: str | RouterModelGroupAliasItem = "ours") -> litellm.Router:
+def _router_aliasing(alias: str, target: str | RouterModelGroupAliasItem = "ours") -> litellm.Router:
     return litellm.Router(
         model_list=[
             {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}},
-            {"model_name": "flash-pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+            {"model_name": "pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
         ],
         model_group_alias={alias: target},
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["ours", {"model": "ours", "hidden": True}], ids=["plain", "hidden item"])
-@pytest.mark.parametrize(
-    ("alias", "unaliased"),
-    [(ALIAS, ALIAS.split("/", 1)[1]), (ALIAS.split("/", 1)[1], ALIAS)],
-    ids=["provider name", "bare name"],
-)
-def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(
-    alias: str, unaliased: str, target: str | RouterModelGroupAliasItem
+@pytest.mark.parametrize("alias", [ALIAS, ALIAS.split("/", 1)[1]], ids=["provider name", "bare name"])
+async def test_a_latest_name_the_model_group_alias_maps_is_left_to_the_alias(
+    monkeypatch: pytest.MonkeyPatch, alias: str, target: str | RouterModelGroupAliasItem
 ) -> None:
-    router: Final = _aliased_router(alias, target)
+    router: Final = _router_aliasing(alias, target)
+    other: Final = ALIAS if alias != ALIAS else ALIAS.split("/", 1)[1]
+    key: Final = UserAPIKeyAuth(token="t")
     assert latest_alias_versioned_models(alias, router) == ()
-    assert latest_alias_versioned_models(unaliased, router) == expand_model_latest_alias(unaliased)[1:]
-
-
-def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on() -> None:
-    assert latest_alias_versioned_models(ALIAS, _aliased_router(ALIAS, "")) == expand_model_latest_alias(ALIAS)[1:]
+    assert await _model_auth_sees(monkeypatch, router, alias, key) == alias
+    assert await _model_auth_sees(monkeypatch, router, other, key) == expand_model_latest_alias(other)[1]
 
 
 @pytest.mark.asyncio
-async def test_auth_keeps_a_latest_name_the_model_group_alias_maps(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: Final = await _model_auth_sees(monkeypatch, _aliased_router(ALIAS), ALIAS, UserAPIKeyAuth(token="t"))
-    assert seen == ALIAS
+async def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = _router_aliasing(ALIAS, "")
+    assert latest_alias_versioned_models(ALIAS, router) == expand_model_latest_alias(ALIAS)[1:]
+    assert await _model_auth_sees(monkeypatch, router, ALIAS, UserAPIKeyAuth(token="t")) == VERSIONED
 
 
 @pytest.mark.asyncio

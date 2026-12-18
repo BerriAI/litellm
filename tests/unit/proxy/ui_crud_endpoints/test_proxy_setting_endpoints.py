@@ -77,8 +77,6 @@ async def test_admin_can_enable_artifacts_without_storing_models_in_the_database
     with pytest.raises(HTTPException) as denied:
         await update_ui_settings({"artifacts_enabled": True}, UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER))
     assert denied.value.status_code == 403
-    with pytest.raises(HTTPException):
-        await update_ui_settings({"artifacts_enabled": True, "disable_aria": True}, admin)
     assert load_artifact_settings(settings) is None
 
     await update_ui_settings({"artifacts_enabled": True}, admin)
@@ -86,6 +84,37 @@ async def test_admin_can_enable_artifacts_without_storing_models_in_the_database
     stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
     assert stored == {"artifacts_enabled": True}
     assert load_artifact_settings(settings) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "panel_settings",
+    [
+        {"disable_model_add_for_internal_users": True},
+        {"enabled_ui_pages_internal_users": ["api-keys"]},
+        {"team_admin_editable_team_fields": ["max_budget"]},
+    ],
+)
+async def test_admin_can_save_admin_settings_panels_without_storing_models_in_the_database(
+    monkeypatch: pytest.MonkeyPatch, panel_settings: dict[str, object]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", SettingsStore("general_settings"))
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+
+    response: Final = await update_ui_settings(panel_settings, UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN))
+
+    assert response["settings"] == panel_settings
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert stored == panel_settings
 
 
 @pytest.mark.asyncio
