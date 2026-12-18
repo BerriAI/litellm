@@ -36,6 +36,7 @@ from litellm.constants import (
     MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE,
 )
 from litellm.exceptions import Timeout
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # litellm http handler is untyped
 )
@@ -100,6 +101,9 @@ class TokenEndpointClient:
             return Error(
                 CredError.of_upstream_unavailable(f"token exchange failed with status {exc.response.status_code}")
             )
+        except SSRFError as exc:
+            verbose_proxy_logger.warning("MCP token endpoint %s blocked by SSRF check: %s", endpoint, exc)
+            return Error(CredError.of_upstream_unavailable(f"token exchange failed: {exc}"))
         except (httpx.RequestError, Timeout) as exc:
             verbose_proxy_logger.warning("MCP token endpoint %s unreachable: %s", endpoint, type(exc).__name__)
             return Error(
@@ -243,8 +247,9 @@ async def _post_form(endpoint: str, data: dict[str, str]) -> object:
     # `httpx.RequestError` (or litellm's `Timeout`, which the handler substitutes for
     # `httpx.TimeoutException`), and a non-JSON body raises `json.JSONDecodeError`; `fetch` maps
     # each to a CredError.
+    await async_validate_outbound_url(endpoint)
     client = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore[reportUnknownVariableType]  # litellm http handler is untyped
-    response = await client.post(endpoint, data=data)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]  # litellm http handler is untyped
+    response = await client.post(endpoint, data=data, follow_redirects=False)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]  # litellm http handler is untyped
     response.raise_for_status()
     return response.json()  # pyright: ignore[reportAny]  # untyped JSON; validated by _TokenEndpointResponse in fetch
 

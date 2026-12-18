@@ -35,13 +35,16 @@ Example: block when response rejects the user (input_type response only):
 """
 
 import asyncio
+import datetime
+import enum
 import functools
 import inspect
+import operator
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional, TypeAlias, cast
 
 from fastapi import HTTPException
 from pydantic import Field
@@ -69,11 +72,132 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 DEFAULT_EXECUTION_TIMEOUT_SECONDS: Final = 30.0
+_PLAIN_SCALARS: Final = (str, int, float, bool, type(None))
+_NON_PLAIN: Final = object()
+_RAW_DICT_ITEMS: Final = cast(  # cast-ok: unbound dict.items reads built-in dict storage without subclass hooks
+    Callable[[dict[object, object]], Iterable[tuple[object, object]]],
+    dict.items,
+)
+
+
+def _plain_datetime(value: datetime.datetime) -> object:
+    tz: Final = value.tzinfo
+    if tz is None or type(tz) is datetime.timezone:
+        return value
+    try:
+        offset: Final = value.utcoffset()
+    except Exception:
+        return _NON_PLAIN
+    if type(offset) is not datetime.timedelta:
+        return _NON_PLAIN
+    try:
+        plain_tz: Final = datetime.timezone(offset)
+    except ValueError:
+        return _NON_PLAIN
+    return datetime.datetime(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        value.microsecond,
+        tzinfo=plain_tz,
+        fold=value.fold,
+    )
+
+
+def _plain_scalar(value: object) -> object:
+    if type(value) in _PLAIN_SCALARS:
+        return value
+    if type(value) is datetime.datetime:
+        return _plain_datetime(value)
+    if isinstance(value, enum.Enum):
+        enum_value: Final[object] = value.value  # pyright: ignore[reportAny]  # typeshed types Enum.value as Any
+        if type(enum_value) in _PLAIN_SCALARS:
+            return enum_value
+        if type(enum_value) is datetime.datetime:
+            return _plain_datetime(enum_value)
+    return _NON_PLAIN
+
+
+_CopyFrame: TypeAlias = tuple[Literal["copy"], object, Callable[[object], None]]
+_TupleFrame: TypeAlias = tuple[Literal["tuple"], int, Sequence[object], Callable[[object], None]]
+_StackFrame: TypeAlias = _CopyFrame | _TupleFrame
+
+
+def _copy_plain_value(root: object) -> object:
+    memo: Final[dict[int, object]] = {}  # mutable-ok: tracks copied containers for cycle/DAG preservation
+    root_box: Final[list[object]] = []  # mutable-ok: receives the copied root value from the iterative stack
+    stack: Final[list[_StackFrame]] = [  # mutable-ok: explicit iterative traversal stack (avoids recursion)
+        ("copy", root, root_box.append)
+    ]
+
+    while stack:
+        frame = stack.pop()
+        if frame[0] == "tuple":
+            _, identity, items_buf, store = frame
+            copied_tuple = tuple(items_buf)
+            memo[identity] = copied_tuple
+            store(copied_tuple)
+            continue
+
+        _, item, store = frame
+        plain_scalar = _plain_scalar(item)
+        if plain_scalar is not _NON_PLAIN:
+            store(plain_scalar)
+            continue
+        identity = id(item)
+        if identity in memo:
+            store(memo[identity])
+            continue
+        if isinstance(item, dict):
+            copied_dict: dict[object, object] = {}  # mutable-ok: populated before returning so cycles resolve
+            memo[identity] = copied_dict
+            store(copied_dict)
+            raw_items = tuple(
+                _RAW_DICT_ITEMS(cast(dict[object, object], item))  # cast-ok: narrowed from object by isinstance(dict)
+            )
+            validated_pairs = tuple((_plain_scalar(key), value) for key, value in raw_items)
+            if any(key is _NON_PLAIN for key, _ in validated_pairs):
+                return _NON_PLAIN
+            for plain_key, member_value in reversed(validated_pairs):
+                stack.append(("copy", member_value, functools.partial(operator.setitem, copied_dict, plain_key)))
+            continue
+        if type(item) is list:
+            copied_list: list[object] = []  # mutable-ok: populated before returning so cycles resolve
+            memo[identity] = copied_list
+            store(copied_list)
+            for child in reversed(cast(list[object], item)):  # cast-ok: narrowed from object by exact list type check
+                stack.append(("copy", child, copied_list.append))
+            continue
+        if type(item) is tuple:
+            copied_items: list[object] = []  # mutable-ok: accumulates validated tuple elements
+            stack.append(("tuple", identity, copied_items, store))
+            for element in reversed(
+                cast(tuple[object, ...], item)  # cast-ok: narrowed from object by exact tuple type check
+            ):
+                stack.append(("copy", element, copied_items.append))
+            continue
+        return _NON_PLAIN
+
+    return root_box[0] if root_box else _NON_PLAIN
+
+
+def _filter_plain_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    copied_entries: Final = (
+        (key, _copy_plain_value(value))
+        for key, value in metadata.items()
+        if type(key) is str and key != "user_api_key_auth"
+    )
+    return {key: value for key, value in copied_entries if value is not _NON_PLAIN}
 
 
 def _metadata_bucket(request_data: Mapping[str, object], key: str) -> Mapping[str, object]:
     bucket: Final = request_data.get(key)
-    return bucket if isinstance(bucket, Mapping) else {}
+    if isinstance(bucket, Mapping):
+        return cast(Mapping[str, object], bucket)  # cast-ok: narrowed from object by isinstance(Mapping)
+    return {}
 
 
 class CustomCodeGuardrailError(Exception):
@@ -112,6 +236,14 @@ class CustomCodeGuardrailConfigModel(GuardrailConfigModel):
         ),
     )
 
+    full_request_metadata: bool = Field(
+        default=False,
+        description=(
+            "When true, apply_guardrail receives the request metadata as the proxy merged it, "
+            "rather than a plain-data copy. Off by default."
+        ),
+    )
+
 
 class CustomCodeGuardrail(CustomGuardrail):
     """
@@ -143,6 +275,7 @@ class CustomCodeGuardrail(CustomGuardrail):
         custom_code: str,
         guardrail_name: str | None = "custom_code",
         execution_timeout: float | None = None,
+        full_request_metadata: bool = False,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
         """
@@ -160,6 +293,7 @@ class CustomCodeGuardrail(CustomGuardrail):
         self.execution_timeout: float = (
             DEFAULT_EXECUTION_TIMEOUT_SECONDS if execution_timeout is None else execution_timeout
         )
+        self.full_request_metadata: bool = full_request_metadata
         self._compiled_function: Callable[..., object] | None = None
         self._compile_lock = threading.Lock()
         self._compile_error: str | None = None
@@ -355,15 +489,29 @@ class CustomCodeGuardrail(CustomGuardrail):
             Safe subset of request data
         """
         metadata: Final = {
-            **_metadata_bucket(request_data, "metadata"),
-            **_metadata_bucket(request_data, "litellm_metadata"),
+            key: value
+            for key, value in {
+                **_metadata_bucket(request_data, "metadata"),
+                **_metadata_bucket(request_data, "litellm_metadata"),
+            }.items()
+            if key != "user_api_key_auth"
         }
+        if self.full_request_metadata:
+            return {
+                "model": request_data.get("model"),
+                "user_id": metadata.get("user_api_key_user_id"),
+                "team_id": metadata.get("user_api_key_team_id"),
+                "end_user_id": metadata.get("user_api_key_end_user_id"),
+                "metadata": metadata,
+            }
+        plain_metadata: Final = _filter_plain_metadata(metadata)
+        plain_model: Final = _plain_scalar(request_data.get("model"))
         return {
-            "model": request_data.get("model"),
-            "user_id": metadata.get("user_api_key_user_id"),
-            "team_id": metadata.get("user_api_key_team_id"),
-            "end_user_id": metadata.get("user_api_key_end_user_id"),
-            "metadata": metadata,
+            "model": None if plain_model is _NON_PLAIN else plain_model,
+            "user_id": plain_metadata.get("user_api_key_user_id"),
+            "team_id": plain_metadata.get("user_api_key_team_id"),
+            "end_user_id": plain_metadata.get("user_api_key_end_user_id"),
+            "metadata": plain_metadata,
         }
 
     def _process_result(

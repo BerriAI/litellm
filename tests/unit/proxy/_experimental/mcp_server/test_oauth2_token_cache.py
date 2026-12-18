@@ -487,3 +487,49 @@ def test_the_header_and_the_value_agree_on_which_branch_they_took():
     caller = "Bearer caller-token"
     assert asyncio.run(resolve_mcp_auth(server, caller)) == caller
     assert resolved_token_header(server, caller) is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_token_cache_blocks_ssrf_token_url_without_http_post():
+    from litellm.litellm_core_utils.url_utils import SSRFError
+
+    cache = MCPOAuth2TokenCache()
+    server = _m2m_server(
+        server_id="ssrf-srv",
+        token_url="http://169.254.169.254/latest/meta-data/",
+        client_id="cid",
+        client_secret="sec",
+    )
+    mock_client = AsyncMock()
+    with patch(
+        "litellm.proxy._experimental.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        return_value=mock_client,
+    ):
+        with pytest.raises(SSRFError):
+            await cache.async_get_token(server)
+    mock_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_oauth2_token_cache_disables_redirects_on_token_post():
+    cache = MCPOAuth2TokenCache()
+    server = _m2m_server(
+        server_id="pub-srv",
+        token_url="https://idp.example.com/oauth/token",
+        client_id="cid",
+        client_secret="sec",
+    )
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"access_token": "tok-123", "expires_in": 300}
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_resp
+
+    with patch(
+        "litellm.proxy._experimental.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        return_value=mock_client,
+    ):
+        token = await cache.async_get_token(server)
+
+    assert token == "tok-123"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

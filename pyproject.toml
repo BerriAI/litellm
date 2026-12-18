@@ -328,6 +328,7 @@ include = [
     "litellm/proxy/public_endpoints/whats_new.json",
     "litellm/proxy/common_utils/codex_base_instructions.md",
     "litellm/proxy/common_utils/codex_bundled_models_0.159.3.json",
+    "litellm/proxy/schema.prisma",
 ]
 exclude = [
     "litellm/proxy/enterprise",

@@ -128,6 +128,32 @@ def _hermetic_server_root_path():
             os.environ["SERVER_ROOT_PATH"] = saved
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_public_dns_for_mcp_tests(monkeypatch):
+    import ipaddress
+    import socket
+
+    from litellm.litellm_core_utils import url_utils
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            normalized = host.lower().rstrip(".")
+            if normalized in ("localhost", "localhost.localdomain"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            try:
+                ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (str(ip), port or 80, 0, 0) if ip.version == 6 else (str(ip), port or 80)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", _getaddrinfo)
+
+
 @pytest.fixture
 def _mcp_request_ctx():
     def _mcp_request_ctx(**overrides):

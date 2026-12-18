@@ -444,7 +444,7 @@ class CatalogSnapshots:
                 # already-decrypted records add_server/update_server are handed.
                 # Decrypt them while building the registry entry.
                 new_server = await self.manager.build_mcp_server_from_table(
-                    server, env_vars_are_encrypted=True, register_oauth_discovery=False
+                    server, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
                 )
                 # Carry the cached short_prefix from the previous registry entry
                 # (if any) so the prefix is stable across reloads.
