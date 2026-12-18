@@ -28,14 +28,15 @@ from litellm.proxy.db.master_key_migration import (
     _SECRET_COLUMNS,
     Migrated,
     MigrationFailed,
+    NoStoredValueReadable,
     NothingToMigrate,
+    ProfileRotation,
     SaltKeyStoredInDatabaseError,
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
     migrate_from_salt_key_if_requested,
     migrate_if_requested,
-    ProfileRotation,
     reencrypt_auth_profile_secrets,
     reencrypt_stored_values,
     replace_ciphertexts,
@@ -858,9 +859,78 @@ async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and
     assert json.dumps(database.tables) == stored_after_the_migration
 
 
+_VALUES_UNDER_AN_UNRELATED_KEY = 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", [None, ALGO_AES_GCM], ids=["xsalsa20", "aes-256-gcm"])
+@pytest.mark.parametrize(
+    ("variable", "environ_besides_it"),
+    [(MIGRATE_FROM_SALT_KEY_ENV_VAR, {SALT_KEY_ENV_VAR: NEW_SALT_KEY}), (MIGRATE_FROM_MASTER_KEY_ENV_VAR, {})],
+    ids=["salt-key", "master-key"],
+)
+async def test_wrong_previous_key_says_nothing_could_be_read_instead_of_saying_the_variable_can_go(
+    monkeypatch: pytest.MonkeyPatch,
+    algorithm: str | None,
+    variable: str,
+    environ_besides_it: dict[str, str],
+) -> None:
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {} if algorithm is None else {ENCRYPTION_ALGORITHM_SETTING: algorithm}
+    )
+    database: Final = _FakeDatabase(_seeded_tables())
+    stored_before: Final = json.dumps(database.tables)
+    logged: Final[list[str]] = []
+    migrate: Final = (
+        migrate_from_salt_key_if_requested if variable == MIGRATE_FROM_SALT_KEY_ENV_VAR else migrate_if_requested
+    )
+
+    outcome: Final = await migrate(
+        environ={variable: "sk-a-key-that-never-encrypted-anything", **environ_besides_it},
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == NoStoredValueReadable(unreadable=_VALUES_UNDER_THE_PREVIOUS_KEY + _VALUES_UNDER_AN_UNRELATED_KEY)
+    assert len(logged) == 1
+    assert "may now delete" not in logged[0]
+    assert (
+        f"{_VALUES_UNDER_THE_PREVIOUS_KEY + _VALUES_UNDER_AN_UNRELATED_KEY} stored value(s) that look encrypted"
+        in logged[0]
+    )
+    assert f"set {variable} to the key that encrypted them" in logged[0]
+    assert json.dumps(database.tables) == stored_before
+
+
+@pytest.mark.asyncio
+async def test_previous_key_set_over_a_database_without_encrypted_values_says_nothing_is_left_to_migrate() -> None:
+    database: Final = _FakeDatabase(
+        {
+            "LiteLLM_Config": [
+                {
+                    "param_name": "general_settings",
+                    "param_value": {
+                        "ui_name": "plain text",
+                        "alerting_webhook_url": "https://hooks.example.invalid/services/abcdefghijklmnopqrstuvwxyz",
+                    },
+                }
+            ]
+        }
+    )
+
+    outcome, logged = await _run(database)
+
+    assert outcome is NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    assert logged == [describe_outcome(NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY)]
+
+
 @pytest.mark.asyncio
 async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key() -> None:
-    tables: Final[Tables] = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    tables: Final[Tables] = {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
     stored_before: Final = json.dumps(tables)
 
     class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
