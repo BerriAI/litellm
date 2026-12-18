@@ -69,6 +69,14 @@ describe("settingsToForm", () => {
     ]);
   });
 
+  it("degrades an unrecognisable TPM or RPM limit to a blank field instead of throwing", () => {
+    expect(settingsToForm({ ...CONFIGURED_SETTINGS, tpm_limit: "many", rpm_limit: { limit: 60 } })).toStrictEqual({
+      ...CONFIGURED_FORM,
+      tpm_limit: "",
+      rpm_limit: "",
+    });
+  });
+
   it("degrades an unrecognisable team entry to a blank row instead of throwing", () => {
     expect(settingsToForm({ teams: [{ max_budget_in_team: 5 }, 7] }).teams).toStrictEqual([
       { team_id: null, max_budget_in_team: "", user_role: "user" },

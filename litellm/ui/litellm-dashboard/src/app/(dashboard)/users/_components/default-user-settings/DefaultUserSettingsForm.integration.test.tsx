@@ -95,6 +95,9 @@ const renderForm = (overrides?: {
 
 const saveButton = async () => await screen.findByRole("button", { name: "Save Changes" });
 
+const viewRow = (label: string, value: string) =>
+  screen.getByText((_content, element) => element?.textContent === `${label}${value}`);
+
 const enterEditMode = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
 };
@@ -121,8 +124,8 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
-    expect(screen.getByText("2400")).toBeInTheDocument();
-    expect(screen.getByText("60")).toBeInTheDocument();
+    expect(viewRow("TPM Limit", "2400")).toBeInTheDocument();
+    expect(viewRow("RPM Limit", "60")).toBeInTheDocument();
     expect(screen.getByText("5")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
@@ -217,9 +220,9 @@ describe("DefaultUserSettingsForm", () => {
   });
 
   it.each([
-    { typed: "5000", sent: 5000 },
-    { typed: "", sent: null },
-  ])("saves default TPM and RPM limits of '$typed' as $sent", async ({ typed, sent }) => {
+    { tpm: "5000", rpm: "100", sentTpm: 5000, sentRpm: 100 },
+    { tpm: "", rpm: "", sentTpm: null, sentRpm: null },
+  ])("saves default TPM '$tpm' and RPM '$rpm' as $sentTpm and $sentRpm", async ({ tpm, rpm, sentTpm, sentRpm }) => {
     const user = userEvent.setup();
     const { updateSettings } = renderForm();
 
@@ -228,12 +231,12 @@ describe("DefaultUserSettingsForm", () => {
     const rpmLimit = screen.getByRole("spinbutton", { name: "RPM Limit" });
     expect(tpmLimit).toHaveValue(2400);
     expect(rpmLimit).toHaveValue(60);
-    fireEvent.change(tpmLimit, { target: { value: typed } });
-    fireEvent.change(rpmLimit, { target: { value: typed } });
+    fireEvent.change(tpmLimit, { target: { value: tpm } });
+    fireEvent.change(rpmLimit, { target: { value: rpm } });
     await user.click(await saveButton());
 
     await waitFor(() =>
-      expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, tpm_limit: sent, rpm_limit: sent }),
+      expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, tpm_limit: sentTpm, rpm_limit: sentRpm }),
     );
   });
 
