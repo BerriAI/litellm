@@ -835,7 +835,7 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def spend_reconciliation_flag_on(monkeypatch):
+def spend_reconciliation_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
     """Spend reconciliation and prompt cache alerts are behind this flag; the tests of them run with it on."""
     monkeypatch.setenv("LITELLM_ENABLE_SPEND_RECONCILIATION", "true")
 
@@ -8942,7 +8942,9 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
     assert response.status_code == 403
 
 
-def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(client, monkeypatch):
+def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("LITELLM_ENABLE_SPEND_RECONCILIATION")
     prisma = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=[])
@@ -8956,8 +8958,7 @@ def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(client, monke
     assert response.status_code == 404, response.text
     assert response.json() == {
         "detail": (
-            "This feature is experimental and disabled. "
-            "Set LITELLM_ENABLE_SPEND_RECONCILIATION=true to enable it."
+            "This feature is experimental and disabled. Set LITELLM_ENABLE_SPEND_RECONCILIATION=true to enable it."
         )
     }
     prisma.db.query_raw.assert_not_awaited()
