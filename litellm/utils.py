@@ -8973,6 +8973,10 @@ _KEY_SETTINGS: Final = {
 }
 
 
+def _has_custom_cohere_api_base(api_base: str | None) -> bool:
+    return bool(api_base or litellm.api_base or "COHERE_API_BASE" in os.environ)
+
+
 def validate_environment(
     model: str | None = None,
     api_key: str | None = None,
@@ -9023,7 +9027,8 @@ def validate_environment(
             else:
                 missing_keys.append("ANTHROPIC_API_KEY")
         elif custom_llm_provider in ("cohere", "cohere_chat"):
-            if "COHERE_API_KEY" in os.environ or api_base is not None:
+            sent_without_key: Final = custom_llm_provider == "cohere_chat" and _has_custom_cohere_api_base(api_base)
+            if "COHERE_API_KEY" in os.environ or sent_without_key:
                 keys_in_environment = True
             else:
                 missing_keys.append("COHERE_API_KEY")

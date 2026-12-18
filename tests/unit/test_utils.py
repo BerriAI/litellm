@@ -3690,7 +3690,9 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
                 False,
                 id="dropped-thinking-takes-the-edit",
             ),
-            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"),
+            pytest.param(
+                "claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"
+            ),
             pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
         ],
     )
@@ -5069,7 +5071,9 @@ def test_failed_call_keeps_global_num_retries_for_the_next_call(
 
     requests_per_call: Final = (requests_made_by_one_failing_call(), requests_made_by_one_failing_call())
 
-    assert requests_per_call == (3, 3), f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    assert requests_per_call == (3, 3), (
+        f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    )
     assert litellm.num_retries == 2
 
 
@@ -6550,7 +6554,9 @@ class _RomeReaskingDeploymentV2(CustomLoggerV2):
     @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         rome: Final = await _ReaskingDeploymentHook().async_post_call_success_deployment_hook(
-            {}, getattr(view, "response"), None  # noqa: B009  # the view's declared field
+            {},
+            getattr(view, "response"),
+            None,  # noqa: B009  # the view's declared field
         )
         return None if rome is None else Patch().set(Field.response, rome)
 
@@ -9705,7 +9711,11 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         ),
         pytest.param({"max_tokens": 4096}, None, id="unpriced"),
         pytest.param(
-            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
             "cache_read_input_token_cost",
             id="cache-write-priced",
         ),
@@ -9782,7 +9792,9 @@ def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_ca
                     }
                 ]
             )
-        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
+        assert [
+            record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()
+        ] == []
     finally:
         publish(litellm.model_cost)
 
@@ -10842,7 +10854,10 @@ def _wav_clip(seconds: int) -> dict[str, object]:
         wav.setsampwidth(2)
         wav.setframerate(8000)
         wav.writeframes(b"\x00\x00" * 8000 * seconds)
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}}
+    return {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
 
 
 def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropping_it() -> None:
@@ -11190,7 +11205,9 @@ def test_validate_environment_takes_any_together_ai_key_name_for_bare_and_prefix
 def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_shares_with_together_ai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    shared_bare_ids: Final = tuple(sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model)))
+    shared_bare_ids: Final = tuple(
+        sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model))
+    )
     monkeypatch.setattr(
         litellm,
         "together_ai_models",
@@ -11231,8 +11248,8 @@ def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyag
     assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
 
 
-_KEYLESS_ENVIRONMENT: Final = ("OPENAI_API_KEY", "COHERE_API_KEY", "CO_API_KEY")
-_KEY_SETTINGS: Final = ("api_key", "openai_key", "cohere_key")
+_KEYLESS_ENVIRONMENT: Final = ("OPENAI_API_KEY", "COHERE_API_KEY", "CO_API_KEY", "COHERE_API_BASE")
+_KEY_SETTINGS: Final = ("api_key", "api_base", "openai_key", "cohere_key")
 
 
 @pytest.fixture
@@ -11287,19 +11304,45 @@ def test_validate_environment_accepts_a_key_set_in_code_for_openai_and_cohere(
 
 
 @pytest.mark.usefixtures("no_provider_keys")
-@pytest.mark.parametrize("model", ["cohere_chat/command-r", "cohere/command-r"])
-def test_validate_environment_needs_no_cohere_key_for_a_custom_api_base(model: str) -> None:
-    custom_base: Final = validate_environment(model=model, api_base="http://localhost:4000")
+def test_validate_environment_needs_no_key_for_cohere_chat_at_a_custom_api_base_argument() -> None:
+    custom_base: Final = validate_environment(model="cohere_chat/command-r", api_base="http://localhost:4000")
 
     assert custom_base == {"keys_in_environment": True, "missing_keys": []}
 
 
 @pytest.mark.usefixtures("no_provider_keys")
-@pytest.mark.parametrize("model", ["text-completion-openai/gpt-3.5-turbo-instruct", "openai/gpt-4o"])
-def test_validate_environment_still_needs_an_openai_key_for_a_custom_api_base(model: str) -> None:
+def test_validate_environment_needs_no_key_for_cohere_chat_at_a_custom_api_base_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "api_base", "http://localhost:4000")
+
+    assert validate_environment(model="cohere_chat/command-r") == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+def test_validate_environment_needs_no_key_for_cohere_chat_at_a_custom_api_base_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COHERE_API_BASE", "http://localhost:4000")
+
+    assert validate_environment(model="cohere_chat/command-r") == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize(
+    ("model", "key_name"),
+    [
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "OPENAI_API_KEY"),
+        ("openai/gpt-4o", "OPENAI_API_KEY"),
+        ("cohere/rerank-english-v3.0", "COHERE_API_KEY"),
+    ],
+)
+def test_validate_environment_still_needs_a_key_at_a_custom_api_base_for_providers_that_always_send_one(
+    model: str, key_name: str
+) -> None:
     custom_base: Final = validate_environment(model=model, api_base="http://localhost:4000")
 
-    assert custom_base == {"keys_in_environment": False, "missing_keys": ["OPENAI_API_KEY"]}
+    assert custom_base == {"keys_in_environment": False, "missing_keys": [key_name]}
 
 
 @pytest.mark.usefixtures("no_provider_keys")
@@ -12105,7 +12148,9 @@ def test_pick_cheapest_chat_model_from_llm_provider():
 def test_get_num_retries(num_retries):
     from litellm.utils import _get_wrapper_num_retries
 
-    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), reads_global=True) == (
+    assert _get_wrapper_num_retries(
+        kwargs={"num_retries": num_retries}, exception=Exception("test"), reads_global=True
+    ) == (
         num_retries,
         {
             "num_retries": num_retries,
@@ -12588,7 +12633,8 @@ def test_check_valid_key_never_counts_a_global_fallback_answer_as_a_valid_key(
 
     with respx.mock(assert_all_called=False) as upstream:
         _ = upstream.post("https://api.openai.com/v1/chat/completions").respond(
-            401, json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+            401,
+            json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
         )
         fallback_route: Final = upstream.post("https://api.anthropic.com/v1/messages").respond(
             200,
@@ -13986,7 +14032,6 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
     assert _sent_body(openai_api)["messages"][1]["tool_calls"] == [tool_call]
 
 
-
 def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> None:
     openai_api: Final = Mock(side_effect=_chat_completion_response)
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
@@ -14003,7 +14048,10 @@ def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> No
     )
 
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == ["call_1", "call_1"]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        "call_1",
+        "call_1",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -14047,7 +14095,10 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -14104,7 +14155,10 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]
 
 
 @pytest.mark.parametrize("model", ("gpt-4o", "gpt-4.1", "o3", "gpt-3.5-turbo"))
