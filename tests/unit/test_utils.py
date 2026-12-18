@@ -10788,18 +10788,18 @@ def test_trimming_should_not_change_original_messages():
 )
 def test_trimming_with_provider_prefixed_model_uses_the_catalog_context_window(model: str) -> None:
     assert model not in litellm.model_cost
-    max_input_tokens = litellm.get_model_info(model)["max_input_tokens"]
+    max_input_tokens: Final = litellm.get_model_info(model)["max_input_tokens"]
     assert max_input_tokens is not None
-    budget = 20
-    messages = [{"role": "user", "content": "lorem ipsum " * 300}]
+    budget: Final = 20
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
 
-    trimmed_messages = trim_messages(messages, model=model, trim_ratio=budget / max_input_tokens)
+    trimmed_messages: Final = trim_messages(messages, model=model, trim_ratio=budget / max_input_tokens)
 
     assert get_token_count(trimmed_messages, model=model) <= budget
 
 
 def test_trimming_with_unmapped_provider_prefixed_model_returns_messages_unchanged() -> None:
-    messages = [{"role": "user", "content": "lorem ipsum " * 300}]
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
 
     assert trim_messages(messages, model="openai/model-litellm-does-not-map") == messages
 
