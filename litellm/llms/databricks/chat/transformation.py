@@ -4,6 +4,7 @@ Translates from OpenAI's `/v1/chat/completions` to Databricks' `/chat/completion
 
 import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import replace
 from itertools import chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
@@ -35,7 +37,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
-from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS
+from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, ChatCallTarget
 from litellm.types.llms.anthropic import AllAnthropicToolsValues
 from litellm.types.llms.databricks import (
     AllDatabricksContentValues,
@@ -56,6 +58,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolChoiceObjectParam,
     ChatCompletionToolMessage,
     ChatCompletionToolParam,
+    ImageURLListItem,
 )
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -867,7 +870,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     def resolve_reasoning_and_content(
         message: DatabricksMessage, block_reasoning_content: str | None
     ) -> tuple[str | None, str | None]:
-        content_str: Final = DatabricksConfig.extract_content_str(message["content"])
+        content_str: Final = DatabricksConfig.extract_content_str(message.get("content"))
         if block_reasoning_content is not None:
             return block_reasoning_content, content_str
         return extract_reasoning_content({**message, "content": content_str})
@@ -885,6 +888,26 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 if citations_item := item.get("citations"):
                     citations.append([{**citation, "supported_text": text} for citation in citations_item])
         return citations or None
+
+    @staticmethod
+    def extract_images(
+        content: AllDatabricksContentValues | None, first_index: int = 0
+    ) -> tuple[ImageURLListItem, ...]:
+        if not isinstance(content, list):
+            return ()
+        urls: Final = tuple(
+            url
+            for item in content
+            if "image_url" in item
+            and item["type"] == "image_url"
+            and item["image_url"]
+            and (url := item["image_url"].get("url"))
+            and url.startswith("data:image/")
+        )
+        return tuple(
+            ImageURLListItem(image_url={"url": url}, index=first_index + offset, type="image_url")
+            for offset, url in enumerate(urls)
+        )
 
     def _transform_dbrx_choices(self, choices: list[DatabricksChoice], json_mode: bool | None = None) -> list[Choices]:
         transformed_choices: Final[list[Choices]] = []
@@ -930,6 +953,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 translated_message = Message(
                     role="assistant",
                     content=content_str if json_answer is None else json_answer[0],
+                    images=list(DatabricksConfig.extract_images(choice["message"].get("content"))) or None,
                     reasoning_content=reasoning_content,
                     thinking_blocks=thinking_blocks,
                     tool_calls=(
@@ -996,7 +1020,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         _response_model: Final = completion_response.get("model") or ""
         model_response.model = f"{_custom_llm_provider}/{_response_model}"
         set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, f"{_custom_llm_provider}/")
-        model_response.id = completion_response["id"]
+        model_response.id = completion_response.get("id") or model_response.id
         model_response.created = completion_response["created"]
         if "system_fingerprint" in completion_response:
             model_response.system_fingerprint = (  # rebind-ok: fills the caller's model_response like id above
@@ -1039,6 +1063,14 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
         )
 
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=self.resolve_api_base(target.api_base),
+            api_key=self.resolve_api_key(target.api_key),
+            headers=target.headers or litellm.headers,
+        )
+
 
 class DatabricksChatResponseIterator(BaseModelResponseIterator):
     def __init__(
@@ -1055,6 +1087,7 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         self._held_text = ""
         self._held_tool_calls: tuple[Mapping[str, object], ...] = ()
         self._streams_text = False
+        self._streamed_image_counts: Mapping[int, int] = MappingProxyType({})
 
     def _record_tool_call_names(self, tool_calls: Sequence[_StreamedToolCall]) -> None:
         named: Final = tuple((tool_call.index, tool_call.function_name) for tool_call in tool_calls)
@@ -1107,6 +1140,26 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
             return None, None
         return None, user_tool_calls
 
+    def _split_delta_content(
+        self, content: AllDatabricksContentValues | None, choice_index: object
+    ) -> tuple[
+        str | None,
+        str | None,
+        Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+        tuple[ImageURLListItem, ...],
+    ]:
+        index: Final = choice_index if isinstance(choice_index, int) else 0
+        images_so_far: Final = self._streamed_image_counts.get(index, 0)
+        images: Final = DatabricksConfig.extract_images(content, first_index=images_so_far)
+        self._streamed_image_counts = MappingProxyType(
+            {**self._streamed_image_counts, index: images_so_far + len(images)}
+        )
+        return (
+            DatabricksConfig.extract_content_str(content),
+            *DatabricksConfig.extract_reasoning_content(content),
+            images,
+        )
+
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
             translated_choices: Final = []
@@ -1128,21 +1181,17 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                         choice["delta"].setdefault("provider_specific_fields", {})["citation"] = citations[
                             0
                         ]  # Databricks Content item always has citation as a list of list
-                # extract the content str
-                content_str = DatabricksConfig.extract_content_str(choice["delta"].get("content"))
-
-                # extract the reasoning content
-                (
-                    block_reasoning_content,
-                    thinking_blocks,
-                ) = DatabricksConfig.extract_reasoning_content(choice["delta"].get("content"))
-
+                content_str, block_reasoning_content, thinking_blocks, images = self._split_delta_content(
+                    choice["delta"].get("content"), choice.get("index")
+                )
                 if self.json_mode:
                     choice["delta"]["content"], choice["delta"]["tool_calls"] = self._json_mode_delta(
                         content_str, json_arguments, json_mode_tool_calls, choice.get("finish_reason") is not None
                     )
                 else:
                     choice["delta"]["content"] = content_str
+                if images:
+                    choice["delta"]["images"] = list(images)
                 choice["delta"]["reasoning_content"] = (
                     block_reasoning_content
                     if block_reasoning_content is not None
