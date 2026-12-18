@@ -6,6 +6,7 @@ import pytest
 import litellm
 from litellm import Router
 from litellm.router_api import ChangeSet
+from litellm.router_rust.invoke.slots import deployment_slot
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 from litellm.types.router import Deployment
 
@@ -164,3 +165,34 @@ async def test_lowered_max_parallel_requests_counts_the_requests_already_in_flig
     assert await in_flight == ["ok"] * 3
     assert "max_parallel_requests=1" in while_busy[0]
     assert await _concurrent_outcomes(router, 2) == ["ok", while_busy[0]]
+
+
+@pytest.mark.asyncio
+async def test_max_parallel_requests_set_again_counts_the_requests_that_ran_while_it_was_removed():
+    router: Final = Router(model_list=[_deployment(3)], num_retries=0)
+    started_limited: Final = asyncio.create_task(_concurrent_outcomes(router, 3))
+    await asyncio.sleep(0.1)
+    _ = router.apply(ChangeSet(upsert=[Deployment(**_deployment(None))]))
+    started_unlimited: Final = asyncio.create_task(_concurrent_outcomes(router, 2))
+    await asyncio.sleep(0.1)
+
+    _ = router.apply(ChangeSet(upsert=[Deployment(**_deployment(4))]))
+    while_busy: Final = await _concurrent_outcomes(router, 1)
+
+    assert await started_limited + await started_unlimited == ["ok"] * 5
+    assert "max_parallel_requests=4" in while_busy[0]
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_selected_its_deployment_before_an_update_takes_its_slot_under_the_updated_limit():
+    router: Final = Router(model_list=[_deployment(3)], num_retries=0)
+    selected_before_the_update: Final = _deployment(3)
+    _ = router.apply(ChangeSet(upsert=[Deployment(**_deployment(1))]))
+    port: Final = router._core._port  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # the router's own Rust core
+
+    in_flight: Final = asyncio.create_task(_concurrent_outcomes(router, 1))
+    await asyncio.sleep(0.1)
+
+    with pytest.raises(litellm.RateLimitError, match="max_parallel_requests=1"):
+        _ = deployment_slot(port, selected_before_the_update, {})  # pyright: ignore[reportUnknownArgumentType]  # see above
+    assert await in_flight == ["ok"]
