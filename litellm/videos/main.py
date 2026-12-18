@@ -244,7 +244,7 @@ def video_generation(
         local_vars.update(kwargs)
         # Get VideoGenerationOptionalRequestParams with only valid parameters
         video_generation_optional_params: Final[VideoCreateOptionalRequestParams] = (
-            VideoGenerationRequestUtils.get_requested_video_generation_optional_param(local_vars)
+            VideoGenerationRequestUtils.get_requested_video_generation_optional_param(local_vars, custom_llm_provider)
         )
 
         # Get optional parameters for the video generation API

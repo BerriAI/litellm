@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.types.utils import SearchProviders
-from litellm.utils import ProviderConfigManager, client, filter_out_litellm_params
+from litellm.utils import ProviderConfigManager, client, filter_out_litellm_params, is_kept_out_of_request_body
 
 ####### ENVIRONMENT VARIABLES ###################
 base_llm_http_handler = BaseLLMHTTPHandler()
@@ -271,7 +271,11 @@ def search(
         # Filter out internal LiteLLM parameters from kwargs
         search_kwargs: Final = _SEARCH_KWARGS.validate_python(kwargs)
         filtered_kwargs: Final = {
-            **filter_out_litellm_params(kwargs=search_kwargs),
+            **{
+                key: value
+                for key, value in filter_out_litellm_params(kwargs=search_kwargs).items()
+                if not is_kept_out_of_request_body(key, search_provider)
+            },
             **{
                 key: search_kwargs[key]
                 for key in search_provider_config.forwarded_litellm_params()

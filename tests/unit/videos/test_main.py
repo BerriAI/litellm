@@ -39,9 +39,12 @@ from unittest.mock import MagicMock, patch
 
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
+import json
+
 import httpx
 import pytest
 import respx
+import responses
 from pydantic import BaseModel
 
 
@@ -674,3 +677,65 @@ async def test_a_retry_served_by_an_unpriced_deployment_bills_the_catalog_price_
         video: Final = await router.avideo_generation(**request, litellm_logging_obj=logging_obj)
     assert (failing.call_count, serving.call_count) == (1, 1)
     assert video._hidden_params["response_cost"] == pytest.approx(seconds * catalog_price_per_second)
+
+
+_DEPLOYMENT_CREDENTIAL_PARAMS: Final = {
+    "aws_region_name": "us-west-2",
+    "aws_secret_access_key": "deployment-aws-secret",
+    "vertex_project": "deployment-vertex-project",
+    "vertex_credentials": "deployment-vertex-credentials",
+}
+
+
+def test_video_generation_keeps_deployment_aws_and_vertex_params_out_of_the_fal_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://queue.fal.run/fal-ai/scripted-video/text-to-video").mock(
+        return_value=httpx.Response(200, json={"request_id": "scripted-clip"})
+    )
+
+    litellm.video_generation(
+        model="fal_ai/fal-ai/scripted-video/text-to-video",
+        prompt="a red circle",
+        api_key="synthetic-fal-key",
+        **_DEPLOYMENT_CREDENTIAL_PARAMS,
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert not [key for key in sent if key.startswith(("aws_", "vertex_"))], sent
+    assert "deployment-aws-secret" not in upstream.calls.last.request.content.decode()
+    assert sent["prompt"] == "a red circle"
+
+
+def test_vertex_video_generation_still_authenticates_with_the_deployment_vertex_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    veo_route: Final = respx_mock.post(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/deployment-veo-project/locations/us-central1"
+        "/publishers/google/models/veo-scripted-001:predictLongRunning"
+    ).mock(return_value=httpx.Response(200, json={"name": "projects/deployment-veo-project/operations/op-1"}))
+    credentials: Final = {
+        "type": "authorized_user",
+        "client_id": "veo-client",
+        "client_secret": "veo-client-secret",
+        "refresh_token": "veo-refresh-token",
+    }
+
+    with responses.RequestsMock() as google_oauth:
+        google_oauth.post(
+            "https://oauth2.googleapis.com/token",
+            json={"access_token": "veo-access-token", "expires_in": 3600, "token_type": "Bearer"},
+        )
+        litellm.video_generation(
+            model="vertex_ai/veo-scripted-001",
+            prompt="a red circle",
+            vertex_project="deployment-veo-project",
+            vertex_location="us-central1",
+            vertex_credentials=json.dumps(credentials),
+            aws_secret_access_key="deployment-aws-secret",
+        )
+
+    request: Final = veo_route.calls.last.request
+    assert request.headers["authorization"] == "Bearer veo-access-token"
+    assert b"aws_" not in request.content and b"vertex_" not in request.content, request.content
+    assert json.loads(request.content)["instances"][0]["prompt"] == "a red circle"

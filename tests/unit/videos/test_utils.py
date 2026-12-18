@@ -9,6 +9,7 @@ runs for real, so the "litellm-internal params get stripped" assertions reflect
 production. Every test asserts the exact resulting dict, never "ran without error".
 """
 
+from functools import partial
 from unittest.mock import MagicMock
 from typing import Final
 
@@ -22,8 +23,8 @@ from litellm.llms.volcengine.videos.transformation import VolcEngineVideoConfig
 from litellm.llms.vertex_ai.videos.transformation import VertexAIVideoConfig
 from litellm.videos.utils import VideoGenerationRequestUtils
 
-get_requested = (
-    VideoGenerationRequestUtils.get_requested_video_generation_optional_param
+get_requested = partial(
+    VideoGenerationRequestUtils.get_requested_video_generation_optional_param, custom_llm_provider="openai"
 )
 
 

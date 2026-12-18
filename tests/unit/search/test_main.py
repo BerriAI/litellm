@@ -413,3 +413,58 @@ def test_search_tool_name_is_not_sent_to_a_provider_api(respx_mock: respx.MockRo
     litellm.search(query="q", search_provider="tavily", api_key="test-tavily-key", search_tool_name="web-search")
 
     assert "search_tool_name" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.parametrize(("search_provider", "url"), [("tavily", TAVILY_SEARCH_URL), ("exa_ai", EXA_SEARCH_URL)])
+def test_search_keeps_deployment_aws_and_vertex_params_out_of_the_provider_body(
+    respx_mock: respx.MockRouter, search_provider: str, url: str
+) -> None:
+    route: Final = respx_mock.post(url).respond(json={"results": []})
+
+    litellm.search(
+        query="latest ai news",
+        search_provider=search_provider,
+        api_key="test-search-key",
+        max_results=3,
+        aws_region_name="us-west-2",
+        aws_secret_access_key="deployment-aws-secret",
+        vertex_project="deployment-vertex-project",
+        vertex_credentials="deployment-vertex-credentials",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert not [key for key in sent if key.startswith(("aws_", "vertex_"))], sent
+    assert "deployment-aws-secret" not in route.calls.last.request.content.decode()
+    assert sent["query"] == "latest ai news"
+
+
+def test_agentcore_search_signs_with_the_deployment_aws_credentials_and_keeps_them_out_of_the_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENTCORE_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AGENTCORE_GATEWAY_URL", raising=False)
+    gateway: Final = "https://scripted-gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+    route: Final = respx_mock.post(gateway).respond(
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": json.dumps([{"title": "t", "url": "https://example.com"}])}]},
+        }
+    )
+
+    response: Final = litellm.search(
+        query="latest ai news",
+        search_provider="agentcore",
+        api_base=gateway,
+        aws_access_key_id="AKIADEPLOYMENTKEY",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_region_name="us-east-1",
+        vertex_credentials="deployment-vertex-credentials",
+    )
+
+    request: Final = route.calls.last.request
+    assert "Credential=AKIADEPLOYMENTKEY/" in request.headers["authorization"]
+    assert "/us-east-1/bedrock-agentcore/aws4_request" in request.headers["authorization"]
+    assert b"aws_" not in request.content and b"vertex_" not in request.content, request.content
+    assert json.loads(request.content)["params"]["arguments"]["query"] == "latest ai news"
+    assert [result.url for result in response.results] == ["https://example.com"]

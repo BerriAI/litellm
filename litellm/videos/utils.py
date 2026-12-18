@@ -5,7 +5,15 @@ import litellm
 from litellm.llms.base_llm.videos.async_task_utils import OPENROUTER_VIDEO_FIELDS
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
-from litellm.utils import filter_out_litellm_params
+from litellm.utils import filter_out_litellm_params, is_kept_out_of_request_body
+
+
+def _request_body_params(params: Mapping[str, object], custom_llm_provider: str) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in filter_out_litellm_params(kwargs=params).items()
+        if not is_kept_out_of_request_body(key, custom_llm_provider)
+    }
 
 
 class VideoGenerationRequestUtils:
@@ -50,12 +58,14 @@ class VideoGenerationRequestUtils:
     @staticmethod
     def get_requested_video_generation_optional_param(
         params: Mapping[str, object],
+        custom_llm_provider: str,
     ) -> VideoCreateOptionalRequestParams:
         """
         Filter parameters to only include those defined in VideoCreateOptionalRequestParams.
 
         Args:
             params: Dictionary of parameters to filter
+            custom_llm_provider: The resolved provider, which decides the aws_* and vertex_* params kept out
 
         Returns:
             VideoCreateOptionalRequestParams instance with only the valid parameters
@@ -73,9 +83,11 @@ class VideoGenerationRequestUtils:
             for key, value in params.items()
             if key not in {"kwargs", "extra_body", "prompt", "model"} and value is not None
         }
-        base_params: Final = filter_out_litellm_params(kwargs=base_params_raw)
+        base_params: Final = _request_body_params(base_params_raw, custom_llm_provider)
 
-        cleaned_kwargs: Final = filter_out_litellm_params(kwargs={k: v for k, v in raw_kwargs.items() if v is not None})
+        cleaned_kwargs: Final = _request_body_params(
+            {k: v for k, v in raw_kwargs.items() if v is not None}, custom_llm_provider
+        )
 
         optional_params: Final[dict[str, object]] = {
             **base_params,

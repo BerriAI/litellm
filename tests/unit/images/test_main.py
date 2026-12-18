@@ -337,6 +337,57 @@ def test_image_edit_keeps_deployment_prompt_management_params_out_of_the_provide
     assert b"make the circle blue" in sent, sent
 
 
+def test_image_edit_keeps_deployment_aws_and_vertex_params_out_of_the_openai_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    edits_route: Final = respx_mock.post("https://api.openai.com/v1/images/edits").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    litellm.image_edit(
+        model="openai/gpt-image-2.5-sunburst",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make the circle blue",
+        api_key="sk-test",
+        aws_region_name="us-west-2",
+        aws_secret_access_key="deployment-aws-secret",
+        vertex_project="deployment-vertex-project",
+        vertex_credentials="deployment-vertex-credentials",
+    )
+
+    sent: Final = edits_route.calls.last.request.content
+    assert b"aws_" not in sent and b"deployment-aws-secret" not in sent, sent
+    assert b"vertex_" not in sent and b"deployment-vertex-credentials" not in sent, sent
+    assert b"make the circle blue" in sent, sent
+
+
+def test_bedrock_image_edit_signs_with_the_deployment_aws_credentials_and_keeps_them_out_of_the_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    invoke_route: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-west-2\.amazonaws\.com/model/.+/invoke"
+    ).mock(return_value=httpx.Response(200, json={"images": ["aW1n"]}))
+
+    response: Final = litellm.image_edit(
+        model="bedrock/stability.stable-image-inpaint-v1:0",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make the circle blue",
+        aws_access_key_id="AKIADEPLOYMENTKEY",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_region_name="us-west-2",
+        vertex_credentials="deployment-vertex-credentials",
+    )
+
+    request: Final = invoke_route.calls.last.request
+    assert "Credential=AKIADEPLOYMENTKEY/" in request.headers["authorization"]
+    assert "/us-west-2/bedrock/aws4_request" in request.headers["authorization"]
+    assert b"aws_" not in request.content and b"vertex_" not in request.content, request.content
+    assert b"make the circle blue" in request.content
+    assert response.data[0].b64_json == "aW1n"
+
+
 @pytest.mark.asyncio
 async def test_aimage_generation_routes_a_bare_model_name_to_its_explicit_provider(
     respx_mock: respx.MockRouter,

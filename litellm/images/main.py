@@ -39,7 +39,13 @@ from litellm.llms.azure.common_utils import AZURE_V1_API_VERSION, is_azure_opena
 from litellm.llms.base_llm import BaseImageEditConfig, BaseImageGenerationConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, handler_for_httpx_client
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.utils import exception_type, filter_out_litellm_params, get_litellm_params, header_auth_params
+from litellm.utils import (
+    exception_type,
+    filter_out_litellm_params,
+    get_litellm_params,
+    header_auth_params,
+    is_kept_out_of_request_body,
+)
 
 #################### Initialize provider clients ####################
 llm_http_handler: BaseLLMHTTPHandler = BaseLLMHTTPHandler()
@@ -1013,9 +1019,6 @@ def image_edit(
             "style",
             "async_call",
         ]
-        non_default_params: Final = filter_out_litellm_params(
-            kwargs, excluding=(*openai_params, *DynamicPromptManagementParamLiteral.list_all_params())
-        )
         litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
         litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         model_info: Final = kwargs.get("model_info", None)
@@ -1041,6 +1044,13 @@ def image_edit(
             custom_llm_provider=custom_llm_provider,
         )
         litellm_params: Final = GenericLiteLLMParams(**kwargs, custom_llm_provider=custom_llm_provider)
+        non_default_params: Final = {
+            key: value
+            for key, value in filter_out_litellm_params(
+                kwargs, excluding=(*openai_params, *DynamicPromptManagementParamLiteral.list_all_params())
+            ).items()
+            if not is_kept_out_of_request_body(key, custom_llm_provider)
+        }
 
         # Check for custom provider
         if custom_llm_provider in litellm._custom_providers:

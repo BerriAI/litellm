@@ -50,6 +50,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
 
 # AgentCore web-search rejects queries longer than 200 characters
 AGENTCORE_MAX_QUERY_LENGTH: Final = 200
@@ -92,6 +93,8 @@ def _gateway_host_match(api_base: str) -> re.Match[str] | None:
 
 
 _LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
+
+_SIGNING_PARAMS: Final = frozenset((*AWS_AUTH_PARAM_KEYS, "aws_region_name"))
 
 
 def _credential_safe_transport(api_base: str) -> bool:
@@ -169,6 +172,9 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
     @staticmethod
     def ui_friendly_name() -> str:
         return "Web Search on Amazon Bedrock"
+
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return _SIGNING_PARAMS
 
     def validate_environment(
         self,
