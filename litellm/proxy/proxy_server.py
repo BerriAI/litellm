@@ -9447,6 +9447,29 @@ class ProxyConfig:
         verbose_proxy_logger.log(level, message, *args)
 
     def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
+        db_values: Final = self._db_environment_values()
+        _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
+        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        if upload is None:
+            return None
+        set_by_the_file: Final = _environment_keys(upload.content)
+        reapplied: Final = {key: value for key, value in db_values.items() if key not in set_by_the_file}
+        os.environ.update(reapplied)
+        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
+        return upload
+
+    def _db_environment_values(self) -> Mapping[str, str]:
+        applied: Final = self._db_environment_keys - _environment_keys(self._bucket_config_accepted)
+        return MappingProxyType(
+            {
+                **{key: os.environ[key] for key in applied if key in os.environ},
+                **self._db_environment_values_the_bucket_file_overrides,
+            }
+        )
+
+    def _prepared_bucket_config_without_db_environment(
+        self, content: Mapping[str, object], *, location: str
+    ) -> _BucketConfigUpload | None:
         if content.get("model_list") is not None and not isinstance(content.get("model_list"), list):
             self._log_refused_bucket_config_once(
                 content,
@@ -9526,15 +9549,7 @@ class ProxyConfig:
                     **{key: os.environ[key] for key in set_by_files if key in os.environ},
                 }
             )
-        dropped_by_the_file: Final = set_by_files - _environment_keys(content)
-        db_values: Final = {
-            key: value
-            for key, value in self._db_environment_values_the_bucket_file_overrides.items()
-            if key in dropped_by_the_file
-        }
-        os.environ.update(db_values)
-        self._db_environment_keys = self._db_environment_keys | frozenset(db_values)
-        if "LITELLM_LICENSE" in dropped_by_the_file:
+        if "LITELLM_LICENSE" in set_by_files - _environment_keys(content):
             _license_check.license_str = os.getenv("LITELLM_LICENSE")
             _set_premium_user(_license_check.is_premium())
 
@@ -9618,6 +9633,19 @@ class ProxyConfig:
         )
         if changed_credentials:
             CredentialAccessor.upsert_credentials(list(changed_credentials))
+        live_credential_values: Final = MappingProxyType(
+            {name: credential.credential_values for name, credential in live_credentials.items()}
+        )
+        moved_credentials: Final = frozenset(
+            credential.credential_name
+            for credential in changed_credentials
+            if live_credential_values.get(credential.credential_name) != credential.credential_values
+        )
+        credential_moved_ids: Final = tuple(
+            model_id
+            for model_id, model in upload.models.items()
+            if (_str_keyed(model.get("litellm_params")) or {}).get("litellm_credential_name") in moved_credentials
+        )
         restart_only_ids: Final = frozenset(
             model_id
             for model_id, model in (*previous.items(), *upload.models.items())
@@ -9677,12 +9705,12 @@ class ProxyConfig:
         await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
         self._bucket_config_unresolved = upload.unresolved
-        if upsert_ids or delete_ids:
+        if upsert_ids or delete_ids or credential_moved_ids:
             previous_names: Final = _config_model_names(previous, previous)
             wanted_names: Final = _config_model_names(upload.models, upload.models)
-            touched_names: Final = _config_model_names(upload.models, upsert_ids) | _config_model_names(
-                previous, delete_ids
-            )
+            touched_names: Final = _config_model_names(
+                upload.models, (*upsert_ids, *credential_moved_ids)
+            ) | _config_model_names(previous, delete_ids)
             verbose_proxy_logger.info(
                 "Bucket config reload: added=%s changed=%s removed=%s",
                 sorted(wanted_names - previous_names),
