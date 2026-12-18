@@ -60,7 +60,7 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
@@ -4262,6 +4262,30 @@ def test_router_answers_400_when_the_callers_extra_body_sets_a_chat_request_fiel
     assert not upstream.called
 
 
+@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
+def test_router_sends_the_extra_body_messages_an_openai_deployment_configures(
+    drop_params: bool, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_CHAT_REPLY))
+    configured_messages: Final = [{"role": "system", "content": "configured"}]
+
+    _ = litellm.Router(
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": "openai/gpt-6.1-sol",
+                    "api_key": "test-key",
+                    "drop_params": drop_params,
+                    "extra_body": {"messages": configured_messages},
+                },
+            }
+        ]
+    ).completion(model="configured", messages=[{"role": "user", "content": "scanned"}])
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == configured_messages
+
+
 _GATEWAY_CHAT_URL: Final = "https://gateway.internal/v1/chat/completions"
 
 
@@ -4302,6 +4326,81 @@ async def test_acompletion_with_model_list_sends_the_extra_body_model_the_operat
         **_CONFIGURED_EXTRA_BODY,
         "messages": [{"role": "user", "content": "scanned"}],
     }
+
+
+_SERVED_PARAMS: Final = MappingProxyType(
+    {"model": "custom_openai/served-model", "api_key": "test-key", "api_base": "https://gateway.internal/v1"}
+)
+
+
+def _prompt_management_router(
+    target: Literal["direct", "routed"], agent_params: Mapping[str, object]
+) -> litellm.Router:
+    if target == "direct":
+        return litellm.Router(
+            model_list=[
+                {
+                    "model_name": "agent",
+                    "litellm_params": {
+                        **_SERVED_PARAMS,
+                        "model": "litellm_agent/custom_openai/served-model",
+                        **agent_params,
+                    },
+                }
+            ]
+        )
+    return litellm.Router(
+        model_list=[
+            {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served", **agent_params}},
+            {"model_name": "served", "litellm_params": dict(_SERVED_PARAMS)},
+        ]
+    )
+
+
+def _proxy_request_logging() -> Logging:
+    return Logging(
+        model="agent",
+        messages=[{"role": "user", "content": "scanned"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-1",
+        function_id="function-1",
+    )
+
+
+@pytest.mark.parametrize("target", ("direct", "routed"))
+async def test_prompt_management_group_sends_the_extra_body_model_the_operator_configures(
+    target: Literal["direct", "routed"], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = await _prompt_management_router(
+        target, {"extra_body": dict(_CONFIGURED_EXTRA_BODY)}
+    ).acompletion(model="agent", messages=[{"role": "user", "content": "scanned"}], litellm_logging_obj=_proxy_request_logging())
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content)["model"] == "configured-model"
+
+
+@pytest.mark.parametrize("target", ("direct", "routed"))
+async def test_prompt_management_group_answers_400_when_the_callers_extra_body_sets_model(
+    target: Literal["direct", "routed"], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        await _prompt_management_router(target, {}).acompletion(
+            model="agent",
+            messages=[{"role": "user", "content": "scanned"}],
+            extra_body={"model": "other-model"},
+            litellm_logging_obj=_proxy_request_logging(),
+        )
+
+    assert rejected.value.status_code == 400
+    assert not upstream.called
 
 
 class TestDropParamsWithPromptCacheKey:

@@ -11,7 +11,7 @@ from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names, without
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
-from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
+from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore, tag_deployment_extra_body
 from litellm.router_rust.invoke.shaping import as_dict, update_kwargs_with_deployment
 
 _PROMPT_MANAGEMENT_PARAMS: Final = frozenset(
@@ -112,10 +112,11 @@ async def prompt_management_acompletion(
     final["prompt_id"] = prompt_id
     final["prompt_variables"] = prompt_variables
     final["prompt_label"] = prompt_label
+    call: Final = tag_deployment_extra_body(final, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
     target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
     if target_list is None or len(target_list) == 0:  # a direct call to the rendered model
         _ = final.pop("original_function")
-        response: Final = await core.host.invoke("acompletion")(**final)  # pyright: ignore[reportUnknownMemberType]  # the core's host
+        response: Final = await core.host.invoke("acompletion")(**without(call, "original_function"))  # pyright: ignore[reportUnknownMemberType]  # the core's host
         report_ignored_cache_controls(response, ignored)
         return response
     timeouts: Final = {
@@ -129,7 +130,7 @@ async def prompt_management_acompletion(
         )
         if value is not None
     }
-    routed: Final = without(final, "timeout", "stream_timeout")
+    routed: Final = without(call, "timeout", "stream_timeout")
     routed_response: Final = await core.drive(PLANS["acompletion"], {**routed, **timeouts}, prepared_already=True)
     report_ignored_cache_controls(routed_response, ignored)
     return routed_response

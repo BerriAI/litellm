@@ -1080,7 +1080,7 @@ def _attempt_call(
                 }
             )
             return AttemptCall(
-                plan.host_op, _with_deployment_extra_body(final, kwargs), kwargs, str(params.get("model")), group
+                plan.host_op, tag_deployment_extra_body(final, kwargs), kwargs, str(params.get("model")), group
             )
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
             update_kwargs_with_deployment(
@@ -1098,7 +1098,7 @@ def _attempt_call(
             }
             return AttemptCall(
                 plan.host_op,
-                _with_deployment_extra_body(without_router_only_kwargs(final), kwargs),
+                tag_deployment_extra_body(without_router_only_kwargs(final), kwargs),
                 kwargs,
                 model_name,
                 group,
@@ -1152,7 +1152,7 @@ def _attempt_call(
                 "caching": caching,
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, _with_deployment_extra_body(final, kwargs), kwargs, model_name, group)
+            return AttemptCall(plan.host_op, tag_deployment_extra_body(final, kwargs), kwargs, model_name, group)
         case "moderation":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             kwargs["model"] = model_name
@@ -1302,13 +1302,11 @@ def _generic_attempt(
     if provider is not None:
         final["custom_llm_provider"] = provider
     return AttemptCall(
-        plan.host_op, _with_deployment_extra_body(without(final, "silent_model"), kwargs), kwargs, model_name, group
+        plan.host_op, tag_deployment_extra_body(without(final, "silent_model"), kwargs), kwargs, model_name, group
     )
 
 
-def _with_deployment_extra_body(
-    call: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> Mapping[str, object]:
+def tag_deployment_extra_body(call: Mapping[str, object], request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     sent_by_caller: Final = "extra_body" in request_kwargs and not isinstance(
         request_kwargs["extra_body"], DeploymentExtraBody
     )
