@@ -16,8 +16,10 @@ from litellm import get_model_info
 from tests.integration._support.client import Gateway, eventually, object_value, string_value
 from tests.integration._support.database import read_rows
 from tests.integration._support.process import owned_proxy
+from tests.integration._support.provider import PROVIDER_URL, SharedProvider
 from tests.integration._support.upstream import delete_scenario, register_scenario
-from tests.integration.cost_calculation.cost_tracking_case import RealtimeResponse
+from tests.integration._support.wire import Reply, Request, wire_server
+from tests.integration.cost_calculation.cost_tracking_case import JsonResponse, RealtimeResponse
 from tests.integration.pricing.test_realtime_cached_audio_pricing import one_realtime_turn
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -27,6 +29,110 @@ REALTIME_INPUT_TEXT_TOKENS: Final = 10
 REALTIME_INPUT_AUDIO_TOKENS: Final = 20
 REALTIME_OUTPUT_TEXT_TOKENS: Final = 5
 REALTIME_OUTPUT_AUDIO_TOKENS: Final = 7
+
+
+_PNG: Final = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+    b"\x1f\x15\xc4\x89\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff"
+    b"\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+@pytest.mark.parametrize("edits", [False, True], ids=("generations", "edits"))
+@pytest.mark.parametrize(
+    ("cached_tokens", "cached_details", "expected_input_cost"),
+    (
+        (0, None, 4 * 0.000005 + 6 * 0.000008),
+        (10, None, 4 * 0.00000125 + 6 * 0.000002),
+        (5, {"text_tokens": 2, "image_tokens": 3}, 2 * 0.000005 + 3 * 0.000008 + 2 * 0.00000125 + 3 * 0.000002),
+        (5, None, 5 * 0.000008 + 5 * 0.00000125),
+        (5, {}, 5 * 0.000008 + 5 * 0.00000125),
+        (5, {"text_tokens": 2}, 5 * 0.000008 + 5 * 0.00000125),        (10, {}, 4 * 0.00000125 + 6 * 0.000002),
+        (10, {"text_tokens": 4}, 4 * 0.00000125 + 6 * 0.000002),
+    ),
+    ids=(
+        "uncached",
+        "fully_cached",
+        "partial_modality_cache",
+        "partial_cache_without_split",
+        "partial_cache_empty_split",
+        "partial_cache_incomplete_split",
+        "fully_cached_empty_split",
+        "fully_cached_incomplete_split",
+    ),
+)
+def test_image_usage_cache_discounts_are_reported_and_persisted(
+    gateway: Gateway,
+    edits: bool,
+    cached_tokens: int,
+    cached_details: dict[str, int] | None,
+    expected_input_cost: float,
+) -> None:
+    with gateway.scenario() as scenario:
+        scenario_id: Final = f"image-cache-{uuid.uuid4().hex}"
+        handle: Final = register_scenario(
+            scenario_id,
+            JsonResponse(
+                content_type="application/json",
+                body={
+                    "created": 1700000000,
+                    "data": [{"b64_json": "AA=="}],
+                    "usage": {
+                        "total_tokens": 20,
+                        "input_tokens": 10,
+                        "output_tokens": 10,
+                        "input_tokens_details": {
+                            "text_tokens": 4,
+                            "image_tokens": 6,
+                            "cached_tokens": cached_tokens,
+                            **({"cached_tokens_details": dict(cached_details)} if cached_details is not None else {}),
+                        },
+                        "output_tokens_details": {"image_tokens": 10, "text_tokens": 0},
+                    },
+                },
+            ),
+        )
+        scenario.cleanups.callback(delete_scenario, handle)
+        key: Final = scenario.key()
+        model: Final = scenario.model(
+            model="openai/gpt-image-2.6-sunburst",
+            api_base=handle.api_base(),
+            model_info={
+                "mode": "image_generation",
+                "input_cost_per_token": 0.000005,
+                "input_cost_per_image_token": 0.000008,
+                "cache_read_input_token_cost": 0.00000125,
+                "cache_read_input_image_token_cost": 0.000002,
+                "output_cost_per_token": 0.000030,
+                "output_cost_per_image_token": 0.000030,
+            },
+        )
+        response: Final = (
+            gateway.request_multipart(
+                "/v1/images/edits",
+                {"model": model, "prompt": scenario_id},
+                {"image": ("input.png", _PNG, "image/png")},
+                key=key,
+            )
+            if edits
+            else gateway.request("POST", "/v1/images/generations", {"model": model, "prompt": scenario_id}, key=key)
+        )
+        assert response.status_code == 200, response.text
+        usage: Final = object_value(object_value(response.json())["usage"])
+        assert object_value(usage["input_tokens_details"])["cached_tokens"] == cached_tokens
+        expected_cost: Final = expected_input_cost + 10 * 0.000030
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected_cost)
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT spend, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
+                (sha256(key.encode()).hexdigest(),),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert rows[0]["prompt_tokens"] == 10
+        assert rows[0]["completion_tokens"] == 10
+        assert float(str(rows[0]["spend"])) == pytest.approx(expected_cost)
 
 
 def _realtime_response_done() -> RealtimeResponse:
@@ -459,3 +565,158 @@ def test_block_requests_for_models_without_pricing_refuses_unpriced_deployments(
         now_served: Final = _bounded_chat(gateway, unpriced, key, unpriced_content)
         assert now_served.status_code == 200, now_served.text
         assert _observed(upstream) == [_upstream_chat(unpriced_upstream_model, unpriced_content)], now_served.text
+
+
+FORWARDED_OAUTH_TOKEN: Final = "sk-ant-oat01-integration-forwarded-credential"
+FORWARDED_INPUT_TOKENS: Final = 1000
+FORWARDED_OUTPUT_TOKENS: Final = 100
+
+
+def _client_header_forwarding_config(directory: Path) -> Path:
+    configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    configuration["general_settings"]["forward_client_headers_to_llm_api"] = True
+    path: Final = directory / "forwarding.yaml"
+    path.write_text(yaml.safe_dump(configuration))
+    return path
+
+
+def _anthropic_message(request: Request) -> Reply:
+    assert request.headers["authorization"] == f"Bearer {FORWARDED_OAUTH_TOKEN}", dict(request.headers)
+    return Reply(
+        body=json.dumps(
+            {
+                "id": f"msg_{uuid.uuid4().hex}",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-7",
+                "content": [{"type": "text", "text": "forwarded credential control"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": FORWARDED_INPUT_TOKENS, "output_tokens": FORWARDED_OUTPUT_TOKENS},
+            }
+        ).encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_rate", "output_rate"),
+    ((0.001, 0.002), (0.0, 0.0)),
+    ids=("custom_rates", "zero_rated"),
+)
+def test_messages_with_a_forwarded_client_credential_is_charged_at_the_deployment_configured_rates(
+    gateway: Gateway, tmp_path: Path, input_rate: float, output_rate: float
+) -> None:
+    with (
+        wire_server(_anthropic_message) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=_client_header_forwarding_config(tmp_path)) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(
+            model="anthropic/claude-opus-4-7",
+            api_base=wire.url,
+            api_key="integration-anthropic-key",
+            input_cost_per_token=input_rate,
+            output_cost_per_token=output_rate,
+        )
+        key: Final = scenario.key(models=[model])
+        response: Final = candidate.request(
+            "POST",
+            "/v1/messages",
+            {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "forwarded credential"}]},
+            headers={
+                "x-litellm-api-key": f"Bearer {key}",
+                "Authorization": f"Bearer {FORWARDED_OAUTH_TOKEN}",
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        assert response.status_code == 200, response.text
+        expected: Final = FORWARDED_INPUT_TOKENS * input_rate + FORWARDED_OUTPUT_TOKENS * output_rate
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected, abs=1e-12), dict(
+            response.headers
+        )
+        rows: Final = eventually(
+            lambda: candidate.rows(
+                'SELECT spend FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (sha256(key.encode()).hexdigest(),)
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert float(str(rows[0]["spend"])) == pytest.approx(expected, abs=1e-12), rows
+
+
+IMAGE_TOOL_MODEL: Final = "gpt-image-2.5-flare"
+IMAGE_TOOL_TEXT_INPUT_TOKENS: Final = 40
+IMAGE_TOOL_IMAGE_INPUT_TOKENS: Final = 300
+IMAGE_TOOL_IMAGE_OUTPUT_TOKENS: Final = 1000
+
+
+def _responses_reply_with_one_generated_image() -> Reply:
+    return Reply(
+        body=json.dumps(
+            {
+                "id": f"resp_{uuid.uuid4().hex}",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-4.1-mini",
+                "output": [{"type": "image_generation_call", "id": f"ig_{uuid.uuid4().hex}", "status": "completed"}],
+                "tools": [{"type": "image_generation", "model": IMAGE_TOOL_MODEL}],
+                "tool_usage": {
+                    "image_gen": {
+                        "input_tokens": IMAGE_TOOL_TEXT_INPUT_TOKENS + IMAGE_TOOL_IMAGE_INPUT_TOKENS,
+                        "input_tokens_details": {
+                            "text_tokens": IMAGE_TOOL_TEXT_INPUT_TOKENS,
+                            "image_tokens": IMAGE_TOOL_IMAGE_INPUT_TOKENS,
+                        },
+                        "output_tokens": IMAGE_TOOL_IMAGE_OUTPUT_TOKENS,
+                        "output_tokens_details": {"image_tokens": IMAGE_TOOL_IMAGE_OUTPUT_TOKENS, "text_tokens": 0},
+                        "total_tokens": IMAGE_TOOL_TEXT_INPUT_TOKENS
+                        + IMAGE_TOOL_IMAGE_INPUT_TOKENS
+                        + IMAGE_TOOL_IMAGE_OUTPUT_TOKENS,
+                    }
+                },
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            }
+        ).encode()
+    )
+
+
+@pytest.mark.parametrize("discount", (0.5, None), ids=("image_deployment_with_custom_rates", "no_image_deployment"))
+def test_responses_image_generation_tool_is_charged_at_the_image_deployment_configured_rates(
+    gateway: Gateway, provider: SharedProvider, discount: float | None
+) -> None:
+    listed: Final = get_model_info(model=IMAGE_TOOL_MODEL, custom_llm_provider="openai")
+    scale: Final = 1.0 if discount is None else discount
+    text_input_rate: Final = (listed["input_cost_per_token"] or 0.0) * scale
+    image_input_rate: Final = (listed.get("input_cost_per_image_token") or 0.0) * scale
+    image_output_rate: Final = (listed.get("output_cost_per_image_token") or 0.0) * scale
+    assert text_input_rate > 0 and image_input_rate > 0 and image_output_rate > 0, listed
+    with gateway.scenario() as scenario:
+        chat_model: Final = scenario.model(model="openai/gpt-4.1-mini", api_base=f"{PROVIDER_URL}/v1")
+        if discount is not None:
+            scenario.model(
+                name=IMAGE_TOOL_MODEL,
+                model=f"openai/{IMAGE_TOOL_MODEL}",
+                api_base=f"{PROVIDER_URL}/v1",
+                input_cost_per_token=text_input_rate,
+                input_cost_per_image_token=image_input_rate,
+                output_cost_per_image_token=image_output_rate,
+            )
+        provider.expect(_responses_reply_with_one_generated_image())
+        response: Final = gateway.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": chat_model,
+                "input": "draw a red circle",
+                "tools": [{"type": "image_generation", "model": IMAGE_TOOL_MODEL}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert len(provider.received()) == 1
+        assert float(response.headers["x-litellm-response-cost-tool-usage"]) == pytest.approx(
+            IMAGE_TOOL_TEXT_INPUT_TOKENS * text_input_rate
+            + IMAGE_TOOL_IMAGE_INPUT_TOKENS * image_input_rate
+            + IMAGE_TOOL_IMAGE_OUTPUT_TOKENS * image_output_rate,
+            rel=1e-9,
+        ), response.headers

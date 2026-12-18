@@ -11,10 +11,10 @@ import re
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 from urllib.parse import urlparse
 
 import litellm
@@ -81,6 +81,12 @@ GOOGLE_IMPORT_ERROR_MESSAGE: Final = (
     "Google Cloud SDK not found. Install it with: pip install 'litellm[google]' or pip install google-cloud-aiplatform"
 )
 
+
+class GoogleProjectNotResolvedError(ValueError):
+    def __init__(self, message: str = "Could not resolve project_id") -> None:
+        super().__init__(message)
+
+
 if TYPE_CHECKING:
     from google.auth.credentials import Credentials as GoogleCredentialsObject
     from google.auth.credentials import TokenState
@@ -104,6 +110,7 @@ class _VertexCredentialsObject(Protocol):
 
 
 _VertexCredentialCacheKey = tuple[str | None, str | None]
+_HeaderValue = TypeVar("_HeaderValue")
 _KEY_FILE_VERSION_SEPARATOR: Final = "\0"
 
 
@@ -157,7 +164,7 @@ class VertexBase:
         self._async_refresh_locks: dict[_VertexCredentialCacheKey, asyncio.Lock] = {}
         self._async_refresh_lock_refcounts: dict[_VertexCredentialCacheKey, int] = {}
         # Tracks in-flight background refresh tasks to avoid duplicate refreshes.
-        self._background_refresh_tasks: dict[_VertexCredentialCacheKey, asyncio.Task] = {}
+        self._background_refresh_tasks: dict[_VertexCredentialCacheKey, asyncio.Task[None]] = {}
         self._sync_token_flights: weakref.WeakValueDictionary[_VertexCredentialCacheKey, Future[tuple[str, str]]] = (
             weakref.WeakValueDictionary()
         )
@@ -167,9 +174,11 @@ class VertexBase:
         self._unkeyable_credentials_refresh_lock: Final = threading.RLock()
 
     @staticmethod
-    def get_vertex_region(vertex_region: str | None, model: str) -> str:
+    def get_vertex_region(vertex_region: str | None, model: str | None) -> str:
         import litellm
 
+        if model is None:
+            return vertex_region or "us-central1"
         # Try to get supported_regions directly from model_cost
         # Check both with and without vertex_ai/ prefix
         model_key: Final = f"vertex_ai/{model}" if not model.startswith("vertex_ai/") else model
@@ -227,7 +236,7 @@ class VertexBase:
         self.refresh_auth(creds)
 
         if not project_id:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         if not isinstance(project_id, str):
             raise TypeError(f"Expected project_id to be a str but got {type(project_id)}")
@@ -283,7 +292,9 @@ class VertexBase:
             )
 
     # Google Auth Helpers -- extracted for mocking purposes in tests
-    def _credentials_from_identity_pool(self, json_obj, scopes) -> _VertexCredentialsObject:
+    def _credentials_from_identity_pool(
+        self, json_obj: Mapping[str, object], scopes: Sequence[str]
+    ) -> _VertexCredentialsObject:
         try:
             from google.auth import identity_pool
         except ImportError:
@@ -294,7 +305,9 @@ class VertexBase:
             creds = creds.with_scopes(scopes)
         return creds
 
-    def _credentials_from_pluggable(self, json_obj, scopes) -> _VertexCredentialsObject:
+    def _credentials_from_pluggable(
+        self, json_obj: Mapping[str, object], scopes: Sequence[str]
+    ) -> _VertexCredentialsObject:
         try:
             from google.auth import pluggable
         except ImportError:
@@ -305,7 +318,9 @@ class VertexBase:
             creds = creds.with_scopes(scopes)
         return creds
 
-    def _credentials_from_identity_pool_with_aws(self, json_obj, scopes) -> _VertexCredentialsObject:
+    def _credentials_from_identity_pool_with_aws(
+        self, json_obj: Mapping[str, object], scopes: Sequence[str]
+    ) -> _VertexCredentialsObject:
         try:
             from google.auth import aws
         except ImportError:
@@ -316,7 +331,9 @@ class VertexBase:
             creds = creds.with_scopes(scopes)
         return creds
 
-    def _credentials_from_authorized_user(self, json_obj, scopes) -> _VertexCredentialsObject:
+    def _credentials_from_authorized_user(
+        self, json_obj: Mapping[str, object], scopes: Sequence[str]
+    ) -> _VertexCredentialsObject:
         try:
             import google.oauth2.credentials
         except ImportError:
@@ -324,7 +341,9 @@ class VertexBase:
 
         return google.oauth2.credentials.Credentials.from_authorized_user_info(json_obj, scopes=scopes)
 
-    def _credentials_from_service_account(self, json_obj, scopes) -> _VertexCredentialsObject:
+    def _credentials_from_service_account(
+        self, json_obj: Mapping[str, object], scopes: Sequence[str]
+    ) -> _VertexCredentialsObject:
         try:
             import google.oauth2.service_account
         except ImportError:
@@ -332,7 +351,7 @@ class VertexBase:
 
         return google.oauth2.service_account.Credentials.from_service_account_info(json_obj, scopes=scopes)
 
-    def _credentials_from_default_auth(self, scopes) -> tuple[_VertexCredentialsObject, str | None]:
+    def _credentials_from_default_auth(self, scopes: Sequence[str]) -> tuple[_VertexCredentialsObject, str | None]:
         try:
             import google.auth as google_auth
         except ImportError:
@@ -1043,7 +1062,7 @@ class VertexBase:
                     f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                 )
             if project_id is None:
-                raise ValueError("Could not resolve project_id")
+                raise GoogleProjectNotResolvedError()
 
             return _credentials.token, project_id
         except Exception as retry_error:
@@ -1163,7 +1182,7 @@ class VertexBase:
             )
 
         if project_id is None:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         return _credentials.token, project_id
 
@@ -1234,7 +1253,7 @@ class VertexBase:
 
                 if token_state == TokenState.STALE:
                     if project_id is None:
-                        raise ValueError("Could not resolve project_id")
+                        raise GoogleProjectNotResolvedError()
                     current_token: Final = _credentials.token
                     if current_token is None or not isinstance(current_token, str):
                         # Token is malformed despite STALE state — block on a full
@@ -1279,7 +1298,7 @@ class VertexBase:
                         f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                     )
                 if project_id is None:
-                    raise ValueError("Could not resolve project_id")
+                    raise GoogleProjectNotResolvedError()
 
                 return _credentials.token, project_id
         finally:
@@ -1312,8 +1331,10 @@ class VertexBase:
     ) -> tuple[str, str]:
         return await self._ensure_access_token_async(credentials, project_id, custom_llm_provider)
 
-    def set_headers(self, auth_header: str | None, extra_headers: dict | None) -> dict:
-        headers: Final = {
+    def set_headers(
+        self, auth_header: str | None, extra_headers: Mapping[str, _HeaderValue] | None
+    ) -> dict[str, _HeaderValue | str]:
+        headers: Final[dict[str, _HeaderValue | str]] = {
             "Content-Type": "application/json",
         }
         if auth_header is not None:

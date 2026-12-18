@@ -1160,7 +1160,7 @@ def test_anthropic_on_bedrock_registers_the_edge_as_its_runtime_endpoint(model: 
 
 @pytest.mark.parametrize("params", [
     LiteLLMParamsBody(model="bedrock/amazon.titan-embed-text-v2:0"),
-    LiteLLMParamsBody(model="bedrock/amazon.nova-canvas-v1:0"),
+    LiteLLMParamsBody(model="bedrock/stability.stable-image-core-v1:1"),
     LiteLLMParamsBody(model="bedrock/amazon.nova-sonic-v1:0"),
     LiteLLMParamsBody(model="bedrock/arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"),
     LiteLLMParamsBody(model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", aws_role_name="arn:aws:iam::1:role/x"),

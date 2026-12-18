@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.logging_utils import (
     _set_duration_in_model_call_details,
     _truncate_base64_in_string,
     format_base64_size,
+    truncate_base64_data_uris_in_messages,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
@@ -29,11 +30,18 @@ from litellm import(
     TextChoices,
     TextCompletionResponse,
 )
-from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
+from litellm.constants import BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS, LOGGING_WORKER_MAX_TIME_PER_COROUTINE
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.types.llms.anthropic import (
+    AnthropicContentParamSource,
+    AnthropicMessagesDocumentParam,
+    AnthropicMessagesImageParam,
+    AnthropicMessagesTextParam,
+    AnthropicMessagesUserMessageParam,
+)
 from litellm.types.llms.openai import AllMessageValues
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from typing import Final
+from typing import Final, Literal
 
 
 class TestSetDurationInModelCallDetails:
@@ -213,6 +221,153 @@ class TestTruncateBase64InMessages:
         result = truncate_base64_in_messages(messages)
         assert result[0]["content"][0]["image_url"]["url"] == f"data:image/png;base64,{short}"
 
+    @pytest.mark.parametrize(
+        ("block_type", "media_type"), [("image", "image/png"), ("document", "application/pdf")]
+    )
+    def test_anthropic_base64_source_data_is_replaced_by_a_size_placeholder(
+        self, block_type: Literal["image", "document"], media_type: str
+    ):
+        payload: Final = "M" * 4_000
+        messages: Final = _anthropic_source_messages(payload, block_type, media_type)
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"][1] == {
+            "type": block_type,
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": f"[base64_data truncated: {format_base64_size(len(payload))}]",
+            },
+        }
+        assert messages[0]["content"][1]["source"]["data"] == payload
+
+    def test_short_anthropic_base64_source_data_is_kept(self):
+        messages: Final = _anthropic_source_messages("AAAA", "image", "image/png")
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_outside_a_base64_source_is_kept(self):
+        messages: Final = [{"role": "user", "content": [{"type": "json", "data": "N" * 4_000}]}]
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_input_audio_data_is_replaced_by_a_size_placeholder_in_every_audio_part(self):
+        first: Final = "R" * 4_000
+        second: Final = "S" * 6_000
+        messages: Final = _input_audio_messages(first, second)
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"] == [
+            {"type": "text", "text": "transcribe"},
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": f"[base64_data truncated: {format_base64_size(len(first))}]",
+                    "format": "wav",
+                },
+            },
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": f"[base64_data truncated: {format_base64_size(len(second))}]",
+                    "format": "wav",
+                },
+            },
+        ]
+        assert messages == _input_audio_messages(first, second)
+
+    def test_short_input_audio_data_is_kept(self):
+        messages: Final = _input_audio_messages("AAAA")
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_under_a_key_other_than_input_audio_is_kept(self):
+        messages: Final = [
+            {"role": "user", "content": [{"type": "input_audio", "transcript": {"data": "T" * 4_000, "format": "wav"}}]}
+        ]
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_uri_inside_input_audio_data_keeps_its_media_type(self):
+        payload: Final = "W" * 3000
+        messages: Final = _input_audio_messages(f"data:audio/wav;base64,{payload}")
+        expected: Final = f"data:audio/wav;base64,[base64_data truncated: {format_base64_size(len(payload))}]"
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == expected
+        assert truncate_base64_data_uris_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == expected
+
+    def test_short_data_uri_inside_input_audio_data_is_kept(self):
+        clip: Final = "data:audio/wav;base64," + "X" * 60
+        messages: Final = _input_audio_messages(clip)
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == clip
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://files.example.com/clips/" + "segment/" * 20 + "meeting.wav",
+            "the caller said hello and then asked about the weather " * 4,
+            "é" * 200,
+        ],
+    )
+    def test_long_input_audio_data_that_is_not_base64_is_kept(self, value: str):
+        messages: Final = _input_audio_messages(value)
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == value
+
+    def test_line_wrapped_and_url_safe_input_audio_data_is_replaced(self):
+        clip: Final = ("Zm9v-_Jh" * 9 + "\r\n") * 40
+
+        assert truncate_base64_in_messages(_input_audio_messages(clip))[0]["content"][1]["input_audio"]["data"] == (
+            f"[base64_data truncated: {format_base64_size(len(clip))}]"
+        )
+
+    def test_data_uri_only_truncation_keeps_input_audio_data_whole(self):
+        messages: Final = _input_audio_messages("U" * 4_000)
+
+        assert truncate_base64_data_uris_in_messages(messages) == messages
+
+    def test_data_uri_string_directly_inside_a_list_is_truncated(self):
+        payload: Final = "Q" * 4_000
+        messages: Final = [{"role": "user", "content": ["describe", f"data:image/png;base64,{payload}"]}]
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"] == [
+            "describe",
+            f"data:image/png;base64,[base64_data truncated: {format_base64_size(len(payload))}]",
+        ]
+
+
+def _input_audio_messages(*clips: str) -> list[dict[str, object]]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "transcribe"},
+                *({"type": "input_audio", "input_audio": {"data": clip, "format": "wav"}} for clip in clips),
+            ],
+        }
+    ]
+
+
+def _anthropic_source_messages(
+    payload: str, block_type: Literal["image", "document"], media_type: str
+) -> list[AnthropicMessagesUserMessageParam]:
+    source: Final = AnthropicContentParamSource(type="base64", media_type=media_type, data=payload)
+    block: Final = (
+        AnthropicMessagesImageParam(type="image", source=source)
+        if block_type == "image"
+        else AnthropicMessagesDocumentParam(type="document", source=source)
+    )
+    return [
+        AnthropicMessagesUserMessageParam(
+            role="user", content=[AnthropicMessagesTextParam(type="text", text="describe"), block]
+        )
+    ]
+
 
 # ---------------------------------------------------------------------------
 # truncate_base64_in_messages_async
@@ -359,6 +514,29 @@ class TestTruncateBase64InMessagesAsync:
         assert result == messages
         assert result is not messages
         assert scan_threads == []
+
+    def test_large_anthropic_base64_source_is_truncated_on_the_inline_copy(self):
+        payload: Final = "O" * BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS
+        messages: Final = _anthropic_source_messages(payload, "image", "image/png")
+
+        result: Final = _run_without_yielding(truncate_base64_in_messages_async(messages))
+
+        assert result == truncate_base64_in_messages(messages)
+        assert result[0]["content"][1]["source"]["data"] == (
+            f"[base64_data truncated: {format_base64_size(len(payload))}]"
+        )
+
+    def test_large_input_audio_is_truncated_on_the_inline_copy(self):
+        clip: Final = "V" * BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS
+        messages: Final = _input_audio_messages(clip)
+
+        result: Final = _run_without_yielding(truncate_base64_in_messages_async(messages))
+
+        assert result == truncate_base64_in_messages(messages)
+        assert result[0]["content"][1]["input_audio"] == {
+            "data": f"[base64_data truncated: {format_base64_size(len(clip))}]",
+            "format": "wav",
+        }
 
     @pytest.mark.asyncio
     async def test_long_plain_text_history_is_copied_off_the_event_loop(

@@ -5,7 +5,7 @@ import {
 } from "@/components/UsagePage/dailyActivityApi";
 
 interface Options {
-  fetch: () => Promise<DailyActivityAggregatedResponse>;
+  fetch: (signal: AbortSignal) => Promise<DailyActivityAggregatedResponse>;
   enabled: boolean;
   deps: readonly unknown[];
 }
@@ -52,10 +52,11 @@ export function useAggregatedDailyActivity({ fetch, enabled, deps }: Options): R
     if (!enabled) return;
 
     const requestId = ++requestIdRef.current;
+    const controller = new AbortController();
     const isStale = () => requestIdRef.current !== requestId;
 
     fetchRef
-      .current()
+      .current(controller.signal)
       .then((response) => {
         if (isStale()) return;
         setSettled(settledFetch(depsKey, response, null));
@@ -69,6 +70,7 @@ export function useAggregatedDailyActivity({ fetch, enabled, deps }: Options): R
 
     return () => {
       requestIdRef.current++;
+      controller.abort();
     };
   }, [enabled, depsKey]);
 

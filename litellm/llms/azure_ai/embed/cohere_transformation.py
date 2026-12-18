@@ -9,6 +9,7 @@ Convers
 Docs - https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.types.llms.azure_ai import ImageEmbeddingInput, ImageEmbeddingRequest
@@ -29,7 +30,9 @@ class AzureAICohereConfig:
 
         return model
 
-    def _transform_request_image_embeddings(self, input: list[str], optional_params: dict) -> ImageEmbeddingRequest:
+    def _transform_request_image_embeddings(
+        self, input: list[str], optional_params: dict, model: str
+    ) -> ImageEmbeddingRequest:
         """
         Assume all str in list is base64 encoded string
         """
@@ -37,7 +40,7 @@ class AzureAICohereConfig:
         for i in input:
             embedding_input = ImageEmbeddingInput(image=i)
             image_input.append(embedding_input)
-        return ImageEmbeddingRequest(input=image_input, **optional_params)
+        return ImageEmbeddingRequest(input=image_input, model=model, **optional_params)
 
     def _transform_request(
         self, input: list[str], optional_params: dict, model: str
@@ -62,7 +65,7 @@ class AzureAICohereConfig:
 
         v1_embeddings_request: Final = EmbeddingCreateParams(input=filtered_input, model=model, **optional_params)
         image_embeddings_request: Final = self._transform_request_image_embeddings(
-            input=image_embeddings, optional_params=optional_params
+            input=image_embeddings, optional_params=optional_params, model=model
         )
 
         return image_embeddings_request, v1_embeddings_request, image_embedding_idx
@@ -76,7 +79,7 @@ class AzureAICohereConfig:
         return self._transform_request(input, optional_params, model)
 
     def _transform_response(self, response: EmbeddingResponse) -> EmbeddingResponse:
-        additional_headers: Final[dict | None] = response.hidden_params.get("additional_headers")
+        additional_headers: Final[Mapping[str, object] | None] = response.hidden_params.get("additional_headers")
         if additional_headers:
             # CALCULATE USAGE
             input_tokens: Final[str | None] = additional_headers.get("llm_provider-num_tokens")

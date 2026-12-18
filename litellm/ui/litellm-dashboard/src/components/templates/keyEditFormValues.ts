@@ -30,6 +30,7 @@ export interface KeyEditFormValues {
   key_alias?: string;
   models?: string[];
   allowed_routes?: string;
+  allowed_ips?: string;
   max_budget?: number | string | null;
   soft_budget?: number | string | null;
   max_budget_alert_emails?: BudgetAlertRow[];
@@ -42,8 +43,6 @@ export interface KeyEditFormValues {
   throttle_on_budget_exceeded?: boolean;
   enable_prompt_caching?: boolean;
   max_parallel_requests?: number | string | null;
-  model_tpm_limit?: string;
-  model_rpm_limit?: string;
   default_estimated_output_tokens?: number | string | null;
   default_estimated_output_tokens_per_model?: string;
   guardrails?: string[];
@@ -80,6 +79,7 @@ export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => 
   models: keyData.models,
   allowed_routes:
     Array.isArray(keyData.allowed_routes) && keyData.allowed_routes.length > 0 ? keyData.allowed_routes.join(", ") : "",
+  allowed_ips: keyData.allowed_ips?.join(", ") ?? "",
   max_budget: keyData.max_budget,
   soft_budget:
     (keyData.litellm_budget_table as { soft_budget?: number | null } | null | undefined)?.soft_budget ?? null,
@@ -93,8 +93,6 @@ export const toKeyEditFormValues = (keyData: KeyResponse): KeyEditFormValues => 
   throttle_on_budget_exceeded: Boolean(readMetadata(keyData, "throttle_on_budget_exceeded")),
   enable_prompt_caching: Boolean(readMetadata(keyData, "enable_prompt_caching")),
   max_parallel_requests: keyData.max_parallel_requests,
-  model_tpm_limit: (keyData as { model_tpm_limit?: string }).model_tpm_limit,
-  model_rpm_limit: (keyData as { model_rpm_limit?: string }).model_rpm_limit,
   ...(estimateFields(keyData.metadata as Record<string, unknown> | null | undefined) as {
     default_estimated_output_tokens?: number | string | null;
     default_estimated_output_tokens_per_model?: string;
@@ -136,6 +134,7 @@ export const keyEditFormSchema = z.object({
   key_alias: z.custom<string | undefined>().optional(),
   models: z.custom<string[] | undefined>().optional(),
   allowed_routes: z.custom<string | undefined>().optional(),
+  allowed_ips: z.string().optional(),
   max_budget: z.custom<number | string | null | undefined>().optional(),
   soft_budget: z.custom<number | string | null | undefined>().optional(),
   max_budget_alert_emails: budgetAlertRowsSchema((issue) =>
@@ -152,8 +151,6 @@ export const keyEditFormSchema = z.object({
   throttle_on_budget_exceeded: z.custom<boolean | undefined>().optional(),
   enable_prompt_caching: z.custom<boolean | undefined>().optional(),
   max_parallel_requests: z.custom<number | string | null | undefined>().optional(),
-  model_tpm_limit: z.custom<string | undefined>().optional(),
-  model_rpm_limit: z.custom<string | undefined>().optional(),
   default_estimated_output_tokens: z
     .custom<number | string | null | undefined>()
     .refine(estimateChecks.positive.isValid, { error: () => i18n.t(estimateChecks.positive.messageKey) })
@@ -189,15 +186,23 @@ export const keyEditFormSchema = z.object({
 export interface MountedFieldGates {
   canViewPolicies: boolean;
   canViewPrompts: boolean;
+  allowedIpsChanged?: boolean;
 }
 
 export const toSubmittedValues = (
   values: KeyEditFormValues,
-  { canViewPolicies, canViewPrompts }: MountedFieldGates,
+  { canViewPolicies, canViewPrompts, allowedIpsChanged }: MountedFieldGates,
 ): Record<string, unknown> => ({
   key_alias: values.key_alias,
   models: values.models,
   allowed_routes: values.allowed_routes,
+  ...(allowedIpsChanged &&
+    values.allowed_ips !== undefined && {
+      allowed_ips: values.allowed_ips
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean),
+    }),
   max_budget: values.max_budget,
   soft_budget: values.soft_budget,
   max_budget_alert_emails: values.max_budget_alert_emails,
@@ -210,8 +215,6 @@ export const toSubmittedValues = (
   throttle_on_budget_exceeded: values.throttle_on_budget_exceeded,
   enable_prompt_caching: values.enable_prompt_caching,
   max_parallel_requests: values.max_parallel_requests,
-  model_tpm_limit: values.model_tpm_limit,
-  model_rpm_limit: values.model_rpm_limit,
   default_estimated_output_tokens: values.default_estimated_output_tokens,
   default_estimated_output_tokens_per_model: values.default_estimated_output_tokens_per_model,
   guardrails: values.guardrails,

@@ -29,7 +29,7 @@ from litellm.proxy.hooks.sensitive_data_routing import (
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import NativeRedisBreaker, NativeRedisClient
+from litellm.rust_bridge._rust import RedisBreaker, RedisClient
 
 
 class MockInternalUsageCache:
@@ -927,9 +927,9 @@ class TestPreCallHookDeferredRouting:
 async def test_an_open_circuit_breaker_keeps_session_routing_in_memory_without_a_warning(caplog):
     redis_kwargs = {"host": f"open-breaker-{uuid.uuid4()}.invalid", "port": 1, "socket_timeout": 0.2}
     breaker = RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
-    opened = NativeRedisBreaker.shared(redis_kwargs, breaker)
-    opened.failed(False)
-    client = NativeRedisClient.connect(
+    opened = RedisBreaker.for_server(redis_kwargs, breaker)
+    opened.record_failure(False)
+    client = RedisClient.connect(
         RedisStoreSettings(redis_kwargs=redis_kwargs, namespace=None, default_ttl=60, breaker=breaker)
     )
     handler = PROXY_SensitiveDataRoutingHandler(
