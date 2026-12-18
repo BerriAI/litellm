@@ -250,7 +250,7 @@ def get_key_models(
 
 
 _ACCESS_GROUPS: Final = TypeAdapter(list[object])
-_DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP: Final = 32
+_DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP: Final = 16
 
 
 def _deployments_named_any_of(registry: RouterRegistry, names: frozenset[str]) -> Iterable[object]:
