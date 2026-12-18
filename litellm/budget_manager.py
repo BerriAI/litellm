@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from itertools import chain
+from itertools import chain, starmap
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -29,6 +29,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import ModelResponse
 
 _BUDGET_SERVER_REPLY: Final = TypeAdapter(object)
+_MEDIA_SOURCE_KEYS: Final = frozenset({"url", "image_url", "file_data", "data"})
 
 
 def _is_plain_text(message: Mapping[str, object]) -> bool:
@@ -39,15 +40,21 @@ def _text(message: Mapping[str, object]) -> str:
     return str(message.get("content"))
 
 
-def _mentions_remote_url(value: object) -> bool:
+def _is_remote_source(key: str, value: object) -> bool:
     if isinstance(value, str):
-        return value.startswith(("http://", "https://"))
+        return key in _MEDIA_SOURCE_KEYS and value.startswith(("http://", "https://"))
+    return _has_remote_source(value)
+
+
+def _has_remote_source(value: object) -> bool:
     mapping: Final = as_str_mapping(value)
-    return any(map(_mentions_remote_url, mapping.values() if mapping is not None else as_object_list(value) or ()))
+    if mapping is None:
+        return any(map(_has_remote_source, as_object_list(value) or ()))
+    return any(starmap(_is_remote_source, mapping.items()))
 
 
 def _is_local_media(block: object) -> bool:
-    return (as_str_mapping(block) or {}).get("type") != "text" and not _mentions_remote_url(block)
+    return (as_str_mapping(block) or {}).get("type") != "text" and not _has_remote_source(block)
 
 
 def _local_media(message: Mapping[str, object]) -> Sequence[object]:

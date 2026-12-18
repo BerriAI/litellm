@@ -172,13 +172,13 @@ def test_projected_cost_of_messages_from_a_generator_matches_the_same_messages_i
     assert generated == listed > _CURRENT_COST
 
 
-def _file_message(file_data: str) -> list[AllMessageValues]:
+def _file_message(file_data: str, filename: str = "image.png") -> list[AllMessageValues]:
     return [
         {
             "role": "user",
             "content": [
                 {"type": "text", "text": "Describe the image."},
-                {"type": "file", "file": {"file_data": file_data}},
+                {"type": "file", "file": {"file_data": file_data, "filename": filename}},
             ],
         }
     ]
@@ -189,5 +189,17 @@ def test_projected_cost_grows_with_the_size_of_an_image_sent_as_inline_file_data
 ) -> None:
     small: Final = manager.projected_cost(model=_MODEL, messages=_file_message(_inline_png(64)), user="reader")
     large: Final = manager.projected_cost(model=_MODEL, messages=_file_message(_inline_png(2048)), user="reader")
+
+    assert large > small > _CURRENT_COST
+
+
+def test_projected_cost_sizes_an_inline_file_whose_filename_is_a_url(manager: litellm.BudgetManager) -> None:
+    filename: Final = "https://example.com/image.png"
+    small: Final = manager.projected_cost(
+        model=_MODEL, messages=_file_message(_inline_png(64), filename), user="reader"
+    )
+    large: Final = manager.projected_cost(
+        model=_MODEL, messages=_file_message(_inline_png(2048), filename), user="reader"
+    )
 
     assert large > small > _CURRENT_COST
