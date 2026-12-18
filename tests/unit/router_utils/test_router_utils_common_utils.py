@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     PROVIDER_SCOPED_CREDENTIAL_PARAMS,
     warn_on_provider_credential_mismatch,
 )
+from litellm.litellm_core_utils.secret_redaction import redact_internal_details
 from litellm.types.router import Deployment, FallbackSkipReason, LiteLLM_Params, ModelInfo, SkippedFallbackTarget
 from litellm.types.utils import ProviderSpecificModelInfo
 
@@ -619,6 +620,22 @@ class TestTruncateFallbackErrorDetail:
         output volume that starves the process."""
         assert len(truncate_fallback_error_detail("x" * 1_000_000)) < 3_000
 
+    def test_a_truncated_traceback_keeps_its_final_exception_line(self) -> None:
+        frames: Final = "".join(f'  File "/srv/app/step_{index}.py", line {index}, in run\n    step()\n' for index in range(200))
+        detail: Final = f"OpenAIException - Traceback (most recent call last):\n{frames}RuntimeError: backend crashed\nmore"
+
+        truncated: Final = truncate_fallback_error_detail(detail)
+
+        assert truncated.startswith("OpenAIException - Traceback (most recent call last):\n")
+        assert truncated.endswith("\nRuntimeError: backend crashed")
+        assert len(truncated) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
+
+    def test_a_huge_final_exception_line_stays_bounded(self) -> None:
+        frames: Final = "  frame\n" * 500
+        detail: Final = f"Traceback (most recent call last):\n{frames}RuntimeError: {'y' * 1_000_000}"
+
+        assert len(truncate_fallback_error_detail(detail)) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
+
 
 def test_format_fallback_outcome_reports_unauthorized_skips_without_failure_detail() -> None:
     message: Final = format_fallback_outcome_message(
@@ -646,6 +663,26 @@ def test_format_fallback_outcome_separates_attempted_failures_from_skipped_targe
     assert "Fallback to dead-allowed also failed: boom" in message
     assert "Fallback to restricted-model was skipped because the caller is not authorized" in message
     assert "restricted-model" not in failed_sentence
+
+
+def test_skipped_fallback_note_survives_a_truncated_fallback_traceback_in_the_client_message() -> None:
+    frames: Final = "".join(f'  File "/srv/app/step_{index}.py", line {index}, in run\n    step()\n' for index in range(200))
+    fallback_detail: Final = truncate_fallback_error_detail(
+        f"Traceback (most recent call last):\n{frames}ValueError: boom"
+    )
+    note: Final = format_fallback_outcome_message(
+        "primary",
+        ("restricted-model", "dead-allowed"),
+        fallback_detail,
+        skipped=(SkippedFallbackTarget("restricted-model", FallbackSkipReason.NOT_AUTHORIZED),),
+    )
+
+    client_message: Final = redact_internal_details(f"upstream failed{note}")
+
+    assert "Fallback to restricted-model was skipped because the caller is not authorized to call it." in client_message
+    assert client_message.endswith("Fallback to dead-allowed also failed: ValueError: boom")
+    assert "Traceback" not in client_message
+    assert "/srv/app" not in client_message
 
 
 def test_format_fallback_outcome_uses_plural_for_multiple_over_budget_skips() -> None:

@@ -12,11 +12,12 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_logger, verbose_router_logger
-from litellm.constants import ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
+from litellm.constants import ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS, ROUTER_OUTCOME_LEAD
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.secret_redaction import embedded_traceback_reason
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_structure
 from litellm.llms.sagemaker.common_utils import deployment_inference_component
 from litellm.secret_managers.main import str_to_bool
@@ -228,11 +229,16 @@ def truncate_fallback_error_detail(detail: str) -> str:
     """
     if len(detail) <= ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS:
         return detail
-    dropped: Final = len(detail) - ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
-    return f"{detail[:ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS]}... [truncated {dropped} characters]"
+    head: Final = detail[:ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS]
+    reason: Final = embedded_traceback_reason(detail)
+    if reason is None or reason in head:
+        return f"{head}... [truncated {len(detail) - len(head)} characters]"
+    shown_reason: Final = reason[: ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS // 2]
+    cut: Final = detail[: ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS - len(shown_reason)]
+    kept: Final = cut.rpartition("\n")[0] or cut
+    return f"{kept}\n  ... [truncated {len(detail) - len(kept)} characters]\n{shown_reason}"
 
 
-ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"
 FALLBACK_ALSO_FAILED: Final = " also failed: "
 
 
@@ -321,7 +327,7 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = attempted_failure + not_authorized_sentence + over_budget_sentence + rate_limited_sentence
+    sentences: Final = not_authorized_sentence + over_budget_sentence + rate_limited_sentence + attempted_failure
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 

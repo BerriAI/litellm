@@ -397,8 +397,8 @@ async def test_router_debug_names_both_the_failed_and_the_skipped_targets(
     assert host.deployments_called("acompletion") == ["a", "c"]
     assert str(raised.value) == (
         "litellm.RateLimitError: slow down\n\nLiteLLM: model group 'a' failed with the error above. "
-        "Fallback to c also failed: litellm.RateLimitError: slow down "
-        "Fallback to b was skipped because the caller is not authorized to call it."
+        "Fallback to b was skipped because the caller is not authorized to call it. "
+        "Fallback to c also failed: litellm.RateLimitError: slow down"
     )
     # The access check runs before the budget check; a skipped target is asked again in c's hop.
     assert seen == ["b", "c", "c", "b"]

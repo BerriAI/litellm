@@ -25,6 +25,10 @@ _MALFORMED_TOOLS: Final = (
     ["get_weather"],
     {"type": "function"},
     [{"type": "function", "function": {"name": "get_weather", "parameters": "object"}}],
+    [{"type": None, "function": {"name": "get_weather"}}],
+    [{"type": {"name": "function"}, "name": "get_weather"}],
+    [{"type": "function", "function": {"name": "get_weather", "parameters": {"properties": "city"}}}],
+    [{"name": "get_weather", "input_schema": {"type": "object", "properties": ["city"]}}],
 )
 
 
@@ -188,7 +192,16 @@ async def test_empty_and_json_string_schemas_reach_the_deployment(
     assert sent["tools"] is tools
 
 
-@pytest.mark.parametrize("tools", [(_GOOD_TOOL,), [{"type": "web_search", "function": None}]], ids=["tuple", "null"])
+@pytest.mark.parametrize(
+    "tools",
+    [
+        (_GOOD_TOOL,),
+        [{"type": "web_search", "function": None}],
+        [{"type": "function", "function": {"name": "get_weather", "parameters": {"properties": None}}}],
+        [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+    ],
+    ids=["tuple", "null", "null_properties", "untyped_messages_tool"],
+)
 @pytest.mark.asyncio
 async def test_tools_core_accepts_reach_the_deployment(tools: object) -> None:
     sent: Final = await async_pre_call_deployment_hook(dict(_proxy_request("keeps", tools=tools)), "acompletion")

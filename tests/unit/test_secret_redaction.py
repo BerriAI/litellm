@@ -216,6 +216,125 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "image https://example.com/home/cat.png returned 404",
+            "image https://example.com/home/cat.png returned 404",
+            id="url_path_kept",
+        ),
+        pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
+        pytest.param(
+            r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
+            r"engine crashed\n\tREDACTED RuntimeError",
+            id="server_path_after_escaped_tab_redacted",
+        ),
+        pytest.param(
+            r'{"detail": "boom\n/srv/app/main.py"}',
+            r'{"detail": "boom\nREDACTED"}',
+            id="server_path_after_escaped_newline_redacted",
+        ),
+    ],
+)
+def test_client_redaction_keeps_url_paths_and_scrubs_server_paths(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+_UPSTREAM_TRACEBACK: Final = """OpenAIException - Traceback (most recent call last):
+  File "/srv/model/server.py", line 88, in generate
+    output = model(**batch)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            _UPSTREAM_TRACEBACK,
+            "OpenAIException - torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
+            id="upstream_reason_kept",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "AttributeError: 'str' object has no attribute 'get'",
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'",
+            id="reason_already_in_the_message",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "RuntimeError: upstream said no\nsecond line of the reason",
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason",
+            id="multi_line_reason_already_in_the_message",
+        ),
+        pytest.param(
+            "OpenAIException - ValueError: unknown adapter, check the adapter field\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: unknown adapter",
+            "OpenAIException - ValueError: unknown adapter, check the adapter field",
+            id="reason_already_named_before_the_traceback",
+        ),
+        pytest.param(
+            "lookup failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "The above exception was the direct cause of the following exception:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "lookup failed RuntimeError: routing gave up",
+            id="chained_traceback_keeps_the_final_reason",
+        ),
+        pytest.param(
+            "first failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n"
+            "second failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "first failed KeyError: 'deployment'",
+            id="later_chain_does_not_replace_the_first_reason",
+        ),
+        pytest.param(
+            "litellm.BadRequestError: invalid request\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: invalid",
+            "litellm.BadRequestError: invalid request ValueError: invalid",
+            id="reason_text_inside_the_message_is_still_kept",
+        ),
+        pytest.param(
+            "upstream failed Traceback (most recent call last): see the log\nValueError: boom",
+            "upstream failed",
+            id="marker_line_that_is_not_a_python_traceback",
+        ),
+    ],
+)
+def test_client_redaction_drops_a_traceback_but_keeps_its_reason(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_an_mcp_authorization_token_is_redacted_by_its_key_name(monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     body: Final = '{"mcp_servers": [{"name": "docs", "authorization_token": "opaque-mcp-credential"}]}'

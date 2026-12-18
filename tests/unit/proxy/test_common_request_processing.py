@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.core_helpers import FinishEvidence, get_litellm_
 from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -82,7 +83,6 @@ from litellm.proxy.common_request_processing import (
     _ClientDisconnectedBeforeFirstChunk,
     _extract_error_from_sse_chunk,
     _get_cost_breakdown_from_logging_obj,
-    _has_attribute_error_in_chain,
     _override_openai_response_model,
     _parse_event_data_for_error,
     _sse_error_frames,
@@ -94,6 +94,7 @@ from litellm.proxy.common_request_processing import (
     is_azure_model_router_request,
     open_sse_before_first_byte,
     proxy_exception_from_http_exception,
+    proxy_exception_from_route_error,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
     serialize_http_exception_detail,
@@ -324,11 +325,6 @@ def _chat_image(uri: str) -> dict[str, object]:
     return {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]}]}
 
 
-def _chat_image_after_numbers(uri: str) -> dict[str, object]:
-    image_part: Final = {"type": "image_url", "image_url": {"url": uri}}
-    return {"messages": [{"role": "user", "content": [1, 2.5, True, None, image_part]}]}
-
-
 def _responses_image(uri: str) -> dict[str, object]:
     return {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": uri}]}]}
 
@@ -348,15 +344,22 @@ def _gemini_camel_case_image(uri: str) -> dict[str, object]:
     return {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "image/png", "fileUri": uri}}]}]}
 
 
+def _gemini_image_after_numbers(uri: str) -> dict[str, object]:
+    image_part: Final = {"file_data": {"mime_type": "image/png", "file_uri": uri}}
+    return {"contents": [{"role": "user", "parts": [1, 2.5, True, None, image_part]}]}
+
+
 _S3MediaRoute: TypeAlias = Literal["acompletion", "aresponses", "anthropic_messages", "agenerate_content"]
 _GEMINI_GENERATE_CONTENT_PATH: Final = "/v1beta/models/nova:generateContent"
 _S3_MEDIA_SURFACES: Final = (
     pytest.param("acompletion", "/v1/chat/completions", _chat_image, id="chat-completions"),
-    pytest.param("acompletion", "/v1/chat/completions", _chat_image_after_numbers, id="chat-completions-numbers-first"),
     pytest.param("aresponses", "/v1/responses", _responses_image, id="responses"),
     pytest.param("anthropic_messages", "/v1/messages", _anthropic_image, id="anthropic-messages"),
     pytest.param("agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_snake_case_image, id="gemini-snake-case"),
     pytest.param("agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_camel_case_image, id="gemini-camel-case"),
+    pytest.param(
+        "agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_image_after_numbers, id="gemini-numbers-first"
+    ),
 )
 
 
@@ -5243,53 +5246,6 @@ class TestDDSpanTaggerTagRequest:
         assert tags == {"litellm.key_alias": "my-prod-key", "litellm.requested_model": "gpt-4o"}
 
 
-class TestHasAttributeErrorInChain:
-    """Tests for _has_attribute_error_in_chain helper."""
-
-    def test_direct_attribute_error(self):
-        exc = AttributeError("'str' object has no attribute 'get'")
-        assert _has_attribute_error_in_chain(exc) is True
-
-    def test_no_attribute_error(self):
-        exc = ValueError("some other error")
-        assert _has_attribute_error_in_chain(exc) is False
-
-    def test_attribute_error_in_cause(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.__cause__ = inner
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_in_context(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.__context__ = inner
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_in_original_exception(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.original_exception = inner  # type: ignore
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_nested_two_levels(self):
-        """Simulates the real failure: AttributeError -> OpenAIException -> APIConnectionError."""
-        attr_err = AttributeError("'str' object has no attribute 'get'")
-        mid = Exception("OpenAIException wrapper")
-        mid.__context__ = attr_err
-        outer = Exception("APIConnectionError wrapper")
-        outer.__context__ = mid
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_depth_limit_prevents_infinite_loop(self):
-        """Ensure circular references don't cause infinite recursion."""
-        exc_a = RuntimeError("a")
-        exc_b = RuntimeError("b")
-        exc_a.__context__ = exc_b
-        exc_b.__context__ = exc_a  # circular
-        assert _has_attribute_error_in_chain(exc_a) is False
-
-
 _COMPACTION_ITEM: Final = {
     "type": "compaction",
     "encrypted_content": json.dumps({"type": "compaction", "content": "the cat is named Biscuit"}),
@@ -5527,41 +5483,43 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
 
-    async def test_attribute_error_answers_a_redacted_message_without_the_bug_report_notice(self) -> None:
+    async def test_attribute_error_answers_a_redacted_500_without_the_bug_report_notice(self) -> None:
         notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
         exc: Final = AttributeError(
             f"'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py\n{notice}"
         )
         proxy_exc: Final = await self._invoke(exc)
-        assert proxy_exc.code == "400"
-        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert "Invalid request format" not in proxy_exc.message
         assert "10.12.0.7" not in proxy_exc.message
         assert "/srv/app/handler.py" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
         assert ISSUE_URL_BASE not in proxy_exc.message
 
-    async def test_a_connection_error_caused_by_an_attribute_error_answers_400(self) -> None:
+    async def test_a_connection_error_caused_by_an_attribute_error_answers_500_without_retry(self) -> None:
         exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
         exc.__context__ = AttributeError("'str' object has no attribute 'get'")
         proxy_exc: Final = await self._invoke(exc)
-        assert proxy_exc.code == "400"
-        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
 
     async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
         exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
         exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
         proxy_exc: Final = await self._invoke(exc)
         assert proxy_exc.code == "429"
+        assert "x-should-retry" not in (proxy_exc.headers or {})
 
-    async def test_a_status_the_response_cannot_use_keeps_the_attribute_error_400(self) -> None:
+    async def test_a_status_the_response_cannot_use_answers_500_without_retry(self) -> None:
         class StringStatusError(Exception):
             status_code: Final = "429"
 
         exc: Final = StringStatusError("boom")
         exc.__context__ = AttributeError("'str' object has no attribute 'get'")
         proxy_exc: Final = await self._invoke(exc)
-        assert proxy_exc.code == "400"
-        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
 
     async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
         exc: Final = litellm.ContentPolicyViolationError(
@@ -20148,6 +20106,29 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_route_error_keeps_the_router_note_after_a_dropped_traceback_and_bug_report_notice(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
+    router_note: Final = format_fallback_outcome_message("gemini-bad-extra-body", None, "")
+    exc: Final = litellm.APIConnectionError(
+        message=(
+            "'list' object has no attribute 'get'\nTraceback (most recent call last):\n"
+            '  File "/srv/app/litellm/main.py", line 42, in completion\n'
+            "AttributeError: 'list' object has no attribute 'get'\n\n"
+            f"{notice}{router_note}"
+        ),
+        model="gemini-3.8-flash",
+        llm_provider="gemini",
+    )
+
+    mapped: Final = proxy_exception_from_route_error(exc)
+
+    assert mapped.message == f"litellm.APIConnectionError: 'list' object has no attribute 'get'{router_note}"
 
 
 @pytest.mark.parametrize(

@@ -215,16 +215,19 @@ def test_model_outside_the_router_with_a_router_default_param(
     assert error.get("message") == message, response.text
 
 
+_USER_CONFIG_MISTYPED: Final = "/chat/completions: Invalid type for 'user_config': expected an object, but got "
+
+
 @pytest.mark.parametrize(
     ("user_config", "message"),
     (
         pytest.param(None, None, id="null"),
         pytest.param(UNSET, None, id="missing"),
         pytest.param({}, "There are no healthy deployments for this model", id="empty-object"),
-        pytest.param("", "Invalid request format: 'str' object has no attribute 'items'", id="empty-string"),
-        pytest.param(7, "Invalid request format: 'int' object has no attribute 'items'", id="int"),
-        pytest.param([], "Invalid request format: 'list' object has no attribute 'items'", id="list"),
-        pytest.param("x" * 5000, "Invalid request format: 'str' object has no attribute 'items'", id="5kb-string"),
+        pytest.param("", f"{_USER_CONFIG_MISTYPED}a string instead.", id="empty-string"),
+        pytest.param(7, f"{_USER_CONFIG_MISTYPED}an integer instead.", id="int"),
+        pytest.param([], f"{_USER_CONFIG_MISTYPED}an array instead.", id="list"),
+        pytest.param("x" * 5000, f"{_USER_CONFIG_MISTYPED}a string instead.", id="5kb-string"),
     ),
 )
 def test_chat_user_config_shapes(rig: _Rig, user_config: object, message: str | None) -> None:

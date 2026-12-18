@@ -11,7 +11,7 @@ import sys
 from functools import lru_cache
 from typing import Final
 
-from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
+from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH, ROUTER_OUTCOME_LEAD
 from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
@@ -174,7 +174,9 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
     return value if redacted is None else redacted
 
 
-_UNIX_SYSTEM_PATH: Final = r"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+_UNIX_SYSTEM_PATH: Final = (
+    r"(?:(?<![\w.-])|(?<=\\[nrt]))/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+)
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
     r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b"
@@ -185,6 +187,45 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
+_CHAINED_EXCEPTION_LINKS: Final = (
+    "\n\nDuring handling of the above exception, another exception occurred:\n\n",
+    "\n\nThe above exception was the direct cause of the following exception:\n\n",
+)
+
+
+def _traceback_reason(traceback_text: str) -> str | None:
+    rest_of_marker_line, _, frames = traceback_text.partition("\n")
+    if rest_of_marker_line.strip():
+        return None
+    last_frames: Final = next(
+        (block for block in frames.split(_TRACEBACK_MARKER) if not block.endswith(_CHAINED_EXCEPTION_LINKS)), frames
+    )
+    return next((line.strip() for line in last_frames.split("\n") if line.strip() and not line[0].isspace()), None)
+
+
+def embedded_traceback_reason(value: str) -> str | None:
+    _, marker, traceback_text = value.partition(_TRACEBACK_MARKER)
+    return _traceback_reason(traceback_text) if marker else None
+
+
+def _already_names(kept: str, reason: str) -> bool:
+    message: Final = reason.partition(": ")[2] or reason
+    return reason in kept or any(line.endswith(message) for line in kept.splitlines())
+
+
+def _without_traceback(segment: str) -> str:
+    head, marker, traceback_text = segment.partition(_TRACEBACK_MARKER)
+    if not marker:
+        return segment
+    kept: Final = head.rstrip()
+    reason: Final = _traceback_reason(traceback_text)
+    if reason is None or _already_names(kept, reason):
+        return kept
+    return f"{kept} {reason}".lstrip()
+
+
+def strip_embedded_traceback(value: str) -> str:
+    return ROUTER_OUTCOME_LEAD.join(map(_without_traceback, value.split(ROUTER_OUTCOME_LEAD)))
 
 
 def _python_redact_internal_details(value: str) -> str:
@@ -195,10 +236,16 @@ def _python_redact_internal_details(value: str) -> str:
     return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
 
 
-def redact_internal_details(value: str) -> str:
+def _redact_internal_segment(segment: str) -> str:
+    without_traceback: Final = _without_traceback(segment)
     return diagnostics.run(
-        lambda native: native.redact_client_message(value), lambda: _python_redact_internal_details(value)
+        lambda native: native.redact_client_message(without_traceback),
+        lambda: _python_redact_internal_details(without_traceback),
     )
+
+
+def redact_internal_details(value: str) -> str:
+    return ROUTER_OUTCOME_LEAD.join(map(_redact_internal_segment, value.split(ROUTER_OUTCOME_LEAD)))
 
 
 def python_redact_structured_value(key: str | None, value: str) -> str:
