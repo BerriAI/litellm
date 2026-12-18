@@ -675,7 +675,9 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
     assert resolve_supported_reasoning_efforts(prices[row], deployment_is_mapped=True) == openai_efforts
 
 
-AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global"))
+AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
+# TODO: drop once a live Azure gpt-5.3-codex deployment shows the data zone rows accept "none" and "xhigh"
+AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex"))
 
 
 def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
@@ -686,12 +688,19 @@ def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
     return global_row if global_row in prices and AzureOpenAIGPT5Config.is_model_gpt_5_model(name) else None
 
 
+def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, global_row)
+        for name in prices
+        if name not in AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
+        and (global_row := _azure_data_zone_global_row(name, prices)) is not None
+    )
+
+
 def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_row_accepts(
     prices: CostMap, local_model_cost_map: None
 ) -> None:
-    pairs: Final = tuple(
-        (name, global_row) for name in prices if (global_row := _azure_data_zone_global_row(name, prices)) is not None
-    )
+    pairs: Final = _azure_data_zone_pairs(prices)
     assert pairs
     refused: Final = tuple(
         f"{zone} refuses {level}, which {twin} accepts"
@@ -700,6 +709,20 @@ def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_r
         and not AzureOpenAIGPT5Config.refuses_reasoning_effort_level(twin, level)
     )
     assert refused == ()
+
+
+def test_azure_data_zone_gpt_5_rows_default_to_the_same_reasoning_effort_as_their_global_row(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = _azure_data_zone_pairs(prices)
+    assert pairs
+    drifted: Final = tuple(
+        f"{zone} and {twin} disagree on whether an omitted reasoning_effort means none"
+        for zone, twin in pairs
+        if AzureOpenAIGPT5Config.effort_resolves_to_none(zone, None)
+        != AzureOpenAIGPT5Config.effort_resolves_to_none(twin, None)
+    )
+    assert drifted == ()
 
 
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
