@@ -1789,7 +1789,6 @@ def test_responses_over_anthropic_never_send_thinking_blocks_side_by_side_after_
     assert blocks[2] in _sent_assistant_content(route)
 
 
-
 @pytest.mark.parametrize(
     ("search_tools", "search_use"),
     [
@@ -1818,6 +1817,7 @@ def test_responses_over_anthropic_send_a_search_back_under_the_anthropic_search_
     )
 
     assert _sent_assistant_content(route) == [search_use, _SEARCH_RESULT, _WEATHER_USE]
+
 
 def _tool_search_stream(*events: Mapping[str, object]) -> httpx.Response:
     return httpx.Response(
@@ -2644,9 +2644,7 @@ def test_responses_report_auto_when_an_old_azure_api_version_dropped_the_choice(
                 "object": "chat.completion",
                 "created": 1,
                 "model": "gpt-4o",
-                "choices": [
-                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}
-                ],
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )
@@ -2730,3 +2728,104 @@ def test_responses_through_chat_keeps_reporting_a_choice_the_provider_received(r
     assert json.loads(route.calls[0].request.content)["tool_choice"]["type"] == "allowed_tools"
     assert response.tool_choice["type"] == "allowed_tools"
     assert list(response.tool_choice["tools"]) == _FLAT_ALLOWED_WEATHER["tools"]
+
+
+_DEFERRED_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_deferred",
+    "name": "web_search",
+    "input": {"query": "usd to php"},
+}
+_DEFERRED_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_deferred",
+    "content": [
+        {"type": "web_search_result", "url": "https://rates.example", "title": "Rates", "encrypted_content": "e"}
+    ],
+}
+_STAGE_ONE: Final = {"type": "tool_use", "id": "toolu_stage_one", "name": "exec_command", "input": {"cmd": "one"}}
+_STAGE_TWO: Final = {"type": "tool_use", "id": "toolu_stage_two", "name": "exec_command", "input": {"cmd": "two"}}
+_SEARCH_AND_EXEC_TOOLS: Final = [
+    {"type": "web_search"},
+    {
+        "type": "function",
+        "name": "exec_command",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+    },
+]
+
+
+def _search_beside_a_client_tool_then_its_result_a_response_later(stream: bool) -> tuple[httpx.Response, ...]:
+    if not stream:
+        return (
+            _anthropic_message(_DEFERRED_SEARCH, _STAGE_ONE),
+            _anthropic_message(_DEFERRED_SEARCH_RESULT, _STAGE_TWO),
+            _anthropic_message({"type": "text", "text": "56 pesos"}),
+        )
+    return (
+        _tool_search_stream(*_server_tool_use_events(0, _DEFERRED_SEARCH), *_streamed_tool_use(1, _STAGE_ONE)),
+        _tool_search_stream(
+            {"type": "content_block_start", "index": 0, "content_block": _DEFERRED_SEARCH_RESULT},
+            {"type": "content_block_stop", "index": 0},
+            *_streamed_tool_use(1, _STAGE_TWO),
+        ),
+        _tool_search_stream(
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "56 pesos"}},
+            {"type": "content_block_stop", "index": 0},
+        ),
+    )
+
+
+def _responses_output(stream: bool, input_items: Sequence[object]) -> list[BaseModel]:
+    response: Final = litellm.responses(
+        model=_MODEL, input=list(input_items), tools=_SEARCH_AND_EXEC_TOOLS, stream=stream, api_key="mock_api_key"
+    )
+    return list(tuple(response)[-1].response.output if stream else response.output)
+
+
+def _with_function_outputs(output: Sequence[BaseModel]) -> list[object]:
+    return [
+        *(item.model_dump(exclude_none=True) for item in output),
+        *(
+            {"type": "function_call_output", "call_id": item.call_id, "output": "done"}
+            for item in output
+            if item.type == "function_call"
+        ),
+    ]
+
+
+def _server_tool_uses_without_a_result(sent: Mapping[str, object]) -> list[str]:
+    blocks: Final = [
+        block
+        for message in sent["messages"]
+        if isinstance(message["content"], list)
+        for block in message["content"]
+        if isinstance(block, dict)
+    ]
+    result_ids: Final = {block.get("tool_use_id") for block in blocks if block["type"].endswith("_tool_result")}
+    return [block["id"] for block in blocks if block["type"] == "server_tool_use" and block["id"] not in result_ids]
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_search_result_arriving_a_response_after_its_search_completes_the_search_and_replays_without_it_pending(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=_search_beside_a_client_tool_then_its_result_a_response_later(stream)
+    )
+    first_input: Final = [{"role": "user", "content": "Search the rate and run both stages."}]
+
+    first_output: Final = _responses_output(stream, first_input)
+    second_input: Final = [*first_input, *_with_function_outputs(first_output)]
+    second_output: Final = _responses_output(stream, second_input)
+    _responses_output(stream, [*second_input, *_with_function_outputs(second_output)])
+
+    assert _search_calls(first_output) == [("web_search_call", "in_progress", "usd to php")]
+    assert [(item.id, *_search_calls([item])) for item in second_output if item.type == "web_search_call"] == [
+        ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
+    ], "the result-only response must finish the search it answers, under the same id and query"
+    assert _server_tool_uses_without_a_result(_sent(route)) == [], (
+        "Anthropic rejects a replayed server_tool_use that has no result"
+    )

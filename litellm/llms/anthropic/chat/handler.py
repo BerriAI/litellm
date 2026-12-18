@@ -1055,7 +1055,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,

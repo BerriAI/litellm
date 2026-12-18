@@ -95,7 +95,7 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation
+from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, with_requested_web_search_action
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -769,10 +769,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _web_search_events(self, call_id: str, web_search_call: object) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
         from openai.types.responses import ResponseFunctionWebSearch
 
-        item: Final = (
+        item: Final = with_requested_web_search_action(
             web_search_call
             if isinstance(web_search_call, ResponseFunctionWebSearch)
-            else ResponseFunctionWebSearch.model_validate(web_search_call)
+            else ResponseFunctionWebSearch.model_validate(web_search_call),
+            self.request_input,
         )
         output_index: Final = self._get_or_assign_tool_output_index(call_id)
         progress_events: Final = (

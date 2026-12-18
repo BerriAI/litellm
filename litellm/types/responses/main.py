@@ -114,6 +114,34 @@ def build_web_search_call(
     )
 
 
+def _requested_web_search_action(request_input: object, call_id: str) -> Action | None:
+    items: Final = request_input if isinstance(request_input, Sequence) and not isinstance(request_input, str) else ()
+    for item in items:
+        if isinstance(item, Mapping) and item.get("type") == "web_search_call" and item.get("id") == call_id:
+            try:
+                return ResponseFunctionWebSearch.model_validate(item).action
+            except ValidationError:
+                continue
+    return None
+
+
+def with_requested_web_search_action(
+    call: ResponseFunctionWebSearch, request_input: object
+) -> ResponseFunctionWebSearch:
+    """
+    Anthropic can return a hosted search's result one response after its
+    ``server_tool_use``, so the call built from that result alone has no query or
+    url. The request replays the earlier ``web_search_call``, which still has them.
+    """
+    match call.action, _requested_web_search_action(request_input, call.id):
+        case ActionSearch(query="") as action, ActionSearch(query=query, queries=queries) if query:
+            return call.model_copy(update={"action": action.model_copy(update={"query": query, "queries": queries})})
+        case ActionOpenPage(url=None) as action, ActionOpenPage(url=str() as url):
+            return call.model_copy(update={"action": action.model_copy(update={"url": url})})
+        case _:
+            return call
+
+
 def web_search_call_tool_id(call_id: str) -> str | None:
     tool_id: Final = call_id.removeprefix(WEB_SEARCH_CALL_ID_PREFIX)
     return None if tool_id == call_id else tool_id

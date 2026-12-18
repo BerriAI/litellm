@@ -174,6 +174,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
+    with_requested_web_search_action,
 )
 from litellm.types.utils import (
     ChatCompletionAnnotation,
@@ -807,6 +808,23 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
 
 def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") == "web_search_call" and input_item.get("status") == "in_progress"
+
+
+def _without_superseded_hosted_searches(
+    input_items: Sequence[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    """
+    Anthropic can return a hosted search's result one response after the search
+    itself, so the client holds the ``in_progress`` call and its finished copy under
+    one id. Replaying the first as a pending ``server_tool_use`` leaves it without a
+    result, which Anthropic rejects.
+    """
+    finished_ids: Final = frozenset(
+        item.get("id")
+        for item in input_items
+        if item.get("type") == "web_search_call" and item.get("status") != "in_progress"
+    )
+    return tuple(item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in finished_ids))
 
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
@@ -2183,7 +2201,7 @@ class LiteLLMCompletionResponsesConfig:
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
-            for _input in _without_paused_turn_thinking(input):
+            for _input in _without_superseded_hosted_searches(_without_paused_turn_thinking(input)):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -4175,7 +4193,8 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
         )
         responses_output.extend(
-            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
+            with_requested_web_search_action(call, request_input)
+            for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
