@@ -3,7 +3,7 @@
 //! redaction of guardrail records, vector store results and error text when prompts are not
 //! stored in full.
 
-use litellm_python_compat::Value;
+use litellm_python_compat::{Value, json};
 
 use crate::SpendLogRowBuilder;
 use crate::compaction::{compaction_entries_summary, is_compaction_item, with_compaction_summary};
@@ -205,7 +205,9 @@ impl SpendLogRowBuilder {
                 let redacted = map_nested_error_strings(
                     provider_fields,
                     PROMPT_BEARING_PROVIDER_ERROR_KEYS,
-                    &redact_prompt_leaks_in_error_string,
+                    &|content| {
+                        redact_prompt_leaks_in_error_string(&redact_json_prompt_string(content))
+                    },
                 );
                 sanitized.set("provider_specific_fields", redacted);
             }
@@ -426,6 +428,26 @@ pub(crate) const PROMPT_BEARING_PROVIDER_ERROR_KEYS: &[&str] = &[
     "content",
 ];
 
+/// `_redact_json_prompt_string(value)`: a string holding a JSON object or array, such as a raw
+/// upstream error body, stored with every prompt-bearing key inside it redacted.
+fn redact_json_prompt_string(value: &str) -> String {
+    if !value.trim().starts_with(['{', '[']) {
+        return value.to_owned();
+    }
+    let Ok(parsed @ (Value::Dict(_) | Value::List(_))) = json::loads(value) else {
+        return value.to_owned();
+    };
+    let redacted = map_nested_error_strings(
+        &parsed,
+        PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+        &redact_json_prompt_string,
+    );
+    if redacted == parsed {
+        return value.to_owned();
+    }
+    json::dumps(&redacted).unwrap_or_else(|_| value.to_owned())
+}
+
 pub(crate) fn map_nested_error_strings(
     value: &Value,
     redacted_keys: &[&str],
@@ -614,6 +636,11 @@ mod tests {
                     text("private user prompt"),
                 )])]),
             ),
+            (
+                text("request"),
+                text(r#"{"instructions": "secret system instruction", "meta": {"note": "kept"}}"#),
+            ),
+            (text("raw"), text(r#"{"note": "no prompt here"}"#)),
         ]);
         let error_information = Value::Dict(vec![
             (text("error_code"), text("400")),
@@ -628,6 +655,16 @@ mod tests {
         let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
 
         assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        assert_eq!(
+            lookup(stored_entries, "request"),
+            Some(&text(&format!(
+                r#"{{"instructions": "{REDACTED}", "meta": {{"note": "kept"}}}}"#
+            )))
+        );
+        assert_eq!(
+            lookup(stored_entries, "raw"),
+            Some(&text(r#"{"note": "no prompt here"}"#))
+        );
         let inner = lookup(stored_entries, "innererror")
             .and_then(entries)
             .expect("innererror preserved");

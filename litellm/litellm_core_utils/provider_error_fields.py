@@ -71,6 +71,10 @@ def _redact_json_prompt_string(value: str) -> str:
     return json.dumps(redacted, default=str) if redacted != typed_parsed else value
 
 
+def redact_prompt_fields_from_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _ERROR_BODY.validate_python(redact_prompt_fields_from_provider_error(fields))
+
+
 def redact_prompt_fields_from_provider_error(
     fields: object,
 ) -> object:
@@ -80,9 +84,7 @@ def redact_prompt_fields_from_provider_error(
         {} if isinstance(fields, Mapping) else []
     )
     initial: Final[object] = (
-        _OBJECT_MAPPING.validate_python(fields)
-        if isinstance(fields, Mapping)
-        else _OBJECT_LIST.validate_python(fields)
+        _OBJECT_MAPPING.validate_python(fields) if isinstance(fields, Mapping) else _OBJECT_LIST.validate_python(fields)
     )
     stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
         (initial, root)
