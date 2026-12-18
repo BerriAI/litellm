@@ -236,14 +236,14 @@ ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"
 FALLBACK_ALSO_FAILED: Final = " also failed: "
 
 
-def fallback_failure_detail(message: str) -> str | None:
+def extract_fallback_failure_detail(message: str) -> str | None:
     _, lead, outcome = message.partition(ROUTER_OUTCOME_LEAD)
     _, also_failed, detail = outcome.rpartition(FALLBACK_ALSO_FAILED)
     return detail if lead and also_failed else None
 
 
 def carries_fallback_failure(message: str) -> bool:
-    return fallback_failure_detail(message) is not None
+    return extract_fallback_failure_detail(message) is not None
 
 
 def format_no_fallback_group_message(lookup_groups: Sequence[str], fallbacks: Sequence[Mapping[str, object]]) -> str:

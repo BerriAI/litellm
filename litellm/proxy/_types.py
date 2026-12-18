@@ -45,7 +45,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import fallback_failure_detail
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -4278,17 +4278,21 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
-def _names_no_deployment(message: str) -> bool:
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    return "No healthy deployment available" in message or "No deployments available" in message
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
 
 
 def proxy_exception_status_code(message: str, code: str) -> str:
-    fallback_failure: Final = fallback_failure_detail(message)
+    fallback_failure: Final = extract_fallback_failure_detail(message)
     if fallback_failure is not None:
-        return "429" if _names_no_deployment(fallback_failure) else code
-    if _names_no_deployment(message):
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"

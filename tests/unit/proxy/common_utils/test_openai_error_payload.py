@@ -612,6 +612,18 @@ _BACKUP_ORDER_FAILOVER: Final = (
     f"{_COOLED_BACKUP}\n\nLiteLLM: model group 'backup' failed with the error above. "
     "Deployment at order 2 in model group 'backup' also failed: Invalid request at the backup upstream"
 )
+_BACKUP_OVER_TPM: Final = str(
+    litellm.RateLimitError(
+        message=f"{RouterErrors.no_deployments_available.value}. Passed model=backup. Deployments={{}}",
+        llm_provider="",
+        model="backup",
+    )
+)
+_BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT: Final = str(
+    litellm.BadRequestError(
+        message="OpenAIException - No deployments available for the first upstream", llm_provider="openai", model="m"
+    )
+)
 
 
 @pytest.mark.parametrize(
@@ -628,8 +640,24 @@ _BACKUP_ORDER_FAILOVER: Final = (
             _BACKUP_ORDER_FAILOVER,
             "500",
         ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_OVER_TPM,
+            "429",
+        ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT,
+            "500",
+        ),
     ],
-    ids=["primary-500-backup-cooled", "primary-400-backup-cooled", "backup-reached-a-deployment"],
+    ids=[
+        "primary-500-backup-cooled",
+        "primary-400-backup-cooled",
+        "backup-reached-a-deployment",
+        "backup-over-tpm",
+        "backup-upstream-text-names-no-deployment",
+    ],
 )
 def test_a_fallback_group_with_no_deployment_left_answers_429(
     primary: litellm.InternalServerError | litellm.BadRequestError, fallback_failure: str, expected_status: str
