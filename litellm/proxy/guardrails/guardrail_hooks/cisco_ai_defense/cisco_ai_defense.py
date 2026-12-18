@@ -799,7 +799,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
-        message_order: Final = self._instructions_first_order(messages)
+        message_order: Final = (
+            self._instructions_first_order(messages) if direction == "input" else tuple(range(len(messages)))
+        )
         payload: Final = self._build_chat_payload(
             [messages[index] for index in message_order], request_data, user_api_key_dict
         )
@@ -1407,13 +1409,15 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return False
         if context.surface == "chat" and context.direction == "input":
             sanitized_messages: Final = verdict.sanitized_messages
-            if not sanitized_messages:
-                return self._redact_chat_input(request_data, verdict.sanitized_text, sanitized_messages)
-            positions: Final = self._conversation_positions(context.message_order, len(sanitized_messages))
-            if positions is None:
-                return False
+            if sanitized_messages is None:
+                return self._redact_chat_input(request_data, verdict.sanitized_text, None)
             return self._redact_chat_input(
-                request_data, verdict.sanitized_text, [sanitized_messages[position] for position in positions]
+                request_data,
+                verdict.sanitized_text,
+                [
+                    sanitized_messages[position]
+                    for position in self._reply_positions(context.message_order, len(sanitized_messages))
+                ],
             )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
@@ -1554,11 +1558,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         )
 
     @staticmethod
-    def _conversation_positions(message_order: tuple[int, ...], reply_length: int) -> tuple[int, ...] | None:
-        if message_order == tuple(range(len(message_order))):
+    def _reply_positions(message_order: tuple[int, ...], reply_length: int) -> tuple[int, ...]:
+        if reply_length != len(message_order):
             return tuple(range(reply_length))
-        if len(message_order) != reply_length:
-            return None
         return tuple(sorted(range(reply_length), key=message_order.__getitem__))
 
     @staticmethod

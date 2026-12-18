@@ -40,7 +40,9 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
-from typing import Final
+from typing import Final, Literal
+
+from typing_extensions import ReadOnly, TypedDict
 
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import (
@@ -2126,7 +2128,16 @@ _CARD: Final = "4111 1111 1111 1111"
 _ENVIRONMENT: Final = "# Environment\nPrimary working directory: /repo"
 
 
-def _claude_code_turn(prompt: str) -> dict:
+class _InspectedMessage(TypedDict):
+    role: ReadOnly[str]
+    content: ReadOnly[str]
+
+
+class _InspectPayload(TypedDict):
+    messages: ReadOnly[list[_InspectedMessage]]
+
+
+def _claude_code_turn(prompt: str) -> dict[str, object]:
     return {
         "messages": [
             {"role": "user", "content": [{"type": "text", "text": prompt}]},
@@ -2135,12 +2146,13 @@ def _claude_code_turn(prompt: str) -> dict:
     }
 
 
-async def _mask_card_in_sent_messages(**kwargs: Any) -> Response:
-    sent: Final = kwargs["json"]["messages"]
+async def _mask_card_in_sent_messages(
+    *, json: _InspectPayload, **_: object
+) -> Response:
     return _redact_response(
         sanitized_messages=[
             {**message, "content": message["content"].replace(_CARD, "[REDACTED]")}
-            for message in sent
+            for message in json["messages"]
         ]
     )
 
@@ -2207,8 +2219,11 @@ class TestCiscoAIDefenseInstructionOrder:
     )
     @pytest.mark.asyncio
     async def test_pre_call_sends_instructions_before_the_conversation(
-        self, data, call_type, expected
-    ):
+        self,
+        data: dict[str, object],
+        call_type: Literal["completion", "anthropic_messages"],
+        expected: list[_InspectedMessage],
+    ) -> None:
         g: Final = _make_guardrail(event_hook="pre_call")
         post_mock: Final = AsyncMock(return_value=_safe_response())
 
@@ -2229,12 +2244,14 @@ class TestCiscoAIDefenseInstructionOrder:
                 {
                     "messages": [
                         {"role": "user", "content": f"card {_CARD}"},
+                        {"role": "user", "content": "and the expiry"},
                         {"role": "system", "content": _ENVIRONMENT},
                     ]
                 },
                 {
                     "messages": [
                         {"role": "user", "content": "card [REDACTED]"},
+                        {"role": "user", "content": "and the expiry"},
                         {"role": "system", "content": _ENVIRONMENT},
                     ]
                 },
@@ -2271,8 +2288,8 @@ class TestCiscoAIDefenseInstructionOrder:
     )
     @pytest.mark.asyncio
     async def test_mask_writes_sanitized_messages_back_in_request_order(
-        self, data, masked
-    ):
+        self, data: dict[str, object], masked: dict[str, object]
+    ) -> None:
         g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
         post_mock: Final = AsyncMock(side_effect=_mask_card_in_sent_messages)
 
@@ -2287,25 +2304,51 @@ class TestCiscoAIDefenseInstructionOrder:
         assert post_mock.call_args.kwargs["json"]["messages"][-1]["role"] == "user"
         assert {key: data[key] for key in masked} == masked
 
+    @pytest.mark.parametrize("on_flagged_action", ["block", "monitor"])
     @pytest.mark.asyncio
-    async def test_mask_reply_that_cannot_be_mapped_back_blocks(self):
-        g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
-        data: Final = _claude_code_turn(f"card {_CARD}")
-        cisco_resp: Final = _redact_response(
-            sanitized_messages=[{"role": "user", "content": "card [REDACTED]"}]
-        )
+    async def test_mask_reply_of_another_length_is_applied_as_is(
+        self, on_flagged_action: str
+    ) -> None:
+        async def outcome(messages: list[dict[str, str]]) -> object:
+            g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action=on_flagged_action)
+            data: Final = {"messages": messages}
+            cisco_resp: Final = _redact_response(
+                sanitized_messages=[{"role": "user", "content": "card [REDACTED]"}]
+            )
+            with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+                try:
+                    await g.async_pre_call_hook(
+                        user_api_key_dict=UserAPIKeyAuth(),
+                        cache=DualCache(),
+                        data=data,
+                        call_type="completion",
+                    )
+                except HTTPException as exc:
+                    return exc.status_code
+            return data["messages"]
 
-        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            with pytest.raises(HTTPException) as exc:
-                await g.async_pre_call_hook(
-                    user_api_key_dict=UserAPIKeyAuth(),
-                    cache=DualCache(),
-                    data=data,
-                    call_type="anthropic_messages",
-                )
+        user: Final = {"role": "user", "content": f"card {_CARD}"}
+        system: Final = {"role": "system", "content": _ENVIRONMENT}
 
-        assert exc.value.status_code == 400
-        assert data["messages"] == _claude_code_turn(f"card {_CARD}")["messages"]
+        assert await outcome([user, system]) == await outcome([system, user])
+
+    @pytest.mark.asyncio
+    async def test_post_call_sends_the_conversation_in_request_order(self) -> None:
+        g: Final = _make_guardrail(event_hook="post_call")
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_post_call_success_hook(
+                data=_claude_code_turn("write code"),
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=_make_model_response_with_content("print(1)"),
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"] == [
+            {"role": "user", "content": "write code"},
+            {"role": "system", "content": _ENVIRONMENT},
+            {"role": "assistant", "content": "print(1)"},
+        ]
 
 
 class TestCiscoAIDefenseTextCompletionOutputBypass:
