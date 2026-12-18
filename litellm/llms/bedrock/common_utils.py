@@ -2293,14 +2293,6 @@ def bedrock_converse_min_max_tokens(model: str) -> int | None:
     return next((floor for floor in floors if floor is not None), None)
 
 
-def bedrock_converse_min_max_tokens_is_catalogued(model: str) -> bool:
-    catalog: Final = GetModelCostMap.loaded_model_cost_map()
-    rows: Final = (catalog.get(key) for key in _bedrock_catalog_keys(model))
-    return _CONVERSE_MIN_MAX_TOKENS_FIELD in GetModelCostMap.loaded_model_cost_map_fields() and any(
-        row is not None and row.get("litellm_provider") is not None for row in rows
-    )
-
-
 def bedrock_model_is_unknown(model: str) -> bool:
     model_id: Final = _bedrock_model_id_without_region(model)
     if "/" in model_id or bedrock_model_is_in_catalog(model_id):

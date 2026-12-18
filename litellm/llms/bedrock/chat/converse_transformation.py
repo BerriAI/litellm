@@ -104,7 +104,6 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_min_max_tokens,
-    bedrock_converse_min_max_tokens_is_catalogued,
     bedrock_converse_rejects_assistant_prefill,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
@@ -1138,10 +1137,10 @@ class AmazonConverseConfig(BaseConfig):
     @staticmethod
     def _min_max_tokens(model: str) -> int | None:
         floor: Final = bedrock_converse_min_max_tokens(model)
-        if floor is not None or bedrock_converse_min_max_tokens_is_catalogued(model):
+        if floor is not None:
             return floor
-        uncatalogued_floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
-        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if uncatalogued_floor_family is not None else None
+        floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
+        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if floor_family is not None else None
 
     def _is_nova_2_model(self, model: str) -> bool:
         """

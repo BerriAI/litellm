@@ -2234,6 +2234,49 @@ def test_max_tokens_floor_survives_a_cost_map_refresh_that_predates_the_floor_fi
     assert optional_params["maxTokens"] == expected_max_tokens
 
 
+_ROWS_WITHOUT_THE_FLOOR_FIELD: Final = (
+    "us.openai.gpt-7-example",
+    "eu.openai.gpt-7-example",
+    "us.xai.grok-9-example",
+    "us.openai.gpt-oss-999b-example",
+    "us.example.chat-v2",
+)
+
+
+@pytest.fixture
+def self_hosted_cost_map_with_rows_that_leave_out_the_floor_field(local_model_cost_map: None) -> None:
+    bundled: Final = GetModelCostMap.load_local_model_cost_map()
+    new_rows: Final = {
+        key: {"litellm_provider": "bedrock_converse", "mode": "chat", "input_cost_per_token": 1e-06}
+        for key in _ROWS_WITHOUT_THE_FLOOR_FIELD
+    }
+    assert isinstance(install_model_cost_map(json.dumps({**bundled, **new_rows}).encode()), ModelCostMapReloaded)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_max_tokens"),
+    [
+        ("us.openai.gpt-7-example", 16),
+        ("eu.openai.gpt-7-example", 16),
+        ("us.xai.grok-9-example", 16),
+        ("us.openai.gpt-oss-999b-example", 1),
+        ("us.example.chat-v2", 1),
+        ("us.openai.gpt-6-luna", 16),
+    ],
+)
+def test_max_tokens_floor_for_a_self_hosted_cost_map_row_that_leaves_out_the_floor_field(
+    model: str, expected_max_tokens: int, self_hosted_cost_map_with_rows_that_leave_out_the_floor_field: None
+) -> None:
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
 @pytest.mark.parametrize(
     "model",
     [
