@@ -1642,6 +1642,10 @@ class FallbackAwareAnthropicMessagesStream:
         }
 
 
+def _anthropic_stream_can_be_taken_over(policy: Mapping[str, object]) -> bool:
+    return any(policy.get(flag) is True for flag in ("can_retry", "can_fall_back", "context_window_fallback"))
+
+
 def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], request: Mapping[str, object]) -> bool:
     return (
         policy.get("can_retry") is True
@@ -1824,6 +1828,7 @@ def _anthropic_recoverable_frame_error(
     chunk: object,
     has_generated_content: bool,
     model_group: str,
+    bridged_failure: Exception | None = None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
     its class or a fallback can still take over; None forwards the frame as the provider sent it."""
@@ -1831,6 +1836,8 @@ def _anthropic_recoverable_frame_error(
 
     if has_generated_content or error_event is None:
         return None
+    if isinstance(bridged_failure, litellm_exceptions.ContextWindowExceededError):
+        return bridged_failure if attempt.policy().get("context_window_fallback") is True else None
     error_type, message, status_code = error_event
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
@@ -1919,9 +1926,7 @@ def wrap_anthropic_stream(
 
     async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
         policy: Final = attempt.policy()
-        has_generated_content = not (  # rebind-ok: set once content is seen, the buffer cap is hit, or nothing can take over
-            policy.get("can_retry") is True or policy.get("can_fall_back") is True
-        )
+        has_generated_content = not _anthropic_stream_can_be_taken_over(policy)  # rebind-ok: set at the commit
         sends_message_start_live: Final = _anthropic_stream_sends_message_start_live(policy, attempt.request)
         reads: Final = _anthropic_stream_reads(source_iterator, sends_message_start_live, attempt.level > 0)
         message_start_sent = False  # rebind-ok: set once message_start went out ahead of the held frames
@@ -1957,7 +1962,7 @@ def wrap_anthropic_stream(
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
                 recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model
+                    attempt, error_event, chunk, has_generated_content, model, bridged_failure
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)
