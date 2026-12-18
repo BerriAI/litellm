@@ -1165,7 +1165,11 @@ def _write_startup_message(message: str, caller: FrameType | None, level: int) -
     if not litellm.json_logs:
         import click
 
-        click.echo(terminal_text(message))
+        text_for_terminal: Final = terminal_text(message)
+        try:
+            click.echo(text_for_terminal)
+        except UnicodeEncodeError as error:
+            click.echo(text_for_terminal.encode(error.encoding, errors="replace").decode(error.encoding))
         return
     text: Final = _ANSI_ESCAPE.sub("", message).strip("\n")
     if not text:

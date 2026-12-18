@@ -2019,6 +2019,19 @@ def test_print_startup_message_writes_the_banner_as_utf8_to_an_ascii_stdout(monk
     assert raw.getvalue().decode("utf-8") == f"\n{LITELLM_BANNER}\n\n"
 
 
+def test_print_startup_message_replaces_characters_a_cp1252_stdout_cannot_encode(monkeypatch: pytest.MonkeyPatch):
+    """A Windows proxy with redirected output writes stdout as cp1252, and a startup line that codec cannot
+    encode must not stop the boot."""
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    print_startup_message("    caf\u00e9-\u6a21\u578b")
+
+    assert raw.getvalue().decode("cp1252") == "    caf\u00e9-??\n"
+
+
 @pytest.mark.parametrize("json_logs", [False, True])
 def test_print_startup_message_writes_nothing_when_suppressed(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], json_logs: bool
