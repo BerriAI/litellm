@@ -1168,8 +1168,9 @@ def _write_startup_message(message: str, caller: FrameType | None, level: int) -
         text_for_terminal: Final = terminal_text(message)
         try:
             click.echo(text_for_terminal)
-        except UnicodeEncodeError as error:
-            click.echo(text_for_terminal.encode(error.encoding, errors="replace").decode(error.encoding))
+        except UnicodeEncodeError:
+            encoding: Final = getattr(sys.stdout, "encoding", None) or "ascii"
+            click.echo(text_for_terminal.encode(encoding, errors="replace").decode(encoding))
         return
     text: Final = _ANSI_ESCAPE.sub("", message).strip("\n")
     if not text:

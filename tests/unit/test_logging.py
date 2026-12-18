@@ -2027,9 +2027,9 @@ def test_print_startup_message_replaces_characters_a_cp1252_stdout_cannot_encode
     raw: Final = BytesIO()
     monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
 
-    print_startup_message("    caf\u00e9-\u6a21\u578b")
+    print_startup_message("    \u20ac5 caf\u00e9-\u6a21\u578b")
 
-    assert raw.getvalue().decode("cp1252") == "    caf\u00e9-??\n"
+    assert raw.getvalue().decode("cp1252") == "    \u20ac5 caf\u00e9-??\n"
 
 
 @pytest.mark.parametrize("json_logs", [False, True])
