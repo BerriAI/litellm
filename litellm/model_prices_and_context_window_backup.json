@@ -139217,7 +139217,7 @@
         "supports_continuation": true,
         "supports_function_calling": true,
         "supports_logprobs": false,
-        "supports_minimal_reasoning_effort": false,
+        "supports_minimal_reasoning_effort": true,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
