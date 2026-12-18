@@ -23,7 +23,11 @@ if TYPE_CHECKING:
 
 def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
     texts: Final = map(convert_content_list_to_str, messages)
-    return [{"role": message["role"], "content": text} for message, text in zip(messages, texts) if text]
+    return [
+        {"role": str(dict(message).get("role", "user")), "content": text}
+        for message, text in zip(messages, texts)
+        if text
+    ]
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -98,7 +102,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 len(text),
                 len(guardrailed_prompt),
             )
-            return {**data, "prompt": guardrailed_prompt, **mirrored_messages}
+            return {**guarded_request, "prompt": guardrailed_prompt, **mirrored_messages}
 
         verbose_proxy_logger.debug(
             "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",

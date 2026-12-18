@@ -312,6 +312,25 @@ async def test_a_guardrail_returning_only_its_last_text_keeps_every_hook_message
     assert result["prompt"] == "Draw a kite for [REDACTED]"
 
 
+class _RequestTaggingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: dict[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        request_data["guardrail_note"] = "checked"  # rebind-ok: a guardrail may write into the request it is given
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+async def test_a_key_the_guardrail_writes_into_the_request_is_kept() -> None:
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "a kite", "messages": [{"role": "user", "content": [{"type": "input_text", "text": "a red kite"}]}]},
+        _RequestTaggingGuardrail(guardrail_name="tag"),
+    )
+
+    assert result["guardrail_note"] == "checked"
+    assert result["prompt"] == "a red kite"
+
+
 def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
     texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
     outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
@@ -340,6 +359,26 @@ async def test_image_prompt_from_hook_parts_is_masked_by_a_latest_user_message_b
 
     assert result["prompt"] == "a kite for {EMAIL}"
     assert result["messages"] == [{"role": "user", "content": "a kite for {EMAIL}"}]
+
+
+@pytest.mark.asyncio
+async def test_a_hook_message_without_a_role_is_masked_as_the_user_prompt() -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": [{"content": "a kite for jane@example.com"}]}, guardrail
+    )
+
+    assert result["prompt"] == "a kite for {EMAIL}"
 
 
 def _bedrock_blocking_skulls(request: httpx.Request) -> httpx.Response:
@@ -380,3 +419,27 @@ async def test_hook_system_text_stays_out_of_a_latest_user_message_bedrock_scan(
     expected: Final = "Draw it with a skull motif. A birthday card"
     assert result["prompt"] == expected
     assert result["messages"] == [{"role": "user", "content": expected}]
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_object_a_hook_appends_stays_out_of_a_latest_user_message_bedrock_scan() -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_skulls)),
+        experimental_use_latest_role_message_only=True,
+    )
+    messages: Final = [
+        {"role": "user", "content": "A birthday card."},
+        Message(role="system", content=" Draw it with a skull motif."),
+    ]
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A card", "messages": messages}, guardrail
+    )
+
+    assert result["prompt"] == "A birthday card. Draw it with a skull motif."
