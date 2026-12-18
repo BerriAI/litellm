@@ -5763,15 +5763,18 @@ def _bridge_params_with_chat_names_for_converse_fields(
     chat_params: Mapping[str, object],
     dropped_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
+        if converse_field in mapped_params
+        and chat_param not in dropped_params
+        and chat_params.get(chat_param) is not None
+    }
+    resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
     return {
         **mapped_params,
-        **{
-            chat_param: chat_params[chat_param]
-            for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
-            if converse_field in mapped_params
-            and chat_param not in dropped_params
-            and chat_params.get(chat_param) is not None
-        },
+        **restored,
+        **({"service_tier": resolved_tier["type"]} if "service_tier" in restored and resolved_tier else {}),
     }
 
 

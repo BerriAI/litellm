@@ -925,3 +925,16 @@ def test_service_tier_bedrock_does_not_serve_stays_dropped_on_a_pinned_responses
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert (request.get("max_output_tokens"), "service_tier" in request) == (64, False)
+
+
+@pytest.mark.parametrize(("requested_tier", "bedrock_tier"), [("standard", "default"), ("FLEX", "flex")])
+def test_service_tier_reaches_a_pinned_responses_deployment_under_its_bedrock_name(
+    bedrock_responses_route: respx.Route, requested_tier: str, bedrock_tier: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        service_tier=requested_tier,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("service_tier") == bedrock_tier
