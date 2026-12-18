@@ -384,6 +384,7 @@ async def _call_gemini_pass_through(
     body: bytes | None = None,
     query_string: bytes = f"key={_CALLER_KEY}".encode(),
     headers: Sequence[tuple[bytes, bytes]] = ((b"content-type", b"application/json"),),
+    scheme: str = "http",
 ) -> object:
     from fastapi import Request, Response
 
@@ -393,7 +394,7 @@ async def _call_gemini_pass_through(
         "type": "http",
         "http_version": "1.1",
         "method": method,
-        "scheme": "http",
+        "scheme": scheme,
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
@@ -594,17 +595,16 @@ async def test_gemini_pass_through_never_hands_the_proxy_key_back_in_an_upload_u
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("proxy_base_url", "forwarded_scheme", "proxied_upload_path"),
+    ("proxy_base_url", "scheme", "proxied_upload_path"),
     [
-        (None, b"https", "https://llm.example.com/gemini/upload/v1beta/files"),
-        (None, b"HTTPS, http", "https://llm.example.com/gemini/upload/v1beta/files"),
-        (None, b"http", "http://llm.example.com/gemini/upload/v1beta/files"),
-        ("http://litellm.internal:4000/", b"https", "http://litellm.internal:4000/gemini/upload/v1beta/files"),
+        (None, "https", "https://llm.example.com/gemini/upload/v1beta/files"),
+        (None, "http", "http://llm.example.com/gemini/upload/v1beta/files"),
+        ("http://litellm.internal:4000/", "https", "http://litellm.internal:4000/gemini/upload/v1beta/files"),
     ],
 )
-async def test_gemini_upload_url_keeps_the_https_a_tls_terminating_proxy_forwarded(
+async def test_gemini_upload_url_uses_the_scheme_the_server_trusted_never_a_raw_forwarded_header(
     proxy_base_url: str | None,
-    forwarded_scheme: bytes,
+    scheme: str,
     proxied_upload_path: str,
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
@@ -634,8 +634,9 @@ async def test_gemini_upload_url_keeps_the_https_a_tls_terminating_proxy_forward
             *_GEMINI_UPLOAD_HEADERS,
             (b"x-goog-upload-command", b"start"),
             (b"host", b"llm.example.com"),
-            (b"x-forwarded-proto", forwarded_scheme),
+            (b"x-forwarded-proto", b"https"),
         ),
+        scheme=scheme,
     )
 
     assert response.status_code == 200
