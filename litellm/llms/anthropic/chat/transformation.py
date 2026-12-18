@@ -851,6 +851,13 @@ OPENAI_TO_ANTHROPIC_SERVICE_TIER: Final = MappingProxyType(
     {"auto": "auto", "default": "standard_only", "standard_only": "standard_only"}
 )
 
+ANTHROPIC_TO_OPENAI_SERVICE_TIER: Final = MappingProxyType({"standard_only": "default"})
+
+
+def openai_service_tier(anthropic_tier: str) -> str:
+    return ANTHROPIC_TO_OPENAI_SERVICE_TIER.get(anthropic_tier, anthropic_tier)
+
+
 DROP_UNSUPPORTED_SERVICE_TIER_WARNING: Final = (
     "Dropping unsupported `service_tier` for model=%s (drop_params=True). "
     "Anthropic only accepts 'auto' and 'standard_only'."

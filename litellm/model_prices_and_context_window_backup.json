@@ -6759,6 +6759,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6803,6 +6804,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6847,6 +6849,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6891,6 +6894,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -6984,6 +6988,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
@@ -13020,6 +13025,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -13064,6 +13070,7 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
+        "supports_service_tier": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -38859,7 +38866,7 @@
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
         "deprecation_date": "2026-12-18",
-        "deprecation_source": "https://github.blog/changelog/2026-12-15-github-copilot-models-deprecated-on-december-14-2026",
+        "deprecation_source": "https://github.blog/changelog/2026-12-18-github-copilot-models-deprecated-on-december-18-2026",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 917504,
@@ -38867,6 +38874,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/kimi-k3.1-pro",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
@@ -38876,7 +38884,7 @@
         "supports_vision": true
     },
     "github_copilot/kimi-latest": {
-        "alias_of": "github_copilot/kimi-k3"
+        "alias_of": "github_copilot/kimi-k3.1-pro"
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
@@ -82884,7 +82892,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/eu/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
@@ -82905,7 +82914,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/eu/gpt-4.1-nano": {
         "deprecation_date": "2027-04-14",
@@ -83537,7 +83547,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/us/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
@@ -83558,7 +83569,8 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_service_tier": true
     },
     "azure/us/gpt-4.1-nano": {
         "deprecation_date": "2027-04-14",
@@ -139380,5 +139392,130 @@
         "supports_audio_output": true,
         "supports_function_calling": true,
         "supports_video_input": true
+    },
+    "github_copilot/gemini-helium": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "databricks/databricks-deepseek-v4-1-flash-1214-fast": {
+        "cache_creation_input_token_cost": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "databricks",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 384000,
+        "metadata": {"notes":"Databricks has not published a rate for DeepSeek V4.1 Flash 1214 Fast yet, so the prices are those of databricks/databricks-deepseek-v4-1-flash-1214, which are DeepSeek's own peak rates for DeepSeek-V4.1-Flash-1214 ($0.30 input, $1.20 output, $0.006 cache hit per 1M tokens), until the Databricks pricing page lists the endpoint. Databricks charges twice the regular rate for the 1017 Fast endpoint, so the published 1214 Fast rate may be higher. Cache writes are billed at the input rate, as on every Databricks row with no published cache write DBU."},
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://api-docs.deepseek.com/quick_start/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "fal_ai/bytedance/seedance-2.6/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.48816,
+        "output_cost_per_second_1080p": 1.20528,
+        "output_cost_per_second_4k": 1.944,
+        "output_cost_per_second_720p": 0.48816,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/bytedance/seedance-2.6/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.48816,
+        "output_cost_per_second_1080p": 1.20528,
+        "output_cost_per_second_4k": 1.944,
+        "output_cost_per_second_720p": 0.48816,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/seedance2_6": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"Output: 32/72/117 credits per second at 720p/1080p/4K @ $0.01 per credit; input and reference video billed additionally at 16/36/61 credits per input second and the 128 credit minimum per generation are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.32,
+        "output_cost_per_second_1080p": 0.72,
+        "output_cost_per_second_4k": 1.17,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "runwayml/krea_image_3": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"6 credits per image (any ratio, thinking mode or variant) @ $0.01 per credit = $0.06 per image"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
+    },
+    "runwayml/fish_s2_1_pro": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "runwayml/fish_drama_3": {
+        "input_cost_per_character": 4e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
     }
 }

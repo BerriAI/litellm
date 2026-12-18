@@ -3,10 +3,10 @@ import re
 import traceback
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import PurePath
-from typing import Final, Protocol
+from typing import Annotated, Final, Literal, Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import InitErrorDetails
 
 from litellm.litellm_core_utils.error_wording import (
@@ -115,16 +115,33 @@ class _ProviderErrorReply(BaseModel):
     error: Mapping[str, JsonValue] | str
 
 
+class _ProviderErrorEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["error"]
+    code: JsonValue = None
+    message: str
+
+
+_PROVIDER_ERROR: Final[TypeAdapter[_ProviderErrorReply | _ProviderErrorEvent]] = TypeAdapter(
+    Annotated[_ProviderErrorReply | _ProviderErrorEvent, Field(union_mode="left_to_right")]
+)
+
+
 def _error_member(document: object) -> Mapping[str, JsonValue] | str | None:
     try:
         parsed: Final = (
-            _ProviderErrorReply.model_validate_json(document)
+            _PROVIDER_ERROR.validate_json(document)
             if isinstance(document, str)
-            else _ProviderErrorReply.model_validate(document)
+            else _PROVIDER_ERROR.validate_python(document)
         )
     except ValidationError:
         return None
-    return parsed.error or None
+    match parsed:
+        case _ProviderErrorReply(error=error):
+            return error or None
+        case _ProviderErrorEvent(code=code, message=message):
+            return {"code": code, "message": message}
 
 
 def _event_stream_data(reply: str) -> Iterator[str]:

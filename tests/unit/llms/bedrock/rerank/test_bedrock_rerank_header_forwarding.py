@@ -7,6 +7,7 @@ forward_client_headers_to_llm_api were not being passed to Bedrock rerank provid
 
 import json
 import traceback
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -568,7 +569,7 @@ def test_bedrock_rerank_reply_without_results_names_the_field_without_echoing_th
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
 
-PROVIDER_ERROR = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
+PROVIDER_ERROR: Final = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
 
 
 def test_bedrock_rerank_reply_holding_a_provider_error_keeps_that_error():

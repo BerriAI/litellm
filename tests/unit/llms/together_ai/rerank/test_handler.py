@@ -1,6 +1,7 @@
 import json
 import traceback
 from collections.abc import Iterator
+from typing import Final
 
 import httpx
 import pytest
@@ -121,7 +122,7 @@ def test_rerank_reply_missing_a_field_names_it_without_echoing_the_reply(
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
 
-PROVIDER_ERROR = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
+PROVIDER_ERROR: Final = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
 
 
 def test_rerank_reply_holding_a_provider_error_keeps_that_error(rerank_route: respx.Route):

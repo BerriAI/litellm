@@ -3862,6 +3862,14 @@ def supports_web_search(model: str, custom_llm_provider: str | None = None) -> b
     )
 
 
+def supports_service_tier(model: str, custom_llm_provider: str | None = None) -> bool:
+    return supports_factory(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        key="supports_service_tier",
+    )
+
+
 def supports_tool_search(model: str, custom_llm_provider: str | None = None) -> bool:
     """
     Check if the given model supports provider-side tool search over deferred tools.
@@ -7766,6 +7774,13 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
+def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
+    entry: Final = _first_registered_match(candidates, custom_llm_provider)[1]
+    return entry is not None and any(
+        value is not None and ("cost_per" in field or field == "tiered_pricing") for field, value in entry.items()
+    )
+
+
 def _model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
@@ -8110,7 +8125,13 @@ def _look_up_model_info(
                         e,
                     )
 
-        if not catalog_only and custom_llm_provider == "huggingface":
+        if (
+            not catalog_only
+            and custom_llm_provider == "huggingface"
+            and not _has_registered_price(
+                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            )
+        ):
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return ModelInfoBase(
                 key=model,
@@ -8492,6 +8513,7 @@ def _look_up_model_info(
                     "supports_bedrock_native_structured_output_by_default", None
                 ),
                 supports_web_search=_model_info.get("supports_web_search", None),
+                supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
@@ -8697,6 +8719,7 @@ def get_model_info(
             supports_audio_output: Optional[bool]
             supports_pdf_input: Optional[bool]
             supports_web_search: Optional[bool]
+            supports_service_tier: Optional[bool]
             supports_url_context: Optional[bool]
             supports_continuation: Optional[bool]
             supports_reasoning: Optional[bool]
@@ -9610,12 +9633,33 @@ def mock_stream_usage_chunk(model_response: ModelResponseStream, model: str, pro
     )
 
 
+def mock_stream_tool_calls_chunk(
+    model_response: ModelResponseStream, mock_tool_calls: Sequence[Mapping[str, object]], n: int | None
+) -> ModelResponseStream:
+    tool_calls: Final = [
+        {"type": "function", **tool_call, "id": tool_call.get("id") or str(uuid.uuid4()), "index": index}
+        for index, tool_call in enumerate(mock_tool_calls)
+    ]
+    return ModelResponseStream(
+        id=model_response.id,
+        model=model_response.model,
+        choices=[
+            StreamingChoices(
+                index=choice_index,
+                delta=Delta(role="assistant", content="", tool_calls=tool_calls if choice_index == 0 else None),
+            )
+            for choice_index in range(n or 1)
+        ],
+    )
+
+
 def mock_completion_streaming_obj(
     model_response: ModelResponseStream,
     mock_response: str | MockException | ModelResponseStream,
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> Iterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9636,6 +9680,8 @@ def mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9646,6 +9692,7 @@ async def async_mock_completion_streaming_obj(
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> AsyncIterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9666,6 +9713,8 @@ async def async_mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9769,8 +9818,9 @@ def _shorten_text(text: str, ratio: float) -> str:
 
 def _shorten_part(part: object, ratio: float) -> object:
     fields: Final = as_str_mapping(part)
-    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
-    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+    kind: Final = None if fields is None else fields.get("type")
+    text: Final = fields.get(kind) if fields is not None and kind in ("text", "refusal") else None
+    return {**fields, kind: _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
 
 
 def _shorten_content(content: object, ratio: float) -> object:

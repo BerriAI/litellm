@@ -935,7 +935,7 @@ async def guardrails_usage_logs(
             prisma_client
         ).table.find_many(
             where=where,
-            order={"start_time": "desc"},
+            order=[{"start_time": "desc"}, {"request_id": "desc"}, {"guardrail_id": "desc"}],
             skip=(page - 1) * page_size,
             take=page_size + 1,
         )

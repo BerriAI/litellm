@@ -5616,3 +5616,41 @@ def test_truncated_responses_api_reply_stays_out_of_the_error(
     assert exc_info.value.status_code == 200
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
     assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize(
+    ("content", "error_class"),
+    [
+        pytest.param(
+            b'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", '
+            b'"delta": "CANARY-REPLY-TEXT"}\n\nevent: error\ndata: {"type": "error", "code": "rate_limit_exceeded", '
+            b'"message": "Rate limit reached for requests", "param": null, "sequence_number": 2}\n\n',
+            litellm.RateLimitError,
+            id="rate-limit-event-stream",
+        ),
+        pytest.param(
+            b'event: error\ndata: {"type": "error", "code": "context_length_exceeded", '
+            b'"message": "Your input exceeds the context window of this model.", "param": null}\n\n',
+            litellm.ContextWindowExceededError,
+            id="context-window-event-stream",
+        ),
+        pytest.param(
+            b'{"type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached for requests"}',
+            litellm.RateLimitError,
+            id="rate-limit-json",
+        ),
+    ],
+)
+def test_a_200_responses_reply_holding_an_error_event_keeps_its_error_class(
+    content: bytes, error_class: type[Exception]
+) -> None:
+    with respx.mock() as router:
+        router.post("https://example.test/v1/responses").mock(
+            return_value=httpx.Response(200, content=content, headers={"content-type": "text/event-stream"})
+        )
+        with pytest.raises(error_class) as exc_info:
+            litellm.responses(
+                model="openai/gpt-5.6", input="hi", api_key="sk-test", api_base="https://example.test/v1", num_retries=0
+            )
+
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)

@@ -336,6 +336,21 @@ def test_a_text_page_labeled_as_an_event_stream_keeps_the_error_class_its_wordin
             True,
             id="context-window-cr-lines",
         ),
+        pytest.param(
+            f'event: response.output_text.delta\ndata: {{"type": "response.output_text.delta", "delta": "{_REPLY_TEXT}"}}'
+            '\n\nevent: error\ndata: {"type": "error", "code": "rate_limit_exceeded", '
+            '"message": "Rate limit reached for requests", "param": null, "sequence_number": 2}\n\n'.encode(),
+            True,
+            False,
+            id="responses-error-event-rate-limit",
+        ),
+        pytest.param(
+            b'event: error\ndata: {"type": "error", "code": "context_length_exceeded", '
+            b'"message": "Your input exceeds the context window of this model.", "param": null}\n\n',
+            False,
+            True,
+            id="responses-error-event-context-window",
+        ),
     ],
 )
 def test_a_2xx_event_stream_holding_a_provider_error_keeps_that_error_in_the_message(
