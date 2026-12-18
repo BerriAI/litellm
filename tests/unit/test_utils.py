@@ -10798,10 +10798,24 @@ def test_trimming_with_provider_prefixed_model_uses_the_catalog_context_window(m
     assert get_token_count(trimmed_messages, model=model) <= budget
 
 
-def test_trimming_with_unmapped_provider_prefixed_model_returns_messages_unchanged() -> None:
+@pytest.mark.parametrize(
+    "model",
+    ["openai/model-litellm-does-not-map", "unknown-provider/gpt-4o", "model-litellm-does-not-map", "GPT-4o"],
+)
+def test_trimming_with_unmapped_model_returns_messages_unchanged_and_prints_nothing(
+    model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_debug_info", False)
     messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
 
-    assert trim_messages(messages, model="openai/model-litellm-does-not-map") == messages
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        assert trim_messages(messages, model=model) == messages
+
+    assert capsys.readouterr().out == ""
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "claude-sonnet-4-6"])

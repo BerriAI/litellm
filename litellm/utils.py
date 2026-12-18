@@ -9836,6 +9836,11 @@ def _max_input_tokens_for_trimming(model: str | None) -> int | None:
         return None
     if model in litellm.model_cost:
         return litellm.model_cost[model]["max_input_tokens"]
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider, separator, _ = model.partition("/")
+    if not separator or (provider not in LlmProvidersSet and not JSONProviderRegistry.exists(provider)):
+        return None
     model_info: Final = lookup_catalog_model_info(model, None)
     return None if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("max_input_tokens")
 
