@@ -20,7 +20,7 @@ def uses_user_id_as_username() -> bool:
     from litellm.proxy.proxy_server import proxy_config
 
     match proxy_config.config:
-        case {"scim_settings": {"user_name_attribute": "user_id"}}:
+        case {"scim_settings": {"attribute_mapping": {"userName": "user_id"}}}:
             return True
         case _:
             return False
