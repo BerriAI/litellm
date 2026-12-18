@@ -1417,6 +1417,13 @@ def test_get_image_dimensions_uses_default_size_for_undecodable_data() -> None:
     assert get_image_dimensions(data="not an image") == (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)
 
 
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_get_image_dimensions_uses_default_size_for_truncated_image(prefix: str) -> None:
+    truncated: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode()
+
+    assert get_image_dimensions(data=prefix + truncated) == (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)
+
+
 def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
     encoded: Final = _png_base64(2000, 1000)
 
