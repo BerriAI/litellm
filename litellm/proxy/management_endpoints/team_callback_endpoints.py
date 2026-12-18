@@ -38,7 +38,6 @@ from litellm.proxy.common_utils.callback_config_validation import (
     conflicting_callback_var_error,
     conflicting_span_scope_error,
     cross_entry_family_error,
-    object_sequence,
     stored_callback_entries,
 )
 from litellm.proxy.common_utils.callback_utils import (  # noqa: F401  # legacy module exports
@@ -115,21 +114,6 @@ def _validate_team_callback(data: "AddTeamCallback") -> None:
     error: Final = callback_config_error(data.callback_name, data.callback_vars, data.callback_type)
     if error is not None:
         raise _callback_config_error(error)
-
-
-def _is_same_callback_event(stored: Mapping[str, object], data: "AddTeamCallback") -> bool:
-    return stored.get("callback_name") == data.callback_name and stored.get("callback_type") == data.callback_type
-
-
-def _unusable_entry_indexes(decrypted_entries: Iterable[object], data: "AddTeamCallback") -> frozenset[int]:
-    """Stored entries for the same callback event that no request can use, so a new registration replaces them."""
-    return frozenset(
-        index
-        for index, entry in enumerate(decrypted_entries)
-        if (mapping := as_str_mapping(_DECODED_JSON.validate_python(entry))) is not None
-        and _is_same_callback_event(mapping, data)
-        and get_validated_callback_metadata(item=mapping, source="team-level write") is None
-    )
 
 
 def _redact_callback_secrets(metadata: object) -> object:
@@ -419,13 +403,12 @@ async def add_team_callbacks(
         # store team callback settings in metadata
         team_metadata: Final = _metadata_of(_existing_team)
         stored_logging: Final[object] = team_metadata.get("logging")  # will be dict of type AddTeamCallback
-        team_callback_settings: list[dict[str, object]] = stored_logging if isinstance(stored_logging, list) else []
+        team_callback_settings: list[dict] = stored_logging if isinstance(stored_logging, list) else []
 
         # Decrypted, because the checks compare the incoming values against
         # the stored ones and the credentials are encrypted at rest.
         decrypted_logging: Final = _decrypted_metadata(team_metadata).get("logging")
         stored_callbacks: Final = stored_callback_entries(decrypted_logging)
-        replaceable: Final = _unusable_entry_indexes(object_sequence(decrypted_logging) or (), data)
         stored_entries: Final = decrypted_logging if isinstance(decrypted_logging, list) else ()
         stored_entry_vars: Final = [entry.get("callback_vars") or {} for entry in stored_entries]
         scope_error: Final = conflicting_span_scope_error(data.callback_vars, stored_entry_vars)
@@ -462,10 +445,9 @@ async def add_team_callbacks(
                 )
 
         ## check if it already exists, for the same callback event
-        for index, callback in enumerate(team_callback_settings):
+        for callback in team_callback_settings:
             if (
-                index not in replaceable
-                and callback.get("callback_name") == data.callback_name
+                callback.get("callback_name") == data.callback_name
                 and callback.get("callback_type") == data.callback_type
             ):
                 raise ProxyException(
@@ -476,8 +458,6 @@ async def add_team_callbacks(
                 )
 
         before_metadata: Final = copy.deepcopy(team_metadata)
-        for index in sorted(replaceable, reverse=True):
-            del team_callback_settings[index]
         team_callback_settings.append(data.model_dump())
 
         team_metadata["logging"] = team_callback_settings

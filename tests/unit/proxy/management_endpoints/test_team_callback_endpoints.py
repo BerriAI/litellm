@@ -20,7 +20,6 @@ from litellm.proxy._types import (
     AddTeamCallback,
     LitellmTableNames,
     LitellmUserRoles,
-    ProxyException,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -485,76 +484,6 @@ async def test_add_team_callbacks_writes_encrypted_callback_vars(monkeypatch):
     recovered = decrypt_callback_vars(written)["logging"][0]["callback_vars"]
     assert recovered["langfuse_secret_key"] == "sk-lf-real-secret"
     assert recovered["langfuse_public_key"] == "pk-lf-real-public"
-
-
-@pytest.mark.asyncio
-async def test_add_team_callbacks_replaces_stored_entry_with_null_callback_var(monkeypatch):
-    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-32-bytes-aaaaaaaaaaaaaa")
-    stored_null: Final = {
-        "callback_name": "langfuse",
-        "callback_type": "success",
-        "callback_vars": {"langfuse_public_key": None, "langfuse_secret_key": None},
-    }
-    stored_valid: Final = {
-        "callback_name": "langsmith",
-        "callback_type": "success",
-        "callback_vars": {"langsmith_project": "team-project"},
-    }
-    mock_prisma = _patch_prisma(_team_row(team_id="team-1", metadata={"logging": [stored_null, stored_valid]}))
-
-    with (
-        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
-        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
-        patch("litellm.proxy.proxy_server.master_key", None),
-    ):
-        await add_team_callbacks(
-            data=AddTeamCallback(
-                callback_name="langfuse",
-                callback_type="success",
-                callback_vars={"langfuse_host": "https://langfuse.example.com"},
-            ),
-            http_request=MagicMock(spec=Request),
-            team_id="team-1",
-            user_api_key_dict=_admin_auth(),
-            litellm_changed_by=None,
-        )
-
-    written: Final = json.loads(mock_prisma.db.litellm_teamtable.update.await_args.kwargs["data"]["metadata"])
-    assert written["logging"] == [
-        stored_valid,
-        {
-            "callback_name": "langfuse",
-            "callback_type": "success",
-            "callback_vars": {"langfuse_host": "https://langfuse.example.com"},
-        },
-    ]
-
-
-@pytest.mark.asyncio
-async def test_add_team_callbacks_still_rejects_duplicate_of_valid_stored_entry():
-    stored: Final = {
-        "callback_name": "langfuse",
-        "callback_type": "success",
-        "callback_vars": {"langfuse_host": "https://langfuse.example.com"},
-    }
-    mock_prisma = _patch_prisma(_team_row(team_id="team-1", metadata={"logging": [stored]}))
-
-    with (
-        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
-        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
-        patch("litellm.proxy.proxy_server.master_key", None),
-        pytest.raises(ProxyException) as exc_info,
-    ):
-        await add_team_callbacks(
-            data=AddTeamCallback.model_validate(stored),
-            http_request=MagicMock(spec=Request),
-            team_id="team-1",
-            user_api_key_dict=_admin_auth(),
-            litellm_changed_by=None,
-        )
-
-    assert "already exists" in exc_info.value.message
-    mock_prisma.db.litellm_teamtable.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio
