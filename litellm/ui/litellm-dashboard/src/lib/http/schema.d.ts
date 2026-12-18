@@ -52815,10 +52815,8 @@ export interface components {
             azure_cost_service_names: string[];
             /**
              * Bedrock Cost Explorer Services
-             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Amazon Bedrock"
-             *     ]
+             * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
+             * @default []
              */
             bedrock_cost_explorer_services: string[];
             /**
