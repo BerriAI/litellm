@@ -1,10 +1,10 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from itertools import chain
-from typing import Final
+from typing import Final, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
@@ -41,10 +41,22 @@ class _GeminiUsage(BaseModel):
     total_output_tokens: int = Field(default=0, ge=0)
 
 
+class _GeminiPromptFeedback(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+    block_reason: str
+
+
 class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
-    answers: Mapping[str, object] = Field(default_factory=dict)
+    answers: Mapping[str, object] | None = None
+    prompt_feedback: _GeminiPromptFeedback | None = None
     usage: _GeminiUsage | None = None
+
+    @model_validator(mode="after")
+    def _answered_or_blocked(self) -> Self:
+        if self.answers is None and self.prompt_feedback is None:
+            raise ValueError("the response has neither answers nor a prompt_feedback block_reason")
+        return self
 
 
 def _instructions(question: DecisionsIRQuestion, default: str) -> str:
@@ -202,7 +214,8 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         usage: Final = response.usage
         return parse_systemone_response(
             {
-                **response.model_dump(exclude={"usage"}),
+                **response.model_dump(exclude={"usage"}, exclude_unset=True),
+                "answers": response.answers or {},
                 **(
                     {
                         "usage": {

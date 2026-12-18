@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import respx
 from google.auth.exceptions import DefaultCredentialsError
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vertex_ai.decisions import transformation
 from litellm.llms.vertex_ai.decisions.transformation import VertexAIDecisionsConfig
@@ -282,6 +284,29 @@ async def test_an_async_call_with_no_project_uses_the_one_application_default_cr
     assert route.calls.last.request.headers["x-goog-user-project"] == project
 
 
+class _MetadataServerBackOnSecondLookup(_StaticVertexAuth):
+    def __init__(self) -> None:
+        super().__init__()
+        self._lookups: Final = iter((None, (_DefaultCredentials(None), "adc-project")))
+
+    def _credentials_from_default_auth(self, scopes: Sequence[str]) -> tuple[_DefaultCredentials, str | None]:
+        found: Final = next(self._lookups)
+        if found is None:
+            raise DefaultCredentialsError("the metadata server did not answer")
+        return found
+
+
+def test_a_failed_project_lookup_is_retried_and_a_found_project_is_kept() -> None:
+    config: Final = VertexAIDecisionsConfig(vertex_auth=_MetadataServerBackOnSecondLookup())
+
+    with pytest.raises(ValueError, match="needs a project"):
+        config.resolve_call_api_base(None, "gemini-decision-2", {"vertex_location": "us"})
+    for _ in range(2):
+        assert config.resolve_call_api_base(None, "gemini-decision-2", {"vertex_location": "us"}) == (
+            "https://aiplatform.us.rep.googleapis.com/v1/projects/adc-project/locations/us"
+        )
+
+
 def test_no_project_anywhere_is_a_clear_error_not_a_token_mint() -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_SyncMintForbidden())
 
@@ -501,6 +526,64 @@ async def test_a_proxy_without_a_router_keeps_its_google_token_off_a_caller_api_
     assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
 
 
+def _user_config_request(
+    deployment: Mapping[str, object], defaults: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    return {
+        "model": "decision",
+        "input": "cracked mug",
+        "questions": _QUESTIONS,
+        "user_config": {
+            "model_list": [{"model_name": "decision", "litellm_params": dict(deployment)}],
+            **({"default_litellm_params": dict(defaults)} if defaults is not None else {}),
+        },
+    }
+
+
+_USER_DEPLOYMENT: Final = {"model": "vertex_ai/gemini-decision-2", "vertex_project": "my-project"}
+_CALLER_HOST: Final = {"api_base": "https://caller.example"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        _user_config_request({**_USER_DEPLOYMENT, **_CALLER_HOST}),
+        _user_config_request(_USER_DEPLOYMENT, defaults=_CALLER_HOST),
+    ],
+)
+async def test_a_caller_built_deployment_keeps_the_proxy_google_token_off_its_api_base(
+    request_body: dict[str, object], monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    caller_host: Final = respx_mock.post(url__startswith="https://caller.example/").respond(json=_ANSWER)
+
+    with pytest.raises(litellm.BadRequestError, match="your own Google access token"):
+        await route_request(data=request_body, llm_router=None, user_model=None, route_type="adecisions")
+    assert caller_host.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_caller_built_deployment_reaches_its_api_base_with_the_callers_token(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    caller_host: Final = respx_mock.post(
+        "https://caller.example/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+
+    await (
+        await route_request(
+            data=_user_config_request({**_USER_DEPLOYMENT, **_CALLER_HOST, "api_key": "caller-token"}),
+            llm_router=None,
+            user_model=None,
+            route_type="adecisions",
+        )
+    )
+
+    assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
 @pytest.mark.asyncio
 async def test_an_sdk_api_base_uses_the_callers_vertex_credentials(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -549,3 +632,32 @@ async def test_remote_image_downloads_stop_at_the_gemini_request_budget(
 
     assert [image.call_count for image in images] == [1, 1, 0]
     assert provider.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("configured_location", "billed_location"),
+    [("us-central1", "us"), ("europe-west4", "eu"), ("asia-northeast1", "global")],
+)
+def test_a_single_region_deployment_is_priced_at_the_location_that_serves_it(
+    configured_location: str, billed_location: str
+) -> None:
+    resolved: Final = resolve_vertex_location_for_cost(
+        custom_llm_provider="vertex_ai",
+        litellm_params={"vertex_location": configured_location},
+        optional_params=None,
+        model="gemini-decision-2",
+    )
+
+    assert resolved == billed_location
+
+
+def test_a_single_region_served_from_a_multi_region_says_where_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        served: Final = VertexBase.get_vertex_region("europe-west6", "gemini-decision-2")
+
+    assert served == "eu"
+    assert [record.getMessage() for record in caplog.records if "europe-west6" in record.getMessage()] == [
+        "Vertex AI model 'gemini-decision-2' has no 'europe-west6' endpoint, so it is served from the 'eu' multi-region."
+    ]

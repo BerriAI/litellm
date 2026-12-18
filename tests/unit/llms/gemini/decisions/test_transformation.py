@@ -256,6 +256,9 @@ def test_an_input_the_safety_filter_blocks_comes_back_with_no_answers_not_a_500(
 @pytest.mark.parametrize(
     "payload",
     [
+        {},
+        {"usage": {"total_input_tokens": 12}},
+        {"prompt_feedback": {}, "usage": {"total_input_tokens": 12}},
         {"answers": {}, "usage": {"total_input_tokens": -1}},
         {"answers": {}, "usage": {}},
         {"answers": {"damaged": {"type": "noul", "noul": "not a probability"}}},

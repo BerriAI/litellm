@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_urls_to_base64,
     convert_url_to_base64,
 )
+from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
@@ -320,11 +321,13 @@ def supported_decisions_providers() -> tuple[str, ...]:
     )
 
 
-def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
+def _decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig | None:
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
-    provider_config: Final = (
-        None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
-    )
+    return None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
+
+
+def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
+    provider_config: Final = _decisions_provider_config(model, custom_llm_provider)
     if provider_config is None:
         supported: Final = ", ".join(supported_decisions_providers())
         raise litellm.BadRequestError(
@@ -345,6 +348,37 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         provider_config.validate_client_connection(api_base, api_key if isinstance(api_key, str) else None)
     except ValueError as error:
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
+
+
+class _UserConfigDeployment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    litellm_params: Mapping[str, object] = Field(default_factory=dict)
+
+
+class _UserConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    model_list: tuple[_UserConfigDeployment, ...] = ()
+    default_litellm_params: Mapping[str, object] = Field(default_factory=dict)
+
+
+def validate_user_config_connections(user_config: object) -> None:
+    try:
+        config: Final = _UserConfig.model_validate(user_config)
+    except ValidationError as error:
+        raise litellm.BadRequestError(message=f"Invalid user_config: {error}", model="", llm_provider="") from error
+    for litellm_params in (
+        MappingProxyType({**config.default_litellm_params, **deployment.litellm_params})
+        for deployment in config.model_list
+    ):
+        _validate_deployment_connection(litellm_params)
+
+
+def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> None:
+    model: Final = litellm_params.get("model")
+    provider: Final = provider_for_generic_call(litellm_params)
+    if not isinstance(model, str) or provider is None or _decisions_provider_config(model, provider) is None:
+        return
+    validate_router_connection(model, provider, litellm_params)
 
 
 def _ir_request(

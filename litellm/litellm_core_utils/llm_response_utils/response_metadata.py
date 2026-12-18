@@ -157,9 +157,9 @@ def _origin(url: str) -> str:
 
 
 def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
-    return (
-        getattr(logging_obj, "custom_llm_provider", None) == "bedrock"
-        or getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
+    provider: Final = getattr(logging_obj, "custom_llm_provider", None)
+    return provider == "bedrock" or (
+        provider == "vertex_ai" and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
     )
 
 

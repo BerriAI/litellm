@@ -1159,6 +1159,10 @@ async def _route_request_single_attempt(
         return batch_router.abatch_completion(models=models, **data)
 
     elif "user_config" in data:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import validate_user_config_connections
+
+            validate_user_config_connections(direct_litellm_kwargs().get("user_config"))
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:

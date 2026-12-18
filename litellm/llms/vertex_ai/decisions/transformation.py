@@ -10,7 +10,11 @@ import litellm
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig, GeminiSystemOneConfig
-from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, validate_vertex_location
+from litellm.llms.vertex_ai.common_utils import (
+    containing_multi_region,
+    get_vertex_base_url,
+    validate_vertex_location,
+)
 from litellm.llms.vertex_ai.credentials_source import VertexCredentialsJson, load_vertex_credentials_source
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.secret_managers.main import get_secret_str
@@ -25,12 +29,7 @@ _AUTH: Final = VertexBase()
 # when the loaded cost map has no supported_regions for the model.
 _DEFAULT_LOCATION: Final = "global"
 _GOOGLE_AUTH_HEADERS: Final = frozenset({"authorization", "x-goog-api-key", "x-goog-user-project", "content-type"})
-_CONTAINING_MULTI_REGIONS: Final = (("us-", "us"), ("europe-", "eu"))
 _API_VERSIONS: Final = frozenset({"v1", "v1beta1"})
-
-
-def _containing_multi_region(location: str) -> str:
-    return next((region for prefix, region in _CONTAINING_MULTI_REGIONS if location.startswith(prefix)), location)
 
 
 def _versioned_api_base(api_base: str) -> str:
@@ -38,9 +37,23 @@ def _versioned_api_base(api_base: str) -> str:
     return trimmed if trimmed.rpartition("/")[2] in _API_VERSIONS else join_api_base(trimmed, "v1")
 
 
+class _NoDefaultCredentialsProject(LookupError):
+    pass
+
+
 @functools.cache
+def _found_default_credentials_project(vertex_auth: VertexBase) -> str:
+    project: Final = vertex_auth.default_credentials_project()
+    if project is None:
+        raise _NoDefaultCredentialsProject
+    return project
+
+
 def _default_credentials_project(vertex_auth: VertexBase) -> str | None:
-    return vertex_auth.default_credentials_project()
+    try:
+        return _found_default_credentials_project(vertex_auth)
+    except _NoDefaultCredentialsProject:
+        return None
 
 
 class VertexAIDecisionsConfig(GeminiDecisionsConfig):
@@ -72,7 +85,7 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
 
     def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
         requested: Final = VertexBase.safe_get_vertex_ai_location(litellm_params) or _DEFAULT_LOCATION
-        return validate_vertex_location(VertexBase.get_vertex_region(_containing_multi_region(requested), model))
+        return validate_vertex_location(VertexBase.get_vertex_region(containing_multi_region(requested), model))
 
     def resolve_call_api_base(
         self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
@@ -151,8 +164,8 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         return self._project(litellm_params) or self._credentials_project(litellm_params)
 
     def _credentials_project(self, litellm_params: Mapping[str, object]) -> str | None:
-        """The project the credentials or ADC name, read without minting a token. ADC that names its project only
-        through the metadata server or gcloud is looked up once per process, so the async path blocks at most once."""
+        """The project the credentials or ADC name, read without minting a token. A project ADC finds only through
+        the metadata server or gcloud is kept for the process, and a failed lookup is retried on the next call."""
         credentials: Final = self._credentials(litellm_params)
         if credentials is not None:
             return self._json_credentials_project(credentials) or os.environ.get("GOOGLE_CLOUD_PROJECT")
