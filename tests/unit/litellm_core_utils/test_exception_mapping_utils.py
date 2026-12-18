@@ -4730,8 +4730,8 @@ _ROUTES_THAT_READ_CONTENT_ITEMS_AS_OBJECTS: Final = (
 )
 _NON_OBJECT_ITEMS: Final = (
     pytest.param("Say hi", id="string"),
-    pytest.param(None, id="null"),
-    pytest.param(7, id="number"),
+    pytest.param(["Say hi"], id="list"),
+    pytest.param(7.5, id="number"),
 )
 
 
@@ -4820,6 +4820,21 @@ def test_an_attribute_error_on_anything_but_a_content_item_stays_a_server_error(
             original_exception=_attribute_error_reading("a deployment setting"),
             custom_llm_provider="mistral",
             completion_kwargs={"messages": _messages_with_content_item("Say hi")},
+        )
+
+    assert raised.value.status_code == 500
+
+
+@pytest.mark.parametrize("shared", ["", "a", None, True, 7])
+def test_an_attribute_error_on_a_value_the_interpreter_shares_is_not_blamed_on_an_equal_content_item(
+    shared: object,
+) -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        raise exception_type(
+            model="mistral-large-latest",
+            original_exception=_attribute_error_reading(shared),
+            custom_llm_provider="mistral",
+            completion_kwargs={"messages": _messages_with_content_item(shared)},
         )
 
     assert raised.value.status_code == 500

@@ -5524,6 +5524,42 @@ class TestHandleLLMApiExceptionDictDetail:
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
+    @pytest.mark.parametrize("shared", ["", "a", None, 7])
+    async def test_a_crash_on_a_value_the_interpreter_shares_stays_a_500_even_when_the_request_holds_it(
+        self, shared: object
+    ) -> None:
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [shared]}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(shared, "get")
+        proxy_exc: Final = await self._invoke(crash.value, data=data)
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+
+    async def test_a_provider_400_raised_from_a_content_item_crash_keeps_its_own_message(self) -> None:
+        item: Final = "Say hi"
+        data: Final = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [item]}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        mapped: Final = litellm.BadRequestError(
+            message="AnthropicException - content must be a list of blocks",
+            model="claude-opus-5-5",
+            llm_provider="anthropic",
+        )
+        mapped.__cause__ = crash.value
+        proxy_exc: Final = await self._invoke(mapped, data=data)
+        assert proxy_exc.code == "400"
+        assert "AnthropicException - content must be a list of blocks" in proxy_exc.message
+
+    async def test_a_rate_limit_raised_while_handling_a_content_item_crash_keeps_its_429(self) -> None:
+        item: Final = "Say hi"
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": [item]}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        limited: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.6-luna")
+        limited.__context__ = crash.value
+        proxy_exc: Final = await self._invoke(limited, data=data)
+        assert proxy_exc.code == "429"
+
     async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
         exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
         exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
