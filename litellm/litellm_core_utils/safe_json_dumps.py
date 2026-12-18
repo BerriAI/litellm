@@ -1,6 +1,6 @@
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Final, Protocol
 
 from pydantic import BaseModel, TypeAdapter
@@ -19,6 +19,17 @@ class _Orderable(Protocol):
 
 def _orderable(value: object) -> _Orderable:
     return require_attributes(value, _Orderable, "__lt__")
+
+
+def _sorted_set_members(members: Sequence[object]) -> list[object]:
+    present: Final = tuple(member for member in members if member is not None)
+    try:
+        ordered: Final = sorted(_orderable(member) for member in present)
+    except (AttributeError, TypeError):
+        return sorted(present, key=lambda member: (type(member).__name__, repr(member))) + [None] * (
+            len(members) - len(present)
+        )
+    return [*ordered, *([None] * (len(members) - len(present)))]
 
 
 def strip_null_bytes(value: str) -> str:
@@ -92,10 +103,9 @@ def safe_json_structure(
             tuple_result: Final = tuple(_serialize(item, seen, depth + 1, key) for item in obj)
             seen.remove(id(obj))
             return tuple_result
-        elif isinstance(obj, set):
+        elif isinstance(obj, (set, frozenset)):
             members: Final = [_serialize(item, seen, depth + 1, key) for item in obj]
-            present: Final = sorted(_orderable(member) for member in members if member is not None)
-            set_result: Final = present + [None] * members.count(None)
+            set_result: Final = _sorted_set_members(members)
             seen.remove(id(obj))
             return set_result
         elif isinstance(obj, BaseModel):

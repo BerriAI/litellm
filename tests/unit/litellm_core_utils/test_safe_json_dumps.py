@@ -64,6 +64,21 @@ def test_complex_types():
     assert result["tuple"] == [4, 5, 6]  # Tuples are converted to lists
 
 
+def test_mixed_type_set_members_do_not_raise():
+    result = json.loads(safe_dumps({"tags": {1, "a", None}, "pairs": {(1, "a"), (1, 2)}}))
+    assert sorted(result["tags"], key=lambda value: (value is None, type(value).__name__, repr(value))) == [
+        1,
+        "a",
+        None,
+    ]
+    assert result["tags"][-1] is None
+    assert {tuple(pair) for pair in result["pairs"]} == {(1, 2), (1, "a")}
+
+
+def test_frozenset_is_serialized_like_a_set():
+    assert json.loads(safe_dumps({"tags": frozenset({2, 1})})) == {"tags": [1, 2]}
+
+
 def test_unserializable_object():
     # Test handling of unserializable objects
     class TestClass:
