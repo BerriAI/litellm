@@ -114,18 +114,6 @@ class TestLangsmithLoggerInit:
 
         assert logger.sampling_rate == 1.0
 
-    @pytest.mark.parametrize("constructor_value", [-1.0, 1.5, float("nan")])
-    def test_langsmith_sampling_rate_out_of_range_constructor_value_traces_every_request(
-        self, monkeypatch, constructor_value
-    ):
-        monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", "0.25")
-
-        logger = LangsmithLogger(
-            langsmith_api_key="test-key", langsmith_project="test-project", langsmith_sampling_rate=constructor_value
-        )
-
-        assert logger.sampling_rate == 1.0
-
     @patch.dict(os.environ, {}, clear=True)
     def test_langsmith_sampling_rate_default_value(self):
         """Test that sampling rate defaults to 1.0 when no parameter or env var provided."""

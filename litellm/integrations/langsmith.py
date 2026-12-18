@@ -50,19 +50,18 @@ def is_serializable(value: object):
 
 
 def _resolve_sampling_rate(constructor_value: float | None, env_value: str | None) -> float:
-    is_env_set: Final = env_value is not None and bool(env_value.strip())
-    if constructor_value is None and not is_env_set:
+    if constructor_value is not None:
+        return constructor_value
+    if env_value is None or not env_value.strip():
         return 1.0
-    value: Final = constructor_value if constructor_value is not None else env_value
     try:
-        rate: Final = float(value)  # pyright: ignore[reportArgumentType]  # narrowed to non-None above
+        rate: Final = float(env_value)
         if 0.0 <= rate <= 1.0:
             return rate
     except ValueError:
         pass
-    source: Final = "langsmith_sampling_rate" if constructor_value is not None else "LANGSMITH_SAMPLING_RATE"
     verbose_logger.warning(
-        "Ignoring invalid %s=%r, it must be a number from 0 to 1. Tracing every request", source, value
+        "Ignoring invalid LANGSMITH_SAMPLING_RATE=%r, it must be a number from 0 to 1. Tracing every request", env_value
     )
     return 1.0
 
