@@ -847,21 +847,17 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         tool_fields: Final = (
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
         )
-        prompt_scan: Final = (
-            (self._scanned_prompt_text(content, data, hook_name, skipped_filter_fails=False),) if content else ()
+        sanitized_content: Final = (
+            await self._scanned_prompt_text(content, data, hook_name, skipped_filter_fails=False) if content else None
         )
         scan_tool_output_chunk: Final = partial(
             self._scanned_prompt_text, data=data, hook_name=hook_name, skipped_filter_fails=True
         )
-        sanitized_texts: Final = await gather_then_raise_first_failure(
-            (
-                *prompt_scan,
-                *(_sanitized_in_chunks(field.text, scan_tool_output_chunk) for field in tool_fields),
-            )
+        sanitized_tool_texts: Final = await gather_then_raise_first_failure(
+            _sanitized_in_chunks(field.text, scan_tool_output_chunk) for field in tool_fields
         )
-        sanitized_content: Final = sanitized_texts[0] if prompt_scan else None
         tool_output_rewrites: Final = {
-            field: text for field, text in zip(tool_fields, sanitized_texts[len(prompt_scan) :]) if text is not None
+            field: text for field, text in zip(tool_fields, sanitized_tool_texts) if text is not None
         }
         if sanitized_content is None and not tool_output_rewrites:
             return

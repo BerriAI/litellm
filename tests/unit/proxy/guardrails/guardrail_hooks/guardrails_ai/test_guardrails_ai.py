@@ -468,7 +468,7 @@ class _StaggeredGuardrailsClient:
 
 
 @pytest.mark.asyncio
-async def test_guardrails_ai_validates_texts_at_once_and_raises_the_first_failure_in_input_order(
+async def test_guardrails_ai_validates_the_prompt_first_then_tool_outputs_at_once_in_input_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _StaggeredGuardrailsClient(
@@ -492,5 +492,5 @@ async def test_guardrails_ai_validates_texts_at_once_and_raises_the_first_failur
         await _guardrails_ai().process_input(data, "acompletion")
 
     assert exc_info.value.detail["guardrails_ai_response"]["rawLlmOutput"] == "first tool output"
-    assert client.peak_in_flight == 3
-    assert client.answered == ["second tool output", "summarize it", "first tool output"]
+    assert client.peak_in_flight == 2
+    assert client.answered == ["summarize it", "second tool output", "first tool output"]

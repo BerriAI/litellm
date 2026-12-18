@@ -4,7 +4,7 @@ Azure Prompt Shield Native Guardrail Integrationfor LiteLLM
 """
 
 import math
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 
@@ -321,18 +321,12 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         if user_prompt:
             verbose_proxy_logger.debug("Azure Prompt Shield: User prompt: %s", user_prompt)
         usage: Final[dict[str, int]] = {}  # mutable-ok: per-invocation billing accumulator
-        prompt_scan: Final[tuple[Awaitable[object], ...]] = (
-            (self.async_make_request(user_prompt=user_prompt, usage_accumulator=usage),) if user_prompt else ()
-        )
         try:
+            if user_prompt:
+                await self.async_make_request(user_prompt=user_prompt, usage_accumulator=usage)
             await gather_then_raise_first_failure(
-                (
-                    *prompt_scan,
-                    *(
-                        self.async_make_tool_output_request(tool_output=tool_output, usage_accumulator=usage)
-                        for tool_output in tool_outputs
-                    ),
-                )
+                self.async_make_tool_output_request(tool_output=tool_output, usage_accumulator=usage)
+                for tool_output in tool_outputs
             )
         finally:
             self._record_billing_usage(usage)

@@ -1663,25 +1663,41 @@ def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
     return result if result else None
 
 
+def _user_content_parts(message: AllMessageValues) -> tuple[object, ...]:
+    content: Final = message.get("content")
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    return tuple(as_object_list(content) or ())
+
+
+def _is_user_text_part(part: object) -> bool:
+    return "text" in (as_str_mapping(part) or {})
+
+
 def set_last_user_message(messages: list[AllMessageValues], content: str) -> list[AllMessageValues]:
     """
-    Set the last user message
-
-    1. remove all the last consecutive user messages (FROM THE END)
-    2. add the new message
+    Replace the last consecutive user messages with one user message whose text is `content`,
+    keeping their other parts (tool results, images, files) in order
     """
-    idx_to_remove: Final[list[int]] = []
-    for idx, message in enumerate(reversed(messages)):
-        if message.get("role") == "user":
-            idx_to_remove.append(idx)
-        else:
-            # Stop when we hit a non-user message
-            break
-    if idx_to_remove:
-        messages = [message for idx, message in enumerate(reversed(messages)) if idx not in idx_to_remove]
-        messages.reverse()
-    messages.append({"role": "user", "content": content})
-    return messages
+    user_start: Final = next(
+        (len(messages) - index for index, message in enumerate(reversed(messages)) if message.get("role") != "user"),
+        0,
+    )
+    parts: Final = tuple(chain.from_iterable(_user_content_parts(message) for message in messages[user_start:]))
+    other_parts: Final = tuple(part for part in parts if not _is_user_text_part(part))
+    if not other_parts:
+        return [*messages[:user_start], {"role": "user", "content": content}]
+    text_at: Final = next((index for index, part in enumerate(parts) if _is_user_text_part(part)), len(parts))
+    return [
+        *messages[:user_start],
+        cast(  # cast-ok: the same user message parts with the screened text in place of the text parts
+            AllMessageValues,
+            {
+                "role": "user",
+                "content": [*other_parts[:text_at], {"type": "text", "text": content}, *other_parts[text_at:]],
+            },
+        ),
+    ]
 
 
 ToolOutputFieldPath: TypeAlias = tuple[int | str, ...]
@@ -1790,12 +1806,16 @@ def _message_tool_outputs(message_index: int, message: Mapping[str, object]) -> 
 
 def current_turn_tool_outputs(messages: Sequence[object]) -> tuple[ToolOutput, ...]:
     fields: Final = tuple(as_str_mapping(message) or {} for message in messages)
+    prefill_start: Final = next(
+        (index + 1 for index in range(len(fields) - 1, -1, -1) if fields[index].get("role") != "assistant"),
+        0,
+    )
     turn_start: Final = next(
-        (index + 1 for index in range(len(fields) - 1, -1, -1) if fields[index].get("role") == "assistant"),
+        (index + 1 for index in range(prefill_start - 1, -1, -1) if fields[index].get("role") == "assistant"),
         0,
     )
     return tuple(
-        chain.from_iterable(_message_tool_outputs(index, fields[index]) for index in range(turn_start, len(fields)))
+        chain.from_iterable(_message_tool_outputs(index, fields[index]) for index in range(turn_start, prefill_start))
     )
 
 

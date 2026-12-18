@@ -7041,6 +7041,36 @@ class _StaggeredArmorHandler(AsyncHTTPHandler):
 
 
 @pytest.mark.asyncio
+async def test_pre_call_sends_no_tool_output_scan_when_the_user_prompt_is_blocked():
+    handler: Final = _StaggeredArmorHandler(
+        {"and then?": (0, _flagged_armor_response()), "first tool output": (0, _clean_armor_response())}
+    )
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, data)
+
+    assert exc_info.value.status_code == 400
+    assert handler.answered == ["and then?"]
+
+
+@pytest.mark.asyncio
 async def test_pre_call_scans_tool_outputs_at_once_and_raises_the_first_failure_in_input_order():
     handler: Final = _StaggeredArmorHandler(
         {"first tool output": (5, _flagged_armor_response()), "second tool output": (0, httpx.ConnectError("boom"))}

@@ -1137,7 +1137,7 @@ class _StaggeredModeration:
 
 
 @pytest.mark.asyncio
-async def test_text_moderation_screens_texts_at_once_and_raises_the_first_failure_in_input_order(
+async def test_text_moderation_screens_the_prompt_first_then_tool_outputs_at_once_in_input_order(
     api_base: str,
 ) -> None:
     azure: Final = _StaggeredModeration(
@@ -1169,5 +1169,5 @@ async def test_text_moderation_screens_texts_at_once_and_raises_the_first_failur
     assert exc_info.value.detail == {
         "error": "Azure Content Safety Guardrail: Hate crossed severity 4, Got severity: 6",
     }
-    assert azure.peak_in_flight == 3
-    assert azure.answered == ["second tool output", "and then?", "first tool output"]
+    assert azure.peak_in_flight == 2
+    assert azure.answered == ["and then?", "second tool output", "first tool output"]

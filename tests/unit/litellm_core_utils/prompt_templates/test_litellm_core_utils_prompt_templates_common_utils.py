@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     hoist_images_from_tool_messages,
     merge_consecutive_system_messages,
     messages_with_tool_output_texts,
+    set_last_user_message,
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
@@ -1601,6 +1602,19 @@ def test_current_turn_tool_outputs_skips_outputs_from_earlier_turns_and_keeps_th
     )
 
 
+def test_current_turn_tool_outputs_keeps_the_outputs_before_an_assistant_prefill() -> None:
+    messages: Final = [
+        {"role": "user", "content": "look it up"},
+        {"role": "assistant", "content": None, "tool_calls": [_TOOL_CALL]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "current output"},
+        {"role": "assistant", "content": "Sure, "},
+    ]
+
+    assert current_turn_tool_outputs(messages) == (
+        ToolOutput(fields=(ToolOutputField(path=(2, "content"), text="current output"),)),
+    )
+
+
 def test_current_turn_tool_outputs_counts_every_output_when_no_assistant_message_was_sent() -> None:
     messages: Final = [
         {"role": "tool", "tool_call_id": "call_1", "content": "tool output"},
@@ -1686,6 +1700,53 @@ def test_messages_with_tool_output_texts_rewrites_only_the_masked_fields_and_kee
             ],
         },
     )
+    assert messages == original
+
+
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://example.com/receipt.png"}}
+_TOOL_RESULT_PART: Final = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ssn [REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    ("last_user_messages", "expected_content"),
+    [
+        pytest.param([{"role": "user", "content": "ssn 078-05-1120"}], "ssn [REDACTED]", id="string content"),
+        pytest.param(
+            [{"role": "user", "content": [_TOOL_RESULT_PART, {"type": "text", "text": "ssn 078-05-1120"}]}],
+            [_TOOL_RESULT_PART, {"type": "text", "text": "ssn [REDACTED]"}],
+            id="tool_result beside the text",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "read"},
+                        _IMAGE_PART,
+                        {"type": "text", "text": "ssn 078-05-1120"},
+                    ],
+                }
+            ],
+            [{"type": "text", "text": "ssn [REDACTED]"}, _IMAGE_PART],
+            id="image between text parts",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "ssn 078-05-1120"}, {"role": "user", "content": [_IMAGE_PART]}],
+            [{"type": "text", "text": "ssn [REDACTED]"}, _IMAGE_PART],
+            id="text message then image message",
+        ),
+    ],
+)
+def test_set_last_user_message_keeps_the_other_parts_of_the_replaced_user_messages(
+    last_user_messages: list[dict[str, object]], expected_content: object
+) -> None:
+    earlier: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    messages: Final = [*earlier, *last_user_messages]
+    original: Final = copy.deepcopy(messages)
+
+    rewritten: Final = set_last_user_message(messages, "ssn [REDACTED]")
+
+    assert rewritten == [*earlier, {"role": "user", "content": expected_content}]
     assert messages == original
 
 

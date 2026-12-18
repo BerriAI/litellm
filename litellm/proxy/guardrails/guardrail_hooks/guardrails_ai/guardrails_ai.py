@@ -187,14 +187,13 @@ class GuardrailsAI(CustomGuardrail):
         validate_tool_text: Final = (
             self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
         )
-        prompt_validation: Final = () if text is None else (self._validated_text(text, data),)
-        validated: Final = await gather_then_raise_first_failure(
-            (*prompt_validation, *(validate_tool_text(field.text, data) for field in tool_fields))
+        updated_text: Final = None if text is None else await self._validated_text(text, data)
+        validated_tool_texts: Final = await gather_then_raise_first_failure(
+            validate_tool_text(field.text, data) for field in tool_fields
         )
-        updated_text: Final = validated[0] if prompt_validation else None
         tool_output_rewrites: Final = {
             field: validated_text
-            for field, validated_text in zip(tool_fields, validated[len(prompt_validation) :])
+            for field, validated_text in zip(tool_fields, validated_tool_texts)
             if validated_text != field.text
         }
         if updated_text is None and not tool_output_rewrites:

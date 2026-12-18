@@ -1413,7 +1413,8 @@ class _StaggeredShield:
         self.answered: list[str] = []  # mutable-ok: answer order the test reads back
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
-        document: Final = json.loads(request.content)["documents"][0]
+        request_body: Final = json.loads(request.content)
+        document: Final = request_body["userPrompt"] or request_body["documents"][0]
         yields, body = self.answers[document]
         self.in_flight += 1
         self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
@@ -1422,6 +1423,37 @@ class _StaggeredShield:
         self.in_flight -= 1
         self.answered.append(document)
         return httpx.Response(200, json=body)
+
+
+@pytest.mark.asyncio
+async def test_prompt_shield_sends_no_tool_output_scan_when_the_user_prompt_is_blocked(api_base: str) -> None:
+    azure: Final = _StaggeredShield(
+        {
+            _ATTACK: (0, {"userPromptAnalysis": {"attackDetected": True}, "documentsAnalysis": []}),
+            "tool output": (0, {"userPromptAnalysis": {}, "documentsAnalysis": [{"attackDetected": False}]}),
+        }
+    )
+    guardrail: Final = AzureContentSafetyPromptShieldGuardrail(
+        guardrail_name="azure_prompt_shield", api_key="azure_prompt_shield_api_key", api_base=api_base
+    )
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(azure))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+            cache=DualCache(),
+            data={
+                "messages": [
+                    _ASSISTANT_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": "call_1", "content": "tool output"},
+                    {"role": "user", "content": _ATTACK},
+                ]
+            },
+            call_type="acompletion",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert azure.answered == [_ATTACK]
 
 
 @pytest.mark.asyncio
