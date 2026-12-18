@@ -585,6 +585,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
@@ -596,8 +597,6 @@ class LiteLLMRoutes(enum.Enum):
         "/v1beta/agents",
         "/v1beta/agents/{name}",
         "/v1beta/agents/{name}/versions",
-        # Google Decisions API
-        "/v1beta/decisions",
     ]
 
     apply_guardrail_routes = [

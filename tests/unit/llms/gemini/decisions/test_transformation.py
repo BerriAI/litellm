@@ -279,6 +279,9 @@ def test_a_blocked_prompt_returns_its_prompt_feedback_and_bills_its_input(reques
     [
         {"answers": {}, "usage": {"total_input_tokens": -1}},
         {"answers": {}, "usage": {}},
+        {},
+        {"usage": {"total_input_tokens": 40}},
+        {"prompt_feedback": None, "usage": {"total_input_tokens": 40}},
         {"answers": {"damaged": {"type": "noul", "noul": "not a probability"}}},
         {"answers": {"action": {"type": "choice", "choice": "replace", "probabilities": {"replace": 1.0}}}},
     ],

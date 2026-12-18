@@ -4,7 +4,7 @@ from itertools import chain
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from typing_extensions import assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
@@ -41,10 +41,22 @@ class _GeminiUsage(BaseModel):
     total_output_tokens: int = Field(default=0, ge=0)
 
 
-class _GeminiResponse(BaseModel):
+class _GeminiAnswers(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
+    answers: Mapping[str, object]
+    usage: _GeminiUsage | None = None
+
+
+class _GeminiBlockedPrompt(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+    prompt_feedback: Mapping[str, object]
     answers: Mapping[str, object] = Field(default_factory=dict)
     usage: _GeminiUsage | None = None
+
+
+_GEMINI_RESPONSE: Final[TypeAdapter[_GeminiAnswers | _GeminiBlockedPrompt]] = TypeAdapter(
+    _GeminiAnswers | _GeminiBlockedPrompt
+)
 
 
 def _instructions(question: DecisionsIRQuestion, default: str) -> str:
@@ -199,7 +211,7 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         }
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
-        response: Final = _GeminiResponse.model_validate(payload)
+        response: Final = _GEMINI_RESPONSE.validate_python(payload)
         usage: Final = response.usage
         return parse_systemone_response(
             {
