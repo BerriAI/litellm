@@ -1379,13 +1379,8 @@ async def test_openai_media_download_preserves_supported_chat_fields(
 
 
 _PDF_BYTES: Final = b"%PDF-1.7\nmock-pdf"
-_DOWNLOADED_PDF_PART: Final = {
-    "type": "file",
-    "file": {
-        "file_data": f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}",
-        "filename": "my_file.pdf",
-    },
-}
+_PDF_DATA_URL: Final = f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}"
+_DOWNLOADED_PDF_PART: Final = {"type": "file", "file": {"file_data": _PDF_DATA_URL, "filename": "my_file.pdf"}}
 
 
 def _pdf_url_part(url: str) -> dict[str, object]:
@@ -2008,6 +2003,37 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
         "messages": messages,
         "max_tokens": 10,
     }
+
+
+@pytest.mark.parametrize("model", ["custom_openai/gemini-3.8-flash", "openai/gemini-3.8-flash"])
+@pytest.mark.parametrize(
+    ("api_base", "sent_pdf_part"),
+    [
+        pytest.param(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="gemini_openai_compatible",
+        ),
+        pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
+    ],
+)
+def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_geminis_openai_compatible_endpoint(
+    respx_mock: respx.MockRouter, model: str, api_base: str, sent_pdf_part: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["role"] == "user"
+    assert sent_turn["content"][-1] == sent_pdf_part
 
 
 class TestToolMessageImageHoisting:

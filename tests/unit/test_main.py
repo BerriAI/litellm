@@ -15517,6 +15517,14 @@ _DROPPED_PDF_NOTE_PART: Final = {"type": "text", "text": TOOL_RESULT_PDF_DROPPED
 
 
 @pytest.mark.parametrize(
+    "model,model_info",
+    (
+        ("openai/qa-text-only-model", {"supports_pdf_input": False}),
+        ("fireworks_ai/accounts/fireworks/models/qa-text-only-model", None),
+    ),
+    ids=["declared_without_pdf_input", "fireworks_undeclared"],
+)
+@pytest.mark.parametrize(
     "tool_content,sent_tool_content",
     (
         ([_PDF_FILE_PART], [_DROPPED_PDF_NOTE_PART]),
@@ -15525,21 +15533,25 @@ _DROPPED_PDF_NOTE_PART: Final = {"type": "text", "text": TOOL_RESULT_PDF_DROPPED
     ids=["pdf_only_result", "text_and_pdf_result"],
 )
 def test_drop_params_leaves_a_note_where_a_tool_result_pdf_was(
-    respx_mock: respx.MockRouter, tool_content: list[dict[str, object]], sent_tool_content: list[dict[str, object]]
+    respx_mock: respx.MockRouter,
+    model: str,
+    model_info: dict[str, object] | None,
+    tool_content: list[dict[str, object]],
+    sent_tool_content: list[dict[str, object]],
 ) -> None:
     api_base: Final = "http://localhost:12358/v1"
     _mock_pdf_chat_route(respx_mock, api_base)
 
     litellm.completion(
-        model="openai/qa-text-only-model",
+        model=model,
         messages=[
             {"role": "user", "content": "What does report.pdf say?"},
             {"role": "assistant", "content": None, "tool_calls": [_READ_FILE_CALL]},
             {"role": "tool", "tool_call_id": "call_read", "content": tool_content},
         ],
         api_base=api_base,
-        api_key="fake_openai_api_key",
-        model_info={"supports_pdf_input": False},
+        api_key="fake_api_key",
+        model_info=model_info,
         drop_params=True,
     )
 

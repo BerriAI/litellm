@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    messages_with_file_parts_as_image_urls,
     system_messages_first,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -132,6 +133,13 @@ def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: st
     if hostname is None:
         return True
     return hostname == "openai.com" or hostname.endswith(".openai.com")
+
+
+GEMINI_OPENAI_COMPATIBLE_HOST: Final = "generativelanguage.googleapis.com"
+
+
+def _targets_gemini_openai_compatible_endpoint(api_base: str | None) -> bool:
+    return api_base is not None and urlparse(api_base).hostname == GEMINI_OPENAI_COMPATIBLE_HOST
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -832,13 +840,18 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        endpoint_messages: Final = (
+            list(messages_with_file_parts_as_image_urls(messages))
+            if _targets_gemini_openai_compatible_endpoint(_litellm_params_str(request_litellm_params, "api_base"))
+            else messages
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
             messages=self._transform_messages(
                 messages=list(
                     self._prompt_cache_breakpoints_as_cache_control(
                         model,
-                        self._prompt_cache_ordered_messages(messages, request_litellm_params),
+                        self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
                         request_params,
                         request_litellm_params,
                     )
