@@ -6526,9 +6526,7 @@ def get_optional_params(
             base_model=base_model,
         )
     kept_out: Final = deployment_settings_kept_out(
-        custom_llm_provider,
-        deployment_settings_read_by_chat_handler(provider_config)
-        | frozenset(allowed_openai_param_names(allowed_openai_params)),
+        custom_llm_provider, deployment_settings_read_by_chat_handler(provider_config)
     )
     special_params: Final = {k: v for k, v in kwargs.items() if k not in kept_out}
     non_default_params: Final = pre_process_non_default_params(

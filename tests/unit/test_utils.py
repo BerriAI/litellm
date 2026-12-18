@@ -4094,7 +4094,7 @@ def test_no_deployment_setting_outside_aws_and_vertex_reaches_the_upstream_trans
     assert re.findall(rb'form-data; name="([^"]+)"', upstream.calls.last.request.content) == [b"model", b"file"]
 
 
-def test_allowed_openai_params_lets_a_named_deployment_setting_reach_the_upstream_body(
+def test_allowed_openai_params_never_sends_a_deployment_secret_while_extra_body_still_reaches_the_upstream_body(
     respx_mock: respx.MockRouter,
 ) -> None:
     upstream: Final = respx_mock.post("https://vllm.internal/v1/chat/completions").respond(200, json=dict(CHAT_REPLY))
@@ -4104,9 +4104,10 @@ def test_allowed_openai_params_lets_a_named_deployment_setting_reach_the_upstrea
         messages=[{"role": "user", "content": "hi"}],
         api_base="https://vllm.internal/v1",
         api_key="test-key",
-        bucket_name="caller-bucket",
+        azure_ad_token="deployment-entra-token",
         valkey_password="deployment-valkey-password",
-        allowed_openai_params=["bucket_name"],
+        allowed_openai_params=["azure_ad_token", "valkey_password"],
+        extra_body={"bucket_name": "caller-bucket"},
     )
 
     assert json.loads(upstream.calls.last.request.content) == {
