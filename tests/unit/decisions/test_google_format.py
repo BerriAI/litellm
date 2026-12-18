@@ -68,10 +68,11 @@ def test_a_missing_confidence_is_filled_the_way_google_defines_it(
     (
         {"type": "score", "score": 0, "legend": {"0": "Only"}, "probabilities": {"0": 1.0}},
         {"type": "score", "score": 0.5, "legend": {"low": "Low", "high": "High"}, "probabilities": {"low": 0.5}},
+        {"type": "score", "score": 1, "legend": {"0": "Low", "1": "Mid", "2": "High"}, "probabilities": {}},
     ),
-    ids=("one_level", "levels_not_indexes"),
+    ids=("one_level", "levels_not_indexes", "no_probabilities"),
 )
-def test_a_score_answer_without_numbered_levels_to_measure_gets_no_confidence(answer: Mapping[str, object]) -> None:
+def test_a_score_answer_without_numbered_level_probabilities_to_measure_gets_no_confidence(answer: Mapping[str, object]) -> None:
     response: Final = DecisionsResponse.model_validate(
         {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
     )

@@ -307,7 +307,7 @@ def _score_confidence(answer: ScoreAnswer) -> float | None:
     if not all(level.isdecimal() for level in levels):
         return None
     top_level: Final = max((int(level) for level in levels), default=0)
-    if top_level == 0:
+    if top_level == 0 or not answer.probabilities:
         return None
     spread: Final = sum(
         probability * abs(int(level) - answer.score) for level, probability in answer.probabilities.items()
