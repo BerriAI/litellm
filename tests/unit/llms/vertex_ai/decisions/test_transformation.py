@@ -739,3 +739,19 @@ def test_a_single_region_served_from_a_multi_region_says_where_in_the_log(
     assert [record.getMessage() for record in caplog.records if "europe-west6" in record.getMessage()] == [
         "Vertex AI model 'gemini-decision-2' has no 'europe-west6' endpoint, so it is served from the 'eu' multi-region."
     ]
+
+
+def test_a_location_is_logged_again_once_many_other_locations_have_been_served(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first: Final = f"us-{uuid.uuid4().hex}"
+    VertexBase.get_vertex_region(first, "gemini-decision-2")
+    for _ in range(1000):
+        VertexBase.get_vertex_region(f"us-{uuid.uuid4().hex}", "gemini-decision-2")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        served: Final = VertexBase.get_vertex_region(first, "gemini-decision-2")
+
+    assert served == "us"
+    assert any(first in record.getMessage() for record in caplog.records)

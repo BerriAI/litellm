@@ -131,20 +131,21 @@ async def _route_user_config_request(
     data: dict, route_type: str, checked_config: Mapping[str, object] | None = None
 ) -> object:
     """Route a request using the user-provided router config."""
-    sent_config: Final = JSON_OBJECT_ADAPTER.validate_python(data.pop("user_config"))
-    router_config: Final = sent_config if checked_config is None else checked_config
-
-    # Filter router_config to only include valid Router.__init__ arguments
-    # This prevents TypeError when invalid parameters are stored in the database
-    valid_args: Final = router_init_args()
-    filtered_config: Final = {k: v for k, v in router_config.items() if k in valid_args}
-
+    sent_config: Final = data.pop("user_config")
+    filtered_config: Final = _router_init_config(sent_config if checked_config is None else checked_config)
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    # Filter router_config to only include valid Router.__init__ arguments
+    # This prevents TypeError when invalid parameters are stored in the database
+    valid_args: Final = router_init_args()
+    return {k: v for k, v in router_config.items() if k in valid_args}
 
 
 def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:

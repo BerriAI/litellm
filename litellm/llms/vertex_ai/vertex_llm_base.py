@@ -141,7 +141,7 @@ def _is_other_version_of_key_file(
     )
 
 
-@functools.cache
+@functools.lru_cache(maxsize=64)
 def _log_served_from_multi_region(model: str, vertex_region: str, multi_region: str) -> None:
     verbose_logger.warning(
         "Vertex AI model '%s' has no '%s' endpoint, so it is served from the '%s' multi-region.",

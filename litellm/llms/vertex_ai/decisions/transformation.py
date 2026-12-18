@@ -2,13 +2,13 @@ import functools
 import json
 import os
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Self
 
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig, catalog_mode
 from litellm.llms.gemini.decisions.transformation import GeminiDecisionsConfig, GeminiSystemOneConfig
 from litellm.llms.vertex_ai.common_utils import (
     containing_multi_region,
@@ -18,6 +18,7 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.credentials_source import VertexCredentialsJson, load_vertex_credentials_source
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.utils import LlmProviders, is_decisions_model_mode, normalize_legacy_decisions_mode
 
 _CREDENTIALS: Final[TypeAdapter[str | Mapping[str, JsonValue] | None]] = TypeAdapter(
     str | Mapping[str, JsonValue] | None
@@ -66,6 +67,11 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
 
     def __init__(self, vertex_auth: VertexBase | None = None) -> None:
         self._vertex_auth = vertex_auth or _AUTH
+
+    @classmethod
+    def for_model(cls, model: str) -> Self | None:
+        mode: Final = catalog_mode(model, LlmProviders.VERTEX_AI.value)
+        return cls() if mode is None or is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
 
     def systemone_config(self) -> BaseDecisionsConfig:
         return VertexAISystemOneConfig(self._vertex_auth)

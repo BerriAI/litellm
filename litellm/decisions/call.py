@@ -329,9 +329,13 @@ def _decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDeci
 def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
     provider_config: Final = _decisions_provider_config(model, custom_llm_provider)
     if provider_config is None:
-        supported: Final = ", ".join(supported_decisions_providers())
+        supported: Final = supported_decisions_providers()
         raise litellm.BadRequestError(
-            message=f"Unknown Decisions provider '{custom_llm_provider}'. Supported providers: {supported}",
+            message=(
+                f"'{model}' is not a Decisions model on '{custom_llm_provider}'"
+                if custom_llm_provider in supported
+                else f"Unknown Decisions provider '{custom_llm_provider}'. Supported providers: {', '.join(supported)}"
+            ),
             model=model,
             llm_provider=custom_llm_provider,
         )

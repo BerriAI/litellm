@@ -11330,16 +11330,18 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY, LlmProviders.VERTEX_AI):
+        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
-                LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig,
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
-        if provider == LlmProviders.NACE:
-            return litellm.NaceDecisionsConfig(model=model)
+        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI):
+            return {
+                LlmProviders.NACE: litellm.NaceDecisionsConfig,
+                LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig.for_model,
+            }[provider](model=model)
         if provider == LlmProviders.OPENROUTER:
             return litellm.OpenRouterDecisionsConfig()
         if provider == LlmProviders.FIREWORKS_AI:

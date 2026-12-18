@@ -1149,6 +1149,62 @@ async def test_provider_without_decisions_support_is_rejected_before_http(
     assert len(respx_mock.calls) == 0
 
 
+_VERTEX_GLOBAL_DECISIONS: Final = "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+_VERTEX_ANSWER: Final[Mapping[str, object]] = {
+    "answers": {"is_defect": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
+    "usage": {"total_input_tokens": 10, "total_output_tokens": 0, "total_tokens": 10},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_model_the_catalog_lists_for_another_mode_is_refused_before_http(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with({"vertex_ai/example-chat": {"litellm_provider": "vertex_ai", "mode": "chat"}})
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+
+    with pytest.raises(litellm.BadRequestError, match="'example-chat' is not a Decisions model on 'vertex_ai'"):
+        await litellm.adecisions(
+            model="vertex_ai/example-chat",
+            input="review",
+            questions=_PREDICATE_QUESTIONS,
+            api_key="caller-token",
+            vertex_project="my-project",
+        )
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_a_group_mixing_vertex_chat_and_decisions_models_sends_decisions_only_to_decisions_models(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with(
+        {f"vertex_ai/example-{mode}": {"litellm_provider": "vertex_ai", "mode": mode} for mode in ("chat", "decisions")}
+    )
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "reviewer",
+                "litellm_params": {
+                    "model": f"vertex_ai/example-{name}",
+                    "api_key": "caller-token",
+                    "vertex_project": "my-project",
+                },
+            }
+            for name in ("chat", "decisions", "unlisted")
+        ]
+    )
+
+    for _ in range(12):
+        await router.adecisions(model="reviewer", input="review", questions=_PREDICATE_QUESTIONS)
+
+    sent_models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
+    assert len(route.calls) == 12
+    assert "example-chat" not in sent_models
+
+
 @pytest.mark.asyncio
 async def test_empty_custom_provider_falls_back_to_the_model_prefix(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
