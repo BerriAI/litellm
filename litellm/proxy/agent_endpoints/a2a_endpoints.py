@@ -51,7 +51,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error, safe_get_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
@@ -344,10 +344,10 @@ class _JsonRpcRequestId(BaseModel):
     id: str | int | None = None
 
 
-def _jsonrpc_request_id(request: Request) -> str | int | None:
+async def _jsonrpc_request_id(request: Request) -> str | int | None:
     try:
-        return _JsonRpcRequestId.model_validate(safe_get_request_parsed_body(request) or {}).id
-    except ValidationError:
+        return _JsonRpcRequestId.model_validate_json(await request.body()).id
+    except (ValidationError, RuntimeError):
         return None
 
 
@@ -368,7 +368,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
-            "id": _jsonrpc_request_id(request),
+            "id": await _jsonrpc_request_id(request),
             "error": {
                 "code": -32000,
                 "message": error.message,

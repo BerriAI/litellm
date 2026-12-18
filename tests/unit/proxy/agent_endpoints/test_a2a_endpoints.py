@@ -10,7 +10,7 @@ import json
 import socket
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack, suppress
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -3708,16 +3708,12 @@ async def test_unknown_agent_rejection_echoes_the_jsonrpc_id(
 
 
 def _a2a_app_refusing_with(refusal: Exception) -> TestClient:
-    from fastapi import FastAPI, Request
+    from fastapi import FastAPI
 
-    from litellm.proxy._types import ProxyException
     from litellm.proxy.agent_endpoints.a2a_endpoints import router
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 
-    async def refuse(request: Request) -> UserAPIKeyAuth:
-        with suppress(ProxyException):
-            _ = await read_request_body(request)
+    def refuse() -> UserAPIKeyAuth:
         raise refusal
 
     app: Final = FastAPI()
@@ -3840,9 +3836,7 @@ def test_a2a_body_that_is_an_object_reaches_the_jsonrpc_checks_with_its_id(monke
 
 
 @pytest.mark.parametrize("path", _A2A_POST_PATHS)
-def test_a2a_blocked_key_refused_before_the_body_is_parsed_answers_with_a_null_id(
-    monkeypatch: pytest.MonkeyPatch, path: str
-):
+def test_a2a_blocked_key_gets_a_jsonrpc_401_on_every_route(monkeypatch: pytest.MonkeyPatch, path: str):
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.auth_checks import cache_key_object
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -3869,7 +3863,7 @@ def test_a2a_blocked_key_refused_before_the_body_is_parsed_answers_with_a_null_i
     )
 
     body: Final = response.json()
-    assert (response.status_code, body["id"], body["error"]["code"]) == (401, None, -32000), body
+    assert (response.status_code, body["jsonrpc"], body["error"]["code"]) == (401, "2.0", -32000), body
     assert "Key is blocked" in body["error"]["message"]
 
 
