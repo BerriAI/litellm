@@ -36,7 +36,7 @@ def _vertex_job(
     completion_stats: dict[str, object] | None = None,
     error: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    payload: dict[str, object] = {
+    return {
         "name": f"projects/{PROJECT}/locations/{LOCATION}/batchPredictionJobs/{job_id}",
         "displayName": f"litellm-vertex-batch-{job_id}",
         "model": VERTEX_MODEL_RESOURCE,
@@ -45,16 +45,11 @@ def _vertex_job(
         "state": state,
         "createTime": "2026-12-09T15:17:08.803832Z",
         "updateTime": "2026-12-09T15:21:10.084028Z",
+        **({"startTime": start_time} if start_time is not None else {}),
+        **({"endTime": end_time} if end_time is not None else {}),
+        **({"completionStats": completion_stats} if completion_stats is not None else {}),
+        **({"error": error} if error is not None else {}),
     }
-    if start_time is not None:
-        payload["startTime"] = start_time
-    if end_time is not None:
-        payload["endTime"] = end_time
-    if completion_stats is not None:
-        payload["completionStats"] = completion_stats
-    if error is not None:
-        payload["error"] = error
-    return payload
 
 
 JOBS: Final[dict[str, dict[str, object]]] = {

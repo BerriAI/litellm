@@ -450,16 +450,14 @@ def test_vertex_batch_response_maps_start_and_terminal_timestamps(
     expected_cancelled_at: int | None,
     expected_expired_at: int | None,
 ) -> None:
-    vertex_response: VertexBatchPredictionResponse = {
+    vertex_response: Final[VertexBatchPredictionResponse] = {
         "name": "projects/test-project/locations/us-central1/batchPredictionJobs/123",
         "state": vertex_state,
         "createTime": "2026-12-09T15:17:08.803832Z",
         "inputConfig": {"gcsSource": {"uris": ["gs://bucket/input.jsonl"]}},
+        **({"startTime": start_time} if start_time is not None else {}),
+        **({"endTime": end_time} if end_time is not None else {}),
     }
-    if start_time is not None:
-        vertex_response["startTime"] = start_time
-    if end_time is not None:
-        vertex_response["endTime"] = end_time
 
     batch: Final = VertexAIBatchTransformation.transform_vertex_ai_batch_response_to_openai_batch_response(
         vertex_response
@@ -498,14 +496,13 @@ def test_vertex_batch_response_maps_completion_stats_to_request_counts(
     completion_stats: VertexCompletionStats | None,
     expected_counts: tuple[int, int, int] | None,
 ) -> None:
-    vertex_response: VertexBatchPredictionResponse = {
+    vertex_response: Final[VertexBatchPredictionResponse] = {
         "name": "projects/test-project/locations/us-central1/batchPredictionJobs/123",
         "state": "JOB_STATE_SUCCEEDED",
         "createTime": "2026-12-09T15:17:08.803832Z",
         "inputConfig": {"gcsSource": {"uris": ["gs://bucket/input.jsonl"]}},
+        **({"completionStats": completion_stats} if completion_stats is not None else {}),
     }
-    if completion_stats is not None:
-        vertex_response["completionStats"] = completion_stats
 
     batch: Final = VertexAIBatchTransformation.transform_vertex_ai_batch_response_to_openai_batch_response(
         vertex_response
@@ -538,9 +535,9 @@ def test_vertex_batch_list_response_preserves_timestamps_and_request_counts() ->
             ]
         }
     )
-    data = list_response["data"]
+    data: Final = list_response["data"]
     assert isinstance(data, list) and len(data) == 1
-    batch = data[0]
+    batch: Final = data[0]
     assert batch.in_progress_at == 1796829503
     assert batch.completed_at == 1796829670
     assert batch.request_counts is not None
