@@ -758,6 +758,24 @@ def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
     assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
 
 
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_custom_row_seeded_from_a_flagged_row_takes_its_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    base, custom = "gemini-2.5-flash", "vertex_ai/gemini-2.5-flash-001"
+    monkeypatch.setitem(litellm.model_cost, base, {**litellm.model_cost[base], key: row_value})
+    monkeypatch.setitem(litellm.model_cost, custom, {})
+    del litellm.model_cost[custom]
+
+    litellm.register_model({custom: {"input_cost_per_token": 1e-6}})
+
+    assert (
+        litellm.model_cost[custom].get(key),
+        gemini_row_flag(custom, key, custom_llm_provider="vertex_ai"),
+    ) == (row_value, row_value)
+
+
 @pytest.mark.parametrize("row_value", [True, False])
 def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
     monkeypatch: pytest.MonkeyPatch, row_value: bool
