@@ -705,6 +705,22 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
+def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int | None:
+    dimensions: Final = _auto_image_dimensions(data)
+    if dimensions is None:
+        return None
+    policies: Final = tuple(
+        (limits, multiplier)
+        for family in map(_image_model_family, models)
+        if family is not None
+        and (multiplier := _PATCH_IMAGE_MULTIPLIERS.get(family)) is not None
+        and (limits := _patch_image_limits(family, "original")) is not None
+    )
+    if not policies:
+        return None
+    return max(math.ceil(_image_patch_count(*dimensions, *limits) * multiplier) for limits, multiplier in policies)
+
+
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
@@ -1865,6 +1881,7 @@ def _fix_model_name(model: str) -> str:
 def _count_image_tokens(
     image_url: object,
     use_default_image_token_count: bool,
+    media_models: Sequence[str] = (),
 ) -> int:
     """
     Count tokens for an image_url content block.
@@ -1872,6 +1889,7 @@ def _count_image_tokens(
     Args:
         image_url: The image URL data - can be a string URL or dict with 'url' and 'detail'
         use_default_image_token_count: Whether to use default image token counts
+        media_models: Models whose image policy sizes a detail "original" image
 
     Returns:
         int: Number of tokens for the image
@@ -1886,6 +1904,10 @@ def _count_image_tokens(
         url: Final = image_url.get("url")
         if not url:
             raise ValueError("Missing required key 'url' in image_url dict.")
+        if detail == "original" and not use_default_image_token_count:
+            model_tokens: Final = _model_original_detail_image_tokens(url, media_models)
+            if model_tokens is not None:
+                return model_tokens
         return calculate_img_tokens(
             data=url,
             mode=detail,
@@ -2637,7 +2659,7 @@ def _count_content_list(
                     num_tokens += count_function(block_text)
             elif c["type"] == "image_url":
                 image_url = c.get("image_url")
-                num_tokens += _count_image_tokens(image_url, use_default_image_token_count)
+                num_tokens += _count_image_tokens(image_url, use_default_image_token_count, media_models)
             elif c["type"] == "image":
                 num_tokens += calculate_img_tokens(
                     data=_anthropic_image_source_data(c["source"]),

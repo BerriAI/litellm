@@ -4100,6 +4100,14 @@ def test_original_detail_inline_image_is_counted_at_its_full_resolution() -> Non
     assert token_counter_new(model="gpt-4o", messages=_original_detail_message(512, 512)) < large_image_tokens
 
 
+def test_original_detail_image_follows_the_model_patch_budget() -> None:
+    oversized: Final = _original_detail_message(6400, 6400)
+    at_budget: Final = token_counter_new(model="gpt-5.5", messages=_original_detail_message(3200, 3200))
+
+    assert token_counter_new(model="gpt-5.5", messages=oversized) == at_budget
+    assert token_counter_new(model="gpt-5.6-sol", messages=oversized) > at_budget
+
+
 def test_original_detail_image_tokens_stop_growing_at_the_patch_cap() -> None:
     capped: Final = calculate_img_tokens(_png_data_url(20_000, 20_000), mode="original")
 
