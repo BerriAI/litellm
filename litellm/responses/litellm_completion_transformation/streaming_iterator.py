@@ -1056,12 +1056,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._accumulated_provider_specific_fields[key] = val
 
     def create_litellm_model_response(self) -> ModelResponse | None:
-        response: Final = cast(
-            ModelResponse | None,
-            stream_chunk_builder(
-                chunks=self.collected_chat_completion_chunks,
-                logging_obj=self.litellm_logging_obj,
-            ),
+        built_by_chat_stream: Final = self.litellm_custom_stream_wrapper.complete_streaming_response
+        response: Final = (
+            built_by_chat_stream.model_copy(deep=True)
+            if isinstance(built_by_chat_stream, ModelResponse)
+            else cast(
+                ModelResponse | None,
+                stream_chunk_builder(
+                    chunks=self.collected_chat_completion_chunks,
+                    logging_obj=self.litellm_logging_obj,
+                ),
+            )
         )
         if response is not None and self._accumulated_provider_specific_fields:
             response_hidden_params: Final = get_or_create_hidden_params(response)
