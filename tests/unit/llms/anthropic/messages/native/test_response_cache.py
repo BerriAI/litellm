@@ -581,6 +581,34 @@ async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_mess
     assert cached["content"] == fresh["content"]
 
 
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_bridged_model_keeps_its_own_response_cache_when_messages_calls_are_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, excluded_call_types=["anthropic_messages", "aanthropic_messages"]),
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cached: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], cached["type"]) == ("message", "message")
+    assert cached["content"] == fresh["content"]
+
 async def _cache_a_responses_api_entry(cache_key: str) -> None:
     await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
 
