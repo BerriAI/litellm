@@ -299,10 +299,12 @@ def test_convert_url_to_base64_infers_the_type_when_the_server_sends_octet_strea
 
 
 @pytest.mark.parametrize("content_type", ["application/octet-stream", None])
-def test_convert_url_to_base64_detects_pdf_bytes_when_the_server_sends_no_type(monkeypatch, content_type):
+def test_convert_url_to_base64_detects_pdf_bytes_when_the_server_sends_no_type(
+    monkeypatch: pytest.MonkeyPatch, content_type: str | None
+) -> None:
     monkeypatch.setattr(litellm, "module_level_client", _stub_image_client(b"%PDF-1.4\n%body", content_type))
 
-    result = convert_url_to_base64(f"https://docs.example/download?id={uuid.uuid4()}")
+    result: Final = convert_url_to_base64(f"https://docs.example/download?id={uuid.uuid4()}")
 
     assert result.startswith("data:application/pdf;base64,")
 
