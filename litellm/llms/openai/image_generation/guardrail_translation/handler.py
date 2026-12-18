@@ -22,15 +22,17 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 
-_NON_USER_ROLES: Final = frozenset({"assistant", "developer", "function", "system", "tool"})
+_ROLES: Final = frozenset({"assistant", "developer", "function", "system", "tool", "user"})
 
 
 def _role(message: AllMessageValues) -> str:
     match dict(message).get("role"):
-        case Enum(value=str() as role) | (str() as role) if role in _NON_USER_ROLES:
-            return role
-        case _:
+        case None:
             return "user"
+        case Enum(value=str() as name) | (str() as name) if (role := name.strip().lower()) in _ROLES:
+            return role
+        case unsupported:
+            raise ValueError(f"A pre-call hook gave an image prompt message the unsupported role {unsupported!r}")
 
 
 def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:

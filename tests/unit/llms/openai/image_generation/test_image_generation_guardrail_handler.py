@@ -3,12 +3,13 @@ Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
 import json
-from enum import Enum
+from enum import Enum, IntEnum
 from collections.abc import Mapping, Sequence
 from typing import Final, List, Optional, Tuple
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -376,8 +377,9 @@ class _HookRole(str, Enum):
         {"role": _HookRole.USER, "content": "a kite for jane@example.com"},
         {"role": Role.USER, "content": "a kite for jane@example.com"},
         {"role": "User", "content": "a kite for jane@example.com"},
+        {"role": " USER ", "content": "a kite for jane@example.com"},
     ],
-    ids=["no role", "None role", "str enum role", "enum role", "unknown role"],
+    ids=["no role", "None role", "str enum role", "enum role", "capitalized role", "padded upper case role"],
 )
 @pytest.mark.asyncio
 async def test_a_hook_user_message_is_masked_whatever_shape_its_role_takes(message: dict[str, object]) -> None:
@@ -414,13 +416,15 @@ async def test_a_guardrail_reads_each_hook_message_role_by_its_plain_name() -> N
         {"role": None, "content": "c"},
         {"content": "d"},
         {"role": "User", "content": "e"},
+        {"role": "Assistant", "content": "f"},
+        {"role": " SYSTEM ", "content": "g"},
     ]
 
     result: Final = await OpenAIImageGenerationHandler().process_input_messages(
         {"prompt": "A kite", "messages": messages}, _TranscriptGuardrail(guardrail_name="transcript")
     )
 
-    assert result["prompt"] == "system: a system: b user: c user: d user: e"
+    assert result["prompt"] == "system: a system: b user: c user: d user: e assistant: f system: g"
 
 
 def _bedrock_blocking_skulls(request: httpx.Request) -> httpx.Response:
@@ -485,3 +489,53 @@ async def test_a_system_message_object_a_hook_appends_stays_out_of_a_latest_user
     )
 
     assert result["prompt"] == "A birthday card. Draw it with a skull motif."
+
+
+@pytest.mark.parametrize("note_role", ["System", "Assistant", " system "])
+@pytest.mark.asyncio
+async def test_a_capitalized_note_after_the_user_text_does_not_hide_it_from_a_latest_user_message_bedrock_scan(
+    note_role: str,
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_skulls)),
+        experimental_use_latest_role_message_only=True,
+    )
+    messages: Final = [
+        {"role": "user", "content": [{"type": "text", "text": "A skull on a card."}]},
+        {"role": note_role, "content": " Keep it bright."},
+    ]
+
+    with pytest.raises(HTTPException) as blocked:
+        await OpenAIImageGenerationHandler().process_input_messages(
+            {"prompt": "A card", "messages": messages}, guardrail
+        )
+
+    assert blocked.value.status_code == 400
+
+
+class _IntRole(IntEnum):
+    USER = 1
+
+
+@pytest.mark.parametrize("role", ["model", "human", 7, _IntRole.USER])
+@pytest.mark.asyncio
+async def test_a_hook_message_role_that_is_no_chat_role_fails_the_request_without_echoing_the_prompt(
+    role: object,
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "a kite for jane@example.com"},
+        {"role": role, "content": "drawn by jane@example.com"},
+    ]
+
+    with pytest.raises(ValueError, match="unsupported role") as failed:
+        await OpenAIImageGenerationHandler().process_input_messages(
+            {"prompt": "A kite", "messages": messages}, _TranscriptGuardrail(guardrail_name="transcript")
+        )
+
+    assert "jane@example.com" not in str(failed.value)
