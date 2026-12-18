@@ -21,7 +21,7 @@ from litellm.anthropic_beta_headers_manager import (
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -777,7 +777,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         model: str,
         optional_params: dict[str, object],  # mutable-ok: edits optional params in place
     ) -> None:
-        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities:
+        thinking: Final = as_str_mapping(optional_params.get("thinking"))
+        legacy_thinking: Final = thinking is not None and thinking.get("type") == "enabled"
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities and not legacy_thinking:
             return
         self._drop_incompatible_temperature_for_thinking(
             model=model, optional_params=optional_params, custom_llm_provider=self._resolved_provider

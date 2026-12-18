@@ -20,7 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface import messages
-from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
+from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1866,31 +1866,49 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
     )
 
 
+_CLAUDE_CODE_EFFORT_REQUEST: Final = {
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "low"},
+    "temperature": 0.2,
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("declared_flags", "called_group", "expected"),
+    ("declared_flags", "called_group", "request_fields", "expected"),
     [
         pytest.param(
             {"supports_adaptive_thinking": True},
             "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
             ({"type": "adaptive"}, {"effort": "low"}, 0.2),
             id="adaptive-forwards-effort-and-temperature",
         ),
         pytest.param(
+            {"supports_adaptive_thinking": True},
+            "declared",
+            {"reasoning_effort": "high", "temperature": 0},
+            ({"type": "enabled", "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, 4095)}, None, None),
+            id="adaptive-drops-temperature-under-legacy-thinking-from-reasoning-effort",
+        ),
+        pytest.param(
             {"supports_reasoning": True},
             "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
             ({"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, None, None),
             id="reasoning-translates-to-budget",
         ),
         pytest.param(
             {"supports_adaptive_thinking": True, "supports_reasoning": True},
             "undeclared-twin",
+            _CLAUDE_CODE_EFFORT_REQUEST,
             (None, None, 0.2),
             id="undeclared-twin-strips",
         ),
         pytest.param(
             {"supports_adaptive_thinking": False, "supports_reasoning": False},
             "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
             (None, None, 0.2),
             id="explicitly-unsupported-strips",
         ),
@@ -1900,6 +1918,7 @@ async def test_messages_passthrough_reads_reasoning_flags_from_the_called_deploy
     monkeypatch: pytest.MonkeyPatch,
     declared_flags: dict[str, bool],
     called_group: str,
+    request_fields: dict[str, object],
     expected: tuple[object, object, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -1936,9 +1955,7 @@ async def test_messages_passthrough_reads_reasoning_flags_from_the_called_deploy
             model=called_group,
             max_tokens=4096,
             messages=[{"role": "user", "content": "hello"}],
-            thinking={"type": "adaptive"},
-            output_config={"effort": "low"},
-            temperature=0.2,
+            **request_fields,
         )
 
     sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
@@ -4971,12 +4988,22 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    always_on_model: Final = f"always-on-thinking-{uuid.uuid4().hex}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            always_on_model: {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": True},
+        },
+    )
+    publish(litellm.model_cost)
     router: Final = Router(
         model_list=[
             {
                 "model_name": "between-tools-only",
                 "litellm_params": {
-                    "model": "openai/claude-opus-5-5",
+                    "model": f"openai/{always_on_model}",
                     "api_base": "https://between-tools-only.example.invalid/v1",
                     "api_key": "test-api-key",
                 },
@@ -4991,7 +5018,7 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
                 "id": "msg_between_tools_only",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-opus-5-5",
+                "model": always_on_model,
                 "content": [{"type": "text", "text": "hello"}],
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
