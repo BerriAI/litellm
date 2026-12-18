@@ -13602,7 +13602,10 @@
     "logoSelector": {
       "label": "标志",
       "tooltipLabel": "关于标志",
-      "tooltip": "选择预置标志或粘贴图片 URL，标志将显示在管理和对话页面。",
+      "tooltip": "选择预置标志、上传不超过 2 MB 的 PNG、JPEG 或 WebP 图片，或粘贴图片 URL。标志将显示在管理和对话页面。",
+      "upload": "上传图片",
+      "uploaded": "已上传的图片",
+      "uploadError": "无法加载图片。请选择不超过 2 MB 的 PNG、JPEG 或 WebP 图片。",
       "selectedLabel": "已选择",
       "customUrlPlaceholder": "或粘贴自定义标志 URL…"
     },
