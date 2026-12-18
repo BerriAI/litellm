@@ -83,16 +83,16 @@ def test_transform_request_streams_without_a_send_configuration():
 
 
 def test_streaming_completion_posts_only_jsonrpc_members_to_the_agent():
-    posted_bodies: list[dict[str, object]] = []
+    posted_bodies: Final[list[dict[str, object]]] = []
 
     def agent(request: httpx.Request) -> httpx.Response:
         posted_bodies.append(json.loads(request.content))
-        event = {"jsonrpc": "2.0", "id": "1", "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]}}
+        event: Final = {"jsonrpc": "2.0", "id": "1", "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]}}
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n".encode()
         )
 
-    chunks = litellm.completion(
+    chunks: Final = litellm.completion(
         model="a2a/test-agent",
         api_base="http://agent.example.com",
         messages=[{"role": "user", "content": "ping"}],
