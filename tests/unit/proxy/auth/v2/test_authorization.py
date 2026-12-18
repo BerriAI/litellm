@@ -38,6 +38,7 @@ def _authenticated(grants: JsonValue) -> Authenticated:
         token_hash=hash_token(secret),
         name="laptop",
         user_id="owner",
+        owner_created_at=None,
         grants=grants,
         expires_at=None,
         created_at=NOW,

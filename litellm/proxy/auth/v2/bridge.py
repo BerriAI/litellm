@@ -9,6 +9,7 @@ from fastapi import Request
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.models.user import LiteLLM_UserTable
@@ -25,7 +26,7 @@ from litellm.proxy.auth.v2.authentication import (
 )
 from litellm.proxy.auth.v2.authorization import Denied, authorize, operation_for
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
-from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, get_management_object_ttl
 from litellm.repositories.personal_access_token_repository import (
     PersonalAccessTokenRepository,
     PersonalAccessTokenRow,
@@ -36,6 +37,8 @@ from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 if TYPE_CHECKING:
     from litellm.proxy.auth.host.python import PythonAuthHost
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 Refusal: TypeAlias = Expired | OwnerGone | OwnerDeactivated | Denied
 
@@ -50,6 +53,7 @@ def _cache_key(token_hash: str) -> str:
     return f"personal_access_token:{token_hash}"
 
 
+@with_service_target(AUTH_OBJECTS_TARGET)
 async def evict(token_hash: str) -> None:
     """Drops a token from this worker and tells every other worker to, so a revoke does not wait out the cache."""
     TOKEN_CACHE.delete_cache(_cache_key(token_hash))
@@ -79,6 +83,29 @@ async def _owner(host: "PythonAuthHost", user_id: str) -> LiteLLM_UserTable | No
             user_id_upsert=False,
             parent_otel_span=host.parent_otel_span,
             proxy_logging_obj=host.proxy_logging_obj,
+        )
+    except UserNotFoundError:
+        return None
+    return owner
+
+
+async def stored_owner(
+    user_id: str,
+    *,
+    prisma_client: "PrismaClient | None",
+    user_api_key_cache: "UserApiKeyCache",
+    proxy_logging_obj: "ProxyLogging | None",
+) -> LiteLLM_UserTable | None:
+    """The user's row as the database holds it now, read past the cache, so a new token is bound to a row that
+    exists. None when there is no such user."""
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=True,
         )
     except UserNotFoundError:
         return None

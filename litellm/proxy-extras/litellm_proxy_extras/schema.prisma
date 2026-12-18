@@ -823,13 +823,14 @@ model LiteLLM_DeprecatedVerificationToken {
 }
 
 model LiteLLM_PersonalAccessToken {
-    token_id   String    @id @default(uuid())
-    token_hash String    @unique
-    name       String
-    user_id    String
-    grants     Json      @default("[]")
-    expires_at DateTime?
-    created_at DateTime  @default(now())
+    token_id         String    @id @default(uuid())
+    token_hash       String    @unique
+    name             String
+    user_id          String
+    owner_created_at DateTime?
+    grants           Json      @default("[]")
+    expires_at       DateTime?
+    created_at       DateTime  @default(now())
 
     @@index([user_id])
 }

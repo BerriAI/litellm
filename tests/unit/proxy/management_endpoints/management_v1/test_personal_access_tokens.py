@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -11,13 +12,14 @@ from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth, hash_token
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.auth.v2.authentication import Authenticated, authenticate
+from litellm.proxy.auth.v2.authentication import Authenticated, OwnerGone, authenticate
 from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget
 from litellm.proxy.auth.v2.token import PREFIX
 from litellm.proxy.deps.database import get_database
 from litellm.proxy.list_api.common import ManagementProblem, problem_response
 from litellm.proxy.management_endpoints.management_v1.personal_access_tokens import (
     get_personal_access_tokens,
+    get_stored_owners,
     router,
 )
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
@@ -30,6 +32,19 @@ ALICE: Final = UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.INTERN
 BOB: Final = UserAPIKeyAuth(user_id="bob", user_role=LitellmUserRoles.INTERNAL_USER)
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 USERLESS: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+ROWLESS: Final = UserAPIKeyAuth(user_id="a user id no user row holds", user_role=LitellmUserRoles.INTERNAL_USER)
+USER_CREATED_AT: Final = datetime(2025, 3, 1, 9, 30, tzinfo=timezone.utc)
+USER_ROWS: Final = MappingProxyType(
+    {
+        caller.user_id: LiteLLM_UserTable(user_id=caller.user_id, created_at=USER_CREATED_AT)
+        for caller in (ALICE, BOB, ADMIN)
+        if caller.user_id is not None
+    }
+)
+
+
+async def _stored_owner(user_id: str) -> LiteLLM_UserTable | None:
+    return USER_ROWS.get(user_id)
 
 
 def _app(caller: UserAPIKeyAuth) -> FastAPI:
@@ -45,6 +60,7 @@ def _client(caller: UserAPIKeyAuth, database: TokenDatabase) -> TestClient:
     app.dependency_overrides[get_personal_access_tokens] = lambda: PersonalAccessTokenRepository(
         database, use_writer=True
     )
+    app.dependency_overrides[get_stored_owners] = lambda: _stored_owner
     return TestClient(app)
 
 
@@ -73,26 +89,30 @@ def test_creating_a_token_returns_the_secret_once_and_stores_only_its_hash_with_
         "created_at": FIRST_CREATED_AT.isoformat().replace("+00:00", "Z"),
     }
     (stored,) = database.table.records
-    assert (stored.token_hash, stored.user_id, stored.name) == (hash_token(secret), "alice", "laptop")
+    assert (stored.token_hash, stored.user_id, stored.name, stored.owner_created_at) == (
+        hash_token(secret),
+        "alice",
+        "laptop",
+        USER_CREATED_AT,
+    )
     assert secret not in repr(vars(stored))
+    assert "owner_created_at" not in response.json()
 
 
-async def test_a_created_token_authenticates_as_its_creator_with_the_scopes_it_asked_for() -> None:
+async def test_a_created_token_authenticates_as_its_creator_until_a_user_is_created_again_with_that_id() -> None:
     database: Final = TokenDatabase()
     secret: Final = _created(database, ALICE, "laptop")["token"]
+    tokens: Final = PersonalAccessTokenRepository(database, use_writer=True).find_by_hash
+    now: Final = datetime(2026, 6, 1, tzinfo=timezone.utc)
 
-    async def owners(user_id: str) -> LiteLLM_UserTable | None:
-        return LiteLLM_UserTable(user_id=user_id)
+    async def created_again(user_id: str) -> LiteLLM_UserTable | None:
+        return LiteLLM_UserTable(user_id=user_id, created_at=USER_CREATED_AT + timedelta(days=1))
 
-    outcome: Final = await authenticate(
-        secret,
-        tokens=PersonalAccessTokenRepository(database, use_writer=True).find_by_hash,
-        owners=owners,
-        now=datetime(2026, 6, 1, tzinfo=timezone.utc),
-    )
+    outcome: Final = await authenticate(secret, tokens=tokens, owners=_stored_owner, now=now)
     assert isinstance(outcome, Authenticated)
     assert outcome.user_id == "alice"
     assert outcome.grants == tuple(Grant(action=action, target=UserTarget(user_id="alice")) for action in GrantAction)
+    assert await authenticate(secret, tokens=tokens, owners=created_again, now=now) == OwnerGone(user_id="alice")
 
 
 @pytest.mark.parametrize(
@@ -136,6 +156,13 @@ def test_a_credential_bound_to_no_user_cannot_create_or_list_tokens() -> None:
     created: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
     assert (created.status_code, created.json()["type"]) == (400, "urn:litellm:error:caller-has-no-user")
     assert client.get(TOKENS).status_code == 400
+    assert database.table.records == ()
+
+
+def test_a_caller_whose_user_has_no_row_cannot_create_a_token() -> None:
+    database: Final = TokenDatabase()
+    refused: Final = _client(ROWLESS, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert (refused.status_code, refused.json()["type"]) == (400, "urn:litellm:error:caller-user-not-found")
     assert database.table.records == ()
 
 

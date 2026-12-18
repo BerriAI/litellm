@@ -16,6 +16,7 @@ class PersonalAccessTokenRow(BaseModel):
     token_hash: str
     name: str
     user_id: str
+    owner_created_at: datetime | None
     grants: JsonValue
     expires_at: datetime | None
     created_at: datetime
@@ -41,7 +42,14 @@ class PersonalAccessTokenRepository(PrismaTableRepository["prisma_models.LiteLLM
         )
 
     async def create(
-        self, *, token_hash: str, name: str, user_id: str, grants: JsonValue, expires_at: datetime | None
+        self,
+        *,
+        token_hash: str,
+        name: str,
+        user_id: str,
+        owner_created_at: datetime | None,
+        grants: JsonValue,
+        expires_at: datetime | None,
     ) -> PersonalAccessTokenRow:
         from prisma import Json
 
@@ -51,6 +59,7 @@ class PersonalAccessTokenRepository(PrismaTableRepository["prisma_models.LiteLLM
                     "token_hash": token_hash,
                     "name": name,
                     "user_id": user_id,
+                    "owner_created_at": owner_created_at,
                     "grants": Json(grants),
                     "expires_at": expires_at,
                 }

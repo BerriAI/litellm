@@ -6,11 +6,17 @@ from tests.unit.repositories.personal_access_token_table import FIRST_CREATED_AT
 
 GRANTS: Final = [{"action": "models.read", "target": {"user_id": "owner"}}]
 EXPIRES_AT: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+OWNER_CREATED_AT: Final = datetime(2025, 6, 1, tzinfo=timezone.utc)
 
 
 async def _stored(repository: PersonalAccessTokenRepository, token_hash: str, user_id: str) -> PersonalAccessTokenRow:
     return await repository.create(
-        token_hash=token_hash, name=f"name of {token_hash}", user_id=user_id, grants=GRANTS, expires_at=EXPIRES_AT
+        token_hash=token_hash,
+        name=f"name of {token_hash}",
+        user_id=user_id,
+        owner_created_at=OWNER_CREATED_AT,
+        grants=GRANTS,
+        expires_at=EXPIRES_AT,
     )
 
 
@@ -22,6 +28,7 @@ async def test_a_created_token_reads_back_by_hash_and_by_id_as_the_row_that_was_
         token_hash="hash-a",
         name="name of hash-a",
         user_id="owner",
+        owner_created_at=OWNER_CREATED_AT,
         grants=GRANTS,
         expires_at=EXPIRES_AT,
         created_at=FIRST_CREATED_AT,

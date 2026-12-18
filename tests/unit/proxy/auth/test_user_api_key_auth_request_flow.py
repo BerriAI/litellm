@@ -13424,6 +13424,7 @@ async def _proxy_holding_an_admins_token(monkeypatch: pytest.MonkeyPatch) -> tup
         token_hash=proxy_utils.hash_token(secret),
         name="laptop",
         user_id=owner,
+        owner_created_at=None,
         grants=[{"action": "models.read", "target": {"user_id": owner}}],
         expires_at=None,
     )

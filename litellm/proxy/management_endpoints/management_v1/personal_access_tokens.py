@@ -1,6 +1,7 @@
 """A user's own fine-grained personal access tokens, under `/management/v1/personal_access_tokens`."""
 
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Annotated, Final, TypeAlias
 
 from fastapi import APIRouter, Depends
@@ -9,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.auth.v2.bridge import evict
+from litellm.proxy.auth.v2.authentication import OwnerLookup
+from litellm.proxy.auth.v2.bridge import evict, stored_owner
 from litellm.proxy.auth.v2.grants import Grant, GrantAction, UserTarget, parse_grants, store_grants
 from litellm.proxy.auth.v2.token import mint
 from litellm.proxy.deps.database import DatabaseDep
@@ -89,8 +91,24 @@ async def get_personal_access_tokens(database: DatabaseDep) -> PersonalAccessTok
     return PersonalAccessTokenRepository(database.prisma, use_writer=True)
 
 
+def get_stored_owners() -> OwnerLookup:
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # proxy_server imports this module
+        prisma_client,
+        proxy_logging_obj,
+        user_api_key_cache,
+    )
+
+    return partial(
+        stored_owner,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+
 Caller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
 Tokens: TypeAlias = Annotated[PersonalAccessTokenRepository, Depends(get_personal_access_tokens)]
+StoredOwners: TypeAlias = Annotated[OwnerLookup, Depends(get_stored_owners)]
 
 
 def _described(row: PersonalAccessTokenRow) -> PersonalAccessToken:
@@ -105,7 +123,7 @@ def _described(row: PersonalAccessTokenRow) -> PersonalAccessToken:
 
 @router.post("", response_model=CreatedPersonalAccessToken, status_code=201)
 async def create_personal_access_token(
-    data: PersonalAccessTokenCreate, caller: Caller, tokens: Tokens
+    data: PersonalAccessTokenCreate, caller: Caller, tokens: Tokens, owners: StoredOwners
 ) -> CreatedPersonalAccessToken:
     """Create a personal access token for yourself.
 
@@ -122,11 +140,20 @@ async def create_personal_access_token(
     await enforce_personal_key_generation_policy(
         caller, GenerateKeyRequest(user_id=caller.user_id, key_alias=data.name, duration=duration)
     )
+    owner: Final = await owners(caller.user_id)
+    if owner is None:
+        raise _problem(
+            400,
+            "caller-user-not-found",
+            "Caller's user not found",
+            "This credential's user does not exist, and a personal access token needs an owner that exists.",
+        )
     secret: Final = mint()
     row: Final = await tokens.create(
         token_hash=hash_token(secret),
         name=data.name,
         user_id=caller.user_id,
+        owner_created_at=owner.created_at,
         grants=store_grants(Grant(action=scope, target=UserTarget(user_id=caller.user_id)) for scope in data.scopes),
         expires_at=(
             None if duration is None else datetime.now(timezone.utc) + timedelta(seconds=duration_in_seconds(duration))

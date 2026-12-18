@@ -13,12 +13,12 @@ from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAut
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.python import HttpCall, PythonAuthHost
 from litellm.proxy.auth.v2.authentication import Authenticated
-from litellm.proxy.auth.v2.bridge import authenticate_request, evict
+from litellm.proxy.auth.v2.bridge import authenticate_request, evict, stored_owner
 from litellm.proxy.auth.v2.token import mint
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
-from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.repositories.personal_access_token_table import TokenDatabase
 
 ALL_ACTIONS: Final = ("inference.invoke", "models.read", "usage.read")
@@ -54,7 +54,12 @@ async def _stored_token(
     secret: Final = mint()
     grants: Final[JsonValue] = [{"action": action, "target": {"user_id": owner}} for action in actions]
     await PersonalAccessTokenRepository(database, use_writer=True).create(
-        token_hash=hash_token(secret), name=name, user_id=owner, grants=grants, expires_at=expires_at
+        token_hash=hash_token(secret),
+        name=name,
+        user_id=owner,
+        owner_created_at=None,
+        grants=grants,
+        expires_at=expires_at,
     )
     return secret
 
@@ -224,6 +229,39 @@ async def test_a_token_whose_owner_has_no_row_is_a_401_that_never_authenticated(
         f"Authentication Error, User={owner_id} who owns this personal access token no longer exists.",
     )
     assert is_authentication_failure(refused)
+
+
+async def test_the_stored_owner_is_the_writers_row_whatever_the_cache_and_a_replica_hold(
+    auth_host: HostFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_id: Final = _owner_id()
+    current: Final = datetime(2026, 5, 1, 8, 15, tzinfo=timezone.utc)
+    earlier: Final = {"user_id": owner_id, "created_at": LONG_AGO.isoformat()}
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            user=FakeUserStore(
+                rows={owner_id: earlier}, writer={owner_id: {"user_id": owner_id, "created_at": current.isoformat()}}
+            )
+        ),
+    )
+    host: Final = _host(auth_host, TokenDatabase(), _request("POST", "/management/v1/personal_access_tokens"))
+    host.user_api_key_cache.set_cache(
+        AuthObject.user(owner_id), LiteLLM_UserTable.model_validate(earlier), model_type=LiteLLM_UserTable
+    )
+
+    async def stored(user_id: str) -> LiteLLM_UserTable | None:
+        return await stored_owner(
+            user_id,
+            prisma_client=host.prisma_client,
+            user_api_key_cache=host.user_api_key_cache,
+            proxy_logging_obj=host.proxy_logging_obj,
+        )
+
+    owner: Final = await stored(owner_id)
+    assert owner is not None
+    assert (owner.user_id, owner.created_at) == (owner_id, current)
+    assert await stored(_owner_id()) is None
 
 
 class _CacheThatForgetsAfterOneRead(UserApiKeyCache):

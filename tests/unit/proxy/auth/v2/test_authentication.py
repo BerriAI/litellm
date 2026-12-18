@@ -21,17 +21,23 @@ from litellm.repositories.personal_access_token_repository import PersonalAccess
 
 NOW: Final = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
 TOKEN_CREATED: Final = NOW - timedelta(days=1)
+OWNER_CREATED: Final = NOW - timedelta(days=30)
 OWN_INFERENCE: Final[JsonValue] = [{"action": "inference.invoke", "target": {"user_id": "owner"}}]
 
 
 def _row(
-    secret: str, *, expires_at: datetime | None = None, grants: JsonValue = OWN_INFERENCE
+    secret: str,
+    *,
+    expires_at: datetime | None = None,
+    grants: JsonValue = OWN_INFERENCE,
+    owner_created_at: datetime | None = OWNER_CREATED,
 ) -> PersonalAccessTokenRow:
     return PersonalAccessTokenRow(
         token_id="token-1",
         token_hash=hash_token(secret),
         name="laptop",
         user_id="owner",
+        owner_created_at=owner_created_at,
         grants=grants,
         expires_at=expires_at,
         created_at=TOKEN_CREATED,
@@ -57,7 +63,9 @@ class _Store:
 def _owner(
     metadata: Mapping[str, object] | None = None, user_role: str | None = None
 ) -> Mapping[str, LiteLLM_UserTable]:
-    return {"owner": LiteLLM_UserTable(user_id="owner", metadata=metadata, user_role=user_role)}
+    return {
+        "owner": LiteLLM_UserTable(user_id="owner", metadata=metadata, user_role=user_role, created_at=OWNER_CREATED)
+    }
 
 
 async def test_a_stored_unexpired_token_of_an_active_owner_authenticates_as_that_owner_with_its_grants() -> None:
@@ -97,20 +105,37 @@ async def test_a_token_whose_owner_has_no_row_is_refused_as_owner_gone() -> None
 
 
 @pytest.mark.parametrize(
-    ("owner_created_at", "refused"),
+    ("minted_for", "current", "refused"),
     [
-        (TOKEN_CREATED + timedelta(microseconds=1), True),
-        (TOKEN_CREATED, False),
-        (TOKEN_CREATED - timedelta(days=30), False),
-        (None, False),
+        (OWNER_CREATED, OWNER_CREATED, False),
+        (OWNER_CREATED, OWNER_CREATED + timedelta(microseconds=999), False),
+        (OWNER_CREATED, OWNER_CREATED - timedelta(microseconds=999_999), False),
+        (TOKEN_CREATED + timedelta(seconds=30), TOKEN_CREATED + timedelta(seconds=30), False),
+        (None, None, False),
+        (OWNER_CREATED, OWNER_CREATED + timedelta(seconds=1), True),
+        (OWNER_CREATED, OWNER_CREATED - timedelta(seconds=1), True),
+        (OWNER_CREATED, None, True),
+        (None, OWNER_CREATED, True),
     ],
-    ids=["owner_row_newer_than_the_token", "same_instant", "owner_row_older", "owner_row_without_a_creation_time"],
+    ids=[
+        "same_stamp",
+        "under_a_millisecond_apart",
+        "just_under_a_second_apart",
+        "row_stamped_after_the_token_was_minted",
+        "neither_has_a_stamp",
+        "row_a_second_newer",
+        "row_a_second_older",
+        "row_lost_its_stamp",
+        "token_minted_without_a_stamp",
+    ],
 )
-async def test_a_token_older_than_its_owners_row_belongs_to_an_earlier_user_and_is_refused_as_owner_gone(
-    owner_created_at: datetime | None, refused: bool
+async def test_a_token_is_refused_as_owner_gone_unless_its_owners_row_is_the_one_it_was_minted_for(
+    minted_for: datetime | None, current: datetime | None, refused: bool
 ) -> None:
     secret: Final = mint()
-    store: Final = _Store((_row(secret),), {"owner": LiteLLM_UserTable(user_id="owner", created_at=owner_created_at)})
+    store: Final = _Store(
+        (_row(secret, owner_created_at=minted_for),), {"owner": LiteLLM_UserTable(user_id="owner", created_at=current)}
+    )
     outcome: Final = await authenticate(secret, tokens=store.token, owners=store.owner, now=NOW)
     assert (outcome == OwnerGone(user_id="owner")) is refused
     assert isinstance(outcome, Authenticated) is not refused

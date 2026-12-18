@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import InitVar, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final, TypeAlias
 
 from litellm.models.user import LiteLLM_UserTable
@@ -62,9 +62,15 @@ TokenLookup: TypeAlias = Callable[[str], Awaitable[PersonalAccessTokenRow | None
 OwnerLookup: TypeAlias = Callable[[str], Awaitable[LiteLLM_UserTable | None]]
 
 
-def _predates(token: PersonalAccessTokenRow, owner: LiteLLM_UserTable) -> bool:
-    """A token older than its owner's row was minted for an earlier user with that id."""
-    return owner.created_at is not None and owner.created_at > token.created_at
+_SAME_ROW_WITHIN: Final = timedelta(seconds=1)
+
+
+def _minted_for(token: PersonalAccessTokenRow, owner: LiteLLM_UserTable) -> bool:
+    """A token is bound to the user row it was minted for, which the row's creation time tells apart from a later
+    row with the same id. The stamps of one row can differ by storage precision, never by a second."""
+    if token.owner_created_at is None or owner.created_at is None:
+        return token.owner_created_at is None and owner.created_at is None
+    return abs(owner.created_at - token.owner_created_at) < _SAME_ROW_WITHIN
 
 
 async def authenticate(secret: str, *, tokens: TokenLookup, owners: OwnerLookup, now: datetime) -> Authentication:
@@ -74,7 +80,7 @@ async def authenticate(secret: str, *, tokens: TokenLookup, owners: OwnerLookup,
     if token.expires_at is not None and token.expires_at <= now:
         return Expired(expires_at=token.expires_at, now=now)
     owner: Final = await owners(token.user_id)
-    if owner is None or _predates(token, owner):
+    if owner is None or not _minted_for(token, owner):
         return OwnerGone(user_id=token.user_id)
     if deactivated(owner):
         return OwnerDeactivated(user_id=token.user_id)

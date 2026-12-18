@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from tests.integration._support.daily_activity import DAY, daily_rows, key_no_key_table_holds, user_row
-from tests.integration._support.database import read_rows
+from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import owned_proxy
 
 TOKENS: Final = "/management/v1/personal_access_tokens"
@@ -144,6 +144,14 @@ def _upstream_requests(gateway: Gateway) -> list[JsonValue]:
 def _delete_user_if_present(gateway: Gateway, user_id: str) -> None:
     if gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id=%s', (user_id,)):
         assert gateway.request("POST", "/user/delete", {"user_ids": [user_id]}).status_code == 200
+
+
+def _shift_user_creation(gateway: Gateway, user_id: str, seconds: int) -> None:
+    write_rows(
+        'UPDATE "LiteLLM_UserTable" SET created_at = created_at + make_interval(secs => %s::int) WHERE user_id = %s',
+        (str(seconds), user_id),
+        database_url=gateway.database_url,
+    )
 
 
 def _usage_keys(response: httpx.Response) -> frozenset[str]:
@@ -363,6 +371,7 @@ def test_a_deleted_owners_token_is_deleted_and_stays_refused_when_a_user_is_crea
     with gateway.scenario() as scenario:
         gateway.post("/user/new", user)
         scenario.cleanups.callback(_delete_user_if_present, gateway, owner)
+        _shift_user_creation(gateway, owner, seconds=-3600)
         old: Final = _mint(gateway, scenario, string_value(gateway.post("/key/generate", {"user_id": owner})["key"]))
         assert [_models(proxy, old.secret).status_code for proxy in (gateway, peer)] == [200, 200]
 
@@ -385,6 +394,24 @@ def test_a_deleted_owners_token_is_deleted_and_stays_refused_when_a_user_is_crea
         assert [entry["token_id"] for entry in listed.json()] == [new.token_id], listed.text
         assert [_models(proxy, new.secret).status_code for proxy in (gateway, peer)] == [200, 200]
         assert [_models(proxy, old.secret).status_code for proxy in (gateway, peer)] == [401, 401]
+
+
+def test_a_token_authenticates_though_its_owners_row_is_stamped_later_than_the_token_itself(
+    gateway: Gateway, peer: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        _shift_user_creation(gateway, owner, seconds=30)
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner))
+        stamps: Final = gateway.rows(
+            "SELECT u.created_at > t.created_at AS owner_stamped_later, "
+            "u.created_at = t.owner_created_at AS bound_to_the_owners_row "
+            'FROM "LiteLLM_PersonalAccessToken" t JOIN "LiteLLM_UserTable" u ON u.user_id = t.user_id '
+            "WHERE t.token_id = %s",
+            (token.token_id,),
+        )
+        assert stamps == [{"owner_stamped_later": True, "bound_to_the_owners_row": True}]
+        assert [_models(proxy, token.secret).status_code for proxy in (gateway, peer)] == [200, 200]
 
 
 def test_a_token_whose_owner_carries_the_scim_deactivation_mark_is_refused(gateway: Gateway) -> None:
