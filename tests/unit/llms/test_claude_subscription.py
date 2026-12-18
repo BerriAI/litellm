@@ -1,9 +1,12 @@
+import asyncio
 import json
+import os
+import shlex
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -353,7 +356,15 @@ async def test_local_client_switches_credentials_and_isolates_logins(
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-login")
     client: Final = ClaudeCodeSubscriptionClient(tmp_path / "claude")
     router: Final = subscription_router()
-    with patch("subprocess.run", side_effect=[print_result(status), print_result(200), print_result(200)]) as run:
+    results: Final = (print_result(status), print_result(200), print_result(200))
+    children: Final = tuple(
+        AsyncMock(returncode=result.returncode, communicate=AsyncMock(return_value=(result.stdout, b"")))
+        for result in results
+    )
+    with (
+        patch("subprocess.run", side_effect=results) as sync_run,
+        patch("asyncio.create_subprocess_exec", side_effect=children) as async_run,
+    ):
         for content in ("--help", "second prompt"):
             answer: Final = (
                 await router.acompletion(
@@ -368,18 +379,25 @@ async def test_local_client_switches_credentials_and_isolates_logins(
             assert answer.usage.total_tokens == 15
             assert litellm.completion_cost(completion_response=answer, custom_llm_provider="claude_subscription") == 0
             assert litellm.completion_cost(completion_response=answer) == 0
+    run: Final = async_run if async_mode else sync_run
     assert [call.kwargs["env"]["CLAUDE_CODE_OAUTH_TOKEN"] for call in run.call_args_list] == [
         TOKEN,
         OTHER_TOKEN,
         OTHER_TOKEN,
     ]
-    assert [call.kwargs["input"] for call in run.call_args_list] == [b"--help", b"--help", b"second prompt"]
+    inputs: Final = (
+        [child.communicate.call_args.args[0] for child in children]
+        if async_mode
+        else [call.kwargs["input"] for call in run.call_args_list]
+    )
+    assert inputs == [b"--help", b"--help", b"second prompt"]
     for call in run.call_args_list:
         assert "ANTHROPIC_API_KEY" not in call.kwargs["env"]
         assert "ANTHROPIC_BASE_URL" not in call.kwargs["env"]
         assert not Path(call.kwargs["cwd"]).exists()
-        assert not {TOKEN, OTHER_TOKEN, "--help", "second prompt"}.intersection(call.args[0])
-        assert call.args[0][call.args[0].index("--tools") + 1] == ""
+        command: Final = call.args if async_mode else call.args[0]
+        assert not {TOKEN, OTHER_TOKEN, "--help", "second prompt"}.intersection(command)
+        assert command[command.index("--tools") + 1] == ""
 
 
 @pytest.mark.parametrize("status", (400, 401, 402, 408, 429, 503))
@@ -413,3 +431,35 @@ def test_local_client_rejects_unsupported_options_before_starting(tmp_path: Path
             max_tokens=2,
         )
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="This fixture uses a POSIX executable")
+@pytest.mark.parametrize("cancel", (True, False), ids=("cancelled", "timed-out"))
+async def test_interrupted_subscription_request_reaps_claude_code(tmp_path: Path, cancel: bool) -> None:
+    pid_file: Final = tmp_path / "started"
+    executable: Final = tmp_path / "claude"
+    executable.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 8\n")
+    executable.chmod(0o700)
+    task: Final = asyncio.create_task(
+        litellm.acompletion(
+            model=f"claude_subscription/{MODEL}",
+            client=ClaudeCodeSubscriptionClient(executable),
+            api_key=TOKEN,
+            timeout=5.0 if cancel else 1.0,
+            messages=[{"role": "user", "content": "hello"}],
+        )
+    )
+    try:
+        for _ in range(200):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            await asyncio.sleep(0.01)
+        pid: Final = int(pid_file.read_text())
+    finally:
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else litellm.Timeout):
+            await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

@@ -5942,7 +5942,6 @@ _OPENAI_CHAT_ROUTE_PROVIDERS: Final = frozenset(
 _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _exact_routes(
         {
-            # Subscription credentials must stay on the pinned route even for model-name collisions.
             "claude_subscription": _complete_anthropic,
             "azure": _complete_azure,
             "azure_text": _complete_azure_text,

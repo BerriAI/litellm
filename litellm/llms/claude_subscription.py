@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Coroutine, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -32,7 +33,6 @@ MESSAGES_URL: Final = "https://api.anthropic.com/v1/messages"
 
 
 def subscription_token(token: str | None, model: str) -> str:
-    # An unset deployment must not borrow the local Claude Code login.
     if not token or not token.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX) or any(c.isspace() for c in token):
         raise AuthenticationError(
             message="Claude subscriptions require an OAuth token from claude setup-token. "
@@ -106,7 +106,6 @@ class ClaudeSubscriptionMessagesConfig(AnthropicMessagesConfig):
         api_base: str | None = None,
     ) -> tuple[dict[str, object], str | None]:  # mutable-ok: the native Messages handler updates returned headers
         token: Final = subscription_token(api_key, model)
-        # The native handler builds its URL from this validated base on both sync and async calls.
         return super().validate_anthropic_messages_environment(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # base returns an unparameterized headers dict
             headers=oauth_credential_free_headers(headers),
             model=model,
@@ -169,58 +168,99 @@ class ClaudeCodeSubscriptionClient:
             )
         timeout: Final = ctx.timeout.read if isinstance(ctx.timeout, httpx.Timeout) else ctx.timeout
         if ctx.acompletion:
-            return asyncio.to_thread(self._run, model, token, prompt, timeout)
+            return self._run_async(model, token, prompt, timeout)
         return self._run(model, token, prompt, timeout)
+
+    def _command(self, model: str) -> tuple[str, ...]:
+        return (
+            str(self.executable),
+            "--print",
+            "--model",
+            model,
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--safe-mode",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--mcp-config",
+            '{"mcpServers":{}}',
+            "--setting-sources",
+            "",
+        )
+
+    @staticmethod
+    def _environment(root: str, token: str) -> Mapping[str, str]:
+        return {
+            "HOME": root,
+            "PATH": os.defpath,
+            "CLAUDE_CONFIG_DIR": str(Path(root) / ".claude"),
+            "CLAUDE_CODE_OAUTH_TOKEN": token,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        }
+
+    @staticmethod
+    def _client_error(model: str) -> BadRequestError:
+        return BadRequestError(
+            message="Cannot run Claude Code or read its result. Check the executable and version.",
+            model=model,
+            llm_provider=PROVIDER,
+        )
 
     def _run(self, model: str, token: str, prompt: str, timeout: float | None) -> ModelResponse:
         with tempfile.TemporaryDirectory() as root:
             try:
                 completed: Final = subprocess.run(
-                    (
-                        str(self.executable),
-                        "--print",
-                        "--model",
-                        model,
-                        "--no-session-persistence",
-                        "--output-format",
-                        "json",
-                        "--safe-mode",
-                        "--tools",
-                        "",
-                        "--disable-slash-commands",
-                        "--strict-mcp-config",
-                        "--mcp-config",
-                        '{"mcpServers":{}}',
-                        "--setting-sources",
-                        "",
-                    ),
+                    self._command(model),
                     input=prompt.encode(),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     cwd=root,
-                    env={
-                        "HOME": root,
-                        "PATH": os.defpath,
-                        "CLAUDE_CONFIG_DIR": str(Path(root) / ".claude"),
-                        "CLAUDE_CODE_OAUTH_TOKEN": token,
-                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                        "DISABLE_AUTOUPDATER": "1",
-                        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-                    },
+                    env=self._environment(root, token),
                     timeout=timeout,
                     check=False,
                 )
-                outcome: Final = _PrintResult.model_validate_json(completed.stdout, strict=True)
             except subprocess.TimeoutExpired:
                 raise Timeout("Claude Code timed out", model=model, llm_provider=PROVIDER) from None
-            except (OSError, ValidationError):
-                raise BadRequestError(
-                    message="Cannot run Claude Code or read its result. Check the executable and version.",
-                    model=model,
-                    llm_provider=PROVIDER,
-                ) from None
+            except OSError:
+                raise self._client_error(model) from None
+        return self._response(model, completed.stdout, completed.returncode)
 
-        if completed.returncode or outcome.is_error or outcome.result is None:
+    async def _run_async(self, model: str, token: str, prompt: str, timeout: float | None) -> ModelResponse:
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                process: Final = await asyncio.create_subprocess_exec(
+                    *self._command(model),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    cwd=root,
+                    env=self._environment(root, token),
+                )
+                try:
+                    output, _ = await asyncio.wait_for(process.communicate(prompt.encode()), timeout)
+                finally:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        await process.communicate()
+            except asyncio.TimeoutError:
+                raise Timeout("Claude Code timed out", model=model, llm_provider=PROVIDER) from None
+            except OSError:
+                raise self._client_error(model) from None
+        return self._response(model, output, process.returncode)
+
+    def _response(self, model: str, output: bytes, returncode: int | None) -> ModelResponse:
+        try:
+            outcome: Final = _PrintResult.model_validate_json(output, strict=True)
+        except ValidationError:
+            raise self._client_error(model) from None
+
+        if returncode != 0 or outcome.is_error or outcome.result is None:
             status: Final = outcome.api_error_status
             if status in (401, 403):
                 raise AuthenticationError(message="Claude Code rejected this login", model=model, llm_provider=PROVIDER)
