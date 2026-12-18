@@ -75,19 +75,22 @@ class OllamaError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 
-def _carries_input_audio(message: object) -> bool:
+def _carries_audio_or_video(message: object) -> bool:
     fields: Final = as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message) or {}
     parts: Final = as_object_list(fields.get("content")) or ()
-    return any((as_str_mapping(part) or {}).get("type") == "input_audio" for part in parts)
+    return any((as_str_mapping(part) or {}).get("type") in ("input_audio", "video_url") for part in parts)
 
 
-def reject_input_audio(route: str, messages: Iterable[object], litellm_params: Mapping[str, object]) -> None:
+def reject_audio_and_video(route: str, messages: Iterable[object], litellm_params: Mapping[str, object]) -> None:
     if litellm.drop_params is True or litellm_params.get("drop_params") is True:
         return
-    if any(map(_carries_input_audio, messages)):
+    if any(map(_carries_audio_or_video, messages)):
         raise OllamaError(
             status_code=400,
-            message=f"{route} sends text and images only; remove input_audio from the message, or set drop_params: true to drop it",
+            message=(
+                f"{route} sends text and images only; remove input_audio and video_url from the message, "
+                "or set drop_params: true to drop them"
+            ),
             headers={},
         )
 
