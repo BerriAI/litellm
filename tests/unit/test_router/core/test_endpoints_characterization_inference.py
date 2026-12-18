@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     declared_reasoning_efforts_for_map_key,
 )
 from litellm.router_core import RouterCore
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, timeout
 
@@ -773,3 +774,16 @@ async def test_embedding_within_the_deployment_batch_size_is_sent(
     core: Final = make_core(model_list=[deployment("g", "d1", model_info={"max_embedding_batch_size": 2})])
     await core.call(endpoint, {"model": "g", "input": ["a", "b"]})
     assert host.calls[0].kwargs["input"] == ["a", "b"]
+
+
+async def test_sync_text_completion_stream_stays_sync_iterable_and_carries_routing_headers(
+    make_core: MakeCore, host: EndpointHost
+):
+    chunk: Final = litellm.ModelResponseStream(choices=[{"index": 0, "delta": {"content": "part"}}])
+    host.answer("openai/d1", TextCompletionStreamWrapper(completion_stream=iter([chunk]), model="d1"))
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    stream: Final = core.text_completion(model="g", prompt="p", stream=True)
+    assert isinstance(stream, TextCompletionStreamWrapper)
+    assert [part.choices[0].text for part in stream] == ["part"]
+    hidden: Final = vars(stream)["_hidden_params"]
+    assert (hidden["model_id"], hidden["additional_headers"]["x-litellm-model-group"]) == ("d1", "g")

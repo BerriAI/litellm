@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     complexity_router_decision_headers,
     ensure_response_additional_headers,
     prepare_response_for_header_attachment,
+    response_has_hidden_params,
 )
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.attempt_settlement import (
@@ -65,6 +66,7 @@ from litellm.litellm_core_utils.core_helpers import (
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
     ROUTER_OUTCOME_LEAD,
@@ -6265,9 +6267,10 @@ class _Driver:
         """``set_response_headers`` up to its usage read: the deployment id, the model group the
         response was served as and the routers' decisions."""
         last: Final = self._last_response
-        response: Final = (
-            last if self._plan.sync and hasattr(last, "__next__") else prepare_response_for_header_attachment(last)
-        )
+        sync_stream: Final = self._plan.sync and hasattr(last, "__next__")
+        if sync_stream and not response_has_hidden_params(last):
+            set_hidden_params(last, {})
+        response: Final = last if sync_stream else prepare_response_for_header_attachment(last)
         if response is None:
             return None
         name, kwargs = self._served
