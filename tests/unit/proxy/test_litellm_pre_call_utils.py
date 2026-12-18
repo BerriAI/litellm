@@ -3701,6 +3701,30 @@ def test_team_callback_settings_with_null_or_missing_fields_keep_their_callbacks
     assert (result.success_callback, result.failure_callback) == (success_callback, failure_callback)
 
 
+@pytest.mark.parametrize("field", ["langfuse_public_key", "langfuse_secret_key"])
+def test_add_team_callback_rejects_null_callback_var_at_its_field(field: str) -> None:
+    with pytest.raises(PydanticValidationError) as exc_info:
+        AddTeamCallback.model_validate({"callback_name": "langfuse_otel", "callback_vars": {field: None}})
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [("callback_vars", field)]
+
+
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+def test_stored_logging_entry_with_null_callback_var_is_skipped_and_valid_sibling_kept(source: str) -> None:
+    callbacks: Final = [
+        {"callback_name": "langfuse_otel", "callback_vars": {"langfuse_public_key": None, "langfuse_secret_key": None}},
+        {"callback_name": "arize", "callback_type": "success", "callback_vars": {"arize_space_id": 42}},
+    ]
+    auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": callbacks}})
+
+    result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert result.success_callback == ["arize"]
+    assert result.failure_callback == []
+    assert result.callback_vars == {"arize_space_id": "42"}
+
+
 def test_add_team_callback_rejects_env_reference():
     with pytest.raises(PydanticValidationError) as exc_info:
         AddTeamCallback(
