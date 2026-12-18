@@ -2381,11 +2381,62 @@ def test_anthropic_chat_request_drop_params_drops_an_effort_the_model_lacks(
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
 
-    result = AnthropicConfig().transform_request(
+    result: Final = AnthropicConfig().transform_request(
         model="claude-haiku-4-5",
         messages=[{"role": "user", "content": "Hello"}],
         optional_params={"output_config": output_config},
         litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("output_config", "sent"),
+    [
+        pytest.param({"effort": "xhigh"}, None, id="effort_dropped"),
+        pytest.param(
+            {"effort": "xhigh", "format": _OBJECT_OUTPUT_FORMAT}, {"format": _OBJECT_OUTPUT_FORMAT}, id="format_kept"
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_drops_an_effort_level_the_model_lacks(
+    output_config: dict[str, object], sent: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result.get("output_config") == sent
+
+
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params", "sent"),
+    [
+        pytest.param(False, {"drop_params": True}, {"effort": "high"}, id="call_drop_params_keeps_effort"),
+        pytest.param(True, {}, None, id="global_drop_params_drops_effort"),
+    ],
+)
+def test_anthropic_chat_request_drop_params_on_an_unmapped_model_name(
+    global_drop_params: bool,
+    litellm_params: dict[str, object],
+    sent: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-4-6-prod",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "high"}},
+        litellm_params=litellm_params,
         headers={},
     )
 
