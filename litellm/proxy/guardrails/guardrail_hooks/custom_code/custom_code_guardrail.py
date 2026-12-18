@@ -366,7 +366,7 @@ class CustomCodeGuardrail(CustomGuardrail):
             "user_id": metadata.get("user_api_key_user_id"),
             "team_id": metadata.get("user_api_key_team_id"),
             "end_user_id": metadata.get("user_api_key_end_user_id"),
-            "metadata": metadata,
+            "metadata": {key: value for key, value in metadata.items() if key != "user_api_key_auth"},
         }
 
     def _process_result(
