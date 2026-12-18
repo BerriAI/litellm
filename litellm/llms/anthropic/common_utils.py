@@ -74,6 +74,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
     ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
+    ANTHROPIC_TOOL_SEARCH_TOOL_NAMES,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS,
@@ -82,10 +83,13 @@ from litellm.types.llms.anthropic import (
     AnthropicMcpServerTool,
     AnthropicMessagesToolChoice,
     AnthropicThinkingParam,
+    AnthropicToolSearchToolBM25,
+    AnthropicToolSearchToolRegex,
     AnthropicToolSearchToolResultBlock,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
+    CLIENT_TOOL_SEARCH_FUNCTION_NAME,
     AllMessageValues,
     ChatCompletionAssistantToolCall,
     ChatCompletionToolCallFunctionChunk,
@@ -2275,6 +2279,46 @@ def without_stale_tool_search_results(
         for message in messages
         if (kept := _with_loaded_tool_searches_only(message, stale_ids, tool_names)) is not None
     )
+
+
+def _replayed_server_tool_names(messages: Sequence[AllAnthropicPassThroughMessageValues]) -> frozenset[str]:
+    blocks: Final = chain.from_iterable(map(_assistant_blocks, messages))
+    names: Final = (
+        string_field(block, "name") for block in blocks if message_field(block, "type") == "server_tool_use"
+    )
+    return frozenset(name for name in names if name is not None)
+
+
+def _tool_search_tool(name: str) -> AnthropicToolSearchToolRegex | AnthropicToolSearchToolBM25 | None:
+    match name:
+        case "tool_search_tool_regex":
+            return AnthropicToolSearchToolRegex(type="tool_search_tool_regex_20251119", name=name)
+        case "tool_search_tool_bm25":
+            return AnthropicToolSearchToolBM25(type="tool_search_tool_bm25_20251119", name=name)
+        case _:
+            return None
+
+
+def _is_tool_search_tool(tool: object) -> bool:
+    return (
+        string_field(tool, "type") in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        or string_field(tool, "name") in ANTHROPIC_TOOL_SEARCH_TOOL_NAMES
+        or string_field(tool, "name") == CLIENT_TOOL_SEARCH_FUNCTION_NAME
+    )
+
+
+def tool_search_tools_to_replay(
+    messages: Sequence[AllAnthropicPassThroughMessageValues], tools: Sequence[object]
+) -> tuple[AnthropicToolSearchToolRegex | AnthropicToolSearchToolBM25, ...]:
+    """
+    The search tools behind the tool searches ``messages`` replay, when ``tools`` offers none.
+    Without one, Claude reads its replayed search as a call to a tool it was never given, and
+    leaving the search out instead makes it take back the search its own text describes.
+    """
+    if any(map(_is_tool_search_tool, tools)):
+        return ()
+    searches: Final = (_tool_search_tool(name) for name in sorted(_replayed_server_tool_names(messages)))
+    return tuple(search for search in searches if search is not None)
 
 
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:

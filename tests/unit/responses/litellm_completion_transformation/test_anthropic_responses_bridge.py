@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,7 +22,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import anth
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
-from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamEvents
+from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import Message, ModelResponse
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 from tests.unit.proxy.conftest import httpx_transport
@@ -1738,6 +1738,248 @@ def test_responses_over_anthropic_return_the_tool_search_output_and_send_the_sea
     assert _sent_assistant_content(route) == [_SEARCH_USE, search_result, weather_use]
 
 
+def test_responses_over_anthropic_send_the_search_back_with_its_search_tool_when_the_follow_up_sends_only_what_it_found(
+    respx_mock: respx.MockRouter,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE)
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=[loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert _sent_assistant_content(route) == [_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE]
+    assert sent_tools[0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+    assert [tool["name"] for tool in sent_tools] == ["tool_search_tool_regex", "get_weather"]
+
+
+_NEW_SEARCH_USE: Final = {**_SEARCH_USE, "id": "srvtoolu_02Search", "input": {"pattern": "air"}}
+_NEW_SEARCH_RESULT: Final = {
+    "type": "tool_search_tool_result",
+    "tool_use_id": "srvtoolu_02Search",
+    "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+}
+_NO_AIR_QUALITY_TOOL: Final = "I found no air quality tool."
+
+
+def _new_search_reply(stream: bool) -> httpx.Response:
+    if not stream:
+        return _anthropic_message(_NEW_SEARCH_USE, _NEW_SEARCH_RESULT, {"type": "text", "text": _NO_AIR_QUALITY_TOOL})
+    return _tool_search_stream(
+        *_streamed_tool_use(0, _NEW_SEARCH_USE),
+        {"type": "content_block_start", "index": 1, "content_block": _NEW_SEARCH_RESULT},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": _NO_AIR_QUALITY_TOOL}},
+        {"type": "content_block_stop", "index": 2},
+    )
+
+
+def _responses_output(response: object) -> Sequence[BaseModel]:
+    if isinstance(response, ResponsesAPIResponse):
+        return response.output
+    completed: Final = tuple(cast(Iterable[object], response))[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    return completed.response.output
+
+
+def _sent_search_blocks(route: respx.Route) -> list[tuple[str, str]]:
+    sent: Final = json.loads(route.calls.last.request.content)
+    blocks: Final = chain.from_iterable(
+        message["content"] for message in sent["messages"] if message["role"] == "assistant"
+    )
+    return [
+        (block["type"], block.get("id") or block["tool_use_id"])
+        for block in blocks
+        if block["type"] in ("server_tool_use", "tool_search_tool_result")
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_stateless_follow_up_returns_the_search_claude_runs_again_so_the_next_turn_sends_both_back(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _new_search_reply(stream),
+            _anthropic_message({"type": "text", "text": "I searched twice."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    second_input: Final = [
+        *_WEATHER_QUESTION,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        _WEATHER_ANSWER,
+        {"role": "user", "content": "And the air quality?"},
+    ]
+    second: Final = _responses_output(
+        litellm.responses(
+            model=_MODEL,
+            input=second_input,
+            tools=[loaded_weather_tool],
+            store=False,
+            stream=stream,
+            api_key="mock_api_key",
+        )
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *second_input,
+            *(item.model_dump(exclude_none=True) for item in second),
+            {"role": "user", "content": "How did you check?"},
+        ],
+        tools=[loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert [(item.type, getattr(item, "call_id", None)) for item in second if item.type != "message"] == [
+        ("tool_search_call", "srvtoolu_02Search"),
+        ("tool_search_output", "srvtoolu_02Search"),
+    ]
+    assert _sent_search_blocks(route) == [
+        ("server_tool_use", "srvtoolu_01Search"),
+        ("tool_search_tool_result", "srvtoolu_01Search"),
+        ("server_tool_use", "srvtoolu_02Search"),
+        ("tool_search_tool_result", "srvtoolu_02Search"),
+    ]
+
+
+_QUERY_PARAMETERS: Final = {"type": "object", "properties": {"query": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    "app_tool_search",
+    [
+        {"type": "function", "name": "tool_search", "parameters": _QUERY_PARAMETERS},
+        {"type": "function", "name": "tool search", "parameters": _QUERY_PARAMETERS},
+        {"type": "function", "name": "tool.search", "parameters": _QUERY_PARAMETERS},
+        {"type": "namespace", "name": "tool.search", "description": "Search", "parameters": _QUERY_PARAMETERS},
+    ],
+    ids=["function", "function with a space", "function with a dot", "namespace without members"],
+)
+def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_its_own_tool_search_function(
+    respx_mock: respx.MockRouter, app_tool_search: Mapping[str, object]
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _anthropic_message({"type": "text", "text": "I have no air quality tool."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *_WEATHER_QUESTION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            _WEATHER_ANSWER,
+            {"role": "user", "content": "And the air quality?"},
+        ],
+        tools=[app_tool_search, loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert _sent_search_blocks(route) == []
+    assert [tool["name"] for tool in json.loads(route.calls.last.request.content)["tools"]] == [
+        "tool_search",
+        "get_weather",
+    ]
+
+
+def test_stateless_follow_up_keeps_a_replayed_search_when_only_a_namespace_is_named_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _anthropic_message({"type": "text", "text": "I have no air quality tool."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *_WEATHER_QUESTION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            _WEATHER_ANSWER,
+            {"role": "user", "content": "And the air quality?"},
+        ],
+        tools=[_deferred_namespace("tool.search", "air_quality"), loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert _sent_search_blocks(route) == [
+        ("server_tool_use", "srvtoolu_01Search"),
+        ("tool_search_tool_result", "srvtoolu_01Search"),
+    ]
+    sent_names: Final = [tool["name"] for tool in json.loads(route.calls.last.request.content)["tools"]]
+    assert "tool_search__air_quality" in sent_names and "tool_search" not in sent_names
+
+
+def test_stateless_follow_up_keeps_a_replayed_search_when_the_hosted_search_is_offered_beside_a_tool_search_function(
+    respx_mock: respx.MockRouter,
+) -> None:
+    app_tool_search: Final = {
+        "type": "function",
+        "name": "tool_search",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _anthropic_message({"type": "text", "text": "I have no air quality tool."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *_WEATHER_QUESTION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            _WEATHER_ANSWER,
+            {"role": "user", "content": "And the air quality?"},
+        ],
+        tools=[*_SEARCHABLE_TOOLS, app_tool_search],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert _sent_search_blocks(route) == [
+        ("server_tool_use", "srvtoolu_01Search"),
+        ("tool_search_tool_result", "srvtoolu_01Search"),
+    ]
+
+
 def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1963,7 +2205,9 @@ async def test_previous_response_id_sends_back_a_search_the_stored_turn_got_as_i
 
 
 @pytest.mark.asyncio
-async def test_previous_response_id_keeps_a_stored_search_when_the_follow_up_sends_no_search_tool() -> None:
+async def test_previous_response_id_keeps_a_stored_search_and_offers_its_search_tool_when_the_follow_up_sends_none() -> (
+    None
+):
     anthropic: Final = _RecordingRawAnthropicMessages()
     loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
 
@@ -1977,13 +2221,62 @@ async def test_previous_response_id_keeps_a_stored_search_when_the_follow_up_sen
             client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
         )
 
-    messages: Final = json.loads(anthropic.body)["messages"]
-    assert next(message["content"] for message in messages if message["role"] == "assistant") == [
+    body: Final = json.loads(anthropic.body)
+    assert next(message["content"] for message in body["messages"] if message["role"] == "assistant") == [
         _SEARCH_USE,
         _SEARCH_RESULT,
         _WEATHER_USE,
     ]
+    assert [tool["name"] for tool in body["tools"]] == ["tool_search_tool_regex", "get_weather"]
+    assert body["tools"][0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 
+
+@pytest.mark.asyncio
+async def test_previous_response_id_adds_no_claude_search_tool_when_the_follow_up_offers_a_client_tool_search() -> None:
+    anthropic: Final = _RecordingRawAnthropicMessages()
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_STATELESS_SEARCH_TURN])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="And in Osaka?",
+            tools=[_CODEX_TOOL_SEARCH, loaded_weather_tool],
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        )
+
+    assert [tool["name"] for tool in json.loads(anthropic.body)["tools"]] == ["tool_search", "get_weather"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_previous_response_id_returns_the_search_claude_runs_with_the_search_tool_litellm_offered(
+    stream: bool,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_STATELESS_SEARCH_TURN])):
+        response: Final = await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="And the air quality?",
+            tools=[loaded_weather_tool],
+            stream=stream,
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _new_search_reply(stream))),
+        )
+        output: Final = (
+            response.output
+            if isinstance(response, ResponsesAPIResponse)
+            else [event async for event in response][-1].response.output
+        )
+
+    assert [(item.type, getattr(item, "call_id", None)) for item in output if item.type != "message"] == [
+        ("tool_search_call", "srvtoolu_02Search"),
+        ("tool_search_output", "srvtoolu_02Search"),
+    ]
 
 _SERVER_HELD_SEARCH_TURN: Final = {
     **_search_turn([]),

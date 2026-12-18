@@ -1232,6 +1232,42 @@ def test_bedrock_chat_invoke_sends_the_tool_search_tool_with_deferred_tools(
     assert [tool.get("name") for tool in result["tools"][1:]] == ["get_time", "lookup_package_tracking"]
 
 
+def test_bedrock_chat_invoke_tool_config_cache_point_marks_a_search_tool_the_client_lists_last(
+    local_model_cost_map, local_beta_headers_config
+):
+    config: Final = AmazonAnthropicClaudeConfig()
+    model: Final = "us.anthropic.claude-opus-5"
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        optional_params={
+            **config.map_openai_params(
+                non_default_params={
+                    "max_tokens": 64,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+                        },
+                        {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+                    ],
+                },
+                optional_params={},
+                model=model,
+                drop_params=False,
+            ),
+            "cache_control_injection_points": [{"location": "tool_config"}],
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    assert [(tool.get("type"), tool["name"], tool.get("cache_control")) for tool in result["tools"]] == [
+        ("custom", "get_weather", None),
+        ("tool_search_tool_regex", "tool_search_tool_regex", {"type": "ephemeral"}),
+    ]
+
+
 _REPLAYED_WEATHER_SEARCH: Final = {
     "role": "assistant",
     "content": None,
@@ -1268,22 +1304,33 @@ _PLAIN_WEATHER_CALL: Final = {
 
 
 @pytest.mark.parametrize(
-    ("model", "assistant_turn", "expected_betas"),
+    ("model", "assistant_turn", "expected_betas", "expected_tools"),
     [
         pytest.param(
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             _REPLAYED_WEATHER_SEARCH,
             ["tool-search-tool-2025-10-19"],
+            [("tool_search_tool_regex", "tool_search_tool_regex"), ("custom", "get_weather")],
             id="replayed_search",
         ),
-        pytest.param("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _PLAIN_WEATHER_CALL, None, id="no_search"),
         pytest.param(
-            "us.anthropic.claude-opus-4-1-20250805-v1:0", _REPLAYED_WEATHER_SEARCH, None, id="opus_4_1_unsupported"
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            _PLAIN_WEATHER_CALL,
+            None,
+            [("custom", "get_weather")],
+            id="no_search",
+        ),
+        pytest.param(
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            _REPLAYED_WEATHER_SEARCH,
+            None,
+            [("tool_search_tool_regex", "tool_search_tool_regex"), ("custom", "get_weather")],
+            id="opus_4_1_unsupported",
         ),
     ],
 )
-def test_bedrock_chat_invoke_sends_the_tool_search_beta_for_a_search_replayed_without_the_search_tool(
-    local_model_cost_map, local_beta_headers_config, model, assistant_turn, expected_betas
+def test_bedrock_chat_invoke_offers_the_search_tool_and_beta_for_a_search_replayed_without_the_search_tool(
+    local_model_cost_map, local_beta_headers_config, model, assistant_turn, expected_betas, expected_tools
 ):
     config: Final = AmazonAnthropicClaudeConfig()
     result: Final = config.transform_request(
@@ -1316,6 +1363,7 @@ def test_bedrock_chat_invoke_sends_the_tool_search_beta_for_a_search_replayed_wi
     )
 
     assert result.get("anthropic_beta") == expected_betas
+    assert [(tool.get("type"), tool["name"]) for tool in result["tools"]] == expected_tools
 
 
 def test_bedrock_chat_invoke_adds_thinking_display_updates_beta(

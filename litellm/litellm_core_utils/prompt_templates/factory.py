@@ -3058,6 +3058,27 @@ def _tool_call_survives_conversion(tool_call: object) -> bool:
             return True
 
 
+def has_tool_call_blocks_other_than_tool_searches(messages: Sequence[object]) -> bool:
+    answered_ids: Final = tool_call_ids_answered_in(messages)
+    return any(
+        (tool_calls := message_field(message, "tool_calls")) is not None
+        and not _replays_only_tool_searches(parts_of(tool_calls), answered_ids)
+        for message in messages
+    )
+
+
+def _replays_only_tool_searches(tool_calls: tuple[object, ...], answered_ids: Container[str]) -> bool:
+    return bool(tool_calls) and all(_is_replayed_tool_search(tool_call, answered_ids) for tool_call in tool_calls)
+
+
+def _is_replayed_tool_search(tool_call: object, answered_ids: Container[str]) -> bool:
+    match message_field(tool_call, "id"), message_field(message_field(tool_call, "function"), "name"):
+        case (str() as tool_id, str() as tool_name):
+            return tool_id not in answered_ids and is_anthropic_tool_search_use(tool_id, tool_name)
+        case _:
+            return False
+
+
 def _carries_non_text_content(message: AllMessageValues) -> bool:
     if any(_tool_call_survives_conversion(tool_call) for tool_call in parts_of(message_field(message, "tool_calls"))):
         return True

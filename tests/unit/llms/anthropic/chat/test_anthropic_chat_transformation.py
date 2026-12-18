@@ -3032,6 +3032,93 @@ def test_transform_request_injects_dummy_tool_without_tools_param():
     assert "dummy_tool" in names
 
 
+_SEARCH_CALL: Final = {
+    "id": "srvtoolu_01Search",
+    "type": "function",
+    "function": {"name": "tool_search_tool_regex", "arguments": '{"pattern": "weather"}'},
+}
+_WEATHER_CALL: Final = {
+    "id": "toolu_01Weather",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+}
+_WEATHER_ANSWER: Final = {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"}
+
+
+def _claude_search_turn(*tool_calls: object, found: tuple[str, ...]) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": "I looked for a weather tool.",
+        "tool_calls": list(tool_calls),
+        "provider_specific_fields": {
+            "tool_results": [
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_01Search",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [{"type": "tool_reference", "tool_name": name} for name in found],
+                    },
+                }
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-4-5-20250929", id="anthropic"),
+        pytest.param(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-sonnet-4-5-20250929-v1:0", id="bedrock-invoke"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("history", "upstream_tools"),
+    [
+        pytest.param(
+            [_claude_search_turn(_SEARCH_CALL, found=())],
+            ["tool_search_tool_regex"],
+            id="search_found_nothing",
+        ),
+        pytest.param([_claude_search_turn(_SEARCH_CALL, found=("get_weather",))], None, id="search_found_unsent_tool"),
+        pytest.param(
+            [_claude_search_turn(_SEARCH_CALL, _WEATHER_CALL, found=("get_weather",)), _WEATHER_ANSWER],
+            ["dummy_tool"],
+            id="search_and_client_call",
+        ),
+        pytest.param(
+            [
+                {"role": "assistant", "content": "I looked for a weather tool.", "tool_calls": [_SEARCH_CALL]},
+                {"role": "tool", "tool_call_id": "srvtoolu_01Search", "content": "no tools found"},
+            ],
+            ["dummy_tool"],
+            id="search_the_client_answered",
+        ),
+    ],
+)
+def test_a_replayed_claude_tool_search_without_tools_gets_no_dummy_tool(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    config: AnthropicConfig,
+    model: str,
+    history: list[dict[str, object]],
+    upstream_tools: list[str] | None,
+) -> None:
+    result: Final = config.transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            *history,
+            {"role": "user", "content": "What did you do on the last turn?"},
+        ],
+        optional_params={"max_tokens": 64},
+        litellm_params={},
+        headers={},
+    )
+
+    assert ([tool["name"] for tool in result["tools"]] if "tools" in result else None) == upstream_tools
+
+
 def test_transform_request_respects_user_max_tokens():
     """
     Test that transform_request respects user-provided max_tokens
@@ -5995,22 +6082,22 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
 
 def test_basic_sanitize_anthropic_tool_name_replaces_invalid_chars():
     from litellm.llms.anthropic.chat.transformation import (
-        _basic_sanitize_anthropic_tool_name,
+        basic_sanitize_anthropic_tool_name,
     )
 
     assert (
-        _basic_sanitize_anthropic_tool_name("github_openapi_mcp-actions/download-job-logs-for-workflow-run")
+        basic_sanitize_anthropic_tool_name("github_openapi_mcp-actions/download-job-logs-for-workflow-run")
         == "github_openapi_mcp-actions_download-job-logs-for-workflow-run"
     )
     # other punctuation
-    assert _basic_sanitize_anthropic_tool_name("foo.bar:baz qux") == "foo_bar_baz_qux"
+    assert basic_sanitize_anthropic_tool_name("foo.bar:baz qux") == "foo_bar_baz_qux"
     # already valid -> unchanged
-    assert _basic_sanitize_anthropic_tool_name("plain_tool-1") == "plain_tool-1"
+    assert basic_sanitize_anthropic_tool_name("plain_tool-1") == "plain_tool-1"
     # empty
-    assert _basic_sanitize_anthropic_tool_name("") == ""
+    assert basic_sanitize_anthropic_tool_name("") == ""
     # 128-char cap
     long = "a/" * 200
-    out = _basic_sanitize_anthropic_tool_name(long)
+    out = basic_sanitize_anthropic_tool_name(long)
     assert len(out) <= 128
 
 
