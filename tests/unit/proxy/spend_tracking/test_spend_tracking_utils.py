@@ -9958,6 +9958,7 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
                 "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
             },
             "input": [{"content": "private user prompt"}],
+            "request": json.dumps({"instructions": "secret system instruction", "content": "encoded user text"}),
         },
     }
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_requester_ip_address_logging": True})
@@ -9975,6 +9976,8 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
     assert "203.0.113.42" not in str(innererror["origin"])
     assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "secret system instruction" not in str(provider_fields["request"])
+    assert "encoded user text" not in str(provider_fields["request"])
 
 
 _FIELD_TEST_STARTED: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
