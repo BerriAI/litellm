@@ -1209,12 +1209,15 @@ _CLIENT_HEADER_SETTINGS: Final = (
 
 
 def _shared_login_chat_request_headers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    deployment_headers: dict[str, str] | None = None,
 ) -> httpx.Headers:
     _ = _config_signed_in_through(monkeypatch, tmp_path, None)
     monkeypatch.setenv("GITHUB_COPILOT_API_BASE", "https://copilot.test")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    upstream: Final = respx_mock.post("https://copilot.test/chat/completions").mock(
+    upstream: Final = respx_mock.post(url__startswith="https://copilot.test").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -1227,7 +1230,9 @@ def _shared_login_chat_request_headers(
             },
         )
     )
-    _ = litellm.completion(model="github_copilot/gpt-4.1", messages=[{"role": "user", "content": "hi"}])
+    _ = litellm.completion(
+        model="github_copilot/gpt-4.1", messages=[{"role": "user", "content": "hi"}], headers=deployment_headers
+    )
     return upstream.calls.last.request.headers
 
 
@@ -1262,6 +1267,25 @@ def test_chat_leaves_out_a_client_header_the_operator_set_empty(
     sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
 
     assert header not in sent, sent
+
+
+@pytest.mark.parametrize(
+    ("deployment_headers", "user_agent"),
+    ((None, "configured-client/2.0"), ({"User-Agent": "deploy-client/3.0"}, "deploy-client/3.0")),
+)
+def test_base_http_handler_chat_sends_user_agent_and_content_type_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    deployment_headers: dict[str, str] | None,
+    user_agent: str,
+) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
+    monkeypatch.setenv("GITHUB_COPILOT_USER_AGENT", "configured-client/2.0")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock, deployment_headers)
+
+    assert (sent.get_list("user-agent"), sent.get_list("content-type")) == ([user_agent], ["application/json"]), sent
 
 
 def _config_signed_in_through(
