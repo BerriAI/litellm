@@ -1092,3 +1092,14 @@ def test_azure_sends_an_assistant_turn_with_an_answer_or_tool_call_as_written(
     config: AzureOpenAIConfig, assistant_message: dict[str, object]
 ) -> None:
     assert _azure_assistant_message_sent_for(config, assistant_message) == assistant_message
+
+
+def test_azure_gateway_path_naming_gpt5_keeps_another_models_max_tokens() -> None:
+    params: Final = AzureOpenAIConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "max_tokens": 10},
+        optional_params={},
+        model="gpt-5-gateway/claude-3-5-sonnet",
+        drop_params=False,
+        api_version="2024-10-21",
+    )
+    assert params == {"temperature": 0.2, "max_tokens": 10}
