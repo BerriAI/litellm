@@ -719,6 +719,15 @@ def batch_pricing_model_info(
     )
     if priced_base_model is None:
         return None
+    published: Final = _batch_base_model_pricing(priced_base_model, deployment_model, custom_llm_provider)
+    if published is None:
+        return None
+    return {**published, "batch_pricing_from_base_model": True}
+
+
+def _batch_base_model_pricing(
+    priced_base_model: str, deployment_model: str | None, custom_llm_provider: str | None
+) -> ModelInfo | None:
     try:
         provider: Final = (
             litellm.get_llm_provider(model=deployment_model, custom_llm_provider=custom_llm_provider)[1]
