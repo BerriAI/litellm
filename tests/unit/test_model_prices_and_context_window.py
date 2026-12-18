@@ -1682,6 +1682,21 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
     assert unflagged == (), unflagged
 
 
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    web_search_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if isinstance(row, dict)
+        and row.get("litellm_provider") in ("anthropic", "anthropic_google_cloud")
+        and row.get("supports_web_search") is True
+    }
+    assert web_search_rows
+    unpriced: Final = tuple(key for key, row in web_search_rows.items() if not row.get("search_context_cost_per_query"))
+    assert unpriced == (), unpriced
+
+
 @pytest.mark.parametrize(
     ("model", "supports_vision", "supports_video_input", "supports_audio_input"),
     (
