@@ -41,7 +41,7 @@ from litellm.types.utils import (
 )
 
 INTERACTIONS_API_REVISION: Final = "2026-05-20"
-_API_VERSION_PATH_SEGMENTS: Final = frozenset({"v1", "v1alpha", "v1beta"})
+_API_VERSION_PATH_SEGMENTS: Final = frozenset({"v1alpha", "v1beta"})
 WORD_INFO_ANNOTATION_TYPE: Final = "word_info"
 _DECODED_JSON: Final = TypeAdapter(object)
 

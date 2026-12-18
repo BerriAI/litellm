@@ -130,7 +130,7 @@ class TestGetCompleteUrl:
             ("https://my-proxy.example.com/v1beta/", "https://my-proxy.example.com/v1beta/interactions"),
             ("https://my-proxy.example.com/gemini/v1beta", "https://my-proxy.example.com/gemini/v1beta/interactions"),
             ("https://my-proxy.example.com/v1alpha", "https://my-proxy.example.com/v1alpha/interactions"),
-            ("https://my-proxy.example.com/v1", "https://my-proxy.example.com/v1/interactions"),
+            ("https://my-proxy.example.com/v1", "https://my-proxy.example.com/v1/v1beta/interactions"),
             ("https://my-proxy.example.com/gemini", "https://my-proxy.example.com/gemini/v1beta/interactions"),
             ("https://my-proxy.example.com/gemini/", "https://my-proxy.example.com/gemini/v1beta/interactions"),
             ("https://v1beta.example.com", "https://v1beta.example.com/v1beta/interactions"),
