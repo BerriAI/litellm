@@ -63,7 +63,7 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
     ) -> str | None:
         location: Final = self.served_location(model, litellm_params) or _DEFAULT_LOCATION
-        project: Final = self._project(litellm_params) or self._credentials_project(litellm_params)
+        project: Final = self._resolved_project(litellm_params)
         if project is None:
             raise ValueError(
                 "Vertex AI Decisions needs a project: set vertex_project, litellm.vertex_project, VERTEXAI_PROJECT "
@@ -85,7 +85,7 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, str]:
         if api_key is not None:
-            return self._google_headers(headers, api_key, self._project(litellm_params))
+            return self._google_headers(headers, api_key, self._resolved_project(litellm_params))
         token, project = self._access_token(litellm_params)
         return self._google_headers(headers, token, project)
 
@@ -97,10 +97,10 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, str]:
         if api_key is not None:
-            return self._google_headers(headers, api_key, self._project(litellm_params))
+            return self._google_headers(headers, api_key, self._resolved_project(litellm_params))
         token, project = await self._vertex_auth.ensure_access_token_async(
             credentials=self._credentials(litellm_params),
-            project_id=self._project(litellm_params),
+            project_id=self._resolved_project(litellm_params),
             custom_llm_provider="vertex_ai",
         )
         return self._google_headers(headers, token, project)
@@ -133,11 +133,15 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         return json.dumps(dict(credentials)) if isinstance(credentials, Mapping) else credentials
 
     @classmethod
+    def _resolved_project(cls, litellm_params: Mapping[str, object]) -> str | None:
+        return cls._project(litellm_params) or cls._credentials_project(litellm_params)
+
+    @classmethod
     def _credentials_project(cls, litellm_params: Mapping[str, object]) -> str | None:
         """The project the credentials or ADC name, read without minting a token, so the async path never blocks on auth."""
         credentials: Final = cls._credentials(litellm_params)
         if credentials is not None:
-            return cls._json_credentials_project(credentials)
+            return cls._json_credentials_project(credentials) or os.environ.get("GOOGLE_CLOUD_PROJECT")
         key_file: Final = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
         return os.environ.get("GOOGLE_CLOUD_PROJECT") or (cls._json_credentials_project(key_file) if key_file else None)
 
@@ -153,7 +157,7 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
     def _access_token(self, litellm_params: Mapping[str, object]) -> tuple[str, str]:
         return self._vertex_auth.ensure_access_token(
             credentials=self._credentials(litellm_params),
-            project_id=self._project(litellm_params),
+            project_id=self._resolved_project(litellm_params),
             custom_llm_provider="vertex_ai",
         )
 

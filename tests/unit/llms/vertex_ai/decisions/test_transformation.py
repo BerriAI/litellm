@@ -201,6 +201,36 @@ async def test_an_async_call_with_no_project_reads_it_from_application_default_c
     )
 
     assert route.call_count == 1
+    assert route.calls.last.request.headers["x-goog-user-project"] == project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key", "credentials"),
+    [("caller-minted-token", None), (None, {"type": "external_account"})],
+)
+async def test_the_environment_project_is_the_quota_project_when_neither_the_call_nor_its_credentials_name_one(
+    api_key: str | None,
+    credentials: Mapping[str, str] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "environment-project")
+    monkeypatch.setattr(transformation, "_AUTH", _SyncMintForbidden())
+    route: Final = respx_mock.post(
+        "https://aiplatform.us.rep.googleapis.com/v1/projects/environment-project/locations/us/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_key=api_key,
+        vertex_credentials=credentials,
+        vertex_location="us",
+    )
+
+    assert route.calls.last.request.headers["x-goog-user-project"] == "environment-project"
 
 
 def test_no_project_anywhere_is_a_clear_error_not_a_token_mint() -> None:
