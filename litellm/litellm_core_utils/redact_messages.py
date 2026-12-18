@@ -11,6 +11,7 @@ import asyncio
 import copy
 import inspect
 import json
+import pickle
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -246,7 +247,14 @@ def _without_answer_content(
             return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
-_COPY_REFUSALS: Final = (TypeError, copy.Error, RecursionError)
+DEEPCOPY_REFUSALS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
 _COPIED_LEVELS: Final = 64
 _OBJECT_DICT: Final = TypeAdapter(dict[object, object])
 _Copied = TypeVar("_Copied")
@@ -255,7 +263,7 @@ _Copied = TypeVar("_Copied")
 def _logged_copy(value: _Copied) -> _Copied:
     try:
         return copy.deepcopy(value)
-    except _COPY_REFUSALS:
+    except DEEPCOPY_REFUSALS:
         return copy.deepcopy(value, dict(_fallback_copy_memo(value)))
 
 
@@ -267,7 +275,7 @@ def _children(node: object) -> tuple[object, ...]:
             *(node.__pydantic_private__ or {}).values(),
         )
     if isinstance(node, dict):
-        return tuple(_OBJECT_DICT.validate_python(node).values())
+        return tuple(chain.from_iterable(_OBJECT_DICT.validate_python(node).items()))
     if isinstance(node, (list, tuple)):
         return _RESPONSE_ITEMS.validate_python(node)
     return ()
@@ -276,7 +284,7 @@ def _children(node: object) -> tuple[object, ...]:
 def _is_copyable(leaf: object) -> bool:
     try:
         copy.deepcopy(leaf)
-    except _COPY_REFUSALS:
+    except DEEPCOPY_REFUSALS:
         return False
     return True
 

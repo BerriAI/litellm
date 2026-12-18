@@ -11,14 +11,16 @@ import importlib
 import json
 import logging
 import os
+import pickle
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from functools import reduce
+from functools import partial, reduce
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Protocol, Union, runtime_checkable
+from typing import Final, NoReturn, Optional, Protocol, Union, runtime_checkable
 from unittest.mock import patch
 
 import httpx
@@ -2897,13 +2899,25 @@ def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIR
     )
 
 
-def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+def _chat_result_carrying(uncopyable: object) -> ModelResponse:
     served: Final = ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
         usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
     )
-    served._hidden_params = {**served._hidden_params, "session": MappingProxyType({"id": "rt"})}
+    served._hidden_params = {**served._hidden_params, "session": uncopyable}
     return served
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    return _chat_result_carrying(MappingProxyType({"id": "rt"}))
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusesCopying:
+    refusal: type[Exception]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise self.refusal("this value refuses copying")
 
 
 def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
@@ -2924,6 +2938,13 @@ def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelRespons
         pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
         pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
         pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
+        *(
+            pytest.param("acompletion", partial(_chat_result_carrying, _RefusesCopying(refusal)), id=refusal.__name__)
+            for refusal in (pickle.PicklingError, AttributeError, NotImplementedError)
+        ),
+        pytest.param(
+            "acompletion", partial(_chat_result_carrying, {(key for key in ()): "rt"}), id="uncopyable-dict-key"
+        ),
     ],
 )
 @pytest.mark.timeout(30)
