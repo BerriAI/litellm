@@ -689,3 +689,50 @@ async def test_background_catalog_cannot_replace_a_served_tool_or_create_aliases
     assert manager.tool_name_to_mcp_server_name_mapping[original.name] == "plain"
     assert manager.tool_name_to_mcp_server_name_mapping["plain-tool_anonymous"] == "plain"
     assert manager.get_listed_tool(server, original.name, identity) != original
+
+
+@pytest.mark.asyncio
+async def test_automatic_listener_connections_are_bounded_and_a_failed_peer_is_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import anyio
+
+    arrivals: Final = asyncio.Queue[str]()
+    release: Final = asyncio.Event()
+
+    class BlockedPeers(StartupPeers):
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.method == "POST" and json.loads(request.content)["method"] == "initialize":
+                arrivals.put_nowait(request.url.host)
+                await release.wait()
+                if request.url.host == "p0.example.com":
+                    return httpx2.Response(503)
+            return await super().__call__(request)
+
+    peers: Final = BlockedPeers(6)
+    peers.release.set()
+    initial: Final = startup_catalog(monkeypatch, peers, 6)
+
+    async def authorize() -> OperationContext:
+        return initial
+
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = object()
+    ctx: Final = context(session, "2025-11-25")
+    service: Final = subscriptions.GatewaySubscriptions()
+    auth: Final = subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice")
+    async with service.initializing(ctx), anyio.create_task_group() as group:
+        group.start_soon(service.legacy_session, ctx, auth, subscriptions.StartupCatalog())
+        with anyio.fail_after(10):
+            first: Final = {await arrivals.get() for _ in range(4)}
+            await anyio.lowlevel.checkpoint()
+            assert len(first) == 4
+            assert arrivals.empty()
+            release.set()
+            await service.wait_initialized(ctx)
+        reads: Final = tuple(peers.reads.get_nowait() for _ in range(peers.reads.qsize()))
+        assert reads.count(("p5.example.com", "tools/list")) == 2
+        assert ("p0.example.com", "tools/list") not in reads
+        group.cancel_scope.cancel()
