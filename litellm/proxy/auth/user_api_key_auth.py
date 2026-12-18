@@ -47,6 +47,7 @@ from litellm.integrations.otel.runtime import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
+from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
@@ -585,18 +586,19 @@ def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None,
     )
 
 
-def _caller_aliases(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> bool:
+def _caller_alias_target(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> str:
     if valid_token is None:
-        return litellm.model_alias_map.get(requested, requested) != requested
-    return request_served_model(requested, valid_token, None, llm_router) != requested
+        return litellm.model_alias_map.get(requested, requested)
+    return request_served_model(requested, valid_token, None, llm_router)
 
 
 async def _latest_alias_candidates(
     request_data: Mapping[str, object], request: Request | None, route: str, valid_token: UserAPIKeyAuth | None
 ) -> tuple[str, Sequence[str], str | None] | None:
-    """The requested latest alias, the versioned models that serve it and the model the path names, or None
-    when the request is not rewritten, as when the caller's team or key aliases or the global ``model_alias_map``
-    map the name.
+    """The requested name, the versioned models of the latest alias it is served as and the model the path names,
+    or None when the request is not rewritten. A name the caller's team or key aliases or the global
+    ``model_alias_map`` map is served as the latest alias they point to, and is left to them when they point
+    elsewhere.
     """
     from litellm.proxy.proxy_server import llm_router
 
@@ -613,14 +615,15 @@ async def _latest_alias_candidates(
     )
     if not isinstance(requested, str) or request_data.get("user_config") is not None:
         return None
-    if _caller_aliases(requested, valid_token, llm_router):
+    served: Final = _caller_alias_target(requested, valid_token, llm_router)
+    if served != requested and not is_model_latest_alias(served):
         return None
     team_id: Final = None if valid_token is None else valid_token.team_id
     if path_model is not None and (
         get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != requested
     ):
         return None
-    candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
+    candidates: Final = latest_alias_versioned_models(served, llm_router, team_id)
     if not candidates or not await can_rewrite_request_model(request):
         return None
     return requested, candidates, path_model
