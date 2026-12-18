@@ -410,7 +410,7 @@ def test_input_file_parts_keep_their_position_for_inline_and_url_pdfs() -> None:
                             {"type": "input_text", "text": "Invoice:"},
                             {
                                 "type": "input_file",
-                                "file_data": "data:application/pdf;base64,JVBERi0=",
+                                "file_data": "DATA:APPLICATION/PDF;base64,JVBERi0=",
                                 "filename": "invoice.pdf",
                             },
                             {"type": "input_text", "text": "Receipt:"},

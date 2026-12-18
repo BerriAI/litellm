@@ -114,7 +114,7 @@ def _document(document: DecisionsDocument) -> Mapping[str, object]:
     if document.lower().startswith(("http://", "https://")):
         return {"type": "document", "uri": document, "mime_type": "application/pdf"}
     header, data = document.split(",", 1)
-    return {"type": "document", "data": data, "mime_type": header.removeprefix("data:").split(";", 1)[0].lower()}
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
 
 
 def _input_file(part: OpenAIDecisionInputFile) -> Mapping[str, object]:
@@ -123,7 +123,7 @@ def _input_file(part: OpenAIDecisionInputFile) -> Mapping[str, object]:
     if part.file_data is None:
         raise ValueError("input_file requires file_data or file_url")
     header, data = part.file_data.split(",", 1)
-    return {"type": "document", "data": data, "mime_type": header.removeprefix("data:").split(";", 1)[0].lower()}
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
 
 
 def _part(part: OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputFile) -> Mapping[str, object]:
