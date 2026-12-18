@@ -96,8 +96,9 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
@@ -105,6 +106,7 @@ if TYPE_CHECKING:
     from jwt.types import Options
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 
 
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
@@ -932,22 +934,18 @@ class MCPJWTSigner(CustomGuardrail):
 _TAG_SOURCES: Final = ("metadata", "team_metadata", "project_metadata")
 
 
-def _tags_from(user_api_key_dict: UserAPIKeyAuth, source: str) -> tuple[str, ...]:
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-
-    try:
-        return LiteLLMProxyRequestSetup.get_inherited_tags(
-            user_api_key_dict.model_copy(update={other: {} for other in _TAG_SOURCES if other != source})
-        )
-    except TypeError:
+def _string_tags(metadata: object) -> tuple[str, ...]:
+    tags: Final = (as_str_mapping(metadata) or {}).get("tags")
+    if not isinstance(tags, list):
         return ()
+    return tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(tags) if isinstance(tag, str))
 
 
 def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
-    """The caller's key, team, and project tags, skipping any of the three whose stored ``tags`` is not a list."""
-    return tuple(
-        dict.fromkeys(itertools.chain.from_iterable(_tags_from(user_api_key_dict, source) for source in _TAG_SOURCES))
-    )
+    """The caller's key, team, and project tags, reading only the string entries of each stored ``tags`` list."""
+    stored: Final = user_api_key_dict.model_dump(include=set(_TAG_SOURCES))
+    tags: Final = itertools.chain.from_iterable(_string_tags(stored.get(source)) for source in _TAG_SOURCES)
+    return tuple(tag for tag in dict.fromkeys(tags) if not is_system_tag(tag))
 
 
 async def inject_mcp_jwt_headers_for_upstream(
