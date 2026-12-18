@@ -15,7 +15,10 @@ from litellm.proxy.auth.user_api_key_auth import (
     normalize_model_for_auth,
     user_api_key_auth,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
+from litellm.proxy.common_utils.latest_alias_model_group import (
+    latest_alias_counted_models,
+    latest_alias_versioned_models,
+)
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
@@ -447,3 +450,135 @@ async def test_a_jwt_is_authenticated_on_the_versioned_config_model_a_latest_ali
     expected: str,
 ) -> None:
     assert await _jwt_auth_checks(monkeypatch, _router(*entries), requested, **extras) == (expected, expected)
+
+
+BARE_ALIAS: Final = ALIAS.split("/", 1)[1]
+OURS: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+
+
+def _team_model(team_id: str, public_name: str) -> dict[str, object]:
+    return {
+        "model_name": f"ours_{team_id}",
+        "litellm_params": {"model": "openai/gpt-x", "api_key": "k"},
+        "model_info": {"team_id": team_id, "team_public_model_name": public_name},
+    }
+
+
+def _operator_router(mapping: str, alias: str) -> litellm.Router | None:
+    match mapping:
+        case "router model_group_alias":
+            return litellm.Router(model_list=[OURS], model_group_alias={alias: "ours"})
+        case "routing group":
+            return litellm.Router(
+                model_list=[OURS],
+                routing_groups=[{"group_name": alias, "models": ["ours"], "routing_strategy": "simple-shuffle"}],
+            )
+        case "the caller's team model":
+            return litellm.Router(model_list=[OURS, _team_model("team-1", alias)])
+        case "config model named after it":
+            return _router((alias, "openai/gpt-x"))
+        case "nothing":
+            return litellm.Router(model_list=[OURS])
+        case "config model on the alias":
+            return _router((alias, ALIAS))
+        case "config model on the versioned model":
+            return _router((alias, VERSIONED))
+        case "router model_group_alias to the versioned model":
+            return litellm.Router(
+                model_list=[{"model_name": "pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}}],
+                model_group_alias={alias: "pinned"},
+            )
+        case "another team's team model":
+            return litellm.Router(model_list=[OURS, _team_model("team-2", alias)])
+        case _:
+            return None
+
+
+OPERATOR_MAPPINGS: Final = (
+    "router model_group_alias",
+    "routing group",
+    "the caller's team model",
+    "config model named after it",
+)
+
+
+@pytest.mark.parametrize("alias", [ALIAS, BARE_ALIAS], ids=["provider name", "bare name"])
+@pytest.mark.parametrize("mapping", OPERATOR_MAPPINGS)
+def test_a_latest_name_the_operator_maps_is_counted_only_as_itself(mapping: str, alias: str) -> None:
+    assert latest_alias_counted_models(alias, _operator_router(mapping, alias), "team-1") == (alias,)
+
+
+@pytest.mark.parametrize("alias", [ALIAS, BARE_ALIAS], ids=["provider name", "bare name"])
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        "nothing",
+        "config model on the alias",
+        "config model on the versioned model",
+        "router model_group_alias to the versioned model",
+        "another team's team model",
+        "no router",
+    ],
+)
+def test_a_latest_name_nothing_maps_elsewhere_is_counted_as_its_cost_map_model(mapping: str, alias: str) -> None:
+    assert latest_alias_counted_models(alias, _operator_router(mapping, alias), "team-1") == (
+        expand_model_latest_alias(alias)
+    )
+
+
+async def _auth_with_mapping(monkeypatch: pytest.MonkeyPatch, mapping: str, team_id: str) -> object:
+    router: Final = _operator_router(mapping, ALIAS) or litellm.Router(model_list=[OURS])
+    if mapping == "global model_alias_map":
+        monkeypatch.setattr(litellm, "model_alias_map", {ALIAS: "ours"})
+    key: Final = UserAPIKeyAuth(
+        token="t",
+        team_id=team_id,
+        team_model_aliases={ALIAS: "ours"} if mapping == "team model_aliases" else None,
+        aliases={ALIAS: "ours"} if mapping == "key aliases" else {},
+    )
+    return await _model_auth_sees(monkeypatch, router, ALIAS, key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        "the caller's team model",
+        "team model_aliases",
+        "key aliases",
+        "global model_alias_map",
+        "routing group",
+        "router model_group_alias",
+        "config model named after it",
+    ],
+)
+async def test_auth_leaves_a_latest_name_the_operator_maps_to_the_operators_mapping(
+    monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    assert await _auth_with_mapping(monkeypatch, mapping, "team-1") == ALIAS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", ["nothing", "another team's team model"])
+async def test_auth_serves_a_latest_name_nothing_maps_as_its_cost_map_model(
+    monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    assert await _auth_with_mapping(monkeypatch, mapping, "team-1") == VERSIONED
+
+
+@pytest.mark.asyncio
+async def test_a_team_model_named_after_a_latest_name_leaves_other_teams_on_the_cost_map_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await _auth_with_mapping(monkeypatch, "the caller's team model", "team-2") == VERSIONED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", ["global model_alias_map", "routing group"])
+async def test_a_jwt_request_for_a_latest_name_the_proxy_maps_is_authenticated_on_the_name(
+    monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    if mapping == "global model_alias_map":
+        monkeypatch.setattr(litellm, "model_alias_map", {ALIAS: "ours"})
+    router: Final = _operator_router(mapping, ALIAS) or litellm.Router(model_list=[OURS])
+    assert await _jwt_auth_checks(monkeypatch, router, ALIAS) == (ALIAS, ALIAS)

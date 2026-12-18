@@ -78,6 +78,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     get_output_candidate_count,
     no_max_tokens_output_floor,
     project_io_token_rate_limit_descriptors,
+    resolve_latest_alias_counted_models_via_proxy_router,
     resolve_model_group_alias_via_proxy_router,
     resolve_rate_limited_model,
 )
@@ -278,6 +279,9 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             model_batch_enqueued_token_pools_via_proxy_router
         ),
         wildcard_route: Callable[[str], str | None] = _wildcard_route_via_proxy_router,
+        latest_alias_counted_models: Callable[
+            [str, str | None], tuple[str, ...]
+        ] = resolve_latest_alias_counted_models_via_proxy_router,
     ):
         """
         Initialize the batch rate limiter.
@@ -292,6 +296,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             deployment_model_name: Model name of the deployment a batch names by id, else None
             model_batch_enqueued_token_pools: Each model group's shared enqueued-token pool
             wildcard_route: Name of the wildcard route serving a model no named deployment serves, else None
+            latest_alias_counted_models: Names a model's per-model limits count it under for a caller's team
         """
         self.internal_usage_cache = internal_usage_cache
         self.parallel_request_limiter = parallel_request_limiter
@@ -299,6 +304,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         self._deployment_model_name: Final = deployment_model_name
         self._model_batch_enqueued_token_pools: Final = model_batch_enqueued_token_pools
         self._wildcard_route: Final = wildcard_route
+        self._latest_alias_counted_models: Final = latest_alias_counted_models
         self._warned_unsupported_model_skip = False
         self._warned_opt_out_skips_pools = False
 
@@ -853,6 +859,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             batch_tokens=batch_usage.total_tokens,
             model_group_of=self._model_group_of,
             pool_group_of=self._pool_group_of,
+            counted_models=lambda model: self._latest_alias_counted_models(model, user_api_key_dict.team_id),
         )
 
     def _raise_enqueued_limit_error(

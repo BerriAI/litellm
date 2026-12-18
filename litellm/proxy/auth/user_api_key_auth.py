@@ -585,11 +585,18 @@ def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None,
     )
 
 
+def _caller_aliases(requested: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> bool:
+    if valid_token is None:
+        return litellm.model_alias_map.get(requested, requested) != requested
+    return request_served_model(requested, valid_token, None, llm_router) != requested
+
+
 async def _latest_alias_candidates(
-    request_data: Mapping[str, object], request: Request | None, route: str, team_id: str | None
+    request_data: Mapping[str, object], request: Request | None, route: str, valid_token: UserAPIKeyAuth | None
 ) -> tuple[str, Sequence[str], str | None] | None:
     """The requested latest alias, the versioned models that serve it and the model the path names, or None
-    when the request is not rewritten.
+    when the request is not rewritten, as when the caller's team or key aliases or the global ``model_alias_map``
+    map the name.
     """
     from litellm.proxy.proxy_server import llm_router
 
@@ -606,6 +613,9 @@ async def _latest_alias_candidates(
     )
     if not isinstance(requested, str) or request_data.get("user_config") is not None:
         return None
+    if _caller_aliases(requested, valid_token, llm_router):
+        return None
+    team_id: Final = None if valid_token is None else valid_token.team_id
     if path_model is not None and (
         get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != requested
     ):
@@ -641,7 +651,7 @@ async def _resolve_latest_alias_model(
     """
     from litellm.proxy.proxy_server import llm_router
 
-    resolved: Final = await _latest_alias_candidates(request_data, request, route, valid_token.team_id)
+    resolved: Final = await _latest_alias_candidates(request_data, request, route, valid_token)
     if resolved is None or request is None or llm_router is None:
         return
     requested, candidates, path_model = resolved
