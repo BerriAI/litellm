@@ -193,6 +193,79 @@ class TestSnowflakeConfigURL:
         [
             (
                 "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/messages?foo=bar",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages/",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                f"{API_BASE}/api/v2/cortex/v1/messages/?foo=bar",
+                f"{API_BASE}/api/v2/cortex/v1/chat/completions?foo=bar",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://proxy.example.com/cortex/v1/chat/completions",
+                "https://proxy.example.com/cortex/v1/messages",
+            ),
+            (
+                "snowflake/claude-sonnet-5-5",
+                "https://proxy.example.com/cortex/v1/messages",
+                "https://proxy.example.com/cortex/v1/messages",
+            ),
+            (
+                "snowflake/llama4-maverick",
+                "https://proxy.example.com/cortex/v1/messages/?foo=bar",
+                "https://proxy.example.com/cortex/v1/chat/completions?foo=bar",
+            ),
+        ],
+        ids=[
+            "claude-with-chat-completions-suffix",
+            "claude-with-chat-completions-trailing-slash",
+            "claude-with-chat-completions-trailing-slash-query",
+            "non-claude-with-messages-suffix",
+            "non-claude-with-messages-trailing-slash",
+            "non-claude-with-messages-trailing-slash-query",
+            "root-mounted-proxy-claude-rewrites",
+            "root-mounted-proxy-claude-preserves",
+            "root-mounted-proxy-non-claude-rewrites-with-query",
+        ],
+    )
+    def test_full_cortex_endpoint_api_base_rewrites_mismatched_route_for_model(
+        self, model: str, api_base: str, expected: str
+    ) -> None:
+        url = self.cfg.get_complete_url(
+            api_base=api_base,
+            api_key=None,
+            model=model,
+            optional_params={},
+            litellm_params={},
+        )
+        assert url == expected
+
+    @pytest.mark.parametrize(
+        ("model", "api_base", "expected"),
+        [
+            (
+                "snowflake/claude-sonnet-5-5",
                 API_BASE,
                 f"{API_BASE}/api/v2/cortex/v1/messages",
             ),

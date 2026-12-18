@@ -119,12 +119,18 @@ def is_snowflake_claude_model(model: str) -> bool:
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
 
 
-def _full_cortex_endpoint_url(api_base: str) -> str | None:
+def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
     parts: Final = urlsplit(api_base)
     normalized_path: Final = parts.path.rstrip("/")
-    if not normalized_path.endswith(_CORTEX_ENDPOINT_SUFFIXES):
+    matched_suffix: Final = next(
+        (suffix for suffix in _CORTEX_ENDPOINT_SUFFIXES if normalized_path.endswith(suffix)),
+        None,
+    )
+    if matched_suffix is None:
         return None
-    return urlunsplit((parts.scheme, parts.netloc, normalized_path, parts.query, parts.fragment))
+    base_path: Final = normalized_path.removesuffix(matched_suffix).rstrip("/")
+    rewritten_path: Final = f"{base_path}/{route}"
+    return urlunsplit((parts.scheme, parts.netloc, rewritten_path, parts.query, parts.fragment))
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -284,12 +290,12 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        if api_base:
-            full_endpoint_url: Final = _full_cortex_endpoint_url(api_base)
-            if full_endpoint_url is not None:
-                return full_endpoint_url
-        resolved_base: Final = self._get_api_base(api_base, optional_params)
         route: Final = _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
+        if api_base:
+            rewritten_url: Final = _rewrite_full_cortex_endpoint_url(api_base, route)
+            if rewritten_url is not None:
+                return rewritten_url
+        resolved_base: Final = self._get_api_base(api_base, optional_params)
         return join_api_base(resolved_base, route)
 
     def validate_environment(
