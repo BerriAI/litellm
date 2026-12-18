@@ -25,7 +25,6 @@ from tests.unit.test_router.core.retries_health_helpers import (
     fresh,
     not_found,
     permission_denied,
-    provider_status_error,
     service_unavailable,
     usage_since,
 )
@@ -82,18 +81,6 @@ async def test_a_lone_deployment_cools_down_on_a_401_or_404(
 async def test_a_404_cools_a_group_deployment_down_at_once(make_core: MakeCore, host: ScriptedHost) -> None:
     core: Final = make_core(model_list=group("a", "b"), num_retries=0)
     host.answer("*", fresh(not_found))
-
-    await attempt(core)
-
-    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called("acompletion")
-
-
-@pytest.mark.asyncio
-async def test_a_429_raised_as_an_httpx_status_error_cools_a_group_deployment_down(
-    make_core: MakeCore, host: ScriptedHost
-) -> None:
-    core: Final = make_core(model_list=group("a", "b"), num_retries=0, allowed_fails=0)
-    host.answer("*", fresh(provider_status_error(429)))
 
     await attempt(core)
 

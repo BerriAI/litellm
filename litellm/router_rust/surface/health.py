@@ -8,6 +8,7 @@ stream wrappers report a stream's outcome through the same members when the stre
 
 from collections.abc import Mapping
 from datetime import datetime
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, Literal
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -30,17 +31,15 @@ _NO_STATUS_CODE: Final = object()
 
 
 def raised_status(error: object) -> object:
-    """The error's ``status_code``, else its response's when a retry can clear it (408, 409, 429, 5xx): an
-    ``httpx.HTTPStatusError`` from a pass-through route carries the provider's status on the response alone.
-    Any other 4xx there may answer the caller's own path, body, or credentials, so like an error with no
-    status at all it reads as ``""`` and says nothing about the deployment."""
-    from litellm.utils import should_retry
-
+    """The error's ``status_code``, else a 429 its response carries: an ``httpx.HTTPStatusError`` from a
+    pass-through route holds the provider's status on the response alone. Any other status there may answer
+    the caller's own path, body, or credentials, so like an error with no status at all it reads as ``""``
+    and says nothing about the deployment."""
     own: Final = getattr(error, "status_code", _NO_STATUS_CODE)
     if own is not _NO_STATUS_CODE:
         return own
     provider: Final = getattr(getattr(error, "response", None), "status_code", None)
-    return provider if isinstance(provider, int) and should_retry(provider) else ""
+    return provider if provider == HTTPStatus.TOO_MANY_REQUESTS else ""
 
 
 def _cast_status(exception_status: object) -> int | None:
