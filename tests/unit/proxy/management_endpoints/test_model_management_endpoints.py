@@ -13220,6 +13220,37 @@ def test_emissary_write_accepts_valid_config() -> None:
     )
 
 
+EMISSARY_BASE_NEEDS_KEY: Final = (
+    "An Emissary router with a custom api_base needs an api_key (for example os.environ/EMISSARY_API_KEY)"
+)
+
+
+@pytest.mark.parametrize(
+    ("incoming", "existing", "violation"),
+    [
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test"}, None, EMISSARY_BASE_NEEDS_KEY),
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": " "}, None, EMISSARY_BASE_NEEDS_KEY),
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": "os.environ/EMISSARY_API_KEY"}, None, None),
+        ({"api_base": "https://e.test"}, {**EMISSARY_PARAMS, "api_key": "k"}, None),
+        ({"api_base": "https://e.test"}, EMISSARY_PARAMS, EMISSARY_BASE_NEEDS_KEY),
+        ({"api_base": "https://e.test"}, {"model": "openai/gpt-5.5"}, None),
+    ],
+    ids=["no-key", "blank-key", "env-key", "stored-key", "patched-base-no-key", "not-emissary"],
+)
+def test_emissary_write_with_custom_base_needs_a_key(
+    incoming: dict[str, object], existing: dict[str, object] | None, violation: str | None
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _strategy_router_write_violation
+
+    assert (
+        _strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(**incoming),
+            existing_params=LiteLLM_Params(**existing) if existing is not None else None,
+        )
+        == violation
+    )
+
+
 def test_emissary_write_rejects_self_route() -> None:
     from litellm.proxy._types import ProxyException
     from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -13241,7 +13272,7 @@ def test_emissary_write_rejects_self_route() -> None:
 async def test_emissary_api_key_is_encrypted_at_rest(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-for-encryption")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "emissary-test-salt")
     model_id: Final = "emissary-create-0"
     db_row: Final = LiteLLM_ProxyModelTable(
         model_id=model_id,

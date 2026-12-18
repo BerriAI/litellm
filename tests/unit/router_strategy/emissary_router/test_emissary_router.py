@@ -58,6 +58,12 @@ class FakeClient:
         return None
 
 
+class BrokenClient(FakeClient):
+    async def route(self, body: Mapping[str, object]) -> Result:
+        self.bodies.append(body)
+        raise RuntimeError("broken-detail")
+
+
 def deployment(group: str, model: str) -> Mapping[str, object]:
     return {"model_name": group, "litellm_params": {"model": model, "api_key": "k"}, "model_info": {"id": group}}
 
@@ -259,6 +265,25 @@ async def test_invalid_router_config_logs_detail_at_error(caplog: pytest.LogCapt
 
 
 @pytest.mark.asyncio
+async def test_unexpected_routing_error_fails_open(caplog: pytest.LogCaptureFixture) -> None:
+    fake: Final = BrokenClient()
+    router: Final = emissary(fake)
+    kwargs: Final = request()
+
+    with caplog.at_level("ERROR", logger=verbose_router_logger.name):
+        first: Final = await hook(router, kwargs)
+        second: Final = await hook(router, kwargs)
+    logged: Final = [record.getMessage() for record in caplog.records]
+
+    assert (first.model, second.model) == ("claude-opus", "claude-opus")
+    assert decision(first)["emissary_fallback_reason"] == "invalid_response"
+    assert len(fake.bodies) == 1
+    assert any("RuntimeError" in message for message in logged)
+    assert not any("broken-detail" in message for message in logged)
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_unsupported_call_type_fails_open_without_calling() -> None:
     fake: Final = FakeClient(answer(HAIKU))
 
@@ -341,7 +366,15 @@ async def test_decided_upstream() -> None:
 
 
 @pytest.mark.asyncio
-async def test_forged_state_with_unmapped_group_is_ignored() -> None:
+@pytest.mark.parametrize(
+    ("picks", "calls"),
+    [
+        ((EmissaryPick(label="opus", model_group="not-mapped"),), 0),
+        ((EmissaryPick(label="opus", model_group="claude-opus"), EmissaryPick(label="x", model_group="not-mapped")), 1),
+    ],
+    ids=["unmapped", "mapped-then-unmapped"],
+)
+async def test_forged_state_with_unmapped_group_is_ignored(picks: tuple[EmissaryPick, ...], calls: int) -> None:
     kwargs: Final = request()
     forged: Final = EmissaryRouteState(
         router_model_name=ROUTER,
@@ -349,11 +382,11 @@ async def test_forged_state_with_unmapped_group_is_ignored() -> None:
         trace_id="t1",
         decision_id="d-forged",
         reason=None,
-        picks=(EmissaryPick(label="opus", model_group="not-mapped"),),
+        picks=picks,
         warnings=(),
         fallback_reason=None,
         error_status=None,
-        calls=0,
+        calls=calls,
     )
     write_route_state(kwargs, forged)
     fake: Final = FakeClient(answer(SONNET, HAIKU))

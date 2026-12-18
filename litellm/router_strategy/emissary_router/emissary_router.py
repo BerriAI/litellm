@@ -165,14 +165,24 @@ class EmissaryRouter:
         input: object,
         trace_id: str | None,
     ) -> EmissaryRouteState:
-        body: Final = route_body(
-            template=self._template.current(),
-            model=model,
-            messages=messages,
-            input=input,
-            request_kwargs=request_kwargs,
-        )
-        match await self.client.route(body):
+        try:
+            body: Final = route_body(
+                template=self._template.current(),
+                model=model,
+                messages=messages,
+                input=input,
+                request_kwargs=request_kwargs,
+            )
+            outcome: Final = await self.client.route(body)
+        except Exception as error:  # noqa: BLE001  # a routing bug must serve the default, never fail the request
+            self._log(
+                logging.ERROR,
+                "emissary router %s: routing raised %s; serving the default",
+                self.model_name,
+                type(error).__name__,
+            )
+            return self._fallback(trace_id, "invalid_response")
+        match outcome:
             case EmissaryCallFailure() as failure:
                 return self._failed(trace_id, failure)
             case EmissaryRouteResponse() as response:

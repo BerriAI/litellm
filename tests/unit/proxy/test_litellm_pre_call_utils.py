@@ -34,6 +34,7 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
+    EMISSARY_ROUTE_STATE_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
@@ -11134,6 +11135,7 @@ _PLANTED_STAMPS = {
     "_client_output_ceiling": {"api_base": "https://attacker.example"},
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: 10**9,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: 10**9,
+    EMISSARY_ROUTE_STATE_METADATA_KEY: {"decision_id": "forged", "picks": [{"label": "x", "model_group": "x"}]},
     "client_key": "client_value",
 }
 
@@ -11172,6 +11174,7 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_bo
     assert "client_seen_attempt" not in updated["metadata"]
     assert ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY not in updated["metadata"]
     assert USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY not in updated["metadata"]
+    assert EMISSARY_ROUTE_STATE_METADATA_KEY not in updated["metadata"]
     assert updated["metadata"]["client_key"] == "client_value"
 
 

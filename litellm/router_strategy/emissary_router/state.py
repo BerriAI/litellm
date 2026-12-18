@@ -5,12 +5,12 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from litellm.constants import EMISSARY_ROUTE_STATE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,  # pyright: ignore[reportUnknownVariableType]  # it returns a bare dict
 )
 from litellm.types.utils import EmissaryFallbackReason
 
-EMISSARY_ROUTE_STATE_METADATA_KEY: Final = "emissary_route_state"
 _BUCKETS: Final = ("litellm_metadata", "metadata")
 
 

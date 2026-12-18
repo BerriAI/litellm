@@ -10,12 +10,14 @@ from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic_core import to_json
 
 import litellm
 from litellm.litellm_core_utils.internal_call_metadata import caller_scoped_session_id
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, default_user_agent
 from litellm.router_strategy.emissary_router.config import EmissaryConnection
-from litellm.types.utils import EmissaryFallbackReason
+from litellm.types.router import CredentialLiteLLMParams
+from litellm.types.utils import EmissaryFallbackReason, is_litellm_owned_kwarg
 
 COUNTED_FAILURES: Final[frozenset[EmissaryFallbackReason]] = frozenset({"timeout", "connection_error", "http_5xx"})
 EMISSARY_FORWARDED_HEADERS: Final = frozenset(
@@ -31,6 +33,9 @@ EMISSARY_FORWARDED_HEADERS: Final = frozenset(
         "x-request-id",
         "x-client-request-id",
     }
+)
+_CREDENTIAL_PARAMS: Final = frozenset(
+    {"extra_body", "extra_headers", "user_config", *CredentialLiteLLMParams.model_fields}
 )
 _INVALID_ROUTER_CONFIG: Final = "Invalid router_config"
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
@@ -86,13 +91,18 @@ def forwarded_headers(request_kwargs: Mapping[str, object]) -> Mapping[str, str]
     }
 
 
+def _client_request(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value for key, value in body.items() if key not in _CREDENTIAL_PARAMS and not is_litellm_owned_kwarg(key)
+    }
+
+
 def _request_body(
     model: str, messages: Sequence[Mapping[str, object]] | None, input: object, request_kwargs: Mapping[str, object]
 ) -> Mapping[str, object]:
     proxied: Final = _mapping(_mapping(request_kwargs.get("proxy_server_request")).get("body"))
-    if proxied:
-        return proxied
-    return {"model": model, "messages": messages} if messages else {"model": model, "input": input}
+    built: Final = {"model": model, "messages": messages} if messages else {"model": model, "input": input}
+    return _client_request(proxied or built)
 
 
 def route_body(
@@ -122,6 +132,13 @@ def _invalid_router_config_detail(response: httpx.Response) -> str | None:
     if payload.get("error") != _INVALID_ROUTER_CONFIG:
         return None
     return json.dumps(payload.get("details"))
+
+
+def _jsonable(value: object) -> object:
+    try:
+        return dict(_MAPPING.validate_python(value))
+    except ValidationError:
+        return str(value)
 
 
 def _status_failure(response: httpx.Response) -> EmissaryCallFailure:
@@ -154,15 +171,18 @@ class EmissaryClient:
     ) -> httpx.Response | EmissaryCallFailure:
         url: Final = f"{self._connection.api_base}{path}"
         try:
+            content: Final = to_json(payload, fallback=_jsonable, bytes_mode="base64")
             return await asyncio.wait_for(
-                self._http.post(url, json=payload, headers=self._headers(), timeout=timeout_s), timeout_s
+                self._http.post(url, content=content, headers=self._headers(), timeout=timeout_s), timeout_s
             )
         except (TimeoutError, litellm.Timeout):
             return EmissaryCallFailure("timeout")
         except httpx.HTTPStatusError as error:
             return _status_failure(error.response)
-        except httpx.TransportError:
+        except httpx.RequestError:
             return EmissaryCallFailure("connection_error")
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError):
+            return EmissaryCallFailure("invalid_response")
 
     async def route(self, body: Mapping[str, object]) -> EmissaryRouteResponse | EmissaryCallFailure:
         response: Final = await self._post("/v1/route", body, self._timeout_s)

@@ -92,7 +92,7 @@ function ConnectionFields({ mode, value, onChange }: ConnectionFieldsProps) {
         <Input
           id={`${id}-key`}
           type="password"
-          autoComplete="off"
+          autoComplete="new-password"
           value={value.apiKey}
           placeholder={mode === "edit" ? t("addModel.emissaryRouterForm.storedApiKey") : undefined}
           onChange={(event) => onChange({ ...value, apiKey: event.target.value })}

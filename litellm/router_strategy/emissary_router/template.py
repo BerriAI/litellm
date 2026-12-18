@@ -135,9 +135,10 @@ class RouterConfigTemplate:
 
     def current(self) -> Mapping[str, object]:
         registry: Final = self._registry()
-        if self._version != registry.version:
+        version: Final = registry.version
+        if self._version != version:
             self._built = self._rebuild(registry)
-            self._version = registry.version
+            self._version = version
         return self._built
 
     def _rebuild(self, registry: RouterRegistry) -> Mapping[str, object]:

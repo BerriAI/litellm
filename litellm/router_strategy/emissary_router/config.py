@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -60,7 +60,7 @@ class EmissaryRouterConfig(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class EmissaryConnection:
-    api_key: str
+    api_key: str = field(repr=False)
     api_base: str
 
 

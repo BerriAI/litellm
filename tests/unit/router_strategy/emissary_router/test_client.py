@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -16,19 +17,31 @@ from litellm.router_strategy.emissary_router.client import (
     route_body,
 )
 from litellm.router_strategy.emissary_router.config import EmissaryConnection
+from litellm.types.utils import EmissaryFallbackReason
 
 _CONNECTION: Final = EmissaryConnection(api_key="k", api_base="https://e.test")
 _OK: Final = {"decision_id": "d1", "candidates": [{"model": "m", "model_id": "id", "extra": 1}], "unknown": True}
 Responder = Callable[[httpx.Request], Awaitable[httpx.Response] | httpx.Response]
 
 
-def _client(respond: Responder, timeout_s: float = 5.0) -> EmissaryClient:
+def _client(respond: Responder, timeout_s: float = 5.0, connection: EmissaryConnection = _CONNECTION) -> EmissaryClient:
     http: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-    return EmissaryClient(_CONNECTION, http, timeout_s)
+    return EmissaryClient(connection, http, timeout_s)
 
 
 def _raise_connect(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("down", request=request)
+
+
+def _raising(error: Exception) -> Responder:
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    return respond
+
+
+def _undecodable(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers={"content-encoding": "gzip"}, content=b"not gzip")
 
 
 @pytest.mark.asyncio
@@ -48,6 +61,26 @@ async def test_route_parses_candidates_and_sends_auth() -> None:
     assert seen[0].headers["authorization"] == "Bearer k"
     assert seen[0].headers["user-agent"].startswith("litellm/")
     assert json.loads(seen[0].content) == {"model": "r"}
+
+
+@pytest.mark.asyncio
+async def test_route_encodes_mappings_and_unknown_objects() -> None:
+    class Opaque:
+        def __str__(self) -> str:
+            return "opaque"
+
+    seen: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_OK)
+
+    message: Final = MappingProxyType({"role": "user", "content": "hi"})
+    result: Final = await _client(respond).route({"messages": (message,), "extra": Opaque()})
+
+    assert isinstance(result, EmissaryRouteResponse)
+    assert seen[0].headers["content-type"] == "application/json"
+    assert json.loads(seen[0].content) == {"messages": [{"role": "user", "content": "hi"}], "extra": "opaque"}
 
 
 @pytest.mark.asyncio
@@ -75,6 +108,27 @@ async def test_failure_classification(respond: Responder, reason: str) -> None:
 
     assert isinstance(result, EmissaryCallFailure)
     assert result.reason == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connection", "respond", "reason"),
+    [
+        (_CONNECTION, _undecodable, "connection_error"),
+        (_CONNECTION, _raising(httpx.HTTPError("broken")), "invalid_response"),
+        (EmissaryConnection(api_key="k", api_base="https://e.test\x00"), _raise_connect, "invalid_response"),
+        (EmissaryConnection(api_key="k\u00e9", api_base="https://e.test"), _raise_connect, "invalid_response"),
+        (_CONNECTION, _raising(TypeError("broken")), "invalid_response"),
+    ],
+    ids=["decoding-error", "http-error", "invalid-url", "non-ascii-key", "type-error"],
+)
+async def test_every_post_failure_is_a_value(
+    connection: EmissaryConnection, respond: Responder, reason: EmissaryFallbackReason
+) -> None:
+    client: Final = _client(respond, connection=connection)
+
+    assert await client.route({}) == EmissaryCallFailure(reason)
+    assert await client.report_usage("d1", {}, timeout_s=1.0) == EmissaryCallFailure(reason)
 
 
 @pytest.mark.asyncio
@@ -125,6 +179,33 @@ def test_route_body_uses_proxy_body_and_allowlisted_headers() -> None:
     assert body["headers"] == {"user-agent": "claude-cli/2", "x-claude-code-session-id": "s"}
     assert body["request_id"] == "c1"
     assert "session_id" not in body
+
+
+def test_route_body_drops_litellm_and_credential_params() -> None:
+    client_request: Final = {"model": "r", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.2}
+    proxy_body: Final = {
+        **client_request,
+        "metadata": {"user_api_key_hash": "h"},
+        "litellm_metadata": {"user_api_key_hash": "h"},
+        "api_key": "k",
+        "api_base": "https://other.test",
+        "secret_fields": {"raw_headers": {}},
+        "extra_headers": {"x-trace": "t"},
+        "user_config": {"model_list": []},
+        "aws_secret_access_key": "k",
+        "vertex_credentials": "k",
+        "litellm_call_id": "c1",
+    }
+
+    body: Final = route_body(
+        template={},
+        model="r",
+        messages=None,
+        input=None,
+        request_kwargs={"proxy_server_request": {"body": proxy_body}},
+    )
+
+    assert body["body"] == client_request
 
 
 def test_route_body_without_proxy_builds_chat_or_input() -> None:

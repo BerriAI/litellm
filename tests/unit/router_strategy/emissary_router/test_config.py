@@ -76,3 +76,9 @@ def test_env_key_is_sent_only_to_the_env_or_default_base():
     assert resolve_emissary_connection(None, " ", env={"EMISSARY_API_KEY": "k"}.get) == EmissaryConnection(
         "k", "https://api.withemissary.com"
     )
+
+
+def test_connection_repr_hides_the_key():
+    shown = repr(EmissaryConnection("k", "https://e.test"))
+    assert "https://e.test" in shown
+    assert "'k'" not in shown

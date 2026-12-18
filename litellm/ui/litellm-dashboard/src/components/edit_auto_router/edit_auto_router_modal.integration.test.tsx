@@ -1766,6 +1766,7 @@ describe("EditAutoRouterModal Emissary", () => {
 
     expect(await screen.findByRole("heading", { name: "Edit Emissary router" })).toBeInTheDocument();
     expect(screen.getByLabelText("Emissary key")).toHaveAttribute("placeholder", "Stored. Leave blank to keep it.");
+    expect(screen.getByLabelText("Emissary key")).toHaveAttribute("autocomplete", "new-password");
     expect(await screen.findByRole("combobox", { name: "Model group for claude-sonnet-5.5" })).toHaveTextContent(
       "sonnet-prod",
     );
