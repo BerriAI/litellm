@@ -9,6 +9,8 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
 from litellm.litellm_core_utils.core_helpers import FinishEvidence, finish_evidence_of
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import anthropic_message_from_sse
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
     BaseAnthropicMessagesStreamingIterator,
@@ -18,6 +20,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
 )
 from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
+from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -181,6 +184,22 @@ def get_cached_stream_events(cached_result: Mapping[str, object]) -> tuple[str, 
     if isinstance(events, (list, tuple)):
         return tuple(_decode(event) for event in events if isinstance(event, (bytes, str)))
     return None
+
+
+def stream_entry_from_message(message: Mapping[str, object]) -> Mapping[str, object]:
+    chunks: Final = FakeAnthropicMessagesStreamIterator(
+        response=cast(  # cast-ok: a cached /v1/messages JSON entry is the stored AnthropicMessagesResponse payload
+            AnthropicMessagesResponse, message
+        )
+    ).chunks
+    return {CACHED_STREAM_EVENTS_KEY: tuple(_decode(chunk) for chunk in chunks)}
+
+
+def message_from_stream_entry(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+    events: Final = get_cached_stream_events(entry)
+    if events is None:
+        return None
+    return anthropic_message_from_sse([event.encode() for event in events])
 
 
 def convert_cached_anthropic_messages_result(

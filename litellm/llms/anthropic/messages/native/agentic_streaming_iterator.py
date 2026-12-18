@@ -178,8 +178,8 @@ def _handle_message_start(data: dict, response: dict) -> None:
 
 def _handle_content_block_start(data: dict, content_blocks: dict[int, dict[str, object]]) -> None:
     idx: Final = data.get("index", len(content_blocks))
-    block: Final = data.get("content_block", {})
-    block_type: Final = block.get("type", "text")
+    block: Final = object_mapping(data.get("content_block")) or {}
+    block_type: Final = str(block.get("type", "text"))
 
     _BLOCK_TEMPLATES: Final[dict[str, dict[str, object]]] = {
         "text": {"type": "text", "text": ""},
@@ -189,9 +189,9 @@ def _handle_content_block_start(data: dict, content_blocks: dict[int, dict[str, 
             "data": block.get("data", ""),
         },
     }
-    if block_type == "tool_use":
+    if block_type in ("tool_use", "server_tool_use"):
         content_blocks[idx] = {
-            "type": "tool_use",
+            "type": block_type,
             "id": block.get("id", ""),
             "name": block.get("name", ""),
             "input": {},
@@ -219,12 +219,14 @@ def _handle_content_block_delta(data: dict, content_blocks: dict[int, dict]) -> 
         block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
     elif delta_type == "signature_delta":
         block["signature"] = delta.get("signature", block.get("signature", ""))
+    elif delta_type == "citations_delta":
+        block["citations"] = [*block.get("citations", []), delta.get("citation")]
 
 
 def _handle_content_block_stop(data: dict, content_blocks: dict[int, dict]) -> None:
     idx: Final = data.get("index", 0)
     block: Final = content_blocks.get(idx)
-    if block and block.get("type") == "tool_use":
+    if block and block.get("type") in ("tool_use", "server_tool_use"):
         partial: Final = block.pop("_partial_json", "")
         if partial:
             try:
@@ -249,6 +251,60 @@ def _handle_message_delta(data: dict, response: dict) -> None:
     ):
         if key in usage:
             response["usage"][key] = usage[key]
+
+
+def anthropic_message_from_sse(
+    raw_bytes: list[bytes],
+) -> dict[str, object] | None:
+    """
+    Parse collected SSE bytes into an Anthropic Messages response dict.
+
+    Processes SSE events in order:
+    - message_start   -> envelope (id, model, role, usage)
+    - content_block_start -> new content block
+    - content_block_delta -> accumulate text/json/thinking deltas
+    - content_block_stop  -> finalize block
+    - message_delta   -> stop_reason, output usage
+    - message_stop    -> end
+    """
+    events: Final = _parse_sse_events(b"".join(raw_bytes))
+
+    content: Final[list[dict[str, object]]] = []
+    response: Final[dict[str, object]] = {
+        "id": "",
+        "type": "message",
+        "role": "assistant",
+        "model": "",
+        "content": content,
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+    }
+    content_blocks: Final[dict[int, dict[str, object]]] = {}
+    saw_message_start = False
+
+    for event_type, data in events:
+        if event_type == "message_start":
+            saw_message_start = True
+            _handle_message_start(data, response)
+        elif event_type == "content_block_start":
+            _handle_content_block_start(data, content_blocks)
+        elif event_type == "content_block_delta":
+            _handle_content_block_delta(data, content_blocks)
+        elif event_type == "content_block_stop":
+            _handle_content_block_stop(data, content_blocks)
+        elif event_type == "message_delta":
+            _handle_message_delta(data, response)
+
+    if not saw_message_start:
+        return None
+
+    for idx in sorted(content_blocks.keys()):
+        block = content_blocks[idx]
+        block.pop("_partial_json", None)
+        content.append(block)
+
+    return response
 
 
 class AgenticAnthropicStreamingIterator:
@@ -488,56 +544,4 @@ class AgenticAnthropicStreamingIterator:
             self._loop_limit_reached = isinstance(e, AgenticLoopLimitError)
             verbose_logger.warning("AgenticStreamingIterator: agentic loop refused [rail=%s]", type(e).__name__)
 
-    @staticmethod
-    def _rebuild_anthropic_response_from_sse(
-        raw_bytes: list[bytes],
-    ) -> dict[str, object] | None:
-        """
-        Parse collected SSE bytes into an Anthropic Messages response dict.
-
-        Processes SSE events in order:
-        - message_start   -> envelope (id, model, role, usage)
-        - content_block_start -> new content block
-        - content_block_delta -> accumulate text/json/thinking deltas
-        - content_block_stop  -> finalize block
-        - message_delta   -> stop_reason, output usage
-        - message_stop    -> end
-        """
-        events: Final = _parse_sse_events(b"".join(raw_bytes))
-
-        content: Final[list[dict[str, object]]] = []
-        response: Final[dict[str, object]] = {
-            "id": "",
-            "type": "message",
-            "role": "assistant",
-            "model": "",
-            "content": content,
-            "stop_reason": None,
-            "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": 0},
-        }
-        content_blocks: Final[dict[int, dict[str, object]]] = {}
-        saw_message_start = False
-
-        for event_type, data in events:
-            if event_type == "message_start":
-                saw_message_start = True
-                _handle_message_start(data, response)
-            elif event_type == "content_block_start":
-                _handle_content_block_start(data, content_blocks)
-            elif event_type == "content_block_delta":
-                _handle_content_block_delta(data, content_blocks)
-            elif event_type == "content_block_stop":
-                _handle_content_block_stop(data, content_blocks)
-            elif event_type == "message_delta":
-                _handle_message_delta(data, response)
-
-        if not saw_message_start:
-            return None
-
-        for idx in sorted(content_blocks.keys()):
-            block = content_blocks[idx]
-            block.pop("_partial_json", None)
-            content.append(block)
-
-        return response
+    _rebuild_anthropic_response_from_sse = staticmethod(anthropic_message_from_sse)
