@@ -314,11 +314,10 @@ class _NameAndNextCharacterMask(CustomGuardrail):
     [
         ('John Smith" said hello', "<PERSON> said hello"),
         ('He said "call John Smith" yesterday', 'He said "call <PERSON> yesterday'),
-        ("C:\\Users\\John Smith\\notes.txt", "C:\\Users\\<PERSON>notes.txt"),
     ],
-    ids=["closing-quote", "quoted-phrase", "backslash"],
+    ids=["closing-quote", "quoted-phrase"],
 )
-async def test_a_mask_that_swallows_the_quote_or_backslash_after_a_name_in_a_tool_result_still_sends_valid_json(
+async def test_a_mask_that_swallows_the_quote_after_a_name_in_a_tool_result_still_sends_valid_json(
     output: str, masked: str
 ) -> None:
     guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
@@ -384,6 +383,41 @@ async def test_numbers_keep_their_type_when_a_guardrail_reorders_and_drops_tool_
     sent_response: Final = guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"]
     assert sent_response == {"rows": [1, {"n": 2}], "id": "7", "rate": 2.5, "count": 3}
     assert type(sent_response["count"]) is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_key", ["\\n", '"', '\\"'], ids=["backslash-n", "quote", "backslash-quote"])
+async def test_an_anthropic_key_after_an_escape_in_a_tool_result_is_still_blocked(before_key: str) -> None:
+    key: Final = "-".join(("sk", "ant", "api03", "a1B2c3D4" * 4))
+    with pytest.raises(HTTPException) as blocked:
+        await GoogleGenAIGenerateContentHandler().process_input_messages(
+            data=_one_part_request(
+                "user", {"functionResponse": {"name": "lookup", "response": {"output": f'said "hi" {before_key}{key}'}}}
+            ),
+            guardrail_to_apply=ContentFilterGuardrail(
+                guardrail_name="key-filter",
+                patterns=[
+                    ContentFilterPattern(
+                        pattern_type="prebuilt", pattern_name="anthropic_api_key", action=ContentFilterAction.BLOCK
+                    )
+                ],
+            ),
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_quotes_and_backslashes_survive_a_guardrail_that_reserializes_a_tool_result_as_ascii_json() -> None:
+    kept: Final = {"path": "C:\\Users\\me", "said": 'say "hi"'}
+    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
+        data=_one_part_request(
+            "user", {"functionResponse": {"name": "lookup", "response": {"note": "drop me"} | kept}}
+        ),
+        guardrail_to_apply=_RestructuringGuardrail(),
+    )
+
+    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == kept
 
 
 def _without_zebrafruit_rows(text: str) -> str:

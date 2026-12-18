@@ -5,8 +5,8 @@ Scans what the provider or the client reads: system instructions, text and code
 parts, tool results, and functionCall parts, which go to the guardrail as tool
 calls the way chat sends its tool calls, whether parts arrive as a list or as one
 object. Structured values are scanned as one JSON text with numbers quoted so a
-mask can replace them and each escaped quote or backslash sent as one stand-in
-character so a mask cannot cut an escape in half, and a changed value is decoded
+mask can replace them and each escaped quote sent as one stand-in character so a
+mask cannot take its backslash and leave a bare quote, and a changed value is decoded
 back in place with the numbers the guardrail left alone keeping their type. A
 request rewrite that cannot be written back faithfully is rejected (a 500, as on
 chat) instead of being sent unrewritten. Requests and responses may be dicts or
@@ -19,7 +19,7 @@ import re
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from itertools import chain, filterfalse, groupby, islice, pairwise
+from itertools import chain, filterfalse, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, TypeAlias
 
@@ -56,7 +56,8 @@ _JSON_SCALAR: Final = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?
 _JSON_STRING_ESCAPE: Final = re.compile(r'\\(["\\]|[bfnrt]|u[0-9a-fA-F]{4})')
 _CONTROL_CHARACTER_ESCAPES: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
 _QUOTE_OR_BACKSLASH_ESCAPE: Final = re.compile(r'\\["\\]')
-_ESCAPE_STAND_IN_CANDIDATES: Final = tuple(map(chr, range(0xE000, 0xE100)))
+_ESCAPED_QUOTE: Final = '\\"'
+_QUOTE_STAND_IN_CANDIDATES: Final = tuple(map(chr, range(0xE000, 0xE100)))
 _PARTIAL_ARG_VALUE_FIELDS: Final = (
     ("stringValue", "string_value"),
     ("numberValue", "number_value"),
@@ -97,7 +98,7 @@ class _TextSlot:
     key: str | int
     text: str
     json_value: object = None
-    escape_stand_ins: Mapping[str, str] = MappingProxyType({})
+    quote_stand_in: str = ""
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -273,24 +274,25 @@ def _with_kept_originals(
     )
 
 
-def _escape_stand_ins(scan_text: str) -> Mapping[str, str]:
-    if not _QUOTE_OR_BACKSLASH_ESCAPE.search(scan_text):
-        return {}
-    unused: Final = (candidate for candidate in _ESCAPE_STAND_IN_CANDIDATES if candidate not in scan_text)
-    stand_ins: Final = dict(zip(islice(unused, 2), ('\\"', "\\\\"), strict=False))
-    return stand_ins if len(stand_ins) == 2 else {}
+def _quote_stand_in(scan_text: str) -> str:
+    if _ESCAPED_QUOTE not in scan_text:
+        return ""
+    return next((candidate for candidate in _QUOTE_STAND_IN_CANDIDATES if candidate not in scan_text), "")
 
 
 def _json_slot(container: object, key: str | int, value: object) -> tuple[_TextSlot, ...]:
     if not value:
         return ()
     scan_text: Final = _json_scan_text(value)
-    stand_ins: Final = _escape_stand_ins(scan_text)
-    by_escape: Final = {escape: stand_in for stand_in, escape in stand_ins.items()}
-    text: Final = _QUOTE_OR_BACKSLASH_ESCAPE.sub(
-        lambda escape: by_escape.get(escape.group(0), escape.group(0)), scan_text
+    stand_in: Final = _quote_stand_in(scan_text)
+    text: Final = (
+        _QUOTE_OR_BACKSLASH_ESCAPE.sub(
+            lambda escape: stand_in if escape.group(0) == _ESCAPED_QUOTE else escape.group(0), scan_text
+        )
+        if stand_in
+        else scan_text
     )
-    return (_TextSlot(container=container, key=key, text=text, json_value=value, escape_stand_ins=stand_ins),)
+    return (_TextSlot(container=container, key=key, text=text, json_value=value, quote_stand_in=stand_in),)
 
 
 def _part_field_slots(part: object, part_field: _PartField) -> tuple[_TextSlot, ...]:
@@ -576,10 +578,19 @@ def _texts_payload(
     return list(texts)
 
 
+def _with_escaped_quotes_restored(text: str, stand_in: str) -> str:
+    if not stand_in:
+        return text
+    as_json_escape: Final = f"\\u{ord(stand_in):04x}"
+    return _JSON_STRING_ESCAPE.sub(
+        lambda escape: stand_in if escape.group(0).lower() == as_json_escape else escape.group(0), text
+    ).replace(stand_in, _ESCAPED_QUOTE)
+
+
 def _written_value(slot: _TextSlot, text: str, guardrail_name: str | None) -> object:
     if slot.json_value is None:
         return text
-    json_text: Final = text.translate(str.maketrans(dict(slot.escape_stand_ins)))
+    json_text: Final = _with_escaped_quotes_restored(text, slot.quote_stand_in)
     try:
         decoded: Final = _DECODED_JSON.validate_python(json.loads(json_text, strict=False))
     except json.JSONDecodeError:
