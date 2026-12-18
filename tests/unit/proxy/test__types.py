@@ -813,3 +813,10 @@ def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fast
         "['192.0.2.0/24', '2001:db8::1']",
         "Value error, allowed_ips must be a list of valid IP addresses or CIDR ranges",
     ]
+
+
+def test_config_update_keeps_the_request_parser_setting() -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
+    assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False

@@ -1130,9 +1130,6 @@ from litellm.proxy.ui_crud_endpoints.reference_rates_endpoints import (
 from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
 )
-from litellm.proxy.ui_crud_endpoints.wrapped_endpoints import (
-    router as wrapped_endpoints_router,
-)
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     PrismaClient,
     ProxyLogging,
@@ -1804,15 +1801,16 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
             yield state
 
 
-def register_prompt_cache_alerts(
+async def register_prompt_cache_alerts(
     settings: Mapping[str, object],
     prisma: PrismaClient | None,
     resources: AsyncExitStack,
 ) -> None:
-    """Off unless `general_settings.prompt_cache_alerts` is true and a database and a shared salt exist. The logger
+    """Needs a database and a shared salt. On when the saved switch is on, or when nothing is saved and
+    `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
     reads the shared Redis at each callback and leaves the callback lists when the lifespan ends.
     """
-    if settings.get("prompt_cache_alerts") is not True or prisma is None:
+    if prisma is None:
         return
     from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 
@@ -1820,11 +1818,28 @@ def register_prompt_cache_alerts(
     if not salt:
         return
     from litellm.integrations.prompt_cache_alerts.detector import prompt_cache_alert_logger
+    from litellm.integrations.prompt_cache_alerts.switch import PromptCacheAlertSwitch
     from litellm.repositories.alert_repository import AlertRepository
 
     logger: Final = prompt_cache_alert_logger(AlertRepository(prisma), lambda: redis_usage_cache, salt)
-    litellm.logging_callback_manager.add_litellm_callback(logger)
-    resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
+    config: Final = ConfigRepository(prisma, use_writer=True)
+
+    async def enabled() -> bool:
+        saved: Final = await config.prompt_cache_alerts_enabled()
+        return settings.get("prompt_cache_alerts") is True if saved is None else saved
+
+    switch: Final = PromptCacheAlertSwitch(
+        enabled,
+        lambda: litellm.logging_callback_manager.add_litellm_callback(logger),
+        lambda: litellm.logging_callback_manager.remove_callback_from_all_lists(logger),
+    )
+    resources.callback(switch.release)
+    try:
+        await switch.sync()
+    except Exception as error:  # noqa: BLE001  # startup continues, and the watcher retries the read
+        verbose_proxy_logger.warning("prompt cache alert switch not read (%s)", type(error).__name__)
+    watcher: Final = asyncio.create_task(switch.watch())
+    resources.callback(watcher.cancel)
 
 
 @asynccontextmanager
@@ -2169,7 +2184,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         fail_closed_rate_limit_enforcement=fail_closed_rate_limit_enforcement_enabled(general_settings),
         redis_usage_cache=redis_usage_cache,
     )
-    register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
+    await register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
     from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 
     await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
@@ -14175,6 +14190,19 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
 PLAIN_TEXT_TRANSCRIPTION_FORMATS: Final = frozenset({"text", "srt", "vtt"})
 
 
+def _transcription_failure_headers(
+    litellm_call_id: str | None, data: Mapping[str, object]
+) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
+    logging_obj: Final = data.get("litellm_logging_obj")
+    model_id: Final = ProxyBaseLLMRequestProcessing(data=dict(data)).maybe_get_model_id(
+        logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+    )
+    call_id_headers: Final = litellm_call_id_headers(litellm_call_id)
+    if not isinstance(model_id, str) or not model_id:
+        return call_id_headers
+    return {**(call_id_headers or {}), "x-litellm-model-id": model_id}
+
+
 @router.post(
     "/v1/audio/transcriptions",
     dependencies=[Depends(user_api_key_auth)],
@@ -14371,18 +14399,19 @@ async def audio_transcriptions(
             dispatched_call_type=CallTypes.atranscription.value,
         )
         log_llm_api_exception(e, litellm_call_id)
+        failure_headers: Final = _transcription_failure_headers(litellm_call_id, data)
         if isinstance(e, HTTPException):
             raise route_failure_proxy_exception(
                 e,
                 str(attribute_of(e, "message", e.detail)),
                 status.HTTP_400_BAD_REQUEST,
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=failure_headers,
             )
         raise route_failure_proxy_exception(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=failure_headers,
             openai_code=getattr(e, "code", None),
         )
 
@@ -23313,7 +23342,6 @@ include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, moyai_router, RouteCategory.AUTH)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
-include_router(app, wrapped_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_management_router, RouteCategory.MANAGEMENT)

@@ -104,7 +104,11 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
         <p>{t("modelRuntimePricing.description")}</p>
         <BilledFrom pricing={pricing} />
         {pricing.provider_cost_beats_custom_price && !billsFlatCost(pricing) && (
-          <p>{t("modelRuntimePricing.providerCostBeatsCustomPrice")}</p>
+          <p>
+            {pricing.custom_priced
+              ? t("modelRuntimePricing.providerCostBeatsCustomPrice")
+              : t("modelRuntimePricing.providerCostBeatsListedPrice")}
+          </p>
         )}
         {pricing.ptu && !pricing.ptu.bills_flat_cost && <p>{t("modelRuntimePricing.ptuNotBilled")}</p>}
         {pricing.base_model && <p>{t("modelRuntimePricing.baseModel", { value: pricing.base_model })}</p>}
