@@ -663,6 +663,33 @@ mod tests {
     }
 
     #[rstest]
+    #[case::without_a_fallback_beta("", true, None)]
+    #[case::under_the_2026_06_01_beta("server-side-fallback-2026-06-01", true, Some(json!("default")))]
+    #[case::under_the_2026_07_01_beta("server-side-fallback-2026-07-01", true, Some(json!("default")))]
+    #[case::without_drop_params("", false, Some(json!("default")))]
+    fn fallbacks_are_dropped_only_where_drop_params_finds_no_beta_unlocking_them(
+        #[case] active: &str,
+        #[case] drops_unsupported_params: bool,
+        #[case] expected: Option<Value>,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "fallbacks": "default"
+        }))
+        .unwrap();
+        let stripped = strip_beta_gated_request(
+            request,
+            &betas(active),
+            drops_unsupported_params,
+            true,
+            "test",
+        );
+        assert_eq!(stripped.params.extra.get("fallbacks").cloned(), expected);
+    }
+
+    #[rstest]
     fn non_system_messages_keep_their_fields() {
         let sent = messages(json!([
             {"role": "user", "content": [tool_addition()], "clear_at": {"type": "turns", "value": 1}}

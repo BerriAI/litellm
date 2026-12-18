@@ -115,6 +115,36 @@ async def test_scoped_headers_override_extra_headers_which_override_forwarded_he
     }
 
 
+_OPUS_FALLBACK: Final = [{"model": "claude-opus-5"}]
+
+
+@pytest.mark.parametrize(
+    ("beta", "fallbacks", "sent_fallbacks"),
+    [
+        pytest.param("server-side-fallback-2026-06-01", _OPUS_FALLBACK, _OPUS_FALLBACK, id="list"),
+        pytest.param("server-side-fallback-2026-07-01", "default", "default", id="default"),
+        pytest.param(None, _OPUS_FALLBACK, None, id="without_the_beta"),
+    ],
+)
+@pytest.mark.parametrize("beta_in", ["extra_headers", "provider_specific_header"])
+@pytest.mark.asyncio
+async def test_fallbacks_reach_anthropic_only_under_the_server_side_fallback_beta(
+    server: RecordingServer, beta: str | None, fallbacks: object, sent_fallbacks: object, beta_in: str
+) -> None:
+    betas: Final = {} if beta is None else {"anthropic-beta": beta}
+    headers: Final = (
+        {"extra_headers": betas}
+        if beta_in == "extra_headers"
+        else {"provider_specific_header": {"custom_llm_provider": "anthropic", "extra_headers": betas}}
+    )
+
+    await call(server, fallbacks=fallbacks, **headers)
+
+    body, sent_headers = sent(server)
+    assert body.get("fallbacks") == sent_fallbacks
+    assert sent_headers.get("anthropic-beta") == beta
+
+
 @pytest.mark.asyncio
 async def test_model_capabilities_are_read_from_model_cost_at_call_time(
     server: RecordingServer, monkeypatch: pytest.MonkeyPatch

@@ -10495,6 +10495,50 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert attempted == ["rate-limited", "chat-model"]
 
     @pytest.mark.asyncio
+    async def test_local_rate_limit_fallback_drops_the_requested_models_anthropic_server_side_fallbacks(self):
+        field: Final = "_anthropic_server_side_fallbacks"
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        router: Final = Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"anthropic/{name}", "api_key": "sk-synthetic"}}
+                for name in ("claude-fable-5", "claude-sonnet-5-5")
+            ],
+            fallbacks=[{"claude-fable-5": ["claude-sonnet-5-5"]}],
+        )
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "claude-fable-5", field: [{"model": "claude-opus-5"}]}
+        )
+        attempted: Final[list[tuple[object, object]]] = []
+
+        async def pre_call_logic(**_: object):
+            attempted.append((processor.data.get("model"), processor.data.get(field)))
+            if processor.data.get("model") == "claude-fable-5":
+                raise ProxyRateLimitError(detail="key rpm limit exceeded", headers={"retry-after": "30"})
+            return processor.data, MagicMock()
+
+        with patch.object(processor, "common_processing_pre_call_logic", side_effect=pre_call_logic):
+            await processor._pre_call_with_fallbacks(
+                request=MagicMock(),
+                general_settings={},
+                proxy_logging_obj=MagicMock(),
+                user_api_key_dict=ProxyUserAPIKeyAuth(),
+                version=None,
+                proxy_config=_proxy_config(),
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model="claude-fable-5",
+                route_type="anthropic_messages",
+                llm_router=router,
+            )
+
+        assert attempted == [("claude-fable-5", [{"model": "claude-opus-5"}]), ("claude-sonnet-5-5", None)]
+
+    @pytest.mark.asyncio
     async def test_raises_when_no_fallbacks_configured(self):
         from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
         from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
