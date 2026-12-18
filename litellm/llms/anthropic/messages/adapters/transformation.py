@@ -821,6 +821,24 @@ class LiteLLMAnthropicMessagesAdapter:
         return new_messages
 
     @staticmethod
+    def _validate_thinking_type(
+        thinking: object, *, model: str | None, custom_llm_provider: str | None = None
+    ) -> None:
+        if not isinstance(thinking, dict) or "type" not in thinking:
+            return
+        thinking_type: Final = thinking.get("type")
+        if thinking_type not in ("enabled", "disabled", "adaptive", "between_tools"):
+            raise litellm.MalformedRequestFieldError(
+                message=(
+                    f"thinking.type: unsupported value {thinking_type!r}, "
+                    "expected one of 'enabled', 'disabled', 'adaptive', 'between_tools'"
+                ),
+                model=model,
+                llm_provider=custom_llm_provider,
+                body={"type": "invalid_request_error", "param": "thinking.type"},
+            )
+
+    @staticmethod
     def translate_anthropic_thinking_to_reasoning_effort(
         thinking: AnthropicThinkingParam,
         *,
@@ -839,6 +857,7 @@ class LiteLLMAnthropicMessagesAdapter:
         """
         if not isinstance(thinking, dict):
             return None
+        LiteLLMAnthropicMessagesAdapter._validate_thinking_type(thinking, model=model)
 
         thinking_type: Final = thinking.get("type", "disabled")
 
@@ -1435,6 +1454,7 @@ class LiteLLMAnthropicMessagesAdapter:
         output_config: Final = anthropic_message_request.get("output_config")
         output_effort: Final = output_config.get("effort") if isinstance(output_config, dict) else None
         thinking: Final = anthropic_message_request.get("thinking")
+        self._validate_thinking_type(thinking, model=model, custom_llm_provider=custom_llm_provider)
         is_bedrock_target: Final = model.startswith(("bedrock/", "converse/", "invoke/")) or self.is_bedrock_arn_model(
             model
         )
