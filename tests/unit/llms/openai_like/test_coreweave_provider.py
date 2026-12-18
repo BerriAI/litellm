@@ -139,6 +139,13 @@ def test_coreweave_output_limits_leave_room_for_the_prompt() -> None:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_wandb_uses_its_own_output_limit_or_none_when_unspecified() -> None:
+    for model, row in litellm.model_cost.items():
+        if model.startswith("wandb/"):
+            assert litellm.get_max_tokens(model) == row.get("max_output_tokens"), model
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_shared_models_have_the_same_prices_and_context_windows_under_either_prefix() -> None:
     fields: Final = (
         "input_cost_per_token",
