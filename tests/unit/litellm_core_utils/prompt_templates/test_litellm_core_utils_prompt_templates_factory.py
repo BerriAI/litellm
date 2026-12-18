@@ -11471,8 +11471,9 @@ def _assistant_blocks(messages: Sequence[Mapping[str, object]]) -> list[list[tup
     [
         ([_LATE_SEARCH_RESULT], [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]),
         ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], [("text", "Stage two.")]),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], [("text", "Stage two.")]),
     ],
-    ids=["answers_the_earlier_search", "has_no_search_to_answer"],
+    ids=["answers_the_earlier_search", "has_no_search_to_answer", "has_a_malformed_tool_use_id"],
 )
 def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that_received_it(
     search_results: Sequence[object], second_assistant_turn: list[tuple[str, str]]

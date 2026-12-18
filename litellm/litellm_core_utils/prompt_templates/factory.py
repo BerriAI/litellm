@@ -2476,21 +2476,24 @@ def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, 
 
 
 def _results_of_earlier_server_tool_uses(
-    earlier_messages: Sequence[Mapping[str, object]], server_tool_results: Sequence[Mapping[str, object]]
+    unanswered_ids: Container[object], server_tool_results: Sequence[Mapping[str, object]]
 ) -> tuple[Mapping[str, object], ...]:
     """
     Anthropic returns a hosted tool's result one response after its ``server_tool_use``
     when that call shared a response with a client tool, and rejects the history
     unless the later assistant turn sends the result back.
     """
-    results: Final = tuple(filter(_is_server_tool_result, server_tool_results))
-    if not results:
-        return ()
-    earlier_blocks: Final = tuple(
-        itertools.chain.from_iterable(_str_mappings_in(message.get("content")) for message in earlier_messages)
+    return tuple(
+        result
+        for result in server_tool_results
+        if _is_server_tool_result(result)
+        and isinstance(tool_use_id := result.get("tool_use_id"), str)
+        and tool_use_id in unanswered_ids
     )
-    unanswered_ids: Final = _unrun_server_tool_use_ids(earlier_blocks)
-    return tuple(result for result in results if result.get("tool_use_id") in unanswered_ids)
+
+
+def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
+    return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
 
 
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
@@ -3662,6 +3665,7 @@ def anthropic_messages_pt(
     user_message_types: Final = {"user", "tool", "function"}
     # reformat messages to ensure user/assistant are alternating, if there's either 2 consecutive 'user' messages or 2 consecutive 'assistant' message, merge them.
     new_messages: Final[_AnthropicMessageList] = []
+    unanswered_server_tool_use_ids: Final[set[object]] = set()  # mutable-ok: tracked across the turns built below
 
     if len(messages) == 0:
         if not litellm.modify_params:
@@ -4058,22 +4062,23 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
-        late_server_tool_results = cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
-            "tuple[AnthropicMessagesAssistantMessageValues, ...]",
-            _results_of_earlier_server_tool_uses(
-                new_messages,
-                tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
-            ),
+        late_server_tool_results = _results_of_earlier_server_tool_uses(
+            unanswered_server_tool_use_ids,
+            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
-            new_messages.append(
-                {
-                    "role": "assistant",
-                    "content": [
-                        *late_server_tool_results,
-                        *_without_repeated_thinking(assistant_content, _thinking_identity),
-                    ],
-                }
+            assistant_turn_content = [
+                *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+                    "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
+                ),
+                *_without_repeated_thinking(assistant_content, _thinking_identity),
+            ]
+            new_messages.append({"role": "assistant", "content": assistant_turn_content})
+            unanswered_server_tool_use_ids.difference_update(
+                result.get("tool_use_id") for result in late_server_tool_results
+            )
+            unanswered_server_tool_use_ids.update(
+                _unrun_server_tool_use_ids(tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_turn_content))))
             )
 
         ## MID-CONVERSATION SYSTEM MESSAGES (placement is the caller's job) ##
