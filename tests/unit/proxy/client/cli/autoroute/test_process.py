@@ -24,6 +24,32 @@ from litellm.proxy.client.cli.commands.autoroute.process import (
 )
 
 
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("LITELLM_MODE", raising=False)
+    return home
+
+
+def _write_home_dotenv(home, monkeypatch, settings):
+    (home / ".env").write_text("".join(f"{name}={value}\n" for name, value in settings.items()))
+    for name in settings:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def _settings_the_proxy_runs_with(popen_kwargs, monkeypatch):
+    environment = popen_kwargs.get("env") or os.environ
+    monkeypatch.chdir(popen_kwargs["cwd"])
+    if environment.get("LITELLM_MODE", "DEV") != "DEV":
+        return dict(environment)
+    return {**dotenv_values(find_dotenv(usecwd=True)), **environment}
+
+
 class FakeProcess:
     def __init__(self, returncode: Optional[int] = None):
         self.returncode = returncode
@@ -66,6 +92,19 @@ class TestLaunchProxy:
         args = mock_popen.call_args[0][0]
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
+
+    def test_folders_the_proxy_puts_on_its_import_path_stay_inside_lites_folder(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "home" / "project"
+        start_folder.mkdir(parents=True)
+        monkeypatch.chdir(start_folder)
+        lite_folder = tmp_path / "home" / ".litellm" / "autorouter"
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(lite_folder / "config.yaml", 12345, lite_folder / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        import_path_folders = (proxy_folder.resolve(), (proxy_folder / ".." / "..").resolve())
+        assert all(folder.is_relative_to(lite_folder.resolve()) for folder in import_path_folders)
 
     def test_relative_tls_paths_the_caller_exported_still_open_the_callers_files(self, tmp_path, monkeypatch):
         start_folder = tmp_path / "project"
@@ -139,27 +178,58 @@ class TestLaunchProxy:
         ids=["start_inside_home", "start_outside_home", "start_below_its_own_dotenv"],
     )
     def test_home_dotenv_reaches_the_proxy_only_when_the_callers_folder_would_have_found_it(
-        self, tmp_path, monkeypatch, start_folder_parts, other_dotenv_parts, home_dotenv_reaches_proxy
+        self, tmp_path, monkeypatch, home, start_folder_parts, other_dotenv_parts, home_dotenv_reaches_proxy
     ):
-        home = tmp_path / "home"
         start_folder = tmp_path.joinpath(*start_folder_parts)
         other_dotenv_folder = tmp_path.joinpath(*other_dotenv_parts)
         start_folder.mkdir(parents=True)
-        home.mkdir(exist_ok=True)
         other_dotenv_folder.mkdir(parents=True, exist_ok=True)
-        (home / ".env").write_text("FROM_HOME_DOTENV=home\n")
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
         (other_dotenv_folder / ".env").write_text("FROM_OTHER_DOTENV=other\n")
-        monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.chdir(start_folder)
 
         with patch.object(process_module.subprocess, "Popen") as mock_popen:
             launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
 
-        monkeypatch.chdir(mock_popen.call_args.kwargs["cwd"])
-        proxy_dotenv_settings = dotenv_values(find_dotenv(usecwd=True))
-        assert proxy_dotenv_settings.get("FROM_HOME_DOTENV") == ("home" if home_dotenv_reaches_proxy else None)
-        assert "FROM_OTHER_DOTENV" not in proxy_dotenv_settings
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == ("home" if home_dotenv_reaches_proxy else None)
+        assert "FROM_OTHER_DOTENV" not in proxy_settings
+
+    def test_relative_paths_in_home_dotenv_still_open_the_callers_files(self, monkeypatch, home):
+        (home / "corp-ca.pem").write_text("caller's bundle")
+        _write_home_dotenv(home, monkeypatch, {"SSL_CERT_FILE": "corp-ca.pem"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert (proxy_folder / proxy_settings["SSL_CERT_FILE"]).read_text() == "caller's bundle"
+
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+    def test_home_dotenv_still_reaches_the_proxy_when_lites_folder_is_a_symlink(self, tmp_path, monkeypatch, home):
+        (tmp_path / "elsewhere").mkdir()
+        (home / ".litellm").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
+
+    def test_home_dotenv_stays_out_of_the_proxy_outside_dev_mode(self, monkeypatch, home):
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
+        monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert "FROM_HOME_DOTENV" not in proxy_settings
 
     @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
     def test_starting_from_a_deleted_folder_still_launches_the_proxy_with_the_callers_settings(

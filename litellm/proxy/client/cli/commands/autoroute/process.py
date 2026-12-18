@@ -18,6 +18,8 @@ import click
 import requests
 from pydantic import TypeAdapter, ValidationError
 
+from litellm._process_defaults import load_dev_dotenv
+
 from ..up import UpError, secure_create
 
 AUTOROUTE_DIR: Final = Path.home() / ".litellm" / "autorouter"
@@ -88,6 +90,7 @@ _PATH_SETTINGS: Final = frozenset(
         "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_CLIENT_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_CERTIFICATE_CONFIG",
         "GCS_PATH_SERVICE_ACCOUNT",
         "FOCUS_GCS_PATH_SERVICE_ACCOUNT",
         "AWS_WEB_IDENTITY_TOKEN_FILE",
@@ -162,16 +165,15 @@ def _proxy_environment(start_folder: Path | None) -> Mapping[str, str] | None:
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
     """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
     ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
-    An empty ``.env`` there ends the proxy's upward ``.env`` search unless the search from the caller's folder would
-    have reached ``~/.env``, and relative paths in the caller's settings still point into the caller's folder."""
+    An empty ``.env`` there ends the proxy's upward ``.env`` search. When the search from the caller's folder would
+    have reached ``~/.env``, lite loads it the way the proxy would have, and relative paths in the caller's settings
+    still point into the caller's folder."""
     working_dir: Final = log_path.parent / "proxy" / "workdir"
     working_dir.mkdir(parents=True, exist_ok=True)
+    (working_dir / ".env").write_text("")
     start_folder: Final = _start_folder()
-    search_stop: Final = working_dir / ".env"
     if _search_reaches_home_dotenv(start_folder):
-        search_stop.unlink(missing_ok=True)
-    else:
-        search_stop.write_text("")
+        load_dev_dotenv(Path.home() / ".env")
     environment: Final = _proxy_environment(start_folder)
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
