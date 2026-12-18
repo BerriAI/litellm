@@ -212,7 +212,9 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
                     SELECT key AS id, value AS resource FROM jsonb_each_text($3::jsonb)
                 ), locked AS (
                     SELECT credential_id AS id, {_LIVE} AS live FROM "LiteLLM_CredentialsTable" c
-                    WHERE {_SCOPED} AND (c.sandbox_grants ? $1::text OR c.credential_id = ANY(ARRAY(SELECT id FROM wanted)))
+                    WHERE {_SCOPED}
+                      AND ((c.sandbox_grants ? $1::text AND (c.sandbox_grants -> $1::text -> 'revoked') IS NULL)
+                           OR c.credential_id = ANY(ARRAY(SELECT id FROM wanted)))
                       AND (c.sandbox_grants -> $1::text IS NULL OR c.sandbox_grants -> $1::text ->> 'user_id' = $2::text
                            OR (c.sandbox_grants -> $1::text ->> 'expires_at')::timestamptz <= now())
                     ORDER BY c.credential_id FOR UPDATE
