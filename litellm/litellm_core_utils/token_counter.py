@@ -301,7 +301,9 @@ def get_image_dimensions(
             pass
     if img_data is not None:
         try:
-            return _image_dimensions_from_bytes(img_data)
+            dimensions: Final = _image_dimensions_from_bytes(img_data)
+            if min(dimensions) > 0:
+                return dimensions
         except (ValueError, TypeError, struct.error):
             pass
     verbose_logger.debug(

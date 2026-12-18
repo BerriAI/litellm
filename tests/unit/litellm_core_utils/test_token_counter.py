@@ -1424,6 +1424,12 @@ def test_get_image_dimensions_uses_default_size_for_truncated_image(prefix: str)
     assert get_image_dimensions(data=prefix + truncated) == (DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT)
 
 
+def test_high_detail_token_count_survives_image_with_zero_width() -> None:
+    content: Final = [{"type": "image_url", "image_url": {"url": _png_base64(0, 5000), "detail": "high"}}]
+
+    assert token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": content}]) > 0
+
+
 def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
     encoded: Final = _png_base64(2000, 1000)
 
