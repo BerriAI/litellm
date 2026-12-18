@@ -1,8 +1,6 @@
-
 import time
 import pytest
 import requests
-
 
 
 import responses
@@ -157,7 +155,13 @@ def test_update_display_name_targets_the_whole_credential_name(client, base_url,
 
 @pytest.mark.parametrize(
     ("credential_name", "path"),
-    [("dev?eu", "dev%3Feu"), ("prod#2", "prod%232"), ("team-a/openai", "team-a/openai"), ("50% off", "50%25%20off")],
+    [
+        ("dev?eu", "dev%3Feu"),
+        ("prod#2", "prod%232"),
+        ("team-a/openai", "team-a/openai"),
+        ("50% off?x", "50%25%20off%3Fx"),
+        ("dev%3Feu", "dev%3Feu"),
+    ],
 )
 def test_get_and_delete_target_the_whole_credential_name(client, base_url, credential_name, path):
     delete_request = client.delete(credential_name, return_request=True)
