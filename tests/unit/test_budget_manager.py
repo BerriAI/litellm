@@ -138,3 +138,21 @@ def test_projected_cost_prices_a_remote_image_without_downloading_it(
 
     assert projected > text_cost > _CURRENT_COST
     assert downloads == [], "a projection must not open a connection to the image host"
+
+
+def test_projected_cost_sizes_an_inline_image_that_shares_a_chat_with_a_remote_image(
+    manager: litellm.BudgetManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: Final[list[object]] = []
+    monkeypatch.setattr(token_counter, "get_httpx_client", lambda *args, **kwargs: downloads.append(args))
+    remote: Final = _image_message("https://example.com/image.png")
+
+    small: Final = manager.projected_cost(
+        model=_MODEL, messages=remote + _image_message(_inline_png(64)), user="reader"
+    )
+    large: Final = manager.projected_cost(
+        model=_MODEL, messages=remote + _image_message(_inline_png(2048)), user="reader"
+    )
+
+    assert large > small > _CURRENT_COST
+    assert downloads == [], "a projection must not open a connection to the image host"

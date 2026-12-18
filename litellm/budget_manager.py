@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -43,20 +44,32 @@ def _image_url(block: object) -> object:
     return (as_str_mapping(image) or {"url": image}).get("url")
 
 
-def _has_remote_image(message: Mapping[str, object]) -> bool:
-    urls: Final = map(_image_url, as_object_list(message.get("content")) or ())
-    return any(isinstance(url, str) and url.startswith(("http://", "https://")) for url in urls)
+def _is_inline_image(block: object) -> bool:
+    url: Final = _image_url(block)
+    return isinstance(url, str) and not url.startswith(("http://", "https://"))
+
+
+def _inline_images(message: Mapping[str, object]) -> Sequence[object]:
+    return tuple(filter(_is_inline_image, as_object_list(message.get("content")) or ()))
+
+
+def _tokens_above_default(model: str, image: object) -> int:
+    alone: Final[Sequence[AllMessageValues]] = [{"role": "user", "content": [image]}]  # pyright: ignore[reportAssignmentType]  # any image block
+    try:
+        return _count_tokens(model, messages=alone) - _count_tokens(
+            model, messages=alone, use_default_image_token_count=True
+        )
+    except ValueError:
+        return 0
 
 
 def _projected_prompt_tokens(model: str, messages: Sequence[AllMessageValues]) -> int:
     if all(map(_is_plain_text, messages)):
         return _count_tokens(model, text="".join(map(_text, messages)))
-    if any(map(_has_remote_image, messages)):
-        return _count_tokens(model, messages=messages, use_default_image_token_count=True)
-    try:
-        return _count_tokens(model, messages=messages)
-    except ValueError:
-        return _count_tokens(model, messages=messages, use_default_image_token_count=True)
+    images: Final = chain.from_iterable(map(_inline_images, messages))
+    return _count_tokens(model, messages=messages, use_default_image_token_count=True) + sum(
+        _tokens_above_default(model, image) for image in images
+    )
 
 
 def _count_tokens(
