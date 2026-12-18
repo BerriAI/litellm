@@ -106,6 +106,7 @@ class _ScanContext:
 
     surface: str
     direction: str
+    message_order: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,7 +799,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
-        payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
+        message_order: Final = (
+            self._instructions_first_order(messages) if direction == "input" else tuple(range(len(messages)))
+        )
+        payload: Final = self._build_chat_payload(
+            [messages[index] for index in message_order], request_data, user_api_key_dict
+        )
         start_time: Final = datetime.now()
         try:
             inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
@@ -818,7 +824,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=_ScanContext(surface="chat", direction=direction, message_order=message_order),
             start_time=start_time,
             response_obj=response_obj,
         )
@@ -1086,7 +1092,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
             guardrail_json_response=self._sanitize_response_for_logging(
-                inspect_response, surface=context.surface, action=action
+                inspect_response, surface=context.surface, action=action, message_order=context.message_order
             ),
             request_data=request_data,
             guardrail_status=("guardrail_intervened" if action in (_ACTION_BLOCK, _ACTION_REDACT) else "success"),
@@ -1179,6 +1185,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         inspect_response: object,
         surface: str,
         action: str | None = None,
+        message_order: tuple[int, ...] = (),
     ) -> dict[str, object]:
         """Drop bulky / privacy-sensitive fields, recursing into nested dicts.
 
@@ -1188,24 +1195,47 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """
         if not is_str_keyed_dict(inspect_response):
             return {"surface": surface, **({"action": action} if action else {})}
-        sanitized: Final = cls._strip_sensitive_keys(inspect_response)
+        sanitized: Final = cls._strip_sensitive_keys(inspect_response, message_order)
         sanitized["surface"] = surface
         if action:
             sanitized["action"] = action
         return sanitized
 
     @classmethod
-    def _strip_sensitive_keys(cls, d: Mapping[str, object]) -> dict[str, object]:
+    def _strip_sensitive_keys(cls, d: Mapping[str, object], message_order: tuple[int, ...] = ()) -> dict[str, object]:
         """Recursively strip privacy-sensitive keys from a verdict dict."""
         out: Final[dict[str, object]] = {}
         for key, value in d.items():
             if key.startswith("_") or key in cls._REDACTED_LOG_KEYS:
                 continue
             if isinstance(value, dict):
-                out[key] = cls._strip_sensitive_keys(value)
+                out[key] = cls._strip_sensitive_keys(value, message_order)
+            elif key in cls._MESSAGE_FINDING_KEYS and (findings := parts_of(value)):
+                out[key] = [cls._finding_in_request_order(finding, message_order) for finding in findings]
             else:
                 out[key] = value
         return out
+
+    _MESSAGE_FINDING_KEYS = frozenset({"detected_spans", "detected_pii"})
+
+    @classmethod
+    def _finding_in_request_order(cls, finding: object, message_order: tuple[int, ...]) -> object:
+        if not is_str_keyed_dict(finding):
+            return finding
+        index: Final = finding.get("message_index")
+        position: Final = cls._message_position(index)
+        if position is None or position >= len(message_order):
+            return finding
+        request_index: Final = message_order[position]
+        return {**finding, "message_index": str(request_index) if isinstance(index, str) else request_index}
+
+    @staticmethod
+    def _message_position(index: object) -> int | None:
+        if isinstance(index, str) and index.isascii() and index.isdigit():
+            return int(index)
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            return index
+        return None
 
     # ------------------------------------------------------------------
     # Verdict extraction helpers (sanitized content + JSON-RPC errors)
@@ -1402,7 +1432,17 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+            sanitized_messages: Final = verdict.sanitized_messages
+            if sanitized_messages is None:
+                return self._redact_chat_input(request_data, verdict.sanitized_text, None)
+            return self._redact_chat_input(
+                request_data,
+                verdict.sanitized_text,
+                [
+                    sanitized_messages[position]
+                    for position in self._reply_positions(context.message_order, len(sanitized_messages))
+                ],
+            )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
@@ -1530,6 +1570,22 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for message in messages
             if not (isinstance(message, dict) and cls._is_instruction_role(message.get("role")))
         ]
+
+    @staticmethod
+    def _instructions_first_order(messages: Sequence[Mapping[str, str]]) -> tuple[int, ...]:
+        """AI Defense reads a conversation ending in a system message as a model response and skips prompt rules."""
+        return tuple(
+            sorted(
+                range(len(messages)),
+                key=lambda index: not CiscoAIDefenseGuardrail._is_instruction_role(messages[index].get("role")),
+            )
+        )
+
+    @staticmethod
+    def _reply_positions(message_order: tuple[int, ...], reply_length: int) -> tuple[int, ...]:
+        if reply_length != len(message_order):
+            return tuple(range(reply_length))
+        return tuple(sorted(range(reply_length), key=message_order.__getitem__))
 
     @staticmethod
     def _is_instruction_role(role: object) -> bool:
