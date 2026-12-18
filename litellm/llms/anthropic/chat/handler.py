@@ -1139,7 +1139,7 @@ class ModelResponseIterator:
                     self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
                     text = self._release_answer_close() + self._hold_prose(
-                        content_block_start["content_block"].get("text", "")
+                        content_block_start["content_block"].get("text") or ""
                     )
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"

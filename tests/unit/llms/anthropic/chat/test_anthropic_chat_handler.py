@@ -1545,8 +1545,12 @@ async def test_anthropic_chat_stream_skips_a_data_line_it_cannot_read_as_an_obje
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
-async def test_anthropic_chat_stream_delivers_text_when_the_text_block_start_omits_text(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, sync_mode: bool
+@pytest.mark.parametrize("text_block_start", [{"type": "text"}, {"type": "text", "text": None}])
+async def test_anthropic_chat_stream_delivers_text_when_the_text_block_start_has_no_text(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    text_block_start: dict[str, str | None],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     events: Final = (
@@ -1561,7 +1565,7 @@ async def test_anthropic_chat_stream_delivers_text_when_the_text_block_start_omi
                 "usage": {"input_tokens": 3, "output_tokens": 1},
             },
         },
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}},
+        {"type": "content_block_start", "index": 0, "content_block": text_block_start},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
         {"type": "content_block_stop", "index": 0},
         {
