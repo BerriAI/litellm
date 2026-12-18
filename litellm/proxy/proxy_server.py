@@ -13846,11 +13846,18 @@ async def embeddings(
         return response
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
-            e=e,
+            e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
+
+
+def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": "Violated guardrail policy", "reason": block.message},
+    )
 
 
 @router.post(
