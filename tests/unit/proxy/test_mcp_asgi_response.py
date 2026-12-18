@@ -588,3 +588,39 @@ async def test_header_deadline_returns_result_when_future_completes_on_timeout_t
     ready.set_result("headers-arrived")
     elapsed[0] = 31.0
     assert await asyncio.wait_for(wait_task, timeout=1.0) == "headers-arrived"
+
+
+@pytest.mark.asyncio
+async def test_stream_mcp_asgi_response_returns_504_without_spinning_on_pre_header_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import HEADER_DEADLINE_SCOPE_KEY, MCPHeaderDeadline
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [loop.time()]
+
+    def fake_time() -> float:
+        now[0] += 0.01
+        return now[0]
+
+    monkeypatch.setattr(loop, "time", fake_time)
+    deadline: Final = MCPHeaderDeadline(10.0)
+
+    async def handle_fn(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        await asyncio.sleep(0)
+        raise TimeoutError("inner pre-header timeout")
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _stream_mcp_asgi_response(
+            handle_fn,
+            {"type": "http", "method": "POST", "path": "/mcp", "headers": [], HEADER_DEADLINE_SCOPE_KEY: deadline},
+            receive,
+            header_timeout=10.0,
+        )
+
+    assert exc_info.value.status_code == 504
+    assert exc_info.value.detail == "MCP handler did not respond in time"
+    assert deadline.remaining() > 9.0

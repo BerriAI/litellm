@@ -54,16 +54,15 @@ class MCPHeaderDeadline:
         self._deadline = max(self._deadline, self._loop.time() + timeout_seconds)
 
     async def wait(self, future: asyncio.Future[_T]) -> _T:
-        while True:
+        while not future.done():
             remaining = self.remaining()
             if remaining <= 0:
-                if future.done():
-                    return future.result()
                 raise asyncio.TimeoutError
             try:
                 return await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
             except asyncio.TimeoutError:
                 continue
+        return future.result()
 
 
 def header_deadline_from_scope(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
