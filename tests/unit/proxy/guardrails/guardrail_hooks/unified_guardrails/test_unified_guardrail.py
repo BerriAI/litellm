@@ -2440,6 +2440,9 @@ class _MarkerBlockingScanGuardrail(_ScanCountingGuardrail):
 
 
 class _NewestMarkerGuardrail(_ScanCountingGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "[withheld]" if "BLOCKME" in text else text
+
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -2453,7 +2456,12 @@ class _NewestMarkerGuardrail(_ScanCountingGuardrail):
             raise ModifyResponseException(
                 message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
             )
-        return {**recorded, "texts": ["[withheld]" if "BLOCKME" in text else text for text in texts]}
+        return {**recorded, "texts": [self.rewrite(text) for text in texts]}
+
+
+class _NewestMarkerMaskingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("BLOCKME", "[masked]")
 
 
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
@@ -3015,15 +3023,20 @@ class TestStreamingScanDedup:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("first_note", "later_note", "expected_notes"),
+        ("guardrail_type", "first_note", "later_note", "expected_notes"),
         [
-            ("Fetching BLOCKME now.", None, "[withheld]"),
-            ("Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
+            (_NewestMarkerGuardrail, "Fetching BLOCKME now.", None, "[withheld]"),
+            (_NewestMarkerGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
+            (_NewestMarkerMaskingGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\nStill [masked]."),
         ],
-        ids=["note-before-the-answer", "note-after-the-answer-started"],
+        ids=["note-before-the-answer", "note-after-the-answer-started", "word-masked-in-a-later-note"],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
-        self, first_note: str, later_note: str | None, expected_notes: str
+        self,
+        guardrail_type: type[_NewestMarkerGuardrail],
+        first_note: str,
+        later_note: str | None,
+        expected_notes: str,
     ):
         def noted_chunk(content: str, note: str) -> ModelResponseStream:
             return ModelResponseStream(
@@ -3044,7 +3057,7 @@ class TestStreamingScanDedup:
         ]
 
         out: Final = await _drive_stream(
-            UnifiedLLMGuardrails(), _NewestMarkerGuardrail(sampling_rate=5), chunks, as_sent=True
+            UnifiedLLMGuardrails(), guardrail_type(sampling_rate=5), chunks, as_sent=True
         )
 
         sent_notes: Final = [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out]
