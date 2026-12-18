@@ -71,3 +71,29 @@ def test_toolset_request_marker_cannot_be_supplied_by_caller_or_serialized():
     assert auth.mcp_toolset_id is None
     auth.mcp_toolset_id = "server-resolved"
     assert "mcp_toolset_id" not in auth.model_dump()
+
+
+@pytest.mark.parametrize(("value", "enabled"), [(None, False), ("legacy", False), ("async", True)])
+def test_aggregate_discovery_requires_explicit_opt_in(value: str | None, enabled: bool) -> None:
+    from litellm.proxy.mcp_server.contracts import async_discovery_enabled
+
+    assert async_discovery_enabled(value) is enabled
+
+
+@pytest.mark.parametrize("value", ["", "true", "ASYNC", "bounded:500"])
+def test_aggregate_discovery_rejects_unknown_modes(value: str) -> None:
+    from litellm.proxy.mcp_server.contracts import async_discovery_enabled
+
+    with pytest.raises(ValueError, match="LITELLM_MCP_AGGREGATE_DISCOVERY"):
+        async_discovery_enabled(value)
+
+
+def test_catalog_reads_preserve_arrival_time_across_authorization() -> None:
+    from dataclasses import replace
+
+    from litellm.proxy.mcp_server.contracts import CatalogRead
+
+    initial: Final = prepare_context(catalog_read=CatalogRead("client", received_at=2.5))
+    refreshed: Final = replace(initial, _caller=UserAPIKeyAuth(user_id="alice"))
+    assert refreshed.catalog_read == CatalogRead("client", received_at=2.5)
+    assert refreshed.legacy_auth()[1:] == initial.legacy_auth()[1:]
