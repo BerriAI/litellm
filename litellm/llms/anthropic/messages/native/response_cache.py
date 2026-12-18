@@ -118,7 +118,9 @@ class AnthropicMessagesStreamCacheWriter:
             return
         preset_cache_key: Final = self.caching_handler.preset_cache_key
         cache_key_override: Final[Mapping[str, object]] = (
-            MappingProxyType({"cache_key": preset_cache_key}) if preset_cache_key is not None else _EMPTY_MAPPING
+            MappingProxyType({"cache_key": preset_cache_key})
+            if preset_cache_key is not None
+            else self.caching_handler.known_cache_key_kwargs(self.caching_handler.request_kwargs)
         )
         request_kwargs: Final[Mapping[str, object]] = MappingProxyType(
             {**self.caching_handler.request_kwargs, **cache_key_override}

@@ -1572,6 +1572,58 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
 
 
+def _user_message_with(part: dict[str, object]) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [part]}]
+
+
+@pytest.mark.parametrize(
+    ("param", "original", "reordered", "changed"),
+    (
+        (
+            "messages",
+            _user_message_with({"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "low"}}),
+            _user_message_with({"type": "image_url", "image_url": {"detail": "low", "url": "https://example.com/a.png"}}),
+            _user_message_with({"type": "image_url", "image_url": {"url": "https://example.com/b.png", "detail": "low"}}),
+        ),
+        (
+            "messages",
+            _user_message_with({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}),
+            _user_message_with({"type": "input_audio", "input_audio": {"format": "wav", "data": "AAAA"}}),
+            _user_message_with({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp3"}}),
+        ),
+        (
+            "messages",
+            _user_message_with({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}),
+            _user_message_with({"type": "file", "file": {"filename": "a.pdf", "file_id": "file-1"}}),
+            _user_message_with({"type": "file", "file": {"file_id": "file-2", "filename": "a.pdf"}}),
+        ),
+        (
+            "messages",
+            _user_message_with({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}),
+            _user_message_with({"type": "image", "source": {"data": "AA", "media_type": "image/png", "type": "base64"}}),
+            _user_message_with({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BB"}}),
+        ),
+        (
+            "system",
+            [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral", "ttl": "5m"}}],
+            [{"type": "text", "text": "rules", "cache_control": {"ttl": "5m", "type": "ephemeral"}}],
+            [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        ),
+    ),
+)
+def test_response_cache_reuses_reordered_objects_inside_content_blocks(
+    param: str, original: object, reordered: object, changed: object
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}], param: original}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**{**request, param: reordered}) == response
+    assert cache.get_cache(**{**request, param: changed}) is None
+
+
 def test_response_cache_reuses_reordered_legacy_function_call_in_message_history() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     question: Final = {"role": "user", "content": "weather?"}
@@ -1735,6 +1787,25 @@ def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
             {"function": {"name": "lookup"}, "type": "function"},
         ),
         ("function_call", {"name": "lookup", "arguments": "{}"}, {"arguments": "{}", "name": "lookup"}),
+        ("thinking", {"type": "enabled", "budget_tokens": 1024}, {"budget_tokens": 1024, "type": "enabled"}),
+        ("reasoning", {"effort": "low", "summary": "auto"}, {"summary": "auto", "effort": "low"}),
+        ("logit_bias", {"50256": -100, "198": 5}, {"198": 5, "50256": -100}),
+        (
+            "stream_options",
+            {"include_usage": True, "include_obfuscation": False},
+            {"include_obfuscation": False, "include_usage": True},
+        ),
+        (
+            "web_search_options",
+            {
+                "search_context_size": "low",
+                "user_location": {"type": "approximate", "approximate": {"country": "FR", "city": "Paris"}},
+            },
+            {
+                "user_location": {"approximate": {"city": "Paris", "country": "FR"}, "type": "approximate"},
+                "search_context_size": "low",
+            },
+        ),
     ),
 )
 def test_cache_reuses_reordered_structured_parameters(

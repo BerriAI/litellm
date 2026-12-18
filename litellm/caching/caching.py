@@ -189,9 +189,37 @@ _RECURSIVE_REPR_PLACEHOLDERS: Final[Mapping[type, str]] = MappingProxyType(
 _WALKED_TYPES: Final = frozenset(_RECURSIVE_REPR_PLACEHOLDERS)
 _NO_IDS: Final[frozenset[int]] = frozenset()
 _STRUCTURED_CACHE_PARAMS: Final = frozenset(
-    {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
+    {
+        "messages",
+        "input",
+        "system",
+        "tools",
+        "functions",
+        "tool_choice",
+        "function_call",
+        "response_format",
+        "text",
+        "thinking",
+        "reasoning",
+        "logit_bias",
+        "stream_options",
+        "web_search_options",
+    }
 )
-_ORDERED_WRAPPER_FIELDS: Final = frozenset({"function", "json_schema", "format"})
+_ORDERED_WRAPPER_FIELDS: Final = frozenset(
+    {
+        "function",
+        "json_schema",
+        "format",
+        "image_url",
+        "input_audio",
+        "file",
+        "source",
+        "cache_control",
+        "user_location",
+        "approximate",
+    }
+)
 _ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
 _TOOL_RESULT_ROLES: Final = frozenset({"tool", "function"})
 _CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
