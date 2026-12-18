@@ -2,17 +2,21 @@
 Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
+import json
 from collections.abc import Mapping
 from typing import Final, List, Optional, Tuple
 
+import httpx
 import pytest
 
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms import get_guardrail_translation_mapping
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.image_generation.guardrail_translation.handler import (
     OpenAIImageGenerationHandler,
 )
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.types.utils import CallTypes, ImageObject, ImageResponse, Message
 
 
@@ -259,3 +263,34 @@ async def test_image_edit_prompt_is_scanned_even_when_the_caller_sends_benign_me
             {"prompt": "a forbidden scene", "messages": [{"role": "user", "content": "a harmless scene"}]},
             _BlockingGuardrail(guardrail_name="block-forbidden"),
         )
+
+
+def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
+    outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+    return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+
+@pytest.mark.asyncio
+async def test_image_prompt_from_hook_parts_is_masked_by_a_latest_user_message_bedrock_guardrail() -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+    messages: Final = [
+        {"role": "system", "content": [{"type": "text", "text": "Draw "}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "a kite for "}, {"text": "jane@example.com"}]},
+    ]
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": messages}, guardrail
+    )
+
+    assert result["prompt"] == "Draw a kite for {EMAIL}"
+    assert result["messages"] == [{"role": "user", "content": "Draw a kite for {EMAIL}"}]

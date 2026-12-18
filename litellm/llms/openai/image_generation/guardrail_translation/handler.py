@@ -63,13 +63,16 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 if prompt_is_rebuilt_from_messages
                 else prompt
             )
+            guarded_request: Final = (
+                {**data, "messages": [{"role": "user", "content": text}]} if prompt_is_rebuilt_from_messages else data
+            )
             inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
             if isinstance(model, str) and model:
                 inputs["model"] = model
             guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                 inputs=inputs,
-                request_data=data,
+                request_data=guarded_request,
                 input_type="request",
                 logging_obj=litellm_logging_obj,
             )
@@ -86,7 +89,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 len(text),
                 len(guardrailed_prompt),
             )
-            return {**data, "prompt": guardrailed_prompt, **mirrored_messages}
+            return {**guarded_request, "prompt": guardrailed_prompt, **mirrored_messages}
 
         verbose_proxy_logger.debug(
             "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
