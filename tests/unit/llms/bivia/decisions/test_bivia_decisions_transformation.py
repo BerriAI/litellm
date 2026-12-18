@@ -2,6 +2,7 @@ import base64
 import json
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
@@ -9,7 +10,11 @@ import pytest
 import respx
 
 import litellm
+from litellm.decisions.call import DecisionsCall
+from litellm.decisions.main import _prepare_decisions_call
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
+from litellm.systemone.main import _prepare_systemone_call
 from litellm.types.decisions import (
     DecisionsBase64Image,
     DecisionsIRChoiceOption,
@@ -270,19 +275,33 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
     assert isinstance(parsed.answers[0], DecisionsIRRefusal)
 
 
+_REFUND_CRITERIA: Final = {"true": "Asks for money back", "false": "No refund ask"}
+
+
 @pytest.mark.parametrize(
-    "instructions",
-    ("Does the customer ask for a refund?", {"ask": "Does the customer ask for a refund?"}),
+    ("instructions", "sent"),
+    (
+        (
+            "Does the customer ask for a refund?",
+            "Does the customer ask for a refund?\ntrue: Asks for money back; false: No refund ask",
+        ),
+        (
+            {"ask": "Does the customer ask for a refund?"},
+            {"criteria": _REFUND_CRITERIA, "ask": "Does the customer ask for a refund?"},
+        ),
+    ),
     ids=("text_instructions", "json_instructions"),
 )
-def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions: str | dict[str, str]) -> None:
+def test_bivia_noul_sends_the_callers_instructions_with_its_criteria(
+    instructions: str | dict[str, str], sent: str | dict[str, object]
+) -> None:
     request: Final = DecisionsIRRequest(
         input=DecisionsIRState(state="Please refund my order."),
         questions=(
             DecisionsIRPredicateQuestion(
                 name="refund",
                 instructions=instructions,
-                criteria={"true": "Asks for money back", "false": "No refund ask"},
+                criteria=_REFUND_CRITERIA,
             ),
         ),
     )
@@ -292,7 +311,7 @@ def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions
     )
 
     assert isinstance(body, Mapping)
-    assert body["questions"]["refund"]["instructions"] == instructions
+    assert body["questions"]["refund"]["instructions"] == sent
 
 
 def test_bivia_serializes_json_state() -> None:
@@ -453,3 +472,90 @@ def test_bivia_forwards_its_documented_request_options(route: str, respx_mock: r
 
     assert {name: with_options[name] for name in _BIVIA_REQUEST_OPTIONS} == _BIVIA_REQUEST_OPTIONS
     assert not _BIVIA_REQUEST_OPTIONS.keys() & without_options.keys()
+
+
+_JEV: Final = ("hosted_vllm/jev-fake", "http://127.0.0.1:4010")
+
+
+def _logging_obj(route: str) -> Logging:
+    return Logging(
+        model="bivia/dec-1",
+        messages="placeholder",
+        stream=False,
+        call_type=f"a{route}",
+        start_time=datetime.now(timezone.utc),
+        litellm_call_id="bivia-options",
+        function_id="bivia-options",
+    )
+
+
+def _prepare(route: str, model: str, api_base: str | None, kwargs: Mapping[str, object]) -> DecisionsCall:
+    connection: Final = {
+        "model": model,
+        "safety_identifier": None,
+        "api_key": "fake-provider-key",
+        "api_base": api_base,
+        "timeout": None,
+        "custom_llm_provider": None,
+        "extra_headers": None,
+    }
+    if route == "systemone":
+        return _prepare_systemone_call(
+            **connection,
+            state="The package arrived broken.",
+            questions=_URGENT,
+            images=None,
+            assets=None,
+            audio=None,
+            videos=None,
+            kwargs=kwargs,
+        )
+    return _prepare_decisions_call(
+        **connection,
+        decision_input="The package arrived broken.",
+        questions=list(_OPENAI_URGENT),
+        audio=None,
+        videos=None,
+        prompt_cache_key=None,
+        prompt_cache_options=None,
+        kwargs=kwargs,
+    )
+
+
+def _logged_request(logging_obj: Logging) -> Mapping[str, object]:
+    messages: Final = logging_obj.model_call_details["messages"]
+    assert len(messages) == 1
+    return json.loads(messages[0]["content"])
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+def test_bivia_request_options_are_logged_with_the_request(route: str) -> None:
+    logging_obj: Final = _logging_obj(route)
+
+    call: Final = _prepare(route, "bivia/dec-1", None, {"litellm_logging_obj": logging_obj, **_BIVIA_REQUEST_OPTIONS})
+
+    logged: Final = _logged_request(logging_obj)
+    assert {name: logged[name] for name in _BIVIA_REQUEST_OPTIONS} == _BIVIA_REQUEST_OPTIONS
+    assert dict(call.ir_request.provider_fields) == _BIVIA_REQUEST_OPTIONS
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+def test_bivia_request_options_sent_to_another_provider_answer_400(route: str) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        _prepare(route, *_JEV, dict(_BIVIA_REQUEST_OPTIONS))
+
+    assert all(name in str(error.value) for name in _BIVIA_REQUEST_OPTIONS)
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+def test_drop_params_drops_bivia_request_options_for_another_provider_and_still_logs_them(route: str) -> None:
+    logging_obj: Final = _logging_obj(route)
+
+    call: Final = _prepare(
+        route,
+        *_JEV,
+        {"litellm_logging_obj": logging_obj, "drop_params": True, **_BIVIA_REQUEST_OPTIONS},
+    )
+
+    assert not call.ir_request.provider_fields
+    assert {name: _logged_request(logging_obj)[name] for name in _BIVIA_REQUEST_OPTIONS} == _BIVIA_REQUEST_OPTIONS

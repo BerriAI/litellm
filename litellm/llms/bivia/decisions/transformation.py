@@ -58,11 +58,21 @@ def _is_blank(value: object) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+def _with_criteria(instructions: object, criteria: Mapping[str, object]) -> object:
+    folded: Final = "; ".join(f"{key}: {value}" for key, value in criteria.items())
+    if _is_blank(instructions):
+        return folded
+    structured: Final = _as_mapping(instructions)
+    if structured is not None:
+        return {"criteria": criteria, **structured}
+    return f"{instructions}\n{folded}"
+
+
 def _noul_question(question: Mapping[str, object]) -> Mapping[str, object]:
     criteria: Final = _as_mapping(question.get("criteria"))
-    if criteria is None or not _is_blank(question.get("instructions")):
+    if criteria is None:
         return question
-    return {**question, "instructions": "; ".join(f"{key}: {value}" for key, value in criteria.items())}
+    return {**question, "instructions": _with_criteria(question.get("instructions"), criteria)}
 
 
 def _score_question(question: Mapping[str, object]) -> Mapping[str, object]:

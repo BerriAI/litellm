@@ -2,7 +2,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -346,22 +347,40 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
 
 
-def _provider_fields(provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType(
-        {name: kwargs[name] for name in provider_config.provider_request_fields if kwargs.get(name) is not None}
+@cache
+def _provider_request_fields() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            frozenset(
+                chain.from_iterable(
+                    get_decisions_provider_config("", provider).provider_request_fields
+                    for provider in supported_decisions_providers()
+                )
+            )
+        )
     )
 
 
+def _sent_provider_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in _provider_request_fields() if kwargs.get(name) is not None})
+
+
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    provider_fields: Mapping[str, object],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                provider_fields=provider_fields,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(openai_request_to_ir(request), drop_params=drop_params, provider_fields=provider_fields)
         case _:
             assert_never(request)
 
@@ -566,6 +585,9 @@ def _unsupported_params(
         ir_request.prompt_cache_options is not None and not provider_config.supports_prompt_cache
     )
     refuses_json_input: Final = has_json_input(ir_request.input) and not provider_config.supports_json_input
+    refused_provider_fields: Final = tuple(
+        name for name in ir_request.provider_fields if name not in provider_config.provider_request_fields
+    )
     return (
         *(("safety_identifier",) if refuses_safety_identifier else ()),
         *(() if refused_image_param is None else (refused_image_param,)),
@@ -577,6 +599,7 @@ def _unsupported_params(
         *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
         *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
         *(("input_json",) if refuses_json_input else ()),
+        *refused_provider_fields,
     )
 
 
@@ -633,6 +656,13 @@ def _without_unsupported_params(
         assets=ir_request.assets if provider_config.supports_assets(headers) else MappingProxyType({}),
         questions=(
             ir_request.questions if support.box_questions else tuple(filter(_is_not_box_question, ir_request.questions))
+        ),
+        provider_fields=MappingProxyType(
+            {
+                name: value
+                for name, value in ir_request.provider_fields.items()
+                if name in provider_config.provider_request_fields
+            }
         ),
     )
 
@@ -743,10 +773,14 @@ def _jsonable_fallback(value: object) -> object:
     return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
 
 
-def _logged_request_message(caller_request: object) -> ChatCompletionUserMessage:
-    caller_fields: Final = _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(caller_request, fallback=_jsonable_fallback, bytes_mode="base64")
+def _jsonable_fields(fields: object) -> Mapping[str, object]:
+    return _LOGGED_FIELDS_ADAPTER.validate_python(
+        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
     )
+
+
+def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
+    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
     sent_fields: Final = json.dumps(
         dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
     )
@@ -757,7 +791,7 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request)])
+        logging_obj.update_messages([_logged_request_message(caller_request, _sent_provider_fields(kwargs))])
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -840,7 +874,10 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request, request_safety_identifier, _caller_drops_params(kwargs), _sent_provider_fields(kwargs)
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )
@@ -895,7 +932,7 @@ def prepare_call(
         custom_llm_provider=provider,
         provider_config=provider_config,
         request=request,
-        ir_request=replace(ir_request, provider_fields=_provider_fields(provider_config, kwargs)),
+        ir_request=ir_request,
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
