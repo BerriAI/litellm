@@ -79,6 +79,7 @@ def _host(
     request_data: dict[str, object] | None = None,  # mutable-ok: the host takes the request body it rewrites
     cache: UserApiKeyCache | None = None,
     jwks_cache: DualCache | None = None,
+    jwks_refresh_cache: DualCache | None = None,
     http_handler: HTTPHandler | None = None,
     shared_fetches: SharedFetches | None = None,
     api_key: str | None = None,
@@ -100,6 +101,7 @@ def _host(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         jwks_cache=jwks_cache or DualCache(),
+        jwks_refresh_cache=jwks_refresh_cache or DualCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=user_api_key_cache),
         llm_router=None,
         llm_model_list=None,
@@ -365,6 +367,24 @@ async def test_a_document_rewritten_to_replace_its_ttl_outlives_the_first_writes
         traveller.shift(10)
 
         assert await host.cached_document("marker", shared=False) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_key", ["litellm_jwks_refreshing_jwks", "litellm_jwks_refused_jwks"])
+async def test_a_refresh_marker_or_refusal_written_beside_a_full_jwks_cache_never_evicts_the_stale_copy(
+    state_key: str,
+) -> None:
+    host: Final = _host(jwks_cache=DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=2)))
+    await host.cache_document("litellm_stale_jwks", [{"kid": "k"}], 60, replace_ttl=False)
+    await host.cache_document("litellm_stale_written_at_jwks", 1.0, 60, replace_ttl=False)
+
+    await host.cache_document(state_key, True, 10, replace_ttl=False)
+
+    assert (
+        await host.cached_document("litellm_stale_jwks", shared=False),
+        await host.cached_document("litellm_stale_written_at_jwks", shared=False),
+        await host.cached_document(state_key, shared=False),
+    ) == ([{"kid": "k"}], 1.0, True)
 
 
 class _SharedRedis(RedisCache):
