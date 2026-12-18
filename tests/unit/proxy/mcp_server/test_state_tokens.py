@@ -8,9 +8,9 @@ from typing import Final
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from litellm.proxy.common_utils.fips import enforce_fips_mode
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
 from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
+from tests.unit.proxy.conftest import start_as_fips_build
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +129,7 @@ def test_fips_mode_seals_state_under_a_kbkdf_key_for_its_purpose_with_a_nonce_fr
 
 
 @_needs_shared_openssl
-def test_state_opens_only_under_the_fips_mode_setting_that_sealed_it(
+def test_state_opens_only_in_the_fips_mode_that_sealed_it(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
@@ -139,6 +139,6 @@ def test_state_opens_only_under_the_fips_mode_setting_that_sealed_it(
     fips: Final = seal_state("private", purpose="pagination", expires_at=200, now=100)
     assert isinstance(standard, Ok) and isinstance(fips, Ok)
     assert open_state(standard.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
-    enforce_fips_mode({})
+    start_as_fips_build(monkeypatch, False)
     assert open_state(fips.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
     assert open_state(standard.ok, purpose="pagination", now=100) == Ok("private")

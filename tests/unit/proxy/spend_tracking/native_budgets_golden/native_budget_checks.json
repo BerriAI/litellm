@@ -521,8 +521,33 @@
         null
       ]
     },
-    "key_soft_ignores_a_zero_budget": {
-      "alerts": [],
+    "key_soft_alerts_on_a_zero_budget": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "key",
+            "key_alias": null,
+            "max_budget": 10.0,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 0.0,
+            "spend": 0.0,
+            "tag": null,
+            "team_alias": null,
+            "team_id": "team-checks",
+            "token": "hashed-checks",
+            "user_email": null,
+            "user_id": "user-checks"
+          }
+        ]
+      ],
       "error": null,
       "throttle_pct": [
         "builtins.NoneType",

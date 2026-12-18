@@ -17,6 +17,7 @@ from litellm.integrations.otel.model.baggage import (
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
     usable_metric_metadata_keys,
 )
+from litellm.integrations.otel.model.semconv import GEN_AI_LATEST_EXPERIMENTAL
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
@@ -255,6 +256,14 @@ class OpenTelemetryV2Config(BaseSettings):
         default=CaptureMessageContent.NO_CONTENT,
         validation_alias=AliasChoices("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"),
     )
+    semconv_stability_opt_in: str = Field(
+        default="",
+        validation_alias=AliasChoices("semconv_stability_opt_in", "OTEL_SEMCONV_STABILITY_OPT_IN"),
+        description=(
+            "Comma-separated semantic-convention opt-ins. ``gen_ai_latest_experimental`` writes "
+            "``gen_ai.input.messages`` and ``gen_ai.output.messages`` in the GenAI parts shape."
+        ),
+    )
     legacy_compat: bool = Field(default=True, validation_alias=AliasChoices("LITELLM_OTEL_LEGACY_COMPAT"))
     emit_background_service_spans: bool = Field(
         default=DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
@@ -464,6 +473,11 @@ class OpenTelemetryV2Config(BaseSettings):
         self.mapper_names = names
         self.excluded_services = _normalize_excluded_services(self.excluded_services)
         return self
+
+    @property
+    def semconv_message_parts(self) -> bool:
+        """Whether ``gen_ai_latest_experimental`` is among the semantic-convention opt-ins."""
+        return GEN_AI_LATEST_EXPERIMENTAL in {token.strip() for token in self.semconv_stability_opt_in.split(",")}
 
     @property
     def capture_span_content(self) -> bool:

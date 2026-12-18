@@ -4,8 +4,8 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat stream (``CustomStreamWrapper``) has its first chunk read inside the attempt, so a stream
-  that fails before any token fails the attempt and the core retries or falls back as for any error
+- a chat, image or generateContent stream has its first chunk read inside the attempt, so a stream that fails before
+  any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
   over (``RouterCoreHandle.stream_policy`` / ``retry_stream`` / ``fallback_stream``), and the wrapper
@@ -70,6 +70,8 @@ import litellm.exceptions as litellm_exceptions
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
+from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -88,6 +90,7 @@ from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hid
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import (
@@ -162,7 +165,6 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
-    # The deployment's max_parallel_requests slot the attempt holds; an open chat or speech stream takes it.
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
@@ -175,11 +177,23 @@ class StreamAttempt:
     counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
+    # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
+    total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
+    _release_slot: Callable[[], None] | None = None
+
+    def hold_stream_slot(self, owner: object) -> None:
+        if self.slot is not None:
+            self._release_slot = weakref.finalize(owner, self.slot.pop_all().close)
+
+    async def release_stream_resources(self) -> None:
+        if self._release_slot is not None:
+            self._release_slot()
+        await self.aclose_pod_lease()
 
     def hold_pod_lease(self) -> None:
         if self.pod_lease is not None:
@@ -234,7 +248,7 @@ class StreamAttempt:
 
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
-        await self.aclose_pod_lease()
+        await self.release_stream_resources()
         return await self.core.recover_stream(
             "fallback",
             self.op,
@@ -244,15 +258,19 @@ class StreamAttempt:
             caller_key_origin=self.caller_key_origin,
         )
 
+    def total_timeout_spent(self) -> bool:
+        return self.total_deadline is not None and self.total_deadline.remaining() == 0
+
     def fallback_sync(self, trigger: BaseException) -> object:
         self.close_pod_lease()
-        return self.core.recover_stream_sync(
-            "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
-        )
+        with under_total_deadline(self.total_deadline):
+            return self.core.recover_stream_sync(
+                "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            )
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
-        await self.aclose_pod_lease()
+        await self.release_stream_resources()
         return await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
@@ -679,6 +697,7 @@ _CONTENT_DELTA_KEYS: Final = (
     "audio",
     "images",
     "annotations",
+    "refusal",
 )
 
 
@@ -1470,6 +1489,7 @@ def wrap_chat_stream_sync(
             ):
                 _raise_original_mid_stream_error(e)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 close_model_response()
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
@@ -1492,7 +1512,8 @@ def wrap_chat_stream_sync(
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                if not skipped_for_total_timeout:
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _raise_fallback_failure(fallback_error)
         finally:
             close_model_response()
@@ -2397,6 +2418,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
 
+    def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            return self._billing_source.usage_with_missing_counts_filled(usage)
+        return None
+
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
 
@@ -2478,7 +2504,7 @@ async def _close_responses_source(attempt: StreamAttempt, source: BaseResponsesA
             verbose_router_logger.debug("stream_with_fallbacks(aresponses): error closing source: %s", exc)
         finally:
             if not isinstance(source, _OwnsAsyncStreamCleanup):
-                await attempt.aclose_pod_lease()
+                await attempt.release_stream_resources()
 
 
 _ResponsesWrapperRef: TypeAlias = "weakref.ref[FallbackResponsesStreamWrapper]"
@@ -2511,6 +2537,28 @@ def _responses_stream_fallback_error(
         source_iterator.custom_llm_provider or "",
         wrapper is not None and wrapper.yielded_first_chunk,
     )
+
+
+def _open_responses_stream(
+    attempt: StreamAttempt,
+    source: BaseResponsesAPIStreamingIterator,
+    deadline: float | None,
+    expired: Callable[[], MidStreamFallbackError],
+) -> object:
+    hold_slot: Final = attempt.slot is not None and not is_cached_stream_response(source)
+    if not attempt.request.get("stream"):
+        if not hold_slot:
+            return source
+        attempt.hold_stream_slot(source)
+        return _hold_async_stream_lease(attempt, source)
+    wrapper: Final = wrap_responses_stream(attempt, source, deadline, expired)
+    if hold_slot:
+        attempt.hold_stream_slot(source)
+    if isinstance(source, _OwnsAsyncStreamCleanup):
+        _transfer_async_pod_lease(attempt, source.async_stream_cleanup)
+    else:
+        attempt.hold_pod_lease()
+    return wrapper
 
 
 def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it ports
@@ -2600,10 +2648,6 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             await _close_responses_source(attempt, source_iterator)
 
     wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks(), attempt, source_iterator)
-    if isinstance(source_iterator, _OwnsAsyncStreamCleanup):
-        _transfer_async_pod_lease(attempt, source_iterator.async_stream_cleanup)
-    else:
-        attempt.hold_pod_lease()
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper
 
@@ -3052,8 +3096,8 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
+    """What an attempt returns once its stream is wrapped: a chat, image or generateContent stream's first chunk is read
+    here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     deadline: Final = first_output.at if first_output is not None else None
@@ -3090,6 +3134,9 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
+    if isinstance(response, (AsyncImageStream, AsyncGoogleGenAIGenerateContentStreamingIterator)):
+        await response.read_first_event()
+        return response
     if attempt.op == "aspeech":
         return _reported_speech_stream(attempt, response)
     if not attempt.kwargs.get("stream"):
@@ -3099,11 +3146,7 @@ async def _open_attempt_stream(
     if attempt.op == "atext_completion":
         return _reported_text_completion_stream(attempt, response)
     if attempt.op == "aresponses" and isinstance(response, BaseResponsesAPIStreamingIterator):
-        # `_aresponses_streaming_iterator` wraps a call that asked for a stream, not one the
-        # deployment's own `stream` setting forced.
-        if not attempt.request.get("stream"):
-            return response
-        return wrap_responses_stream(attempt, response, deadline, expired)
+        return _open_responses_stream(attempt, response, deadline, expired)
     if attempt.op in ("aanthropic_messages", "anthropic_messages") and hasattr(response, "__aiter__"):
         return wrap_anthropic_stream(
             attempt,
@@ -3129,13 +3172,14 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
         try:
             await aclose_if_supported(chunks)
         finally:
-            await attempt.aclose_pod_lease()
+            await attempt.release_stream_resources()
 
     cached: Final = is_cached_stream_response(response)
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
         attempt, chunks, _chat_total_tokens, fails_before_first_item=False, cache_read_tokens=_chat_cache_read_tokens
     )
-    if attempt.pod_lease is not None and not cached:
+    if not cached and (attempt.slot is not None or attempt.pod_lease is not None):
+        attempt.hold_stream_slot(response)
         response.set_async_close_callback(close)
         attempt.hold_pod_lease()
     return response
@@ -3199,7 +3243,7 @@ class _LeasedAsyncStream:
 
 
 def _transfer_async_pod_lease(attempt: StreamAttempt, cleanup: AsyncStreamCleanup) -> None:
-    cleanup.set_async_stream_close_callback(attempt.aclose_pod_lease)
+    cleanup.set_async_stream_close_callback(attempt.release_stream_resources)
     attempt.hold_pod_lease()
 
 
@@ -3255,6 +3299,8 @@ def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if isinstance(response, ImageStream):
+        response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
         leased_iterator: Final = _hold_sync_stream_lease(attempt, response.stream_iterator)
         return _with_file_iterator(response, leased_iterator)

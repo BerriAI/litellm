@@ -101,6 +101,7 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
     from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -1334,14 +1335,17 @@ def _tool_call_id_prefix(tool_call_id: object) -> str | None:
     return tool_call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if isinstance(tool_call_id, str) else None
 
 
-def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
-    exact_matches: Final = tuple(call for call in tool_calls if call.get("id") == tool_call_id)
+def answered_tool_call_indexes(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> Sequence[int]:
+    exact_matches: Final = tuple(index for index, call in enumerate(tool_calls) if call.get("id") == tool_call_id)
     prefix: Final = _tool_call_id_prefix(tool_call_id)
     prefix_matches: Final = tuple(
-        call for call in tool_calls if prefix and _tool_call_id_prefix(call.get("id")) == prefix
+        index for index, call in enumerate(tool_calls) if prefix and _tool_call_id_prefix(call.get("id")) == prefix
     )
-    matches: Final = exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
-    function: Final = matches[0].get("function") if matches else None
+    return exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
+
+
+def _called_tool_name(index: int | None, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
+    function: Final = tool_calls[index].get("function") if index is not None else None
     name: Final = function.get("name") if isinstance(function, Mapping) else None
     return name if isinstance(name, str) else None
 
@@ -1601,6 +1605,7 @@ class GeminiMediaSource:
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
     malformed_slices: tuple[str, ...] = ()
+    media_processing: str | None = None
 
 
 def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -1663,6 +1668,11 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
+    processing: Final = fields.get("processing")
+    return processing.upper() if isinstance(processing, str) and processing else None
+
+
 def _gemini_inline_url(source: str, format: str | None) -> str:
     if not format or source.startswith(("data:", "http://", "https://", "gs://")):
         return source
@@ -1682,6 +1692,7 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         inline_in_tool_result=True,
         audio_metadata=as_str_mapping(fields.get("audio_metadata")),
         malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
+        media_processing=_gemini_media_processing(fields),
     )
 
 
@@ -1754,6 +1765,7 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         malformed_slices=_malformed_slices(
             file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
         ),
+        media_processing=_gemini_media_processing(file),
     )
 
 
@@ -1922,6 +1934,7 @@ def convert_to_gemini_tool_call_result(
     vertex_project: str | None = None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
     drop_params: bool = False,
+    answered_call_index: int | None = None,
 ) -> VertexPartType | list[VertexPartType]:
     """
     OpenAI message with a tool result looks like:
@@ -1990,10 +2003,16 @@ def convert_to_gemini_tool_call_result(
                     media_parts.append(media_part)
     # Recover name from last message with tool calls
     msg_tool_call_id: Final = message.get("tool_call_id", None)
-    called_tool_name: Final = (
-        _called_tool_name(msg_tool_call_id, last_message_with_tool_calls.get("tool_calls") or ())
-        if last_message_with_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
-        else None
+    tool_calls: Final = cast(  # cast-ok: an assistant message from the untyped shared signature
+        Sequence[Mapping[str, object]], (last_message_with_tool_calls or {}).get("tool_calls") or ()
+    )
+    called_tool_name: Final = _called_tool_name(
+        answered_call_index
+        if answered_call_index is not None
+        else next(iter(answered_tool_call_indexes(msg_tool_call_id, tool_calls)), None)
+        if isinstance(msg_tool_call_id, str) and msg_tool_call_id
+        else None,
+        tool_calls,
     )
     name: Final[str | None] = called_tool_name if called_tool_name is not None else message.get("name", "")
 
@@ -2538,7 +2557,12 @@ def _anthropic_tool_inputs(
     arguments: str | None, tool_name: str, tool_id: str, split_tool_use_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[tuple[str, object], ...]:
     try:
-        return ((tool_id, parse_tool_call_arguments(arguments, tool_name=tool_name, context="Anthropic tool invoke")),)
+        return (
+            (
+                tool_id,
+                parse_tool_call_arguments_object(arguments, tool_name=tool_name, context="Anthropic tool invoke"),
+            ),
+        )
     except ValueError:
         objects: Final = salvage_concatenated_tool_arguments(arguments) if isinstance(arguments, str) else ()
         tool_use_ids: Final = (tool_id, *split_tool_use_ids.get(tool_id, ()))
@@ -3695,6 +3719,9 @@ def anthropic_messages_pt(
                                 ),
                             )
                             user_content.append(_document_content_element)
+                        elif str(m.get("type", "")) == "search_result":
+                            _search_result_content_element = _build_anthropic_search_result_param(m)
+                            user_content.append(_search_result_content_element)
                         elif m.get("type", "") == "file":
                             _file_content_element = anthropic_process_openai_file_message(
                                 cast(ChatCompletionFileObject, m)
@@ -5205,6 +5232,93 @@ def _parse_bedrock_tool_result_content_list(
     return tool_result_content_blocks
 
 
+_SEARCH_RESULT_CACHE_CONTROL: Final = TypeAdapter(ChatCompletionCachedContent)
+
+
+def _build_anthropic_search_result_param(element: Mapping[str, object]) -> AnthropicSearchResultParam:
+    raw_content: Final = as_object_list(element.get("content"))
+    content_blocks: Final[tuple[AnthropicMessagesTextParam, ...]] = (
+        tuple(
+            AnthropicMessagesTextParam(type="text", text=str(parsed["text"]))
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    citations_block: Final[CitationsObject | None] = (
+        CitationsObject(enabled=citations_enabled) if isinstance(citations_enabled, bool) else None
+    )
+    raw_cache_control: Final = as_str_mapping(element.get("cache_control"))
+    cache_block: Final[ChatCompletionCachedContent | None] = (
+        _SEARCH_RESULT_CACHE_CONTROL.validate_python(raw_cache_control) if raw_cache_control is not None else None
+    )
+    if citations_block is not None and cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+            cache_control=cache_block,
+        )
+    if citations_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+        )
+    if cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            cache_control=cache_block,
+        )
+    return AnthropicSearchResultParam(
+        type="search_result",
+        source=str(element.get("source", "")),
+        title=str(element.get("title", "")),
+        content=list(content_blocks),
+    )
+
+
+def _convert_search_result_part_to_bedrock_block(element: Mapping[str, object]) -> BedrockContentBlock:
+    raw_content: Final = as_object_list(element.get("content"))
+    bedrock_content: Final[tuple[Mapping[str, str], ...]] = (
+        tuple(
+            {"text": str(parsed["text"])}
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    if isinstance(citations_enabled, bool):
+        return BedrockContentBlock(
+            searchResult=SearchResultBlock(
+                source=str(element.get("source", "")),
+                title=str(element.get("title", "")),
+                content=[dict(block) for block in bedrock_content],
+                citations={"enabled": citations_enabled},
+            )
+        )
+    return BedrockContentBlock(
+        searchResult=SearchResultBlock(
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=[dict(block) for block in bedrock_content],
+        )
+    )
+
+
 def _build_bedrock_tool_result_content_blocks(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     *,
@@ -5970,6 +6084,9 @@ class BedrockConverseMessagesProcessor:
                             elif element["type"] == "document":
                                 _part = BedrockConverseMessagesProcessor._process_document_message(element)
                                 _parts.append(_part)
+                            elif str(element.get("type", "")) == "search_result":
+                                _part = _convert_search_result_part_to_bedrock_block(element)
+                                _parts.append(_part)
                             _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                                 message_block=element,
                                 block_type="content_block",
@@ -6453,6 +6570,9 @@ def _bedrock_converse_messages_pt(
                             _parts.append(_part)
                         elif element["type"] == "document":
                             _part = BedrockConverseMessagesProcessor._process_document_message(element)
+                            _parts.append(_part)
+                        elif str(element.get("type", "")) == "search_result":
+                            _part = _convert_search_result_part_to_bedrock_block(element)
                             _parts.append(_part)
                         _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                             message_block=element,

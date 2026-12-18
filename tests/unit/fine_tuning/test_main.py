@@ -292,3 +292,22 @@ async def test_azure_fine_tuning_create_ignores_a_caller_timeout_and_retries_so_
     assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [
         openai.DEFAULT_TIMEOUT.read
     ] * (DEFAULT_MAX_RETRIES + 1)
+
+
+@pytest.mark.parametrize(
+    ("operation", "kwargs"),
+    [
+        ("create_fine_tuning_job", {"model": BASE_MODEL, "training_file": "file-abc123"}),
+        ("cancel_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+        ("list_fine_tuning_jobs", {}),
+        ("retrieve_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+    ],
+)
+def test_unsupported_provider_error_names_the_operation_that_was_called(
+    operation: str, kwargs: Mapping[str, str]
+) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
+        getattr(litellm, operation)(**kwargs, custom_llm_provider="cohere")
+
+    assert f"cohere for '{operation}'" in exc_info.value.message
+    assert exc_info.value.response.request.method.lower() == operation

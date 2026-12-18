@@ -250,6 +250,16 @@ def test_cache_control_marks_handles_deeply_nested_input() -> None:
             id="custom-tool-call",
         ),
         pytest.param([{"type": "reasoning", "id": "rs_1", "summary": list[object]()}], False, id="native-reasoning"),
+        pytest.param(
+            [{"type": "web_search_call", "id": "ws_gsearch_resp_1_0123456789abcdef", "status": "completed"}],
+            True,
+            id="gemini-web-search",
+        ),
+        pytest.param(
+            [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],
+            False,
+            id="native-web-search",
+        ),
         pytest.param([{"role": "user", "content": "hi"}], False, id="message"),
         pytest.param("hi", False, id="string"),
         pytest.param([], False, id="empty"),

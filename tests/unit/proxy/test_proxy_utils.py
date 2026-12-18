@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.datastructures import State
 
+from litellm.anthropic_interface.exceptions.exceptions import AnthropicErrorResponse
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -35,7 +36,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
 )
 from litellm.router import Router
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -1556,6 +1557,32 @@ def test_is_allowed_to_make_key_request():
     )
 
 
+@pytest.mark.parametrize("optimize", [0, 1, 2])
+def test_is_allowed_to_make_key_request_rejects_another_users_id(optimize: int) -> None:
+    import inspect
+
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    namespace: Final = dict(vars(key_management_endpoints))
+    exec(  # noqa: S102  # compiles the module's own function at this optimize level, as -O and -OO do
+        compile(
+            inspect.getsource(key_management_endpoints._is_allowed_to_make_key_request),
+            "<optimized>",
+            "exec",
+            optimize=optimize,
+        ),
+        namespace,
+    )
+
+    with pytest.raises(AssertionError, match="User can only create keys for themselves"):
+        namespace["_is_allowed_to_make_key_request"](
+            user_api_key_dict=UserAPIKeyAuth(user_id="member", user_role=LitellmUserRoles.INTERNAL_USER),
+            user_id="admin",
+            team_id=None,
+        )
+
+
 def test_get_model_group_info():
     from litellm import Router
     from litellm.proxy.proxy_server import get_model_group_info
@@ -2256,7 +2283,7 @@ def test_provider_specific_header_multi_provider():
     assert "provider_specific_header" in data
     assert (
         data["provider_specific_header"][0]["custom_llm_provider"]
-        == "anthropic,bedrock,bedrock_mantle,vertex_ai"
+        == "anthropic,anthropic_google_cloud,bedrock,bedrock_mantle,vertex_ai"
     )
     assert data["provider_specific_header"][0]["extra_headers"] == {
         "anthropic-beta": "context-1m-2025-08-07",
@@ -2693,6 +2720,111 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
         # Assert that _handle_logging_proxy_only_error WAS called
         # because /v1/chat/completions is an LLM API route
         mock_handle_logging.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "end_user_id",
+        "charged_cost",
+        "earlier_attempt_costs",
+        "end_user_cost_tracking_disabled",
+        "spend_updates_disabled",
+        "expected_alerts",
+    ),
+    (
+        pytest.param(
+            "end-user-1",
+            0.4,
+            (),
+            False,
+            False,
+            [("hashed-key", "end-user-1", 0.4, "spend_tracked", "key-alias")],
+            id="charged",
+        ),
+        pytest.param(
+            "end-user-1",
+            0.5,
+            (0.25,),
+            False,
+            False,
+            [("hashed-key", "end-user-1", 0.75, "spend_tracked", "key-alias")],
+            id="charged_across_attempts",
+        ),
+        pytest.param(None, 0.4, (), False, False, [], id="no_end_user"),
+        pytest.param("end-user-1", 0.0, (), False, False, [], id="charged_nothing"),
+        pytest.param("end-user-1", 0.4, (), True, False, [], id="end_user_cost_tracking_disabled"),
+        pytest.param("end-user-1", 0.4, (), False, True, [], id="spend_updates_disabled"),
+    ),
+)
+async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    end_user_id: str | None,
+    charged_cost: float,
+    earlier_attempt_costs: tuple[float, ...],
+    end_user_cost_tracking_disabled: bool,
+    spend_updates_disabled: bool,
+    expected_alerts: list[tuple[str, str, float, str, str]],
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import BilledFailedAttempt, ProxyLogging
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", spend_updates_disabled)
+    monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", end_user_cost_tracking_disabled)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.slack_alerting_instance.update_values(alerting=["webhook"])
+    sent_webhooks: Final = AsyncMock(return_value=True)
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "send_webhook_alert", sent_webhooks)
+    logging_obj: Final = Logging(
+        model="gpt-test",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="blocked-after-answer",
+        function_id="blocked-after-answer",
+    )
+    logging_obj.model_call_details["standard_logging_object"] = {
+        "id": "blocked-after-answer",
+        "model": "openai/gpt-test",
+        "model_id": "dep-chat",
+        "custom_llm_provider": "openai",
+        "status": "failure",
+        "cost_finalized": True,
+        "response_cost": charged_cost,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={
+            "litellm_logging_obj": logging_obj,
+            "model": "chat-group",
+            "metadata": {},
+            "billed_failed_attempts": tuple(
+                BilledFailedAttempt(
+                    attempted_retries=0,
+                    deployment_id="dep-timed-out",
+                    usage=litellm.Usage(prompt_tokens=10, completion_tokens=0, total_tokens=10),
+                    response_cost=cost,
+                )
+                for cost in earlier_attempt_costs
+            )
+            or None,
+        },
+        original_exception=GuardrailRaisedException(guardrail_name="output-check", message="blocked the answer"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", key_alias="key-alias", end_user_id=end_user_id),
+    )
+    await drain_logging_tasks()
+
+    sent_events: Final = [call.kwargs["webhook_event"] for call in sent_webhooks.await_args_list]
+    assert [
+        (event.token, event.customer_id, event.spend, event.event, event.key_alias) for event in sent_events
+    ] == expected_alerts
 
 
 class _InlineThread:
@@ -3687,7 +3819,7 @@ def _anthropic_thinking_sse(deltas: int) -> list[bytes]:
 @pytest.mark.asyncio
 async def test_record_served_stream_output_lets_the_event_loop_run_while_assembling_the_stream():
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.proxy.utils import ProxyLogging
 
     logging_obj: Final = Logging(
@@ -3715,7 +3847,7 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
     done.set()
     await counter
 
-    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == ("final answer",)
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText("final answer"),)
     assert turns_during > 0
 
 
@@ -3812,7 +3944,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import ProxyLogging
 
@@ -3864,7 +3996,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
         offload_limiter.release_on_behalf_of(holder)
 
     assert served == events
-    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == ("final answer",)
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (ServedChoiceText("final answer"),)
 
 
 @pytest.mark.asyncio
@@ -3872,7 +4004,7 @@ async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS, ProxyLogging
 
@@ -5295,6 +5427,15 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
 
 
 _BEDROCK_SONNET: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+_ANTHROPIC_ERROR_RESPONSE: Final = TypeAdapter(AnthropicErrorResponse)
+
+
+def _anthropic_error_event(wire: str) -> tuple[str, str] | None:
+    error_frames: Final = tuple(frame for frame in wire.split("\n\n") if frame.startswith("event: error\n"))
+    if not error_frames:
+        return None
+    error: Final = _ANTHROPIC_ERROR_RESPONSE.validate_json(error_frames[-1].split("data: ", 1)[1])["error"]
+    return error["type"], error["message"]
 
 
 def _all_upstream_tokens_cost(model: str, custom_llm_provider: str) -> float:
@@ -5351,12 +5492,12 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
         upstream_error=upstream_error,
     )
 
-    async def read_the_client_stream() -> HTTPException | None:
+    async def read_the_client_stream() -> tuple[object, object] | None:
         try:
-            _ = [chunk async for chunk in refused.relayed]
+            wire: Final = "".join([chunk async for chunk in refused.relayed if isinstance(chunk, str)])
         except HTTPException as raised:
-            return raised
-        return None
+            return raised.status_code, raised.detail
+        return _anthropic_error_event(wire)
 
     answered: Final = asyncio.ensure_future(read_the_client_stream())
     await asyncio.wait((answered,), timeout=5)
@@ -5375,8 +5516,7 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
     GracefulShutdownManager.reset()
 
     assert answered_before_the_provider_finished
-    assert answer is not None
-    assert (answer.status_code, answer.detail) == (403, "Blocked by company policy")
+    assert answer == ("permission_error" if relays_before_refusing else 403, "Blocked by company policy")
     assert not drained_before_the_provider_finished
     assert refused.failure_hooks == [(type(refusal).__name__, False)]
     assert [payload[:2] for payload in refused.failure_hook_payloads] == [("failure", 30)]
