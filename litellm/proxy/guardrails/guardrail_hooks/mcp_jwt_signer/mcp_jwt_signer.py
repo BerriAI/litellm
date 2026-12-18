@@ -69,6 +69,7 @@ your own RSA keypair. If unset, an RSA-2048 keypair is auto-generated at startup
 """
 
 import base64
+import contextlib
 import hashlib
 import os
 import re
@@ -81,6 +82,7 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
@@ -956,7 +958,8 @@ async def inject_mcp_jwt_headers_for_upstream(
             "user_api_key_team_id": user_api_key_dict.team_id,
         },
     }
-    add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
+    with contextlib.suppress(HTTPException):
+        add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
     if not signer.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
         data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
     ):

@@ -5146,7 +5146,7 @@ class MCPServerManager:
                     and not checks_forwarded_token(server)
                 ):
                     extra_headers = await inject_mcp_jwt_headers_for_upstream(
-                        user_api_key_dict=user_api_key_auth,
+                        user_api_key_dict=await MCPRequestHandler.guardrail_auth_for_listing(user_api_key_auth, server),
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
                         for_list_tools=True,

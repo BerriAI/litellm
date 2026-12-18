@@ -1361,30 +1361,43 @@ async def test_inject_mcp_jwt_signs_for_list_tools_path():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("default_on", "key_metadata", "team_metadata", "server_guardrails", "signed"),
+    ("default_on", "key_metadata", "team_metadata", "server_guardrails", "signed", "enterprise"),
     [
-        pytest.param(False, {}, {}, (), False, id="off-by-default-and-unattached"),
-        pytest.param(False, {"guardrails": ["test-jwt-signer"]}, {}, (), True, id="attached-to-key"),
-        pytest.param(False, {}, {"guardrails": ["test-jwt-signer"]}, (), True, id="attached-to-team"),
-        pytest.param(False, {}, {}, ("test-jwt-signer",), True, id="attached-to-mcp-server"),
-        pytest.param(False, {"guardrails": ["other-guardrail"]}, {}, ("other-guardrail",), False, id="other-attached"),
-        pytest.param(True, {}, {}, (), True, id="on-by-default"),
-        pytest.param(True, {"disable_global_guardrails": True}, {}, (), False, id="key-disables-global-guardrails"),
-        pytest.param(True, {}, {"opted_out_global_guardrails": ["test-jwt-signer"]}, (), False, id="team-opted-out"),
+        pytest.param(False, {}, {}, (), False, True, id="off-by-default-and-unattached"),
+        pytest.param(False, {"guardrails": ["test-jwt-signer"]}, {}, (), True, True, id="attached-to-key"),
+        pytest.param(False, {}, {"guardrails": ["test-jwt-signer"]}, (), True, True, id="attached-to-team"),
+        pytest.param(False, {}, {}, ("test-jwt-signer",), True, True, id="attached-to-mcp-server"),
+        pytest.param(
+            False, {"guardrails": ["other-guardrail"]}, {}, ("other-guardrail",), False, True, id="other-attached"
+        ),
+        pytest.param(True, {}, {}, (), True, True, id="on-by-default"),
+        pytest.param(True, {"disable_global_guardrails": True}, {}, (), False, True, id="key-disables-global-guardrails"),
+        pytest.param(
+            True, {}, {"opted_out_global_guardrails": ["test-jwt-signer"]}, (), False, True, id="team-opted-out"
+        ),
+        pytest.param(
+            True, {"guardrails": ["other-guardrail"]}, {}, (), True, False, id="on-by-default-without-enterprise"
+        ),
+        pytest.param(
+            False, {"guardrails": ["test-jwt-signer"]}, {}, (), False, False, id="key-attachment-without-enterprise"
+        ),
     ],
 )
 async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
     default_on: bool,
     key_metadata: dict[str, object],
     team_metadata: dict[str, object],
     server_guardrails: tuple[str, ...],
     signed: bool,
+    enterprise: bool,
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
         inject_mcp_jwt_headers_for_upstream,
     )
 
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", enterprise)
     _make_signer(default_on=default_on)
 
     headers: Final = await inject_mcp_jwt_headers_for_upstream(

@@ -158,9 +158,7 @@ async def test_discovery_accepts_only_endpoints_the_outbound_policy_allows(sourc
 
     manager = MCPServerManager()
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
-        with patch(
-            "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client", return_value=client
-        ):
+        with patch("litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client", return_value=client):
             row = LiteLLM_MCPServerTable(
                 server_id="provider",
                 server_name="provider",
@@ -5218,7 +5216,10 @@ class TestMCPServerManager:
         def build_response(url: str, **kwargs):
             mock_response = MagicMock()
             mock_response.is_redirect = False
-            if urlparse(url).path == expected_path and kwargs.get("headers", {}).get("Host") == "login.microsoftonline.com":
+            if (
+                urlparse(url).path == expected_path
+                and kwargs.get("headers", {}).get("Host") == "login.microsoftonline.com"
+            ):
                 mock_response.json.return_value = {
                     "authorization_endpoint": "https://login.microsoftonline.com/test-tenant-id/oauth2/v2.0/authorize",
                     "token_endpoint": "https://login.microsoftonline.com/test-tenant-id/oauth2/v2.0/token",
@@ -8726,11 +8727,15 @@ class TestMCPServerManager:
         assert listed is not None and listed.description == "listed catalog"
 
     @pytest.mark.parametrize(
-        ("default_on", "server_guardrails", "signed"),
+        ("default_on", "server_guardrails", "granting_team_metadata", "signed"),
         [
-            pytest.param(False, None, False, id="off-by-default-and-unattached"),
-            pytest.param(False, ("mcp-jwt-signer",), True, id="attached-to-mcp-server"),
-            pytest.param(True, None, True, id="on-by-default"),
+            pytest.param(False, None, None, False, id="off-by-default-and-unattached"),
+            pytest.param(False, ("mcp-jwt-signer",), None, True, id="attached-to-mcp-server"),
+            pytest.param(True, None, None, True, id="on-by-default"),
+            pytest.param(False, None, {"guardrails": ["mcp-jwt-signer"]}, True, id="attached-to-granting-team"),
+            pytest.param(
+                True, None, {"opted_out_global_guardrails": ["mcp-jwt-signer"]}, False, id="granting-team-opted-out"
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -8739,11 +8744,15 @@ class TestMCPServerManager:
         monkeypatch: pytest.MonkeyPatch,
         default_on: bool,
         server_guardrails: tuple[str, ...] | None,
+        granting_team_metadata: dict[str, object] | None,
         signed: bool,
     ) -> None:
+        import litellm
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, MCPServerAccess
 
         monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
         mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
@@ -8756,10 +8765,29 @@ class TestMCPServerManager:
             auth_type=MCPAuth.none,
             guardrails=server_guardrails,
         )
+        personal_key: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+        if granting_team_metadata is not None:
+            monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+            monkeypatch.setattr(
+                MCPRequestHandler,
+                "personal_key_team_server_grants",
+                AsyncMock(
+                    return_value=(
+                        (
+                            personal_key.model_copy(
+                                update={"team_id": "team-a", "team_metadata": granting_team_metadata}
+                            ),
+                            MCPServerAccess(server_ids=("docs",)),
+                        ),
+                        (
+                            personal_key.model_copy(update={"team_id": "team-b", "team_metadata": {}}),
+                            MCPServerAccess(server_ids=("other",)),
+                        ),
+                    )
+                ),
+            )
 
-        await manager._get_tools_from_server(
-            server=server, user_api_key_auth=UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
-        )
+        await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
 
         upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
         assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
@@ -24152,6 +24180,8 @@ async def test_a_profile_token_failure_reports_none_or_the_cred_error_tag(outcom
     failure: Final = await MCPServerManager(cred_provider=_Provider()).profile_token_failure(server, None)
 
     assert failure == expected
+
+
 @pytest.mark.asyncio
 async def test_dashboard_admin_saved_oauth_endpoints_trusted_without_promoting_legacy_or_submitted_rows():
     from types import SimpleNamespace
