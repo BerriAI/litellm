@@ -341,7 +341,7 @@ def test_a_continuation_still_sends_the_extra_body_the_deployment_configures(mon
         model="custom_openai/served-model",
         messages=[{"role": "user", "content": "continue"}],
         api_base="https://gateway.internal/v1",
-        api_key="sk-test",
+        api_key="<API_KEY>",
         extra_body=continued["extra_body"],
     )
 

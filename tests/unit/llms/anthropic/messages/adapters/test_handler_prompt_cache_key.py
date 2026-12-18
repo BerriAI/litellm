@@ -168,7 +168,7 @@ async def test_the_key_hash_stamp_keeps_the_extra_body_the_deployment_configures
             messages=MESSAGES,
             model="custom_openai/served-model",
             api_base="https://gateway.internal/v1",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             extra_body=DeploymentExtraBody({"model": "configured-model", "user": "deployment-user"}),
         )
 
