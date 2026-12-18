@@ -3,7 +3,7 @@ import base64
 import io
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -25,6 +25,7 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.file_scanning import (
     plan_file_scans,
 )
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
+    MODEL_ARMOR_TEXT_CHUNK_CHARACTERS,
     ModelArmorAPIError,
 )
 from litellm.types.guardrails import GuardrailEventHooks
@@ -7004,3 +7005,126 @@ async def test_a_tool_output_scan_with_a_skipped_filter_passes_when_fail_on_erro
 
     assert await _run_request_hook(guardrail, data) is data
     assert _scanned_prompt_texts(guardrail) == ["and then?", "very long tool output"]
+
+
+def _prompt_text(json: dict[str, object] | None) -> str:
+    text: Final = cast(dict[str, object], (json or {})["userPromptData"])["text"]
+    assert isinstance(text, str)
+    return text
+
+
+class _StaggeredArmorHandler(AsyncHTTPHandler):
+    def __init__(self, answers: Mapping[str, tuple[int, dict[str, object] | Exception]]):
+        self.answers = answers
+        self.in_flight = 0
+        self.peak_in_flight = 0
+        self.answered: list[str] = []
+
+    async def post(
+        self,
+        url: str,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        text: Final = _prompt_text(json)
+        yields, answer = self.answers[text]
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        for _ in range(yields):
+            await asyncio.sleep(0)
+        self.in_flight -= 1
+        self.answered.append(text)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(200, json=answer, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+async def test_pre_call_scans_tool_outputs_at_once_and_raises_the_first_failure_in_input_order():
+    handler: Final = _StaggeredArmorHandler(
+        {"first tool output": (5, _flagged_armor_response()), "second tool output": (0, httpx.ConnectError("boom"))}
+    )
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, data)
+
+    assert exc_info.value.status_code == 400
+    assert handler.peak_in_flight == 2
+    assert handler.answered == ["second tool output", "first tool output"]
+
+
+class _MaskingArmorHandler(AsyncHTTPHandler):
+    def __init__(self, secret: str, mask: str):
+        self.secret = secret
+        self.mask = mask
+        self.texts: list[str] = []
+
+    async def post(
+        self,
+        url: str,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        text: Final = _prompt_text(json)
+        self.texts.append(text)
+        body: Final = (
+            _deidentified_armor_response(text.replace(self.secret, self.mask))
+            if self.secret in text
+            else _clean_armor_response()
+        )
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+async def test_a_tool_output_over_the_size_limit_is_scanned_in_chunks_and_masked_across_them():
+    secret: Final = "ssn 078-05-1120"
+    tool_output: Final = f"{secret} {'filler word ' * 8000}{secret}"
+    handler: Final = _MaskingArmorHandler(secret, "ssn [REDACTED]")
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+        mask_request_content=True,
+    )
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": tool_output},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    await _run_request_hook(guardrail, data)
+
+    prompt, *chunks = handler.texts
+    assert prompt == "and then?"
+    assert len(chunks) > 1
+    assert max(map(len, chunks)) <= MODEL_ARMOR_TEXT_CHUNK_CHARACTERS
+    assert "".join(chunks) == tool_output
+    assert cast(list[dict[str, object]], data["messages"])[1]["content"] == tool_output.replace(
+        secret, "ssn [REDACTED]"
+    )

@@ -1,6 +1,7 @@
+import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
@@ -1112,3 +1113,61 @@ async def test_text_moderation_warns_and_calls_nothing_without_a_user_prompt_or_
     assert result is None
     mock_post.assert_not_called()
     assert "Azure Text Moderation: No text found" in caplog.messages
+
+
+class _StaggeredModeration:
+    def __init__(self, answers: Mapping[str, tuple[int, str, int]]) -> None:
+        self.answers = answers
+        self.in_flight = 0
+        self.peak_in_flight = 0
+        self.answered: list[str] = []  # mutable-ok: answer order the test reads back
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        text: Final = json.loads(request.content)["text"]
+        yields, category, severity = self.answers[text]
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        for _ in range(yields):
+            await asyncio.sleep(0)
+        self.in_flight -= 1
+        self.answered.append(text)
+        return httpx.Response(
+            200, json={"blocklistsMatch": [], "categoriesAnalysis": [{"category": category, "severity": severity}]}
+        )
+
+
+@pytest.mark.asyncio
+async def test_text_moderation_screens_texts_at_once_and_raises_the_first_failure_in_input_order(
+    api_base: str,
+) -> None:
+    azure: Final = _StaggeredModeration(
+        {"and then?": (1, "Hate", 0), "first tool output": (5, "Hate", 6), "second tool output": (0, "Violence", 6)}
+    )
+    guardrail: Final = AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure_text_moderation",
+        api_key="azure_text_moderation_api_key",
+        api_base=api_base,
+        severity_threshold=4,
+    )
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(azure))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+            cache=DualCache(),
+            data={
+                "messages": [
+                    _ASSISTANT_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+                    {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+                    {"role": "user", "content": "and then?"},
+                ]
+            },
+            call_type="acompletion",
+        )
+
+    assert exc_info.value.detail == {
+        "error": "Azure Content Safety Guardrail: Hate crossed severity 4, Got severity: 6",
+    }
+    assert azure.peak_in_flight == 3
+    assert azure.answered == ["second tool output", "and then?", "first tool output"]

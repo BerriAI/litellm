@@ -13,6 +13,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
@@ -250,11 +251,8 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
 
         if user_prompt:
             verbose_proxy_logger.debug("Azure Text Moderation: User prompt: %s", user_prompt)
-            await self.async_make_request(
-                text=user_prompt,
-            )
-        for tool_output in tool_outputs:
-            await self.async_make_request(text=tool_output)
+        texts: Final = (user_prompt, *tool_outputs) if user_prompt else tool_outputs
+        await gather_then_raise_first_failure(self.async_make_request(text=text) for text in texts)
         return None
 
     async def async_post_call_success_hook(

@@ -4,7 +4,7 @@ Azure Prompt Shield Native Guardrail Integrationfor LiteLLM
 """
 
 import math
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 
@@ -19,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks
@@ -133,12 +134,12 @@ def _documents_analysis(response_json: object) -> Sequence[object]:
     return as_object_list(fields.get("documentsAnalysis")) or ()
 
 
-def _attack_detected(analysis: object) -> bool:
-    match analysis:
-        case {"attackDetected": True}:
-            return True
+def _document_attack_detected(response_json: object) -> bool | None:
+    match _documents_analysis(response_json):
+        case [{"attackDetected": bool() as attack_detected}]:
+            return attack_detected
         case _:
-            return False
+            return None
 
 
 class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrail):
@@ -254,8 +255,10 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
                 "text:shieldPrompt", {"userPrompt": "", "documents": [chunk]}
             )
             _count_submitted_chunk(usage_accumulator, chunk)
-            documents_analysis = _documents_analysis(response_json)
-            if any(map(_attack_detected, documents_analysis)):
+            attack_detected = _document_attack_detected(response_json)
+            if attack_detected is None:
+                raise ValueError("Azure Prompt Shield: the tool output response has no documentsAnalysis verdict")
+            if attack_detected:
                 verbose_proxy_logger.warning(
                     "Azure Prompt Shield: Attack detected in a tool output chunk of length %d",
                     len(chunk),
@@ -264,7 +267,9 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
                     status_code=400,
                     detail={
                         "error": "Violated Azure Prompt Shield guardrail policy",
-                        "detection_message": f"Attack detected in a tool output: {list(documents_analysis)}",
+                        "detection_message": (
+                            f"Attack detected in a tool output: {list(_documents_analysis(response_json))}"
+                        ),
                     },
                 )
 
@@ -313,16 +318,22 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
             verbose_proxy_logger.warning("Azure Prompt Shield: No user prompt found")
             return None
 
+        if user_prompt:
+            verbose_proxy_logger.debug("Azure Prompt Shield: User prompt: %s", user_prompt)
         usage: Final[dict[str, int]] = {}  # mutable-ok: per-invocation billing accumulator
+        prompt_scan: Final[tuple[Awaitable[object], ...]] = (
+            (self.async_make_request(user_prompt=user_prompt, usage_accumulator=usage),) if user_prompt else ()
+        )
         try:
-            if user_prompt:
-                verbose_proxy_logger.debug("Azure Prompt Shield: User prompt: %s", user_prompt)
-                await self.async_make_request(
-                    user_prompt=user_prompt,
-                    usage_accumulator=usage,
+            await gather_then_raise_first_failure(
+                (
+                    *prompt_scan,
+                    *(
+                        self.async_make_tool_output_request(tool_output=tool_output, usage_accumulator=usage)
+                        for tool_output in tool_outputs
+                    ),
                 )
-            for tool_output in tool_outputs:
-                await self.async_make_tool_output_request(tool_output=tool_output, usage_accumulator=usage)
+            )
         finally:
             self._record_billing_usage(usage)
         return None
