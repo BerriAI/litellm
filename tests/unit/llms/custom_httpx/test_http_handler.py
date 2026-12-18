@@ -649,6 +649,23 @@ async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_sessio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["DISABLE_AIOHTTP_TRANSPORT", "LITELLM_HTTP2"])
+async def test_get_async_httpx_client_reuses_httpx_across_shared_sessions(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.setenv(setting, "True")
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=first_session)
+        second: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=second_session)
+
+        assert second is first
+        assert get_async_httpx_client(llm_provider=LlmProviders.MISTRAL) is first
+
+
+@pytest.mark.asyncio
 async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
     from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
