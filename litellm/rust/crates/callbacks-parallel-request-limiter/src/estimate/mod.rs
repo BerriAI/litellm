@@ -6,8 +6,8 @@ mod python;
 use serde_json::{Map, Value};
 
 use self::python::{
-    Py, big_int_as_float, json_length, length, py, python_float_text, python_int_text, str_length,
-    text, truncated, truthy,
+    Py, big_int_as_float, float_to_int, json_length, length, py, python_float_text,
+    python_int_text, str_length, text, truthy,
 };
 use crate::{arithmetic::no_max_tokens_output_floor, limiter::CapSettings};
 
@@ -24,7 +24,7 @@ const ANTHROPIC_MESSAGES: [&str; 2] = ["anthropic_messages", "aanthropic_message
 const EMBEDDING: [&str; 2] = ["aembedding", "embedding"];
 const TEXT_COMPLETION: [&str; 2] = ["atext_completion", "text_completion"];
 const EXTRACTION: [&str; 2] = ["extraction", "aextraction"];
-const REALTIME: [&str; 1] = ["_arealtime"];
+const SOCKET_OPENS: [&str; 2] = ["_arealtime", "_aresponses_websocket"];
 const MEDIA_TYPES: [&str; 10] = [
     "file",
     "input_file",
@@ -89,14 +89,14 @@ fn is_embedding_request(request: &Map<String, Value>, call_type: &str) -> bool {
 
 fn output_cap_value(raw: &Value) -> Out<Option<i128>> {
     match py(raw)? {
-        Py::Int(int) => truncated(int as f64),
+        Py::Int(int) => float_to_int(int as f64),
         Py::BigInt(digits) => match big_int_as_float(digits) {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => match python_float_text(text)? {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
         Py::None | Py::Bool(_) | Py::List(_) | Py::Dict(_) => Ok(None),
@@ -149,7 +149,7 @@ fn candidate_value(value: &Value) -> Out<Option<i128>> {
         Py::Bool(_) => Ok(Some(1)),
         Py::Int(int) => Ok(Some(int)),
         Py::BigInt(_) => Err(PythonServed),
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => python_int_text(text),
         Py::None | Py::List(_) | Py::Dict(_) => Ok(None),
     }
@@ -283,11 +283,13 @@ fn may_hold_embedding_media(value: &Value) -> bool {
     }
 }
 
-fn reads_input_as_media(request: &Map<String, Value>) -> bool {
+fn input_type_reads_media(request: &Map<String, Value>) -> bool {
     ["inputType", "input_type"]
         .into_iter()
         .find_map(|key| get(request, key).as_str().filter(|kind| !kind.is_empty()))
-        .is_some_and(|kind| ["image", "video", "audio"].contains(&kind))
+        .is_some_and(|kind| {
+            ["image", "video", "audio", "text_image", "multi_input"].contains(&kind)
+        })
 }
 
 fn sequence_length(value: &Value) -> Out<i128> {
@@ -354,7 +356,8 @@ pub fn input_and_output_tokens(
         if (messages.is_array() || responses) && may_hold_media(media_source) {
             return Err(PythonServed);
         }
-        if embedding_call && (may_hold_embedding_media(raw_input) || reads_input_as_media(request))
+        if embedding_call
+            && (may_hold_embedding_media(raw_input) || input_type_reads_media(request))
         {
             return Err(PythonServed);
         }
@@ -376,7 +379,7 @@ pub fn input_and_output_tokens(
     let explicit = explicit_output_cap(request, call_type, cap)?;
     let generates_no_output = is_embedding_request(request, call_type)
         || EXTRACTION.contains(&call_type)
-        || REALTIME.contains(&call_type);
+        || SOCKET_OPENS.contains(&call_type);
     let floor = i128::from(no_max_tokens_output_floor(
         estimate.min_configured_tpm_limit,
         cap.default_max_tokens_estimate,
@@ -486,6 +489,7 @@ mod tests {
     #[case::text_completion_list(json!({"prompt": ["abcd", "efgh"]}), "text_completion", None, None, (2, 1024))]
     // 40 characters: 10 input, the Responses floor max(1024, 16).
     #[case::responses(json!({"input": "x".repeat(40)}), "aresponses", None, None, (10, 1024))]
+    #[case::responses_generate_false(json!({"input": "x".repeat(40), "generate": false}), "aresponses", None, None, (10, 1024))]
     // An explicit max_output_tokens below 16 is raised to the Responses minimum.
     #[case::responses_small_cap(json!({"input": "x".repeat(40), "max_output_tokens": 5}), "responses", None, None, (10, 16))]
     // From the newest compaction: "summ" (4) plus repr of {'role': 'user', 'content': 'hi'} (33) = 37 // 4 = 9.
@@ -537,6 +541,14 @@ mod tests {
     #[case::embedding_data_uri(json!({"input": "data:image/png;base64,AAAA"}), "aembedding")]
     #[case::embedding_image_input_type(json!({"input": "AAAA", "input_type": "image"}), "aembedding")]
     #[case::embedding_video_input_type(json!({"input": ["s3://b/c.mp4"], "inputType": "video"}), "aembedding")]
+    #[case::embedding_text_image_media_source(
+        json!({"input": "a red bicycle", "input_type": "text_image", "media_source": "AAAA"}),
+        "aembedding"
+    )]
+    #[case::embedding_multi_input_media_sources(
+        json!({"input": "a red bicycle", "inputType": "multi_input", "media_sources": {"front": "AAAA"}}),
+        "aembedding"
+    )]
     fn media_is_left_to_python(#[case] data: Value, #[case] call_type: &str) {
         assert_eq!(
             estimated(data, call_type, None, None, true),

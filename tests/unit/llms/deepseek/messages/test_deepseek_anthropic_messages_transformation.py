@@ -1,10 +1,12 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 
 import pytest
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import ENCRYPTED_REASONING_SIGNATURE_PREFIX
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
@@ -13,7 +15,12 @@ from litellm.llms.deepseek.messages.transformation import (
     DeepSeekAnthropicMessagesConfig,
 )
 from litellm.types.router import GenericLiteLLMParams
-from litellm.utils import ModelInfoLookupMiss, ProviderConfigManager, lookup_catalog_model_info
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    ProviderConfigManager,
+    is_known_non_reasoning_model,
+    lookup_catalog_model_info,
+)
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
 
@@ -428,3 +435,248 @@ def test_deepseek_anthropic_messages_keeps_base_handling_for_deployment_declared
 
     assert "thinking" not in request
     assert "output_config" not in request
+
+
+_EMPTY_THINKING: Final = {"type": "thinking", "thinking": ""}
+_QUESTION: Final = {"role": "user", "content": "What is the weather in Paris and Rome?"}
+_FOLLOW_UP: Final = {"role": "user", "content": "And in Berlin?"}
+_ANSWER: Final = {"role": "assistant", "content": "Paris and Rome are sunny."}
+_SYSTEM_REMINDER: Final = {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+
+
+def _tool_use_turn(tool_id: str, *leading: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "role": "assistant",
+        "content": [*leading, {"type": "tool_use", "id": tool_id, "name": "get_weather", "input": {"city": "Paris"}}],
+    }
+
+
+def _tool_result_turn(tool_id: str, *trailing: Mapping[str, object]) -> Mapping[str, object]:
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "sunny"}, *trailing]}
+
+
+def _outbound_messages(
+    messages: Sequence[Mapping[str, object]],
+    params: Mapping[str, object] = MappingProxyType({}),
+    model: str = "deepseek-v4-flash",
+) -> object:
+    return DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[dict(message) for message in messages],
+        anthropic_messages_optional_request_params={"max_tokens": 1024, **params},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )["messages"]
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")],
+            [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1")],
+            id="open_loop_tool_use_turn",
+        ),
+        pytest.param(
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1"),
+                _tool_result_turn("toolu_1"),
+                _tool_use_turn("toolu_2"),
+                _tool_result_turn("toolu_2"),
+            ],
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1", _EMPTY_THINKING),
+                _tool_result_turn("toolu_1"),
+                _tool_use_turn("toolu_2", _EMPTY_THINKING),
+                _tool_result_turn("toolu_2"),
+            ],
+            id="every_turn_of_the_open_loop",
+        ),
+        pytest.param(
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1"),
+                _tool_result_turn("toolu_1"),
+                _ANSWER,
+                _FOLLOW_UP,
+                _tool_use_turn("toolu_2"),
+                _tool_result_turn("toolu_2"),
+            ],
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1"),
+                _tool_result_turn("toolu_1"),
+                _ANSWER,
+                _FOLLOW_UP,
+                _tool_use_turn("toolu_2", _EMPTY_THINKING),
+                _tool_result_turn("toolu_2"),
+            ],
+            id="only_the_loop_after_the_last_user_text_turn",
+        ),
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), {"role": "assistant", "content": "It"}],
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1", _EMPTY_THINKING),
+                _tool_result_turn("toolu_1"),
+                {"role": "assistant", "content": [_EMPTY_THINKING, {"type": "text", "text": "It"}]},
+            ],
+            id="string_prefill",
+        ),
+        pytest.param(
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1"),
+                _tool_result_turn("toolu_1"),
+                {"role": "assistant", "content": [{"type": "text", "text": "It"}]},
+            ],
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1", _EMPTY_THINKING),
+                _tool_result_turn("toolu_1"),
+                {"role": "assistant", "content": [_EMPTY_THINKING, {"type": "text", "text": "It"}]},
+            ],
+            id="list_prefill",
+        ),
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), {"role": "assistant", "content": None}],
+            [
+                _QUESTION,
+                _tool_use_turn("toolu_1", _EMPTY_THINKING),
+                _tool_result_turn("toolu_1"),
+                {"role": "assistant", "content": None},
+            ],
+            id="prefill_without_content_is_sent_as_given",
+        ),
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1", {"type": "text", "text": "Go on."})],
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1", {"type": "text", "text": "Go on."})],
+            id="tool_result_with_text_closes_the_loop",
+        ),
+        pytest.param(
+            [_QUESTION, _ANSWER, _FOLLOW_UP],
+            [_QUESTION, _ANSWER, _FOLLOW_UP],
+            id="plain_conversation",
+        ),
+        pytest.param(
+            [_QUESTION, {"role": "assistant", "content": '{"color": "'}],
+            [_QUESTION, {"role": "assistant", "content": '{"color": "'}],
+            id="prefill_without_a_tool_result",
+        ),
+        pytest.param(
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), _SYSTEM_REMINDER],
+            [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1"), _SYSTEM_REMINDER],
+            id="system_turn_after_the_tool_result",
+        ),
+    ],
+)
+def test_deepseek_anthropic_messages_adds_empty_thinking_to_open_tool_loop_turns(
+    messages: Sequence[Mapping[str, object]], expected: Sequence[Mapping[str, object]]
+) -> None:
+    assert _outbound_messages(messages) == expected
+
+
+@pytest.mark.parametrize(
+    "thinking_block",
+    [
+        pytest.param({"type": "thinking", "thinking": "Call the tool.", "signature": "sig"}, id="signed"),
+        pytest.param({"type": "thinking", "thinking": "Call the tool."}, id="unsigned"),
+    ],
+)
+def test_deepseek_anthropic_messages_keeps_existing_thinking_in_the_open_tool_loop(
+    thinking_block: Mapping[str, object],
+) -> None:
+    messages: Final = [_QUESTION, _tool_use_turn("toolu_1", thinking_block), _tool_result_turn("toolu_1")]
+
+    assert _outbound_messages(messages) == messages
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_tool_use_turn"),
+    [
+        pytest.param({"thinking": {"type": "disabled"}}, _tool_use_turn("toolu_1"), id="disabled"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled",
+        ),
+        pytest.param({"thinking": {"type": "adaptive"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="adaptive"),
+        pytest.param({"output_config": {"effort": "none"}}, _tool_use_turn("toolu_1"), id="output_config_effort_none"),
+        pytest.param({"reasoning_effort": "none"}, _tool_use_turn("toolu_1"), id="reasoning_effort_none"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}, "output_config": {"effort": "none"}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled_with_effort_none",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}, "output_config": {"effort": "none"}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="adaptive_with_effort_none",
+        ),
+        pytest.param(
+            {"output_config": {"effort": "high"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="effort_high"
+        ),
+    ],
+)
+def test_deepseek_anthropic_messages_adds_empty_thinking_unless_thinking_is_off(
+    params: Mapping[str, object], expected_tool_use_turn: Mapping[str, object]
+) -> None:
+    outbound: Final = _outbound_messages([_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], params)
+
+    assert outbound == [_QUESTION, expected_tool_use_turn, _tool_result_turn("toolu_1")]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_tool_use_turn"),
+    [
+        pytest.param({}, _tool_use_turn("toolu_1"), id="thinking_unset"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled",
+        ),
+        pytest.param(
+            {"reasoning_effort": "high", "max_tokens": 32000},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="reasoning_effort",
+        ),
+    ],
+)
+def test_deepseek_anthropic_messages_adds_empty_thinking_for_model_without_reasoning_only_when_it_thinks(
+    params: Mapping[str, object], expected_tool_use_turn: Mapping[str, object]
+) -> None:
+    model: Final = "deepseek-chat"
+    assert is_known_non_reasoning_model(model, "deepseek")
+
+    outbound: Final = _outbound_messages(
+        [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], params, model=model
+    )
+
+    assert outbound == [_QUESTION, expected_tool_use_turn, _tool_result_turn("toolu_1")]
+
+
+def test_deepseek_anthropic_messages_adds_empty_thinking_for_model_missing_from_cost_map() -> None:
+    model: Final = "deepseek-v99-not-in-cost-map"
+    assert isinstance(lookup_catalog_model_info(model, "deepseek"), ModelInfoLookupMiss)
+
+    outbound: Final = _outbound_messages(
+        [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], model=model
+    )
+
+    assert outbound == [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1")]
+
+
+def test_deepseek_anthropic_messages_replaces_stripped_foreign_reasoning_with_empty_thinking() -> None:
+    foreign_reasoning: Final = {
+        "type": "thinking",
+        "thinking": "Call the tool.",
+        "signature": f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}gAAAA",
+    }
+
+    outbound: Final = _outbound_messages(
+        [_QUESTION, _tool_use_turn("toolu_1", foreign_reasoning), _tool_result_turn("toolu_1")]
+    )
+
+    assert outbound == [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1")]

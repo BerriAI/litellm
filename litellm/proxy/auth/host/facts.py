@@ -27,6 +27,11 @@ from litellm.types.semantic_cache import semantic_cache_params
 
 
 @dataclass(frozen=True, slots=True)
+class FetchUnreachable:
+    status: int
+
+
+@dataclass(frozen=True, slots=True)
 class KeyFacts:
     token: str | None
     blocked: bool
@@ -35,6 +40,7 @@ class KeyFacts:
     user_id: str | None
     team_id: str | None
     team_object_permission_id: str | None
+    org_id: str | None
     project_id: str | None
     last_refreshed_at: float | None
 
@@ -188,11 +194,12 @@ def with_owner(token: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> UserAP
 
 
 def with_end_user(token: UserAPIKeyAuth, params: EndUserParams) -> UserAPIKeyAuth:
-    """The key with an end user's limits, except its max budget. A limit that is unset keeps the key's own."""
+    """The key with an end user's limits. A limit that is unset keeps the key's own, except the max budget."""
     return token.model_copy(
         update={
-            **{name: value for name, value in params.items() if value is not None and name != "end_user_max_budget"},
+            **{name: value for name, value in params.items() if value is not None},
             "end_user_id": params.get("end_user_id"),
+            "end_user_max_budget": params.get("end_user_max_budget"),
         }
     )
 
@@ -227,6 +234,7 @@ def key_facts(token: UserAPIKeyAuth) -> KeyFacts:
         user_id=token.user_id,
         team_id=token.team_id,
         team_object_permission_id=token.team_object_permission_id,
+        org_id=token.org_id,
         project_id=token.project_id,
         last_refreshed_at=token.last_refreshed_at,
     )

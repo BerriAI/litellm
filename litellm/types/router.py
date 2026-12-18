@@ -47,7 +47,7 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
@@ -301,6 +301,14 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _reject_bool_keepalive_timeout(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
+            "keepalive_timeout must be a non-negative number, not a boolean"
+        )
+    return value
+
+
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -364,6 +372,8 @@ class ModelInfo(MirroredPricingParams):
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
 
+    batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
+
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
     # minted on one can be replayed to another (e.g. regional endpoints of one OpenAI organization)
     encrypted_content_boundary: Annotated[str, Field(min_length=1)] | None = None
@@ -398,7 +408,7 @@ class ModelInfo(MirroredPricingParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
@@ -438,6 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
+    workspace_id: str | None = None
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -622,9 +633,20 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
+    # time to first model output on async streams, excluding lifecycle and keepalive frames
+    stream_ttft_timeout: float | str | None = None
+    keepalive_timeout: (
+        Annotated[
+            float,
+            BeforeValidator(_reject_bool_keepalive_timeout),
+            Field(ge=0, allow_inf_nan=False),
+        ]
+        | None
+    ) = None
     # per service_tier overrides of timeout / stream_timeout, used when the request's service_tier matches a key
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
@@ -634,6 +656,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS = None
     litellm_credential_name: str | None = None
     provider_affinity_header: str | None = None
+    check_provider_endpoint: bool | None = None
 
     ## LOGGING PARAMS ##
     litellm_trace_id: str | None = None
@@ -748,9 +771,10 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         2. Convert max_retries from string to int if needed.
         """
         if isinstance(data, dict):
-            filtered: Final = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            filtered: Final[dict[str, object]] = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            apply_best_effort_alias(filtered)
             if "max_retries" in filtered and isinstance(filtered["max_retries"], str):
-                filtered["max_retries"] = int(filtered["max_retries"])
+                filtered["max_retries"] = int(filtered["max_retries"]) if filtered["max_retries"].strip() else None
             return filtered
         return data
 
@@ -770,7 +794,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
@@ -799,7 +823,7 @@ class LiteLLM_Params(GenericLiteLLMParams):
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
@@ -841,8 +865,9 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
+    tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None
@@ -865,6 +890,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     ## PASS-THROUGH ENDPOINTS ##
     use_in_pass_through: bool | None
     kubernetes_pod_discovery: ReadOnly[bool | None]
+    check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
@@ -1123,11 +1149,6 @@ class ModelGroupInfo(LiteLLMBaseModel):
         super().__init__(**data)
 
 
-class AssistantsTypedDict(TypedDict):
-    custom_llm_provider: Literal["azure", "openai"]
-    litellm_params: LiteLLMParamsTypedDict
-
-
 class SearchToolLiteLLMParams(TypedDict, total=False):
     """
     LiteLLM params for search tools.
@@ -1140,6 +1161,7 @@ class SearchToolLiteLLMParams(TypedDict, total=False):
     timeout: float | str | httpx.Timeout | None
     max_retries: int | None
     input_cost_per_query: ReadOnly[float | None]
+    search_tool_name: ReadOnly[str | None]
 
 
 class SearchToolInfoTypedDict(TypedDict, total=False):

@@ -1,5 +1,5 @@
 {
- "captured_from": "litellm.completion_cost(call_type='anthropic_messages') on main 532df6ef85 plus PR #51566, LITELLM_LOCAL_MODEL_COST_MAP=True, NativePrices spied for the rows billed and tried",
+ "captured_from": "litellm.completion_cost(call_type='anthropic_messages') on main 532df6ef85 plus PR #51566, LITELLM_LOCAL_MODEL_COST_MAP=True, RustPrices spied for the rows billed and tried",
  "known_names": {
   "providers": [
    "a2a",

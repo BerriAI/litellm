@@ -87,7 +87,7 @@ pub(crate) fn tier_call(tier: ServiceTier) -> CallContext {
     }
 }
 
-pub(crate) fn quoted(
+pub(crate) fn quote_rate(
     prices: &Prices,
     call: &CallContext,
     prompt_tokens: u64,

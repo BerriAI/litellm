@@ -16,6 +16,7 @@ use crate::{
     error::Error,
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
+    precall::PreCallFacts,
     registry::{Deployment, Registry, ResolveKind},
     resolve::{Caller, resolve_request},
     strategy::{StrategyScope, request_override, routing_context},
@@ -85,6 +86,7 @@ pub struct Candidates {
     /// The group the host stamped the pick as served for when a pre-routing hook rewrote the name
     /// (a Claude Code subagent's bound router): a fallback lookup key.
     pub served_as: Option<String>,
+    pub pre_call: PreCallFacts,
 }
 
 impl Candidates {
@@ -127,6 +129,7 @@ pub(crate) struct SelectInputs {
     pub failed_ids: Vec<String>,
     /// A weighted failover hop's `_excluded_deployment_ids`: never picked.
     pub excluded_ids: Arc<[String]>,
+    pub refused_ids: Vec<String>,
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
     /// deployments, which `_async_get_healthy_deployments` counts when deciding whether to retry.
     pub count_only: bool,
@@ -141,7 +144,8 @@ pub(crate) struct SelectInputs {
 
 /// `simple_shuffle`: weighted by `_router_weights[group]`, else `weight`, else `rpm`, else
 /// `tpm`, each normalized by its maximum, else uniform. A metric is read only when every set
-/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`).
+/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`). A
+/// negative, infinite or NaN metric weighs nothing.
 pub fn simple_shuffle(
     deployments: &[Arc<Deployment>],
     model_group: &str,
@@ -163,7 +167,15 @@ pub fn simple_shuffle(
     let metric_sets = ["weight", "rpm", "tpm"].into_iter().map(|metric| {
         deployments
             .iter()
-            .map(|d| d.metric_weight(metric))
+            .map(|d| {
+                d.metric_weight(metric).map(|weight| {
+                    if weight.is_finite() {
+                        weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::NonNumericWeight { metric })
     });
@@ -322,7 +334,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The eligible deployments for `name`, in filter-chain order.
-    pub(crate) async fn candidates(
+    pub(crate) async fn select_candidates(
         &self,
         snapshot: &RouterStateSnapshot,
         op: &Op,
@@ -339,7 +351,7 @@ impl<H: RouterHost> Call<'_, H> {
         {
             let ctx = self.context(snapshot, op, request, name, name, StrategyScope::Default);
             self.host
-                .routing_plugin_models(&ctx, request.pre_routes)
+                .run_routing_plugins(&ctx, request.pre_routes)
                 .await?
         } else {
             None
@@ -357,7 +369,7 @@ impl<H: RouterHost> Call<'_, H> {
             Some(model) => {
                 let scope = StrategyScope::Default;
                 let ctx = self.context(snapshot, op, request, model, model, scope);
-                self.host.provider_request(&ctx).await?
+                self.host.infer_provider_request(&ctx).await?
             }
             None => None,
         };
@@ -366,6 +378,7 @@ impl<H: RouterHost> Call<'_, H> {
         let caller = Caller {
             team_id: request.team_id.as_deref(),
             proxy_admin: request.proxy_admin,
+            key_models: &request.key_models,
             allowed_models: &request.allowed_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
@@ -547,7 +560,10 @@ impl<H: RouterHost> Call<'_, H> {
             ctx.excluded_ids = &inputs.excluded_ids;
             ctx.skipped_ids = &inputs.failed_ids;
             ctx.target_order = inputs.target_order.or(request_order);
-            let filtered = self.host.callback_filters(&ctx, healthy).await?;
+            let filtered = self
+                .host
+                .filter_deployments_by_callbacks(&ctx, healthy)
+                .await?;
             healthy = filtered.kept;
             filtered.preferred
         } else {
@@ -569,12 +585,13 @@ impl<H: RouterHost> Call<'_, H> {
                 skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                pre_call: PreCallFacts::default(),
             });
         }
 
         if listed {
-            if settings.enable_pre_call_checks && !resolution.kind.is_single() {
-                let filtered = self
+            let pre_call = if settings.enable_pre_call_checks && !resolution.kind.is_single() {
+                let (filtered, facts) = self
                     .pre_call_checks(
                         snapshot,
                         op,
@@ -591,7 +608,10 @@ impl<H: RouterHost> Call<'_, H> {
                     &filtered.uncertain,
                     inputs.refuse_uncertain,
                 )?;
-            }
+                facts
+            } else {
+                PreCallFacts::default()
+            };
             // Only a priority group narrows a listed pass-through pick by order.
             let priority = resolution.kind == ResolveKind::RoutingGroup
                 && registry.routing_groups().iter().any(|g| {
@@ -614,6 +634,7 @@ impl<H: RouterHost> Call<'_, H> {
                 skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                pre_call,
             });
         }
 
@@ -632,23 +653,24 @@ impl<H: RouterHost> Call<'_, H> {
                 .await?;
         }
 
-        let uncertain = if settings.enable_pre_call_checks && !resolution.kind.is_single() {
-            let filtered = self
-                .pre_call_checks(
-                    snapshot,
-                    op,
-                    request,
-                    &resolution.group,
-                    name,
-                    &all,
-                    healthy,
-                )
-                .await?;
-            healthy = filtered.kept;
-            filtered.uncertain
-        } else {
-            BTreeMap::new()
-        };
+        let (uncertain, pre_call) =
+            if settings.enable_pre_call_checks && !resolution.kind.is_single() {
+                let (filtered, facts) = self
+                    .pre_call_checks(
+                        snapshot,
+                        op,
+                        request,
+                        &resolution.group,
+                        name,
+                        &all,
+                        healthy,
+                    )
+                    .await?;
+                healthy = filtered.kept;
+                (filtered.uncertain, facts)
+            } else {
+                (BTreeMap::new(), PreCallFacts::default())
+            };
 
         if request.filter_tags && !healthy.is_empty() {
             let mut ctx = self.context(
@@ -664,7 +686,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         if !resolution.kind.is_single() {
-            healthy = crate::routing_plugins::narrow(healthy, plugin_models.as_deref())?;
+            healthy =
+                crate::routing_plugins::narrow(healthy, plugin_models.as_deref(), resolution.kind)?;
         }
 
         // `_without_declared_text_only_deployments`: an image request skips the deployments that
@@ -767,7 +790,9 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         healthy.retain(|d| {
-            !request.excluded_ids.contains(&d.id) && !inputs.excluded_ids.contains(&d.id)
+            !request.excluded_ids.contains(&d.id)
+                && !inputs.excluded_ids.contains(&d.id)
+                && !inputs.refused_ids.contains(&d.id)
         });
 
         if !inputs.skipped_ids.is_empty() || !request.retry_skipped_ids.is_empty() {
@@ -805,6 +830,7 @@ impl<H: RouterHost> Call<'_, H> {
             skips_batch_only: skip_batch_only,
             wildcard_request,
             served_as: None,
+            pre_call,
         })
     }
 
@@ -819,7 +845,7 @@ impl<H: RouterHost> Call<'_, H> {
         name: &str,
         pool: &[Arc<Deployment>],
         healthy: Vec<Arc<Deployment>>,
-    ) -> Result<crate::precall::Filtered, Error> {
+    ) -> Result<(crate::precall::Filtered, PreCallFacts), Error> {
         let mut ctx = self.context(
             snapshot,
             op,
@@ -829,8 +855,9 @@ impl<H: RouterHost> Call<'_, H> {
             StrategyScope::Default,
         );
         ctx.pool = pool;
-        let facts = self.host.pre_call_facts(&ctx, &healthy).await?;
-        crate::precall::filter(model_group, healthy, pool, &facts)
+        let facts = self.host.find_pre_call_facts(&ctx, &healthy).await?;
+        let filtered = crate::precall::filter(model_group, healthy, pool, &facts)?;
+        Ok((filtered, facts))
     }
 
     /// Pick one of `candidates.healthy` with the group's strategy.
@@ -853,7 +880,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .first()
                 .cloned()
                 .ok_or_else(no_deployment)?;
-            if let Some(strategy) = request_override(request.routing_strategy.as_deref())
+            if let Some(strategy) = request_override(request.routing_strategy.as_ref())
                 && !matches!(
                     strategy,
                     RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset
@@ -884,7 +911,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, scope) = routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &candidates.kind,
             &candidates.model_group,
         );
@@ -960,6 +987,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(picked.id, expected);
+    }
+
+    #[rstest]
+    #[case::negative_weight(json!({"model": "openai/a", "weight": -1}), json!({"model": "openai/b", "weight": 1}))]
+    #[case::negative_rpm(json!({"model": "openai/a", "rpm": -5}), json!({"model": "openai/b", "rpm": 1}))]
+    #[case::negative_tpm(json!({"model": "openai/a", "tpm": -5}), json!({"model": "openai/b", "tpm": 1}))]
+    fn shuffle_never_picks_a_negative_metric_over_a_positive_one(
+        #[case] negative: serde_json::Value,
+        #[case] positive: serde_json::Value,
+        #[values(0.0, 0.5, 0.99)] draw: f64,
+    ) {
+        let deployments = [deployment("a", negative), deployment("b", positive)];
+        let picked = simple_shuffle(&deployments, "g", None, &Fixed(draw))
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.id, "b");
     }
 
     #[rstest]

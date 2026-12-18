@@ -1,17 +1,26 @@
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
-from typing import Final, cast  # noqa: TID251  # narrows untyped request dicts at the session boundary
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # narrows untyped request dicts at the session boundary
 
+import httpx
 from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    drops_unsupported_params,
+    loads_json_object,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse, AnthropicUsage
 from litellm.types.router import GenericLiteLLMParams
 
 from ..authenticator import Authenticator
@@ -22,9 +31,22 @@ from ..common_utils import (
     pin_session_authorization,
 )
 from ..per_user_auth import require_github_copilot_user_session
+from ..usage import chat_usage_with_copilot_cache, copilot_cache_counts
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _MESSAGES_PROXY_API_VERSION: Final = "2026-06-01"
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+class _CopilotMessagesLoggingConfig(AnthropicConfig):
+    def response_body_overrides(self, body: Mapping[str, object]) -> Mapping[str, object] | None:
+        usage: Final = as_str_mapping(body.get("usage"))
+        if usage is None:
+            return None
+        normalized: Final = chat_usage_with_copilot_cache(usage, body.get("copilot_usage"))
+        return None if normalized is usage else MappingProxyType({"usage": normalized})
 
 
 def _blocks(content: object) -> tuple[Mapping[str, object], ...]:
@@ -191,6 +213,29 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
                 headers=headers,
             )
         )
+
+    def get_anthropic_messages_logging_config(self) -> AnthropicConfig:
+        return _CopilotMessagesLoggingConfig()
+
+    def transform_anthropic_messages_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> AnthropicMessagesResponse:
+        response: Final = super().transform_anthropic_messages_response(model, raw_response, logging_obj)
+        usage: Final = response.get("usage")
+        raw_payload: Final = loads_json_object(raw_response.content)
+        if usage is None or raw_payload is None:
+            return response
+        read, write = copilot_cache_counts(usage, raw_payload.get("copilot_usage"))
+        if read is None and write is None:
+            return response
+        with_read: Final[AnthropicUsage] = {**usage, "cache_read_input_tokens": read} if read is not None else usage
+        with_cache: Final[AnthropicUsage] = (
+            {**with_read, "cache_creation_input_tokens": write} if write is not None else with_read
+        )
+        return {**response, "usage": with_cache}
 
     def handles_web_search_natively(self) -> bool:
         """

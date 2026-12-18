@@ -17,9 +17,11 @@ _ITEMS: Final = TypeAdapter(tuple[object, ...])
 @dataclass(frozen=True, slots=True)
 class TraceControls:
     """The caller's trace-level Langfuse controls: ``metadata.trace_name`` / ``trace_user_id`` / ``session_id`` /
-    ``tags`` / ``trace_release`` / ``trace_version`` (else ``version``) on the request (SDK or proxy body), with the
-    proxy's ``langfuse_<control>`` headers winning over the body for the scalar ones. Mutation controls
-    (``trace_id``, ``existing_trace_id``, ``update_trace_keys``) are deliberately not carried."""
+    ``tags`` / ``trace_release`` / ``trace_version`` (else ``version``) / ``mask_input`` / ``mask_output`` on the
+    request (SDK or proxy body), with the proxy's ``langfuse_<control>`` headers winning over the body for all but
+    ``tags`` and the masks, which are on when any of them turns them on. ``existing_trace_id`` and
+    ``update_trace_keys`` are deliberately not carried, and ``trace_id`` is not an attribute: it picks the trace a
+    Langfuse exporter exports the call in (``plumbing.named_trace``)."""
 
     name: str | None = None
     user_id: str | None = None
@@ -27,6 +29,8 @@ class TraceControls:
     tags: tuple[str, ...] = ()
     release: str | None = None
     version: str | None = None
+    mask_input: bool = False
+    mask_output: bool = False
 
 
 def caller_trace_controls(kwargs: Mapping[str, object]) -> TraceControls:
@@ -47,6 +51,10 @@ def caller_trace_controls(kwargs: Mapping[str, object]) -> TraceControls:
             return from_header
         return next((value for body in bodies if (value := as_str(body.get(control)))), None)
 
+    def flag(control: str) -> bool:
+        from_header: Final = headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}") if headers is not None else None
+        return any(_is_set(value) for value in (from_header, *(body.get(control) for body in bodies)))
+
     return TraceControls(
         name=scalar("trace_name"),
         user_id=scalar("trace_user_id"),
@@ -54,7 +62,15 @@ def caller_trace_controls(kwargs: Mapping[str, object]) -> TraceControls:
         tags=next((tags for body in bodies if (tags := _str_items(body.get("tags")))), ()),
         release=scalar("trace_release"),
         version=scalar("trace_version") or scalar("version"),
+        mask_input=flag("mask_input"),
+        mask_output=flag("mask_output"),
     )
+
+
+def _is_set(value: object) -> bool:
+    if isinstance(value, str):
+        return bool(value) and value.strip().lower() != "false"
+    return bool(value)
 
 
 def _str_items(value: object) -> tuple[str, ...]:

@@ -9,12 +9,12 @@ import pytest
 import respx
 
 import litellm
+from litellm.cost.chat.providers.xai import cost_per_token
 from litellm.llms.xai.chat.transformation import (
     XAI_API_BASE,
     XAIChatCompletionStreamingHandler,
     XAIChatConfig,
 )
-from litellm.llms.xai.cost_calculator import cost_per_token
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     ModelResponse,

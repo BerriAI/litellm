@@ -52,7 +52,7 @@ ROUTER_CLASS_FILES = ["litellm/router.py", "litellm/router_rust/core.py", "litel
 ROUTER_CLASS_NAMES = {"Router", "RustCore", "DeprecatedRouterMembers"}
 # The Rust core serves its endpoint methods by name (``RustCore.__getattr__``); these name lists hold them.
 ROUTER_ENDPOINT_LISTS = {
-    "litellm/router_rust/surface/legacy_members.py": {"_ROUTER_ENDPOINTS", "_ASSISTANTS_ENDPOINTS"},
+    "litellm/router_rust/surface/legacy_members.py": {"_ROUTER_ENDPOINTS"},
     "litellm/router_rust/invoke/endpoints.py": {"_DIRECT_ENDPOINTS"},
 }
 # ``RustEndpoints.member`` serves these methods by name, from its ``direct`` table.

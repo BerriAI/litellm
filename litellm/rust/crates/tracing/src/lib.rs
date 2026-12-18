@@ -46,7 +46,7 @@ impl fmt::Display for ByteChunk<'_> {
 }
 
 pub trait Sink: Send + Sync + 'static {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool;
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool;
     fn emit(&self, record: &Record);
 }
 

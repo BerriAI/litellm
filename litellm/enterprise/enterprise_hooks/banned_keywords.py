@@ -60,6 +60,8 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
 
     def test_violation(self, test_str: str):
         for word in self.banned_keywords_list:
+            if word in ("", None):
+                continue
             if word in test_str.lower():
                 raise HTTPException(
                     status_code=400,
@@ -105,9 +107,9 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             if not isinstance(choice, litellm.utils.Choices):
                 continue
             message = getattr(choice, "message", None)
-            content = getattr(message, "content", None)
-            if isinstance(content, str):
-                self.test_violation(test_str=content)
+            for text in (getattr(message, "content", None), getattr(message, "refusal", None)):
+                if isinstance(text, str):
+                    self.test_violation(test_str=text)
 
     async def async_post_call_streaming_hook(
         self,
