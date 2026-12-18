@@ -12,6 +12,7 @@ from litellm.types.decisions import (
     DecisionsIRMessages,
     DecisionsIRRequest,
     DecisionsIRState,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -51,7 +52,11 @@ def _part_text(part: OpenAIDecisionInputText | OpenAIDecisionInputImage) -> str:
 def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
     if isinstance(message.content, str):
         return (message.content,)
-    return tuple(_part_text(part) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
+    return tuple(
+        _part_text(part)
+        for part in message.content
+        if not isinstance(part, (OpenAIDecisionInputJSON, OpenAIDecisionInputFile))
+    )
 
 
 def _message_assets(message: OpenAIDecisionInputMessage) -> Mapping[str, DecisionsAsset]:

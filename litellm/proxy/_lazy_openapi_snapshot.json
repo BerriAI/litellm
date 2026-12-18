@@ -12312,6 +12312,43 @@
                       "title": "Audio",
                       "type": "array"
                     },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
+                      "type": "array"
+                    },
                     "input": {
                       "anyOf": [
                         {
@@ -12452,6 +12489,58 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "file_data": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "A base64-encoded application/pdf data URL",
+                                              "title": "File Data"
+                                            },
+                                            "file_url": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:https?://\\S+)$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "An http(s) URL pointing to a PDF document",
+                                              "title": "File Url"
+                                            },
+                                            "filename": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "title": "Filename"
+                                            },
+                                            "type": {
+                                              "const": "input_file",
+                                              "title": "Type",
+                                              "type": "string"
+                                            }
+                                          },
+                                          "required": [
+                                            "type"
+                                          ],
+                                          "title": "OpenAIDecisionInputFile",
+                                          "type": "object"
+                                        },
+                                        {
+                                          "additionalProperties": false,
+                                          "properties": {
                                             "data": {
                                               "anyOf": [
                                                 {
@@ -12514,7 +12603,7 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.",
                       "title": "Input"
                     },
                     "model": {
@@ -13400,6 +13489,43 @@
                       "title": "Audio",
                       "type": "array"
                     },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
+                      "type": "array"
+                    },
                     "images": {
                       "anyOf": [
                         {
@@ -13906,6 +14032,43 @@
                           "title": "Audio",
                           "type": "array"
                         },
+                        "documents": {
+                          "default": [],
+                          "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A PDF media type (application/pdf)",
+                                    "pattern": "^application/pdf$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "title": "Documents",
+                          "type": "array"
+                        },
                         "images": {
                           "anyOf": [
                             {
@@ -14380,6 +14543,43 @@
                       "title": "Audio",
                       "type": "array"
                     },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
+                      "type": "array"
+                    },
                     "input": {
                       "anyOf": [
                         {
@@ -14520,6 +14720,58 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "file_data": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "A base64-encoded application/pdf data URL",
+                                              "title": "File Data"
+                                            },
+                                            "file_url": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:https?://\\S+)$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "An http(s) URL pointing to a PDF document",
+                                              "title": "File Url"
+                                            },
+                                            "filename": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "title": "Filename"
+                                            },
+                                            "type": {
+                                              "const": "input_file",
+                                              "title": "Type",
+                                              "type": "string"
+                                            }
+                                          },
+                                          "required": [
+                                            "type"
+                                          ],
+                                          "title": "OpenAIDecisionInputFile",
+                                          "type": "object"
+                                        },
+                                        {
+                                          "additionalProperties": false,
+                                          "properties": {
                                             "data": {
                                               "anyOf": [
                                                 {
@@ -14582,7 +14834,7 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.",
                       "title": "Input"
                     },
                     "model": {
@@ -15468,6 +15720,43 @@
                       "title": "Audio",
                       "type": "array"
                     },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
+                      "type": "array"
+                    },
                     "images": {
                       "anyOf": [
                         {
@@ -15972,6 +16261,43 @@
                           },
                           "maxItems": 4,
                           "title": "Audio",
+                          "type": "array"
+                        },
+                        "documents": {
+                          "default": [],
+                          "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A PDF media type (application/pdf)",
+                                    "pattern": "^application/pdf$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "title": "Documents",
                           "type": "array"
                         },
                         "images": {
