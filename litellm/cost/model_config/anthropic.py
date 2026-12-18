@@ -1,11 +1,11 @@
 from pydantic import StrictBool
 
-from litellm.cost.model_config.base import BaseModelCostMapConfig
+from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
 
 
-class AnthropicModelCostMapConfig(BaseModelCostMapConfig):
-    """A cost map row's `anthropic_model_config`: what a Claude model does on every API that serves it.
+class AnthropicChatModelCostMapConfig(ChatModelCostMapConfig):
+    """A cost map row's `anthropic_chat_model_config`: what a Claude model does on every API that serves it.
 
     A default is what a new Claude model gets when its row leaves the key out. `model_fields_set` holds the keys
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
@@ -29,6 +29,12 @@ class AnthropicModelCostMapConfig(BaseModelCostMapConfig):
     thinking_always_on: StrictBool | None = None
     thinking_on_by_default: StrictBool | None = True
 
+    cache_creation_input_token_cost_above_100k_tokens: Price | None = None
     cache_creation_input_token_cost_above_1hr: Price | None = None
     cache_creation_input_token_cost_above_1hr_above_100k_tokens: Price | None = None
     cache_creation_input_token_cost_above_1hr_above_200k_tokens: Price | None = None
+    cache_creation_input_token_cost_above_200k_tokens: Price | None = None
+    cache_read_input_token_cost_above_100k_tokens: Price | None = None
+    input_cost_per_second: Price | None = None
+    input_cost_per_token_above_100k_tokens: Price | None = None
+    output_cost_per_token_above_100k_tokens: Price | None = None
