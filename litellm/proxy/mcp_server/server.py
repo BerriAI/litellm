@@ -595,7 +595,7 @@ if MCP_AVAILABLE:
 
     from litellm.proxy.mcp_server import operations
     from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
-    from litellm.proxy.mcp_server.contracts import CatalogRead, OperationContext
+    from litellm.proxy.mcp_server.contracts import CatalogRead, OperationContext, async_discovery_enabled
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
         _invalidate_byok_cred_cache,
@@ -958,9 +958,15 @@ if MCP_AVAILABLE:
     ########################################################
 
     @contextlib.asynccontextmanager
-    async def _legacy_operation_context(ctx: ServerRequestContext, *, trace: bool) -> AsyncGenerator[OperationContext]:
+    async def _legacy_operation_context(
+        ctx: ServerRequestContext, *, trace: bool, defer_wait: bool = False
+    ) -> AsyncGenerator[OperationContext]:
         read: Final = CatalogRead("client") if getattr(ctx, "method", None) == "tools/list" else None
-        if ctx.protocol_version != "2026-07-28" and ctx.method in ("tools/list", "prompts/list", "resources/list"):
+        if (
+            not defer_wait
+            and ctx.protocol_version != "2026-07-28"
+            and ctx.method in ("tools/list", "prompts/list", "resources/list")
+        ):
             await subscriptions.wait_initialized(ctx)
         with contextlib.ExitStack() as cleanup:
             cleanup.callback(active_mcp_request_ctx_var.reset, active_mcp_request_ctx_var.set(ctx))
@@ -1051,10 +1057,15 @@ if MCP_AVAILABLE:
 
     async def handle_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams) -> ListToolsResult:
         try:
-            async with _legacy_operation_context(ctx, trace=True) as context:
-                return await operations.GatewayOperations(_capture_host_progress_callback(ctx)).execute(
+            pending: Final = _first_page_reply(ctx, params)
+            async with _legacy_operation_context(ctx, trace=True, defer_wait=pending is not None) as context:
+                reply: Final = await subscriptions.first_page(ctx, context, pending) if pending is not None else None
+                result: Final = await operations.GatewayOperations(_capture_host_progress_callback(ctx)).execute(
                     ListToolsRequest(params=params), context
                 )
+                if reply is not None:
+                    reply.record(result)
+                return result
         except MCPError:
             raise
         except HTTPException as exc:
@@ -1185,9 +1196,35 @@ if MCP_AVAILABLE:
     )
 
     from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
-    from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
+    from litellm.proxy.mcp_server.subscriptions import (
+        GatewaySubscriptions,
+        StartupCatalog,
+        StartupReply,
+        SubscriptionAuthorization,
+    )
 
     subscriptions: Final = GatewaySubscriptions()
+    _ASYNC_DISCOVERY: Final = async_discovery_enabled(os.environ.get("LITELLM_MCP_AGGREGATE_DISCOVERY"))
+    _STARTUP_REPLY: Final = "litellm.mcp.startup_reply"
+
+    def _aggregate_http(ctx: ServerRequestContext[object, StarletteRequest]) -> bool:
+        return (
+            _ASYNC_DISCOVERY
+            and ctx.protocol_version != "2026-07-28"
+            and isinstance(ctx.request, StarletteRequest)
+            and ctx.request.url.path.rstrip("/") == "/mcp"
+            and not _mcp_proxy_mode.get()
+            and not mcp_active_toolset_id.get()
+        )
+
+    def _first_page_reply(
+        ctx: ServerRequestContext[object, StarletteRequest], params: PaginatedRequestParams
+    ) -> StartupReply | None:
+        if not _aggregate_http(ctx) or params.cursor is not None or not isinstance(ctx.request, StarletteRequest):
+            return None
+        reply: Final = ctx.request.scope.get(_STARTUP_REPLY)
+        return reply if isinstance(reply, StartupReply) else None
+
     legacy_subscription_request: Final[contextvars.ContextVar[StarletteRequest | None]] = contextvars.ContextVar(
         "legacy_subscription_request", default=None
     )
@@ -1245,7 +1282,9 @@ if MCP_AVAILABLE:
                         and not await subscriptions.has_targets(authorization)
                     ):
                         return
-                    await subscriptions.legacy_session(ctx, authorization)
+                    await subscriptions.legacy_session(
+                        ctx, authorization, StartupCatalog() if _aggregate_http(ctx) else None
+                    )
 
     async def subscribe_resource(ctx: ServerRequestContext, params: SubscribeRequestParams) -> EmptyResult:
         if _mcp_proxy_mode.get():
@@ -3015,7 +3054,17 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
+                    if _ASYNC_DISCOVERY and session_id and request_method == "POST":
+                        reply: Final = StartupReply()
+                        scope[_STARTUP_REPLY] = reply
+                        try:
+                            await target_manager.handle_request(scope, receive, local_send)
+                        except BaseException:
+                            reply.finish(sent=False)
+                            raise
+                        reply.finish(sent=True)
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 

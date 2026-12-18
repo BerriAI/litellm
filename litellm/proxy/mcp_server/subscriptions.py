@@ -91,9 +91,12 @@ class SubscriptionAuthorization:
         caller: Final = context.user_api_key_auth
         return (caller.user_id, caller.team_id, caller.org_id, caller.end_user_id) if caller is not None else None
 
+    def matches(self, context: OperationContext) -> bool:
+        return self._caller(context) == self._identity and self._owner(context) == self.owner
+
     async def __call__(self) -> OperationContext:
         fresh: Final = await self._refresh()
-        if self._caller(fresh) != self._identity or self._owner(fresh) != self.owner:
+        if not self.matches(fresh):
             raise HTTPException(status_code=403, detail="Subscription caller changed")
         return fresh
 
@@ -495,10 +498,10 @@ class StartupCatalog:
         self._armed = False
         self._reconciled = asyncio.Event()
 
-    def begin_reply(self) -> StartupReply | None:
+    def begin_reply(self, reply: StartupReply | None = None) -> StartupReply | None:
         if self._armed or self._reply is not None:
             return None
-        self._reply = StartupReply()
+        self._reply = reply or StartupReply()
         return self._reply
 
     async def announce(self, bus: _ListenerBus, changed: tuple[ServerEvent, ...]) -> None:
@@ -604,6 +607,38 @@ def _catalog_events(notifications: SubscriptionFilter) -> tuple[ServerEvent, ...
     )
 
 
+def _target_identity(targets: tuple[SubscriptionTarget, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((configuration_identity(item.server), item.credential) for item in targets)
+
+
+def _aggregate(context: OperationContext) -> bool:
+    caller: Final = context.user_api_key_auth
+    return (
+        not context.mcp_proxy_mode
+        and not context.mcp_servers
+        and not getattr(getattr(caller, "object_permission", None), "mcp_tool_search_enabled", False)
+    )
+
+
+class _Initialization:
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+        self.selected = asyncio.Event()
+        self.startup: StartupCatalog | None = None
+        self.identity: tuple[tuple[str, str], ...] = ()
+
+    def select(self, startup: StartupCatalog, targets: tuple[SubscriptionTarget, ...]) -> None:
+        self.identity = _target_identity(targets)
+        self.startup = startup
+        self.selected.set()
+
+    def finish(self) -> None:
+        self.ready.set()
+        self.selected.set()
+        self.identity = ()
+        self.startup = None
+
+
 @dataclass
 class LegacySubscriptionSession:
     group: TaskGroup
@@ -627,7 +662,7 @@ class GatewaySubscriptions:
         self._owners: tuple[str, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
         self._legacy_started = asyncio.Event()
-        self._initializing: Mapping[int, asyncio.Event] = {}
+        self._initializing: Mapping[int, _Initialization] = {}
 
     async def listen(
         self,
@@ -663,12 +698,12 @@ class GatewaySubscriptions:
         if key in self._initializing:
             yield False
             return
-        ready: Final = asyncio.Event()
+        ready: Final = _Initialization()
         self._initializing = {**self._initializing, key: ready}
         try:
             yield True
         finally:
-            ready.set()
+            ready.finish()
             self._initializing = {
                 registered: event for registered, event in self._initializing.items() if registered != key
             }
@@ -676,7 +711,33 @@ class GatewaySubscriptions:
     async def wait_initialized(self, ctx: ServerRequestContext) -> None:
         ready: Final = self._initializing.get(id(ctx.session.client_params))
         if ready is not None:
-            await ready.wait()
+            await ready.ready.wait()
+
+    async def first_page(
+        self, ctx: ServerRequestContext, context: OperationContext, reply: StartupReply
+    ) -> StartupReply | None:
+        key: Final = id(ctx.session.client_params)
+        state: Final = self._initializing.get(key)
+        if state is None or state.ready.is_set():
+            return None
+        await state.selected.wait()
+        session: Final = self._legacy.get(key)
+        startup: Final = state.startup
+        if startup is None or session is None:
+            await state.ready.wait()
+            return None
+        if _aggregate(context) and session.authorization.matches(context):
+            try:
+                current: Final = await self._resolve_targets(context)
+            except Exception:  # noqa: BLE001  # leave errors to the original list operation
+                await state.ready.wait()
+                return None
+            if not state.ready.is_set() and state.identity == _target_identity(current):
+                selected: Final = startup.begin_reply(reply)
+                if selected is not None:
+                    return selected
+        await state.ready.wait()
+        return None
 
     async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
         return bool(await self._resolve_targets(await authorization()))
@@ -702,7 +763,7 @@ class GatewaySubscriptions:
                     startup,
                 )
                 if (ready := self._initializing.get(key)) is not None:
-                    ready.set()
+                    ready.finish()
                 await anyio.sleep_forever()
             finally:
                 self._legacy = {registered: state for registered, state in self._legacy.items() if registered != key}
@@ -772,7 +833,7 @@ class GatewaySubscriptions:
         authorize: Callable[[], Awaitable[OperationContext]],
         admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
         ready: Callable[[SubscriptionFilter], None] | None = None,
-        startup: StartupCatalog | None = None,
+        candidate: StartupCatalog | None = None,
     ) -> SubscriptionsListenResult:
         context: Final = await authorize()
         resolve: Final = (
@@ -782,15 +843,16 @@ class GatewaySubscriptions:
         )
         targets: Final = await resolve(context)
         _validate_targets(targets, params.notifications)
+        startup: Final = candidate if candidate is not None and len(targets) > 1 and _aggregate(context) else None
+        if startup is not None and (state := self._initializing.get(id(ctx.session.client_params))) is not None:
+            state.select(startup, targets)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
         async def check() -> OperationContext:
             fresh: Final = await authorize()
             current: Final = await resolve(fresh)
-            if tuple((configuration_identity(item.server), item.credential) for item in current) != tuple(
-                (configuration_identity(item.server), item.credential) for item in targets
-            ):
+            if _target_identity(current) != _target_identity(targets):
                 raise MCPError(code=-32001, message="Subscription authorization or upstream configuration changed")
             return fresh
 

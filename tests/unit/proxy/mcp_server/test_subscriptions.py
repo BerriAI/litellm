@@ -788,3 +788,47 @@ async def test_startup_compares_the_committed_first_page_and_only_announces_afte
         assert startup.begin_reply() is None
     finally:
         unsubscribe()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["aggregate", "single", "scoped", "different-user", "proxy"])
+async def test_only_the_first_matching_aggregate_page_can_pass_a_blocked_listener(
+    monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    from dataclasses import replace
+
+    import anyio
+
+    peers: Final = StartupPeers(2)
+    initial: Final = startup_catalog(monkeypatch, peers, 1 if scope == "single" else 2)
+
+    async def authorize() -> OperationContext:
+        return initial
+
+    request: Final = {
+        "aggregate": initial,
+        "single": initial,
+        "scoped": replace(initial, mcp_servers=("p0",)),
+        "proxy": replace(initial, mcp_proxy_mode=True),
+        "different-user": replace(initial, _caller=UserAPIKeyAuth(user_id="bob")),
+    }[scope]
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = object()
+    ctx: Final = context(session, "2025-11-25")
+    service: Final = subscriptions.GatewaySubscriptions()
+    auth: Final = subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice")
+    async with service.initializing(ctx), anyio.create_task_group() as group:
+        group.start_soon(service.legacy_session, ctx, auth, subscriptions.StartupCatalog())
+        with anyio.fail_after(10):
+            await peers.arrived.wait()
+            if scope == "aggregate":
+                reply: Final = await service.first_page(ctx, request, subscriptions.StartupReply())
+                assert reply is not None
+                reply.finish(sent=True)
+            blocked: Final = asyncio.create_task(service.first_page(ctx, request, subscriptions.StartupReply()))
+            await anyio.lowlevel.checkpoint()
+            assert not blocked.done()
+            peers.release.set()
+            assert await blocked is None
+            await service.wait_initialized(ctx)
+        group.cancel_scope.cancel()
