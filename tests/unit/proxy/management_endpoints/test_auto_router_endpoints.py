@@ -4381,3 +4381,12 @@ class TestShadowEvalRubricResults:
         detail = (await get_shadow_eval_job("job-1", VIEWER)).model_dump()
 
         assert "rubric" not in detail and "rubric_version" not in detail
+
+
+def test_emissary_router_is_a_configured_pre_routing_strategy() -> None:
+    registry: Final = {"emissary": {"emissary-coding": object()}}
+    llm_router: Final = MagicMock()
+    llm_router.registry.return_value.plugins.side_effect = lambda kind: registry.get(kind, {})
+
+    assert auto_router_endpoints._is_configured_pre_routing_strategy(llm_router, "emissary-coding")
+    assert not auto_router_endpoints._is_configured_pre_routing_strategy(llm_router, "other")
