@@ -87,6 +87,8 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_pricing_provider,
     bedrock_arn_without_rates,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
@@ -696,6 +698,38 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **carried_output,
     }
     return priced
+
+
+def batch_pricing_model_info(
+    model_id: str | None,
+    deployment_model: str | None,
+    base_model: object = None,
+    custom_llm_provider: str | None = None,
+) -> ModelInfo | None:
+    """``deployment_pricing_model_info``, or the cost map row of the ``base_model`` a deployment with no price of its
+    own names, so a batch bills the same model its other calls do. ``base_model`` is the one set in the deployment's
+    ``litellm_params``, which wins over the ``model_info`` one the router registered"""
+    declared: Final = deployment_pricing_model_info(model_id=model_id, deployment_model=deployment_model)
+    if declared is not None or model_id is None:
+        return declared
+    registered: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    priced_base_model: Final = base_model_for_pricing(base_model) or base_model_for_pricing(
+        registered.get("base_model")
+    )
+    if priced_base_model is None:
+        return None
+    try:
+        provider: Final = (
+            litellm.get_llm_provider(model=deployment_model, custom_llm_provider=custom_llm_provider)[1]
+            if deployment_model
+            else custom_llm_provider
+        )
+        return litellm.get_model_info(
+            model=priced_base_model,
+            custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
+        )
+    except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
+        return _published_pricing(priced_base_model)
 
 
 def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
@@ -1940,10 +1974,12 @@ class Logging(LiteLLMLoggingBaseClass):
         return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
 
     def get_router_deployment_model_info(self) -> ModelInfo | None:
-        """See deployment_pricing_model_info; None means fall back to the global cost map."""
-        return deployment_pricing_model_info(
+        """See batch_pricing_model_info; None means fall back to the global cost map."""
+        return batch_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+            base_model=get_base_model_from_metadata(self.model_call_details),
+            custom_llm_provider=_text(self.model_call_details.get("custom_llm_provider")),
         )
 
     def record_recovered_provider_errors(
