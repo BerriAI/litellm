@@ -10,7 +10,8 @@ Auth: Bearer token (litellm_params.api_key, BEDROCK_MANTLE_API_KEY, or the
       BedrockMantleAuthMixin in common_utils.
 """
 
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -26,11 +27,13 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock_mantle.common_utils import (
     BEDROCK_MANTLE_DEFAULT_REGION,
     BedrockMantleAuthMixin,
+    cap_schema_max_length_mantle_accepts,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
     mantle_url_region,
     resolve_mantle_region,
     with_values_gemma_4_accepts,
+    with_values_mantle_max_length_accepts,
 )
 from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
 from litellm.llms.openai.chat.gpt_reasoning_transformation import get_effort_level, is_gpt_reasoning_series_name
@@ -108,19 +111,33 @@ _CHAT_SCHEMA_PATHS: Final = MappingProxyType(
 )
 
 
-def _chat_entry_gemma_4_accepts(entry: object, path: tuple[str, ...]) -> object:
+def _chat_entry_with_schema_sanitizer(
+    entry: object,
+    path: tuple[str, ...],
+    sanitize: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> object:
+    original: Final[object] = entry
     if not isinstance(entry, dict):
         return entry
-    return with_sanitized_schema_at(_JSON_OBJECT.validate_python(entry), path, drop_schema_keywords_gemma_4_rejects)
+    validated: Final = _JSON_OBJECT.validate_python(entry)
+    sanitized: Final = with_sanitized_schema_at(validated, path, sanitize)
+    return original if sanitized is validated else sanitized
 
 
-def _chat_value_gemma_4_accepts(key: str, value: object) -> object:
+def _chat_value_with_schema_sanitizer(
+    key: str,
+    value: object,
+    sanitize: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> object:
+    original: Final[object] = value
     path: Final = _CHAT_SCHEMA_PATHS.get(key)
     if path is None:
         return value
     if isinstance(value, list):
-        return [_chat_entry_gemma_4_accepts(entry, path) for entry in _JSON_ARRAY.validate_python(value)]
-    return _chat_entry_gemma_4_accepts(value, path)
+        entries: Final = _JSON_ARRAY.validate_python(value)
+        sanitized: Final = [_chat_entry_with_schema_sanitizer(entry, path, sanitize) for entry in entries]
+        return original if all(new is old for new, old in zip(sanitized, entries, strict=True)) else sanitized
+    return _chat_entry_with_schema_sanitizer(value, path, sanitize)
 
 
 def _chat_request_region(litellm_params: Mapping[str, object]) -> str:
@@ -133,11 +150,16 @@ def _chat_request_region(litellm_params: Mapping[str, object]) -> str:
 def _with_schemas_model_accepts(
     params: Mapping[str, object], model: str, litellm_params: Mapping[str, object]
 ) -> Mapping[str, object]:
+    capped: Final = with_values_mantle_max_length_accepts(
+        params, model, partial(_chat_value_with_schema_sanitizer, sanitize=cap_schema_max_length_mantle_accepts)
+    )
     if mantle_supports_all_json_schema_keywords(
         model, _chat_request_region(litellm_params), litellm_params, model_cost_table.published()
     ):
-        return params
-    return with_values_gemma_4_accepts(params, model, _chat_value_gemma_4_accepts)
+        return capped
+    return with_values_gemma_4_accepts(
+        capped, model, partial(_chat_value_with_schema_sanitizer, sanitize=drop_schema_keywords_gemma_4_rejects)
+    )
 
 
 class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):

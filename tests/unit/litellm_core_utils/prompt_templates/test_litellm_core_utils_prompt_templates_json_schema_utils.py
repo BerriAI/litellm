@@ -1023,3 +1023,91 @@ class TestWithSanitizedSchemaAt:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
 
         assert with_sanitized_schema_at(container, ("json_schema", "schema"), self._drop) is container
+
+
+def _max_length_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string", "maxLength": 20000},
+            "maxLength": {"type": "string", "maxLength": 50000},
+            "bounded": {"type": "string", "maxLength": 10000},
+            "items_dict": {"type": "array", "items": {"type": "string", "maxLength": 15000}},
+            "items_tuple": {
+                "type": "array",
+                "items": [{"type": "string", "maxLength": 10001}, {"type": "string", "maxLength": 250}],
+            },
+            "union": {"anyOf": [{"type": "string", "maxLength": 30000.0}, {"type": "null"}]},
+            "nested": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "maxLength": 40000},
+                "default": {"maxLength": 99999},
+                "examples": [{"maxLength": 88888}],
+                "const": {"maxLength": 77777},
+            },
+            "negated": {"not": {"type": "string", "maxLength": 12000}},
+        },
+        "$defs": {"maxLength": {"type": "string", "maxLength": 25000}},
+        "definitions": {"Legacy": {"type": "string", "maxLength": 10500}},
+        "patternProperties": {"^s_": {"type": "string", "maxLength": 11000}},
+        "components": {
+            "schemas": {"Shared": {"type": "string", "maxLength": 60000}},
+            "parameters": {"p": {"schema": {"type": "string", "maxLength": 60000}}},
+        },
+    }
+
+
+class TestCapSchemaKeywordMax:
+    def test_caps_values_above_maximum_across_schema_positions_and_keeps_names_and_data(self) -> None:
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keyword_max
+
+        schema: Final = _max_length_schema()
+
+        result: Final = cap_schema_keyword_max(schema, "maxLength", 10_000)
+
+        assert result == {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "maxLength": 10_000},
+                "maxLength": {"type": "string", "maxLength": 10_000},
+                "bounded": {"type": "string", "maxLength": 10_000},
+                "items_dict": {"type": "array", "items": {"type": "string", "maxLength": 10_000}},
+                "items_tuple": {
+                    "type": "array",
+                    "items": [{"type": "string", "maxLength": 10_000}, {"type": "string", "maxLength": 250}],
+                },
+                "union": {"anyOf": [{"type": "string", "maxLength": 10_000}, {"type": "null"}]},
+                "nested": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string", "maxLength": 10_000},
+                    "default": {"maxLength": 99999},
+                    "examples": [{"maxLength": 88888}],
+                    "const": {"maxLength": 77777},
+                },
+                "negated": {"not": {"type": "string", "maxLength": 10_000}},
+            },
+            "$defs": {"maxLength": {"type": "string", "maxLength": 10_000}},
+            "definitions": {"Legacy": {"type": "string", "maxLength": 10_000}},
+            "patternProperties": {"^s_": {"type": "string", "maxLength": 10_000}},
+            "components": {
+                "schemas": {"Shared": {"type": "string", "maxLength": 10_000}},
+                "parameters": {"p": {"schema": {"type": "string", "maxLength": 60000}}},
+            },
+        }
+        assert schema == _max_length_schema()
+
+    def test_returns_same_object_when_no_numeric_constraint_exceeds_maximum(self) -> None:
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keyword_max
+
+        schema: Final = {
+            "type": "object",
+            "properties": {
+                "maxLength": {"type": "string", "maxLength": 10_000},
+                "flag": {"type": "boolean", "maxLength": True},
+                "data": {"type": "object", "default": {"maxLength": 99999}},
+            },
+            "$defs": {"maxLength": {"type": "string", "maxLength": 500}},
+            "components": {"schemas": {"maxLength": {"type": "string", "maxLength": 10_000}}},
+        }
+
+        assert cap_schema_keyword_max(schema, "maxLength", 10_000) is schema

@@ -40,10 +40,12 @@ from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import (
     MANTLE_HOST_RE,
     BedrockMantleAuthMixin,
+    cap_schema_max_length_mantle_accepts,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
     mantle_url_region,
     with_values_gemma_4_accepts,
+    with_values_mantle_max_length_accepts,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
@@ -330,21 +332,34 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     def _with_schemas_model_accepts(
         cls, params: Mapping[str, object], model: str, litellm_params: GenericLiteLLMParams
     ) -> Mapping[str, object]:
+        capped: Final = with_values_mantle_max_length_accepts(
+            params, model, partial(cls._value_with_schema_sanitizer, sanitize=cap_schema_max_length_mantle_accepts)
+        )
         region: Final = cls._resolve_region(
             {"aws_region_name": litellm_params.aws_region_name, "api_base": litellm_params.api_base}
         )
         if mantle_supports_all_json_schema_keywords(model, region, litellm_params, model_cost_table.published()):
-            return params
-        return with_values_gemma_4_accepts(params, model, cls._value_gemma_4_accepts)
+            return capped
+        return with_values_gemma_4_accepts(
+            capped, model, partial(cls._value_with_schema_sanitizer, sanitize=drop_schema_keywords_gemma_4_rejects)
+        )
 
     @classmethod
-    def _value_gemma_4_accepts(cls, key: str, value: object) -> object:
+    def _value_with_schema_sanitizer(
+        cls,
+        key: str,
+        value: object,
+        sanitize: Callable[[Mapping[str, object]], Mapping[str, object]],
+    ) -> object:
+        original: Final[object] = value
         if key == "tools" and isinstance(value, list):
-            return cls._sanitized_tools(_JSON_ARRAY.validate_python(value), drop_schema_keywords_gemma_4_rejects)
+            entries: Final = _JSON_ARRAY.validate_python(value)
+            sanitized: Final = cls._sanitized_tools(entries, sanitize)
+            return original if sanitized is entries else sanitized
         if key == "text" and isinstance(value, dict):
-            return with_sanitized_schema_at(
-                _JSON_OBJECT.validate_python(value), ("format", "schema"), drop_schema_keywords_gemma_4_rejects
-            )
+            validated: Final = _JSON_OBJECT.validate_python(value)
+            sanitized_text: Final = with_sanitized_schema_at(validated, ("format", "schema"), sanitize)
+            return original if sanitized_text is validated else sanitized_text
         return value
 
     @classmethod

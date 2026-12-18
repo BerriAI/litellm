@@ -390,6 +390,50 @@ def drop_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str])
     return _schema_without_keywords(schema, keywords, drop_referencing_nots=True)
 
 
+def cap_schema_keyword_max(schema: Mapping[str, object], keyword: str, maximum: int) -> Mapping[str, object]:
+    """Clamp numeric ``keyword`` constraints above ``maximum`` down to ``maximum`` in every schema position.
+
+    Only schema positions are walked, as in :func:`drop_schema_keywords`, so a property or
+    ``$defs`` entry named like ``keyword`` stays, and keys inside ``default``, ``examples`` or
+    ``const`` data stay untouched. Booleans and values at or below ``maximum`` are preserved,
+    the input is never mutated, and the same object comes back when nothing exceeded ``maximum``.
+    """
+    rebuild: Final = partial(
+        _schema_rebuilt,
+        rewrite=partial(_node_with_capped_keyword, keyword=keyword, maximum=maximum),
+        subschemas=_subschemas,
+    )
+    return _with_component_schemas_rebuilt(rebuild(schema), rebuild)
+
+
+def _node_with_capped_keyword(
+    node: Mapping[str, object],
+    rebuilt: Mapping[int, Mapping[str, object]],
+    keyword: str,
+    maximum: int,
+) -> Mapping[str, object]:
+    kept: Final = {
+        key: _capped_or_rebuilt_keyword_value(key, value, rebuilt, keyword, maximum) for key, value in node.items()
+    }
+    return node if all(kept[key] is node[key] for key in kept) else kept
+
+
+def _exceeds_numeric_max(value: object, maximum: int) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > maximum
+
+
+def _capped_or_rebuilt_keyword_value(
+    key: str,
+    value: object,
+    rebuilt: Mapping[int, Mapping[str, object]],
+    keyword: str,
+    maximum: int,
+) -> object:
+    if key == keyword and _exceeds_numeric_max(value, maximum):
+        return maximum
+    return _keyword_value_rebuilt(key, value, rebuilt, _rejects_no_regex)
+
+
 def _schema_without_keywords(
     schema: Mapping[str, object], keywords: frozenset[str], drop_referencing_nots: bool
 ) -> Mapping[str, object]:
