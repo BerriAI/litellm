@@ -201,12 +201,13 @@ def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class() 
     assert not isinstance(mapped, litellm.Timeout)
 
 
-def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class() -> None:
+@pytest.mark.parametrize("content_type", ["text/event-stream; charset=utf-8", "text/plain"])
+def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class(content_type: str) -> None:
     content: Final = (
         b"event: response.output_text.delta\n"
         b'data: {"delta":"Rate limit reached. Request timed out. Overloaded. Invalid API Key"}\n\n'
     )
-    reply: Final = _reply(200, content, "text/event-stream; charset=utf-8")
+    reply: Final = _reply(200, content, content_type)
     message: Final = unparseable_response_message(reply, "no completed event in the stream")
 
     mapped: Final = _mapped(message)
@@ -291,3 +292,13 @@ def test_a_validation_error_without_reply_content_keeps_each_problem_but_not_the
     ]
     assert _REPLY_TEXT not in str(hidden)
     assert _REPLY_TEXT not in repr(hidden.errors())
+
+
+def test_a_text_page_labeled_as_an_event_stream_keeps_the_error_class_its_wording_implies() -> None:
+    content: Final = f"Request timed out. {_REPLY_TEXT}".encode()
+    reply: Final = _reply(200, content, "text/event-stream")
+
+    mapped: Final = _mapped(unparseable_response_message(reply, _json_decode_error(content)))
+
+    assert isinstance(mapped, litellm.Timeout)
+    assert _REPLY_TEXT not in str(mapped)

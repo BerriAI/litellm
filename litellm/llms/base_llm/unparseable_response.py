@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.error_wording import (
 
 _FIELD_NAME: Final = re.compile(r"[A-Za-z_][\w\-\[\],]{0,63}")
 _MAX_LISTED_PROBLEMS: Final = 5
+_EVENT_STREAM_LINE: Final = re.compile(r"^(?:event|data):", re.MULTILINE)
 _TEXT_PAGE_NOTES: Final = (
     (mentions_rate_limit, "; the reply text reads as a rate limit"),
     (mentions_context_window_exceeded, "; the reply text says the input is longer than the model's context length"),
@@ -129,7 +130,7 @@ def reply_wording_note(reply: object) -> str:
     error: Final = _provider_error(reply)
     if error is not None:
         return f"; the reply holds the provider's error {json.dumps(error, ensure_ascii=False)}"
-    if not isinstance(reply, str) or reply.lstrip().startswith(("{", "[")):
+    if not isinstance(reply, str) or reply.lstrip().startswith(("{", "[")) or _EVENT_STREAM_LINE.search(reply):
         return ""
     return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(reply))
 
@@ -137,9 +138,9 @@ def reply_wording_note(reply: object) -> str:
 def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:
     if response.is_error:
         return response.text
-    content_types: Final = response.headers.get_list("content-type")
-    details: Final = ", ".join((*content_types, f"{len(response.content)} bytes"))
+    details: Final = ", ".join((*response.headers.get_list("content-type"), f"{len(response.content)} bytes"))
     reason_text: Final = reason if isinstance(reason, str) else parse_failure_reason(reason)
-    is_event_stream: Final = any(value.lower().startswith("text/event-stream") for value in content_types)
-    note: Final = "" if is_event_stream else reply_wording_note(response.text)
-    return f"The provider's {response.status_code} response could not be parsed ({details}): {reason_text}{note}"
+    return (
+        f"The provider's {response.status_code} response could not be parsed ({details}): "
+        f"{reason_text}{reply_wording_note(response.text)}"
+    )
