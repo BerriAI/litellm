@@ -89,6 +89,7 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
+    CLIENT_TOOL_SEARCH_FUNCTION_NAME,
     AllMessageValues,
     ChatCompletionAssistantToolCall,
     ChatCompletionToolCallFunctionChunk,
@@ -2302,6 +2303,7 @@ def _is_tool_search_tool(tool: object) -> bool:
     return (
         string_field(tool, "type") in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
         or string_field(tool, "name") in ANTHROPIC_TOOL_SEARCH_TOOL_NAMES
+        or string_field(tool, "name") == CLIENT_TOOL_SEARCH_FUNCTION_NAME
     )
 
 

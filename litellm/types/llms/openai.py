@@ -1267,6 +1267,8 @@ class OpenAIToolSearchToolParam(TypedDict, total=False):
     execution: ReadOnly[str]
 
 
+CLIENT_TOOL_SEARCH_FUNCTION_NAME: Final = "tool_search"
+
 ALL_RESPONSES_API_TOOL_PARAMS = ToolParam | ComputerToolParam | ShellToolParam | OpenAIToolSearchToolParam
 
 

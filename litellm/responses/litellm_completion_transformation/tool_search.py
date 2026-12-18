@@ -7,7 +7,12 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import is_anthropic_tool_search_use
 from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_TOOL_TYPES, AnthropicToolSearchToolRegex
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS, OpenAIToolSearchToolParam, ResponseInputParam
+from litellm.types.llms.openai import (
+    ALL_RESPONSES_API_TOOL_PARAMS,
+    CLIENT_TOOL_SEARCH_FUNCTION_NAME,
+    OpenAIToolSearchToolParam,
+    ResponseInputParam,
+)
 from litellm.types.responses.main import OutputToolSearchCall
 from litellm.types.utils import LlmProviders, Message
 
@@ -55,7 +60,6 @@ __all__ = [
 
 ANTHROPIC_TOOL_SEARCH_TOOL_TYPE: Final = "tool_search_tool_regex_20251119"
 ANTHROPIC_TOOL_SEARCH_TOOL_NAME: Final = "tool_search_tool_regex"
-CLIENT_TOOL_SEARCH_FUNCTION_NAME: Final = "tool_search"
 ToolSearchCallStatus: TypeAlias = Literal["in_progress", "completed", "incomplete"]
 ToolSearchExecution: TypeAlias = Literal["server", "client"]
 

@@ -2112,6 +2112,24 @@ async def test_previous_response_id_keeps_a_stored_search_and_offers_its_search_
     assert body["tools"][0] == {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
 
 
+@pytest.mark.asyncio
+async def test_previous_response_id_adds_no_claude_search_tool_when_the_follow_up_offers_a_client_tool_search() -> None:
+    anthropic: Final = _RecordingRawAnthropicMessages()
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_STATELESS_SEARCH_TURN])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="And in Osaka?",
+            tools=[_CODEX_TOOL_SEARCH, loaded_weather_tool],
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        )
+
+    assert [tool["name"] for tool in json.loads(anthropic.body)["tools"]] == ["tool_search", "get_weather"]
+
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
