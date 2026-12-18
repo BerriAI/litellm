@@ -248,18 +248,6 @@ def test_fips_mode_refuses_to_start_with_a_salt_key_under_112_bits(
 
 
 @pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
-@pytest.mark.parametrize("master_key", _SHORT_SALT_KEYS, ids=_SHORT_SALT_KEY_IDS)
-def test_fips_mode_refuses_to_start_with_a_master_key_under_112_bits(
-    monkeypatch: pytest.MonkeyPatch, master_key: str
-) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
-    monkeypatch.setenv("LITELLM_MASTER_KEY", master_key)
-    with pytest.raises(FipsModeError, match="LITELLM_MASTER_KEY is too short"):
-        enforce_fips_mode()
-    assert fips_mode_active() is False
-
-
-@pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
 def test_fips_mode_refuses_to_start_without_a_salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     with pytest.raises(FipsModeError) as refused:

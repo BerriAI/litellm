@@ -491,23 +491,35 @@ def test_bearer_tokens_open_only_in_the_fips_mode_that_minted_them(
     assert decrypt_bearer_token(standard, prefix="kind_a_") == "session"
 
 
-def test_session_token_uses_master_key_and_rejects_salt_key_forgeries(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "master_key_value",
+    ["separate-master-key-for-sessions", "master-" + "a" * 64],
+    ids=["short-master-key", "over-64-byte-master-key"],
+)
+def test_session_token_uses_master_key_and_rejects_salt_key_forgeries(
+    monkeypatch: pytest.MonkeyPatch, master_key_value: str
+) -> None:
     import hashlib
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "separate-salt-key-for-at-rest-db")
-    monkeypatch.setattr(proxy_server, "master_key", "separate-master-key-for-sessions")
+    monkeypatch.setattr(proxy_server, "master_key", master_key_value)
 
     minted: Final = encrypt_session_token("admin-session", prefix="litellm_login_")
     salt_forged: Final = encrypt_bearer_token("admin-session", prefix="litellm_login_")
-    raw_master_hash: Final = hashlib.sha256(b"separate-master-key-for-sessions").digest()
+    raw_master_hash: Final = hashlib.sha256(master_key_value.encode("utf-8")).digest()
+    hmac_from_hash: Final = hmac.new(raw_master_hash, b"litellm-session-token:v1", hashlib.sha256).digest()
     nonce: Final = os.urandom(12)
     hash_forged: Final = "litellm_login_" + base64.urlsafe_b64encode(
         nonce + AESGCM(raw_master_hash).encrypt(nonce, b"admin-session", b"litellm_login_")
+    ).decode("ascii").rstrip("=")
+    hmac_hash_forged: Final = "litellm_login_" + base64.urlsafe_b64encode(
+        nonce + AESGCM(hmac_from_hash).encrypt(nonce, b"admin-session", b"litellm_login_")
     ).decode("ascii").rstrip("=")
 
     assert decrypt_session_token(minted, prefix="litellm_login_") == "admin-session"
     assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
     assert decrypt_session_token(hash_forged, prefix="litellm_login_") is None
+    assert decrypt_session_token(hmac_hash_forged, prefix="litellm_login_") is None
     assert decrypt_bearer_token(minted, prefix="litellm_login_") is None
 
 

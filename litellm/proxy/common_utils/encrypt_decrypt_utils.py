@@ -277,7 +277,7 @@ def _derive_key(signing_key: str, *, domain: bytes | None = None) -> bytes:
     import hmac
 
     if domain is not None:
-        return hmac.new(signing_key.encode("utf-8"), domain, hashlib.sha256).digest()
+        return hmac.new(domain, signing_key.encode("utf-8"), hashlib.sha256).digest()
     return hashlib.sha256(signing_key.encode()).digest()
 
 

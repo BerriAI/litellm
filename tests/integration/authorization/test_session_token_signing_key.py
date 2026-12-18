@@ -8,7 +8,6 @@ import os
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Final
 
 import httpx
@@ -46,7 +45,7 @@ def _open_token_offline(token: str, key: str, *, domain: bytes | None = None) ->
     encoded: Final = token.removeprefix(SESSION_TOKEN_PREFIX)
     sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
     derived: Final = (
-        hmac.new(key.encode("utf-8"), domain, hashlib.sha256).digest()
+        hmac.new(domain, key.encode("utf-8"), hashlib.sha256).digest()
         if domain is not None
         else hashlib.sha256(key.encode("utf-8")).digest()
     )
@@ -90,15 +89,15 @@ def test_salt_key_forged_session_token_is_rejected_on_admin_and_llm_routes(
         _seal_token_offline(forged_payload, session_key_proxy.salt_key),
         _seal_token_offline(forged_payload, session_key_proxy.master_key),
     ):
-        headers = {"Authorization": f"Bearer {forged}"}
+        headers: Final = {"Authorization": f"Bearer {forged}"}
 
-        key_gen = client.post("/key/generate", json={"max_budget": 100}, headers=headers)
+        key_gen: Final = client.post("/key/generate", json={"max_budget": 100}, headers=headers)
         assert key_gen.status_code == 401, key_gen.text
 
-        key_info = client.get("/key/info", headers=headers)
+        key_info: Final = client.get("/key/info", headers=headers)
         assert key_info.status_code == 401, key_info.text
 
-        models = client.get("/v1/models", headers=headers)
+        models: Final = client.get("/v1/models", headers=headers)
         assert models.status_code == 401, models.text
 
 

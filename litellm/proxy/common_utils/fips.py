@@ -87,12 +87,6 @@ def fips_mode_refusal() -> str | None:
             f"{SALT_KEY_ENV_VAR} is too short for this FIPS build of LiteLLM. fips_mode derives its encryption keys "
             f"from it, so it must be {KEY_DERIVATION_KEY_RULE}. Set {_NEW_SALT_KEY}."
         )
-    master_key: Final = os.getenv("LITELLM_MASTER_KEY")
-    if master_key is not None and key_derivation_key(master_key) is None:
-        return (
-            f"LITELLM_MASTER_KEY is too short for this FIPS build of LiteLLM. fips_mode derives session token "
-            f"encryption keys from it, so it must be {KEY_DERIVATION_KEY_RULE}."
-        )
     return None
 
 
