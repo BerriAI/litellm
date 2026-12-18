@@ -945,7 +945,10 @@ async def inject_mcp_jwt_headers_for_upstream(
     if signer is None or user_api_key_dict is None:
         return merged
 
-    from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
+    from litellm.proxy.litellm_pre_call_utils import (
+        add_guardrails_from_auth_metadata,
+        add_guardrails_from_policy_engine,
+    )
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
@@ -960,6 +963,7 @@ async def inject_mcp_jwt_headers_for_upstream(
     }
     with contextlib.suppress(HTTPException):
         add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
+    await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
     if not signer.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
         data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
     ):

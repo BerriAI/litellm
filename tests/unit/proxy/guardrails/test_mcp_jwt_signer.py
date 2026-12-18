@@ -1414,6 +1414,40 @@ async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attachment", "signed"),
+    [
+        pytest.param({"policy": "sign-mcp", "scope": "*"}, True, id="policy-attached-globally"),
+        pytest.param({"policy": "sign-mcp", "teams": ["another-team"]}, False, id="policy-attached-to-another-team"),
+    ],
+)
+async def test_inject_mcp_jwt_signs_tools_list_for_a_signer_enabled_by_an_attached_policy(
+    monkeypatch: pytest.MonkeyPatch, attachment: dict[str, object], signed: bool
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    _make_signer(default_on=False)
+    get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["test-jwt-signer"]}}})
+    get_attachment_registry().load_attachments([attachment])
+    try:
+        headers: Final = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_alias="docs-team"),
+            for_list_tools=True,
+        )
+    finally:
+        get_policy_registry().clear()
+        get_attachment_registry().clear()
+
+    assert ("Authorization" in headers) is signed, headers.keys()
+
+
+@pytest.mark.asyncio
 async def test_inject_mcp_jwt_signs_for_tool_call_path():
     """for_list_tools=False with a tool name signs a call_mcp_tool JWT."""
     from litellm.proxy._types import UserAPIKeyAuth
