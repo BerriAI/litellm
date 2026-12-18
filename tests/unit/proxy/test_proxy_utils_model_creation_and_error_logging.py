@@ -521,6 +521,19 @@ async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_mes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_logging_object", [False, True], ids=["rejected_before_setup", "rejected_after_setup"])
+async def test_proxy_only_error_log_of_a_systemone_request_leaves_out_a_field_systemone_does_not_take(
+    with_logging_object: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    details: Final = await _rejected_request_log(
+        "/v1/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "input": "STRAY-CANARY"}, with_logging_object, monkeypatch
+    )
+
+    (message,) = details["messages"]
+    assert json.loads(message["content"]) == _SYSTEMONE_REQUEST
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_logging_object", [False, True], ids=["rejected_before_setup", "rejected_after_setup"])
 @pytest.mark.parametrize(
     ("route", "call_type", "caller_fields"),
     [

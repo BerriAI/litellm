@@ -214,9 +214,9 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
         response: Final = (
-            _GeminiResponse.model_validate(payload)
-            if request.google_request is None
-            else _GOOGLE_ROUTE_RESPONSE.validate_python(payload)
+            _GOOGLE_ROUTE_RESPONSE.validate_python(payload)
+            if request.google_route
+            else _GeminiResponse.model_validate(payload)
         )
         usage: Final = response.usage
         return parse_systemone_response(

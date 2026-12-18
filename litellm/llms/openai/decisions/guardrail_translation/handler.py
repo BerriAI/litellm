@@ -5,7 +5,12 @@ from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 
-from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
+from litellm.decisions.google_format import (
+    GOOGLE_REQUEST_KEY,
+    GoogleDecisionsCarry,
+    google_carry,
+    unchanged_google_carry,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -234,7 +239,7 @@ class DecisionsHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
-        carried: Final = google_carry(data.get(GOOGLE_REQUEST_KEY))
+        carried: Final = unchanged_google_carry(data)
         scan: Final = (
             _google_scan(carried)
             if carried is not None

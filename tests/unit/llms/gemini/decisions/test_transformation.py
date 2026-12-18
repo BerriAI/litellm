@@ -264,10 +264,11 @@ _BLOCKED_PROMPT: Final[Mapping[str, object]] = {
 }
 
 
+@pytest.mark.parametrize("google_request", (_GOOGLE_REQUEST, None), ids=("sent_as_is", "translated"))
 def test_a_blocked_google_request_returns_its_prompt_feedback_and_bills_its_input(
-    request_ir: DecisionsIRRequest,
+    request_ir: DecisionsIRRequest, google_request: Mapping[str, object] | None
 ) -> None:
-    google_request_ir: Final = replace(request_ir, google_request=_GOOGLE_REQUEST)
+    google_request_ir: Final = replace(request_ir, google_request=google_request, google_route=True)
     response: Final = GeminiDecisionsConfig().transform_decisions_response(
         "gemini-decision-2", "gemini", httpx.Response(200, json=_BLOCKED_PROMPT), google_request_ir
     )

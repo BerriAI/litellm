@@ -14,7 +14,7 @@ from typing_extensions import assert_never
 import litellm
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
-from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, google_carry
+from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -314,9 +314,9 @@ def _google_request(
     sent: RequestFields,
     provider_config: BaseDecisionsConfig,
     sends_caller_request: bool,
+    carried: GoogleDecisionsCarry | None,
     kwargs: Mapping[str, object],
 ) -> Mapping[str, object] | _UnsentGoogleFields | None:
-    carried: Final = google_carry(kwargs.get(GOOGLE_REQUEST_KEY))
     if carried is None or not isinstance(sent, SystemOneRequestFields):
         return None
     if (
@@ -917,7 +917,10 @@ def prepare_call(
             model=model,
             llm_provider=provider,
         )
-    google_request: Final = _google_request(sent_fields, provider_config, ir_request is caller_ir_request, kwargs)
+    carried: Final = google_carry(kwargs.get(GOOGLE_REQUEST_KEY))
+    google_request: Final = _google_request(
+        sent_fields, provider_config, ir_request is caller_ir_request, carried, kwargs
+    )
     if isinstance(google_request, _UnsentGoogleFields):
         raise litellm.UnsupportedParamsError(
             message=(
@@ -948,7 +951,7 @@ def prepare_call(
         custom_llm_provider=provider,
         provider_config=provider_config,
         request=request,
-        ir_request=replace(ir_request, google_request=google_request),
+        ir_request=replace(ir_request, google_request=google_request, google_route=carried is not None),
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
@@ -1082,6 +1085,18 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _checked_images(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.google_request is not None:
+        return call
+    return _checked_image_count(_checked_image_types(call))
+
+
+def _checked_inlined_images(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.google_request is not None:
+        return call
+    return _checked_image_sizes(_checked_image_types(call))
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
         return len(image.base64.rstrip("=")) * 3 // 4
@@ -1199,8 +1214,8 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
-    inlined: Final = _checked_image_sizes(_checked_image_types(await _async_with_remote_images_inlined(supported)))
+    supported: Final = _checked_images(call)
+    inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:
         response: Final = await _HANDLER.adecisions(
@@ -1223,8 +1238,8 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
-    inlined: Final = _checked_image_sizes(_checked_image_types(_with_remote_images_inlined(supported)))
+    supported: Final = _checked_images(call)
+    inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:
         response: Final = _HANDLER.decisions(

@@ -6,6 +6,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
+from litellm.constants import GOOGLE_DECISIONS_REQUEST_KWARG
 from litellm.types.decisions import (
     BoxAnswer,
     ChoiceAnswer,
@@ -123,11 +124,12 @@ class GoogleDecisionsCarry:
     unsupported: tuple[str, ...]
 
 
-GOOGLE_REQUEST_KEY: Final = "litellm_google_decisions_request"
+GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
 _REQUEST_ADAPTER: Final[TypeAdapter[GoogleDecisionsRequestBody]] = TypeAdapter(GoogleDecisionsRequestBody)
 _JSON_OBJECT: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _GOOGLE_FIELDS: Final = frozenset({"input", "questions"})
-_NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "images", "assets", "audio", "videos", GOOGLE_REQUEST_KEY}
+_SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos")
+_NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "assets", *_SYSTEMONE_MEDIA_FIELDS, GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
 
 
@@ -286,6 +288,18 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
     except ValidationError:
         return None
     return GoogleDecisionsCarry(body=google, systemone_fields=_systemone_fields(body), unsupported=_unsupported(body))
+
+
+def unchanged_google_carry(data: Mapping[str, object]) -> GoogleDecisionsCarry | None:
+    carried: Final = google_carry(data.get(GOOGLE_REQUEST_KEY))
+    if carried is None:
+        return None
+    current: Final = {
+        "state": data.get("state"),
+        "questions": data.get("questions"),
+        **{name: data[name] for name in _SYSTEMONE_MEDIA_FIELDS if data.get(name)},
+    }
+    return carried if current == carried.systemone_fields else None
 
 
 def _derived_confidence(answer: DecisionAnswer) -> float | None:

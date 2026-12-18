@@ -3495,6 +3495,97 @@ def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for
     assert not upstream.called
 
 
+class _EmailForwarder(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        return {**data, "state": f"{data['state']} Forwarded by billing@acme.example"}
+
+
+def test_a_guardrail_after_a_hook_masks_the_request_the_hook_wrote(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailForwarder(), _RequestEmailMasker("billing@acme.example")])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls[0].request.content.decode()
+    assert "Forwarded by [EMAIL]" in sent
+    assert "billing@acme.example" not in sent
+
+
+def test_a_blocked_gemini_reply_to_a_google_request_a_hook_changed_returns_its_prompt_feedback(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked: Final = {
+        "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+        "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+    }
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json=blocked)
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"answers": {}, **blocked}
+
+
+def test_gemini_gets_more_images_than_the_proxy_caps_a_system_one_request_at_when_they_come_in_googles_format(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    images: Final = [_GOOGLE_INPUT[1]] * 17
+
+    systemone: Final = client.post(
+        "/v1/systemone",
+        json={
+            "model": "decider",
+            "state": _GOOGLE_STATE,
+            "questions": {"damaged": {"type": "noul", "instructions": "Is the item damaged?"}},
+            "images": [{"content_type": "image/png", "base64": "AA=="}] * 17,
+        },
+    )
+    google: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], *images], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert systemone.status_code == 400, systemone.text
+    assert google.status_code == 200, google.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], *images]
+
+
+def test_the_spend_log_stores_the_google_request_text_once(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    (row,) = recorder.rows
+    assert row["proxy_server_request"].count(str(_GOOGLE_INPUT[0]["text"])) == 1
+
+
 @_BLOCKS_ONLY_GEMINI_TAKES
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
 def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_params_drops_it(
