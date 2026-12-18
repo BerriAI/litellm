@@ -50,7 +50,12 @@ def _stream_for_model(response: SseResponse, model: str) -> SseResponse:
 
 
 def _azure_responses_json_case(
-    base: CostTrackingTestCase, name: str, response_model: str, content_filters: JsonValue
+    base: CostTrackingTestCase,
+    name: str,
+    response_model: str,
+    content_filters: JsonValue,
+    *,
+    cache_write_ttl_details: bool = False,
 ) -> CostTrackingTestCase:
     response_case: Final = bridge_pairs((base,), ("/v1/responses",))[0].bridged
     return response_case.model_copy(
@@ -62,6 +67,7 @@ def _azure_responses_json_case(
                     response_model,
                     include_content_filters=True,
                     content_filters=content_filters,
+                    cache_write_ttl_details=cache_write_ttl_details,
                 ),
             ),
         }
@@ -5876,7 +5882,11 @@ AZURE_GPT_6_1_SOL_RESPONSES_JSON: Final = _azure_responses_json_case(
     AZURE_GPT_6_1_SOL_INPUT_TEXT, "azure-gpt-6.1-sol-responses_json", "gpt-6.1-sol", None
 )
 AZURE_GPT_6_LUNA_RESPONSES_JSON: Final = _azure_responses_json_case(
-    AZURE_GPT_6_LUNA_INPUT_TEXT, "azure-gpt-6-luna-responses_json", "gpt-6-luna", None
+    AZURE_GPT_6_LUNA_INPUT_TEXT,
+    "azure-gpt-6-luna-responses_json",
+    "gpt-6-luna",
+    None,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_ASTRA_RESPONSES_JSON: Final = _azure_responses_json_case(
     AZURE_GPT_6_ASTRA_INPUT_TEXT, "azure-gpt-6-astra-responses_json", "gpt-6-astra", []
@@ -5897,6 +5907,7 @@ AZURE_GPT_6_LUNA_RESPONSES_STREAM: Final = _responses_stream_case(
     "gpt-6-luna",
     25,
     include_content_filters=True,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_ASTRA_RESPONSES_STREAM: Final = _responses_stream_case(
     AZURE_GPT_6_ASTRA_RESPONSES_JSON,
@@ -6340,7 +6351,11 @@ AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_STREAM: Final = _azure_messages_stream_case
     "azure-gpt-6.1-terra-messages_bridged_stream",
 )
 AZURE_GPT_6_1_TERRA_RESPONSES_JSON: Final = _azure_responses_json_case(
-    AZURE_GPT_6_1_TERRA_INPUT_TEXT, "azure-gpt-6.1-terra-responses_json", "gpt-6.1-terra", None
+    AZURE_GPT_6_1_TERRA_INPUT_TEXT,
+    "azure-gpt-6.1-terra-responses_json",
+    "gpt-6.1-terra",
+    None,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_1_TERRA_RESPONSES_STREAM: Final = _responses_stream_case(
     AZURE_GPT_6_1_TERRA_RESPONSES_JSON,
@@ -6348,6 +6363,7 @@ AZURE_GPT_6_1_TERRA_RESPONSES_STREAM: Final = _responses_stream_case(
     "gpt-6.1-terra",
     14,
     include_content_filters=True,
+    cache_write_ttl_details=True,
 )
 _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT: Final[dict[str, JsonValue]] = {
     **{key: value for key, value in AZURE_GPT_6_SOL_TOOL_CALL.request.items() if key != "reasoning_effort"},
