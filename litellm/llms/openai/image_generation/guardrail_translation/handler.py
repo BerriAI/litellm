@@ -22,9 +22,12 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 
+_NON_USER_ROLES: Final = frozenset({"assistant", "developer", "function", "system", "tool"})
+
+
 def _role(message: AllMessageValues) -> str:
     match dict(message).get("role"):
-        case Enum(value=str() as role) | (str() as role):
+        case Enum(value=str() as role) | (str() as role) if role in _NON_USER_ROLES:
             return role
         case _:
             return "user"

@@ -375,8 +375,9 @@ class _HookRole(str, Enum):
         {"role": None, "content": "a kite for jane@example.com"},
         {"role": _HookRole.USER, "content": "a kite for jane@example.com"},
         {"role": Role.USER, "content": "a kite for jane@example.com"},
+        {"role": "User", "content": "a kite for jane@example.com"},
     ],
-    ids=["no role", "None role", "str enum role", "enum role"],
+    ids=["no role", "None role", "str enum role", "enum role", "unknown role"],
 )
 @pytest.mark.asyncio
 async def test_a_hook_user_message_is_masked_whatever_shape_its_role_takes(message: dict[str, object]) -> None:
@@ -412,13 +413,14 @@ async def test_a_guardrail_reads_each_hook_message_role_by_its_plain_name() -> N
         {"role": Role.SYSTEM, "content": "b"},
         {"role": None, "content": "c"},
         {"content": "d"},
+        {"role": "User", "content": "e"},
     ]
 
     result: Final = await OpenAIImageGenerationHandler().process_input_messages(
         {"prompt": "A kite", "messages": messages}, _TranscriptGuardrail(guardrail_name="transcript")
     )
 
-    assert result["prompt"] == "system: a system: b user: c user: d"
+    assert result["prompt"] == "system: a system: b user: c user: d user: e"
 
 
 def _bedrock_blocking_skulls(request: httpx.Request) -> httpx.Response:
