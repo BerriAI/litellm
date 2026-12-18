@@ -17164,3 +17164,12 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     )
 
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
+
+
+def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> None:
+    assert cost_per_token(
+        model="claude-sonnet-5-5",
+        custom_llm_provider="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+    ) == (0.0, 0.0)

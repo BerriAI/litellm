@@ -1,0 +1,242 @@
+import json
+from collections.abc import AsyncIterator
+from typing import Final
+
+import httpx
+import pytest
+import respx
+
+import litellm
+from litellm import Router
+from litellm.llms.claude_subscription import MESSAGES_URL
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+
+MODEL: Final = "claude-sonnet-5-5"
+TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
+OTHER_TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "other-subscription-test"
+
+
+@pytest.fixture
+async def subscription_transport() -> AsyncIterator[tuple[respx.MockRouter, AsyncHTTPHandler]]:
+    with respx.mock as transport:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport.handler)) as network:
+            yield transport, AsyncHTTPHandler(client=network)
+
+
+def message_response(text: str = "pong") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL,
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 2},
+        },
+    )
+
+
+@pytest.mark.parametrize("via_env", (False, True))
+def test_subscription_completion_uses_oauth_without_api_credentials(
+    monkeypatch: pytest.MonkeyPatch, via_env: bool
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated-api-key")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "unrelated-auth-token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        response: Final = litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            api_key=None if via_env else TOKEN,
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            extra_headers={"X-API-Key": "caller-api-key", "Authorization": f"Bearer {OTHER_TOKEN}"},
+        )
+        request: Final = upstream.calls.last.request
+        assert response.choices[0].message.content == "pong"
+        assert litellm.completion_cost(completion_response=response, custom_llm_provider="claude_subscription") == 0
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        assert "x-api-key" not in request.headers
+        assert json.loads(request.content)["messages"] == [
+            {"role": "user", "content": [{"type": "text", "text": "ping"}]}
+        ]
+
+
+@pytest.mark.parametrize("token", (None, "", "api-key-is-not-a-subscription"))
+def test_subscription_route_cannot_fall_back_to_api_key_environment(
+    monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "existing-api-key")
+    with respx.mock as transport, pytest.raises(litellm.AuthenticationError, match="setup-token"):
+        litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            api_key=token,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
+
+
+def test_subscription_token_is_never_sent_to_a_custom_endpoint() -> None:
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="only be sent"):
+        litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            api_key=TOKEN,
+            api_base="https://example.com/v1/messages",
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", (False, True))
+@pytest.mark.parametrize("failure_status", (401, 429, 503))
+async def test_router_fails_over_to_another_subscription_and_keeps_failed_account_in_cooldown(
+    failure_status: int, async_mode: bool, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "subscriptions",
+                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": TOKEN, "order": 1},
+                "model_info": {"id": "subscription-one"},
+            },
+            {
+                "model_name": "subscriptions",
+                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": OTHER_TOKEN, "order": 2},
+                "model_info": {"id": "subscription-two"},
+            },
+        ],
+        num_retries=2,
+        allowed_fails=0,
+        cooldown_time=60,
+        retry_after=0,
+    )
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") == f"Bearer {TOKEN}":
+            return httpx.Response(
+                failure_status,
+                json={"type": "error", "error": {"type": "rate_limit_error", "message": "Account unavailable"}},
+            )
+        assert request.headers["authorization"] == f"Bearer {OTHER_TOKEN}"
+        return message_response()
+
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(side_effect=serve)
+    answer: Final = (
+        await router.acompletion(model="subscriptions", client=client, messages=[{"role": "user", "content": "ping"}])
+        if async_mode
+        else router.completion(model="subscriptions", messages=[{"role": "user", "content": "ping"}])
+    )
+    assert answer.choices[0].message.content == "pong"
+    assert upstream.calls[0].request.headers["authorization"] == f"Bearer {TOKEN}"
+    assert upstream.calls[-1].request.headers["authorization"] == f"Bearer {OTHER_TOKEN}"
+    again: Final = (
+        await router.acompletion(
+            model="subscriptions", client=client, messages=[{"role": "user", "content": "next turn"}]
+        )
+        if async_mode
+        else router.completion(model="subscriptions", messages=[{"role": "user", "content": "next turn"}])
+    )
+    assert again.choices[0].message.content == "pong"
+    assert upstream.calls[-1].request.headers["authorization"] == f"Bearer {OTHER_TOKEN}"
+    assert sum(c.request.headers["authorization"] == f"Bearer {TOKEN}" for c in upstream.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_messages_accepts_the_same_subscription_credential(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    answer: Final = await litellm.anthropic.messages.acreate(
+        model=f"claude_subscription/{MODEL}",
+        api_key=TOKEN,
+        client=client,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    assert answer["content"][0]["text"] == "pong"
+    assert upstream.calls.last.request.headers["authorization"] == f"Bearer {TOKEN}"
+    assert "x-api-key" not in upstream.calls.last.request.headers
+
+
+def streaming_response() -> httpx.Response:
+    message: Final = {
+        "id": "msg_stream",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": [],
+        "usage": {"input_tokens": 10, "output_tokens": 0},
+    }
+    events: Final = (
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pong"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+async def test_subscription_stream_emits_text_and_finish_reason(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    transport, client = subscription_transport
+    transport.post(MESSAGES_URL).mock(return_value=streaming_response())
+    stream: Final = await litellm.acompletion(
+        model=f"claude_subscription/{MODEL}",
+        api_key=TOKEN,
+        client=client,
+        stream=True,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    chunks: Final = tuple([chunk async for chunk in stream])
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "pong"
+    assert any(chunk.choices and chunk.choices[0].finish_reason == "stop" for chunk in chunks)
+
+
+def test_subscription_tool_call_round_trip_preserves_history() -> None:
+    upstream_message: Final = {
+        "id": "msg_tool",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": [{"type": "tool_use", "id": "toolu_test", "name": "weather", "input": {"city": "Paris"}}],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 2},
+    }
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(
+            side_effect=(httpx.Response(200, json=upstream_message), message_response("sunny"))
+        )
+        answer: Final = litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            api_key=TOKEN,
+            messages=[{"role": "user", "content": "Weather?"}],
+            tools=[{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        )
+        tool: Final = answer.choices[0].message.tool_calls[0]
+        assert tool.function.name == "weather"
+        assert json.loads(tool.function.arguments) == {"city": "Paris"}
+        final: Final = litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            api_key=TOKEN,
+            messages=[
+                {"role": "user", "content": "Weather?"},
+                answer.choices[0].message.model_dump(exclude_none=True),
+                {"role": "tool", "tool_call_id": tool.id, "content": "sunny"},
+            ],
+        )
+        assert final.choices[0].message.content == "sunny"
+        assert json.loads(upstream.calls.last.request.content)["messages"][-1]["content"] == [
+            {"type": "tool_result", "tool_use_id": tool.id, "content": "sunny"}
+        ]

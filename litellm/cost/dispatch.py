@@ -564,6 +564,8 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     usage: Final = call.usage
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
+        case "claude_subscription":
+            return 0.0, 0.0
         case "vertex_ai":
             return _vertex_ai_cost(call)
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:

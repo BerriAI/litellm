@@ -10825,11 +10825,14 @@ class ProviderConfigManager:
         Returns a dict mapping provider to (factory_function, needs_model_parameter).
         This avoids expensive inspect.signature() calls at runtime.
         """
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
         return {
             # Most common providers first for readability
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
+            LlmProviders.CLAUDE_SUBSCRIPTION: (ClaudeSubscriptionConfig, False),
             LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
@@ -11411,6 +11414,10 @@ class ProviderConfigManager:
 
             return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
         model_lower: Final = model.lower()
+        if provider == LlmProviders.CLAUDE_SUBSCRIPTION:
+            from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+            return ClaudeSubscriptionMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:

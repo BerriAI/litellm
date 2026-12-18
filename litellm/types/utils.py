@@ -4799,6 +4799,7 @@ class LlmProviders(str, Enum):
     COHERE_CHAT = "cohere_chat"
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
+    CLAUDE_SUBSCRIPTION = "claude_subscription"
     ANTHROPIC_TEXT = "anthropic_text"
     ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"

@@ -3274,13 +3274,20 @@ def _complete_anthropic_text(
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
+    from litellm.llms.claude_subscription import subscription_token, subscription_url
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
     client: Final = _dispatch_client_http(ctx)
     custom_llm_provider: Final = ctx.custom_llm_provider
     custom_prompt_dict = ctx.custom_prompt_dict
-    headers: Final = ctx.headers
+    headers: Final = (
+        oauth_credential_free_headers(ctx.headers or {})
+        if custom_llm_provider == "claude_subscription"
+        else ctx.headers
+    )
     litellm_params: Final = ctx.litellm_params
     logger_fn: Final = ctx.logger_fn
     logging: Final = ctx.logging
@@ -3290,17 +3297,25 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     optional_params: Final = ctx.optional_params
     timeout: Final = ctx.timeout
 
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (
+        subscription_token(ctx.api_key, model)
+        if custom_llm_provider == "claude_subscription"
+        else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     # call /messages
     # default route for all anthropic models
     api_base = cast(
         str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/messages",
+        subscription_url(ctx.api_base, model)
+        if custom_llm_provider == "claude_subscription"
+        else (
+            api_base
+            or litellm.api_base
+            or get_secret("ANTHROPIC_API_BASE")
+            or get_secret("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/messages"
+        ),
     )
 
     # Check if we should disable automatic URL suffix appending
@@ -5969,6 +5984,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
         {
             "anthropic_text": _complete_anthropic_text,
             "anthropic": _complete_anthropic,
+            "claude_subscription": _complete_anthropic,
             "anthropic_google_cloud": _complete_anthropic_google_cloud,
             "nlp_cloud": _complete_nlp_cloud,
             "aleph_alpha": _complete_aleph_alpha,
