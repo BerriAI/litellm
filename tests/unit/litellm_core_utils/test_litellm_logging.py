@@ -2213,7 +2213,7 @@ class TestZeroCostDiagnostic:
 
             warnings: Final = self._zero_cost_warnings(caplog)
             if not spilled_over:
-                assert logging_obj.model_call_details["zero_cost_diagnostic"] is None
+                assert logging_obj.model_call_details.get("zero_cost_diagnostic") is None
                 assert warnings == []
                 return
             assert logging_obj.model_call_details["zero_cost_diagnostic"] == {
@@ -2223,6 +2223,63 @@ class TestZeroCostDiagnostic:
             }
             assert len(warnings) == 1
             assert f"pricing entry '{served_model}' has no input_cost_per_token, output_cost_per_token" in warnings[0]
+        finally:
+            litellm.model_cost.pop(router_model_id, None)
+            litellm.model_cost.pop(served_model, None)
+
+    @pytest.mark.parametrize(
+        ("attribution", "spilled_over", "expected_cost"),
+        [
+            pytest.param("True", False, 0.0, id="reserved-capacity-covers-the-request"),
+            pytest.param("True", True, 10 * 0.002 + 20 * 0.002, id="spillover-bills-the-served-model"),
+            pytest.param("", False, 10 * 0.001 + 20 * 0.001, id="attribution-off-bills-the-deployment-price"),
+        ],
+    )
+    def test_ptu_deployment_carrying_a_price_bills_per_token_only_outside_its_reservation(
+        self, attribution: str, spilled_over: bool, expected_cost: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        router_model_id: Final = "ptu-priced-router-model-id"
+        served_model: Final = "azure/ptu-priced-served-model"
+        deployment_price: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001}
+        ptu_model_info: Final = {
+            "team_id": "team-1",
+            "ptu_count": 100,
+            "cost_per_ptu_per_hour": 1.0,
+            "ptu_effective_from": "2026-01-01",
+            **deployment_price,
+        }
+        litellm.register_model(
+            model_cost={
+                router_model_id: {**deployment_price, "litellm_provider": "azure", "mode": "chat"},
+                served_model: {
+                    "input_cost_per_token": 0.002,
+                    "output_cost_per_token": 0.002,
+                    "litellm_provider": "azure",
+                    "mode": "chat",
+                },
+            },
+            persist_across_reloads=False,
+        )
+        monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", attribution)
+        try:
+            logging_obj: Final = self._logging_obj(
+                ptu_model_info, model=served_model, deployment_id=router_model_id, custom_llm_provider="azure"
+            )
+            response: Final = self._response(
+                litellm.Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+                model=served_model,
+                custom_llm_provider="azure",
+                additional_headers={"llm_provider-x-ms-is-spilled-over": "true"} if spilled_over else {},
+            )
+
+            assert logging_obj.response_cost_calculator(result=response) == pytest.approx(expected_cost)
+            assert logging_obj.is_usage_explicitly_free(response) is (expected_cost == 0.0)
+
+            search_and_rerank_fee: Final = 0.25
+            logging_obj.model_call_details["additional_response_cost"] = search_and_rerank_fee
+            assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+                expected_cost + search_and_rerank_fee
+            )
         finally:
             litellm.model_cost.pop(router_model_id, None)
             litellm.model_cost.pop(served_model, None)
@@ -2490,6 +2547,106 @@ class TestGetRouterDeploymentModelInfo:
             assert logging_obj.get_router_deployment_model_info() is None
         finally:
             litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_batch_on_a_deployment_with_only_a_base_model_bills_the_base_model(self, logging_obj) -> None:
+        from litellm.batches.batch_utils import batch_cost_and_usage
+
+        base_rates: Final = {"input_cost_per_token": 0.003, "output_cost_per_token": 0.007}
+        served_rates: Final = {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.00002}
+        litellm.register_model(
+            model_cost={
+                "acme-batch-base": {"litellm_provider": "openai", "mode": "chat", **base_rates},
+                "acme-batch-served": {"litellm_provider": "openai", "mode": "chat", **served_rates},
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-base-model-only"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-base",
+                    "litellm_params": {"model": "openai/acme-batch-served", "api_key": "fake-key"},
+                    "model_info": {"id": deployment_id, "base_model": "acme-batch-base"},
+                }
+            ]
+        )
+        logging_obj.litellm_params = {"litellm_metadata": {"model_info": {"id": deployment_id}}}
+        output_line: Final = {
+            "custom_id": "request-1",
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "acme-batch-served",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+                },
+            },
+            "error": None,
+        }
+        try:
+            billed: Final = batch_cost_and_usage(
+                [output_line],
+                "openai",
+                model_name="openai/acme-batch-served",
+                model_info=logging_obj.get_router_deployment_model_info(),
+            )
+            assert billed.cost == pytest.approx(
+                10 * base_rates["input_cost_per_token"] / 2 + 4 * base_rates["output_cost_per_token"] / 2
+            )
+        finally:
+            for key in ("acme-batch-base", "acme-batch-served", deployment_id):
+                litellm.model_cost.pop(key, None)
+
+    def test_a_batch_prices_the_base_model_from_litellm_params_under_the_deployment_provider(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+
+        azure_rate: Final = 0.004
+        litellm.register_model(
+            model_cost={
+                "acme-batch-shared": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001},
+                "azure/acme-batch-shared": {
+                    "litellm_provider": "azure",
+                    "mode": "chat",
+                    "input_cost_per_token": azure_rate,
+                },
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-params-base-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-azure",
+                    "litellm_params": {
+                        "model": "azure/acme-deployment",
+                        "api_key": "fake-key",
+                        "api_base": "https://example.com",
+                        "base_model": "acme-batch-shared",
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = batch_pricing_model_info(
+                model_id=deployment_id, deployment_model="azure/acme-deployment", base_model="acme-batch-shared"
+            )
+            assert priced is not None
+            assert priced["input_cost_per_token"] == azure_rate
+            assert batch_pricing_model_info(model_id=deployment_id, deployment_model="azure/acme-deployment") is None
+            unprefixed: Final = batch_pricing_model_info(
+                model_id=deployment_id,
+                deployment_model="acme-deployment",
+                base_model="acme-batch-shared",
+                custom_llm_provider="azure",
+            )
+            assert unprefixed is not None
+            assert unprefixed["input_cost_per_token"] == azure_rate
+        finally:
+            for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
+                litellm.model_cost.pop(key, None)
 
     def test_returns_none_without_a_deployment_id(self, logging_obj) -> None:
         logging_obj.litellm_params = {"api_base": ""}
@@ -16072,6 +16229,28 @@ def test_get_model_cost_information_custom_pricing_uses_base_model():
     )
     assert result["model_map_value"] is not None
     assert result["model_map_key"] != "invoke_test_claude"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_the_deployment_prices_when_its_id_is_a_catalog_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "model-used-as-id"
+    catalog_row: Final = {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 5e-6}
+    monkeypatch.setitem(litellm.model_cost, f"mistral/{model}", catalog_row)
+    monkeypatch.setitem(litellm.model_cost, model, {"mode": "chat", "input_cost_per_token": 2e-3})
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="mistral",
+        init_response_obj=ModelResponse(model=model, choices=[]),
+        router_model_id=model,
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["key"] == model
+    assert result["model_map_value"]["input_cost_per_token"] == 2e-3
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

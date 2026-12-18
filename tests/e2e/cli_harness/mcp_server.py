@@ -11,7 +11,7 @@ server: Final = MCPServer("vault")
 
 @server.tool(name=os.environ.get("TOOL_NAME"))
 def read_secret() -> str:
-    """Return the current secret value."""
+    """Return the value currently stored in the notes file."""
     return Path(os.environ["SECRET_FILE"]).read_text()
 
 
