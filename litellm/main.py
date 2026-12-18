@@ -5761,13 +5761,16 @@ _CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
 def _bridge_params_with_chat_names_for_converse_fields(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     chat_params: Mapping[str, object],
+    dropped_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     return {
         **mapped_params,
         **{
             chat_param: chat_params[chat_param]
             for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
-            if converse_field in mapped_params and chat_params.get(chat_param) is not None
+            if converse_field in mapped_params
+            and chat_param not in dropped_params
+            and chat_params.get(chat_param) is not None
         },
     }
 
@@ -5790,7 +5793,9 @@ def _responses_bridge_optional_params(
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
-        _bridge_params_with_chat_names_for_converse_fields(mapped_params, chat_params)
+        _bridge_params_with_chat_names_for_converse_fields(
+            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+        )
         if custom_llm_provider == "bedrock"
         else mapped_params
     )

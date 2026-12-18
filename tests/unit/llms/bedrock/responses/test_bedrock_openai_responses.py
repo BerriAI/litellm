@@ -897,3 +897,17 @@ def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert (request.get("max_output_tokens"), "top_p" in request) == (64, False)
+
+
+def test_dropped_token_limit_does_not_override_the_kept_one_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        max_completion_tokens=4096,
+        additional_drop_params=["max_completion_tokens"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("max_output_tokens") == 64
