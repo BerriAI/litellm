@@ -1005,6 +1005,35 @@ async def test_gemini_upload_refuses_proxy_only_fields_google_would_apply(
 
 
 @pytest.mark.asyncio
+async def test_gemini_form_upload_without_a_boundary_is_refused_before_it_reaches_google(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.proxy._types import ProxyException
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _call_gemini_pass_through(
+            "POST",
+            "upload/v1beta/files",
+            body=_form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE}),
+            headers=((b"content-type", b"multipart/form-data"),),
+        )
+
+    assert refused.value.code == "400"
+    assert refused.value.message.startswith("Invalid form payload")
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "extra_query", "body"),
     [
