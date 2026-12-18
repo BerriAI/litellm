@@ -10,6 +10,7 @@ const mcpCallPanelKey = (index: number) => `mcp-call-${index}`;
 interface MCPEventsDisplayProps {
   events: MCPEvent[];
   className?: string;
+  expandToolCalls?: boolean;
 }
 
 function formatArguments(raw: string | undefined): string {
@@ -23,7 +24,7 @@ function formatArguments(raw: string | undefined): string {
   }
 }
 
-const MCPEventsDisplay: React.FC<MCPEventsDisplayProps> = ({ events, className }) => {
+const MCPEventsDisplay: React.FC<MCPEventsDisplayProps> = ({ events, className, expandToolCalls = true }) => {
   if (!events || events.length === 0) {
     return null;
   }
@@ -50,7 +51,7 @@ const MCPEventsDisplay: React.FC<MCPEventsDisplayProps> = ({ events, className }
 
   return (
     <div className={cn("mcp-events-display", className)}>
-      <MCPEventsPanels toolsEvent={toolsEvent} mcpCallEvents={mcpCallEvents} />
+      <MCPEventsPanels toolsEvent={toolsEvent} mcpCallEvents={mcpCallEvents} expandToolCalls={expandToolCalls} />
     </div>
   );
 };
@@ -58,9 +59,10 @@ const MCPEventsDisplay: React.FC<MCPEventsDisplayProps> = ({ events, className }
 interface MCPEventsPanelsProps {
   toolsEvent: MCPEvent | undefined;
   mcpCallEvents: MCPEvent[];
+  expandToolCalls: boolean;
 }
 
-function MCPEventsPanels({ toolsEvent, mcpCallEvents }: MCPEventsPanelsProps) {
+function MCPEventsPanels({ toolsEvent, mcpCallEvents, expandToolCalls }: MCPEventsPanelsProps) {
   const { t } = useTranslation();
   const [openPanels, setOpenPanels] = useState<Record<string, boolean>>({});
 
@@ -100,7 +102,7 @@ function MCPEventsPanels({ toolsEvent, mcpCallEvents }: MCPEventsPanelsProps) {
               key={key}
               panelKey={key}
               title={callEvent.item?.name || t("chatUi.mcpEvents.toolCall")}
-              open={openPanels[key] ?? true}
+              open={openPanels[key] ?? expandToolCalls}
               onOpenChange={(open) => toggleKey(key, open)}
             >
               <div>

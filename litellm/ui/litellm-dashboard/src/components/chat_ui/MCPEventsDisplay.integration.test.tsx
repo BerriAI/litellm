@@ -60,4 +60,27 @@ describe("MCPEventsDisplay", () => {
     expect(screen.getByRole("button", { name: "List tools" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("button", { name: "next_lookup" })).toHaveAttribute("aria-expanded", "true");
   });
+
+  it("starts tool calls collapsed when expandToolCalls is false and lets users open them", async () => {
+    render(<MCPEventsDisplay events={[toolsEvent, callEvent]} expandToolCalls={false} />);
+
+    const toolCall = screen.getByRole("button", { name: "document_lookup" });
+    expect(toolCall).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Found the requested document")).not.toBeInTheDocument();
+
+    fireEvent.click(toolCall);
+    expect(await screen.findByText("Found the requested document")).toBeVisible();
+  });
+
+  it("keeps a tool call the user opened open when more collapsed calls stream in", () => {
+    const { rerender } = render(<MCPEventsDisplay events={[callEvent]} expandToolCalls={false} />);
+    const toolCall = screen.getByRole("button", { name: "document_lookup" });
+    fireEvent.click(toolCall);
+
+    const nextCall: MCPEvent = { ...callEvent, item: { ...callEvent.item, name: "next_lookup" } };
+    rerender(<MCPEventsDisplay events={[callEvent, nextCall]} expandToolCalls={false} />);
+
+    expect(toolCall).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "next_lookup" })).toHaveAttribute("aria-expanded", "false");
+  });
 });
