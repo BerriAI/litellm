@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -1817,8 +1818,11 @@ def _locally_counted_output(response: ModelResponse) -> str:
         (choice.message.content or "")
         + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
         + "".join(
-            call.model_dump_json(
-                exclude={"id": True, "provider_specific_fields": True, "function": {"provider_specific_fields"}}
+            call.model_copy(update={"id": call.id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]}).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
             )
             for call in tool_calls_with_server_tool_calls(choice.message)
         )
