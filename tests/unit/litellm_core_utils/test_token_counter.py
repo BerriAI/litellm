@@ -6,6 +6,7 @@ import copy
 import importlib
 import io
 import json
+import struct
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
+import httpx
 import pytest
 import tiktoken
 from PIL import Image
@@ -29,6 +31,8 @@ import litellm.constants
 from litellm import decode, encode, get_modified_max_tokens
 from litellm import token_counter as token_counter_old
 from litellm.constants import (
+    DEFAULT_IMAGE_HEIGHT,
+    DEFAULT_IMAGE_WIDTH,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
@@ -49,6 +53,7 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
+    get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -1389,6 +1394,43 @@ def test_img_url_token_counter(img_url, monkeypatch):
 
     assert width is not None
     assert height is not None
+
+
+def _png_base64(width: int, height: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">LL", width, height)
+    return base64.b64encode(header).decode()
+
+
+def test_get_image_dimensions_reads_base64_without_data_url_prefix() -> None:
+    assert get_image_dimensions(data=_png_base64(100, 200)) == (100, 200)
+
+
+def test_get_image_dimensions_raises_a_clear_error_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _refuse(client: object, url: str, **kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _refuse)
+
+    with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        get_image_dimensions(data="http://127.0.0.1:9/x.png")
+
+
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_get_image_dimensions_raises_for_truncated_image(prefix: str) -> None:
+    truncated: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode()
+
+    with pytest.raises(struct.error):
+        get_image_dimensions(data=prefix + truncated)
+
+
+def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
+    encoded: Final = _png_base64(2000, 1000)
+
+    def _count(url: str) -> int:
+        content: Final = [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]
+        return token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": content}])
+
+    assert _count(encoded) == _count(f"data:image/png;base64,{encoded}")
 
 
 def test_token_encode_disallowed_special():
