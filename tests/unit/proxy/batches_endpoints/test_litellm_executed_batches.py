@@ -1393,7 +1393,12 @@ async def test_batch_line_cannot_read_another_callers_cached_reply(claim: str, r
     assert await run_cached_batch(provider, TEAM_B, team_b_row) == "reply 2"
 
 
-async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope() -> None:
+@pytest.mark.parametrize(
+    "caller",
+    [TEAM_B, UserAPIKeyAuth(user_id="jwt-user", team_id=TEAM_A.team_id)],
+    ids=["other-team-key", "same-team-user-without-a-key"],
+)
+async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller: UserAPIKeyAuth) -> None:
     semantic_cache: Final = Cache(
         type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8
     )
@@ -1403,8 +1408,8 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope() -> No
     }
     provider: Final = NumberedProvider()
     await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?"))
-    await run_cached_batch(provider, TEAM_B, chat_row("row-1", "when do we launch?"))
-    await run_cached_batch(provider, TEAM_B, chat_row("row-1", "when do we launch?", litellm_metadata=team_a_identity))
-    team_a_key, team_b_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
-    assert team_b_key != team_a_key
-    assert claimed_key == team_b_key
+    await run_cached_batch(provider, caller, chat_row("row-1", "when do we launch?"))
+    await run_cached_batch(provider, caller, chat_row("row-1", "when do we launch?", litellm_metadata=team_a_identity))
+    team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
+    assert own_key != team_a_key
+    assert claimed_key == own_key
