@@ -212,6 +212,50 @@ async def test_get_current_spend_floors_end_user_tag_against_fallback(monkeypatc
     assert [command for command in spend.commands if command.startswith("SETMAX")] == []
 
 
+def _make_prisma_with_tag_row(spend: float):
+    prisma: Final = MagicMock()
+    prisma.db.litellm_tagtable.find_unique = AsyncMock(return_value=MagicMock(spend=spend))
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_get_current_spend_rejects_a_cold_tag_counter_whose_cached_spend_is_stale(monkeypatch):
+    """A worker's cached tag object can miss spend other workers recorded. When the shared
+    counter is cold, the tag row decides, so an over-budget tag is not admitted on the stale copy."""
+    spend: Final = _spend_counters(monkeypatch)
+    prisma: Final = _make_prisma_with_tag_row(spend=50.0)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    result: Final = await ps.get_current_spend(
+        counter_key="spend:tag:t1",
+        fallback_spend=0.003,
+        max_budget=1.0,
+        fallback_authoritative=True,
+    )
+
+    assert result == 50.0
+    assert spend.redis == {"spend:tag:t1": 50.0}
+    prisma.db.litellm_tagtable.find_unique.assert_awaited_once_with(where={"tag_name": "t1"})
+
+
+@pytest.mark.asyncio
+async def test_get_current_spend_floors_a_warm_tag_counter_without_a_tag_row_read(monkeypatch):
+    spend: Final = _spend_counters(monkeypatch, redis={"spend:tag:t1": 2.0})
+    prisma: Final = _make_prisma_with_tag_row(spend=0.0)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    result: Final = await ps.get_current_spend(
+        counter_key="spend:tag:t1",
+        fallback_spend=20.0,
+        max_budget=10.0,
+        fallback_authoritative=True,
+    )
+
+    assert result == 20.0
+    assert spend.redis == {"spend:tag:t1": 2.0}
+    prisma.db.litellm_tagtable.find_unique.assert_not_awaited()
+
+
 def _make_prisma_with_end_user_row(spend: float | None):
     prisma: Final = MagicMock()
     prisma.db.litellm_endusertable.find_unique = AsyncMock(

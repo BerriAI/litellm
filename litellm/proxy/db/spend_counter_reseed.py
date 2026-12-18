@@ -43,6 +43,7 @@ from litellm.repositories.table_repositories import (
     CustomerOrganizationRepository,
     CustomerTeamRepository,
 )
+from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -103,6 +104,13 @@ _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
     r"(lifetime|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)"
 )
+_ENTITY_COUNTER_ROWS: Final = (
+    ("spend:team:", TeamRepository, "team_id"),
+    ("spend:user:", UserRepository, "user_id"),
+    ("spend:org:", OrganizationRepository, "organization_id"),
+    ("spend:project:", ProjectRepository, "project_id"),
+    ("spend:tag:", TagRepository, "tag_name"),
+)
 
 
 def _customer_counter_period_matches(row: object, period: str) -> bool:
@@ -128,10 +136,11 @@ class SpendCounterReseed:
         spend:user:{user_id}              -> LiteLLM_UserTable.spend
         spend:org:{org_id}                -> LiteLLM_OrganizationTable.spend
         spend:project:{project_id}        -> LiteLLM_ProjectTable.spend
+        spend:tag:{tag_name}              -> LiteLLM_TagTable.spend
 
-    End-user and tag spend counters intentionally do not reseed here. Their
-    auth paths already load the corresponding objects via get_end_user_object()
-    and get_tag_objects_batch(); callers pass those values as fallback_spend.
+    End-user spend counters intentionally do not reseed here. Their auth path
+    already loads the end-user object via get_end_user_object(); callers pass
+    its spend as fallback_spend.
     end_user_from_db is the one end-user read, used only as the budget floor when
     a counter sits below that cached spend: a worker that did not run the budget
     reset still caches the pre-reset end-user object, and LiteLLM_EndUserTable
@@ -274,22 +283,11 @@ class SpendCounterReseed:
                 return await TeamMembershipRepository(prisma_client).table.find_unique(
                     where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
                 )
-            if counter_key.startswith("spend:team:"):
-                return await TeamRepository(prisma_client).table.find_unique(
-                    where={"team_id": counter_key[len("spend:team:") :]}
-                )
-            if counter_key.startswith("spend:user:"):
-                return await UserRepository(prisma_client).table.find_unique(
-                    where={"user_id": counter_key[len("spend:user:") :]}
-                )
-            if counter_key.startswith("spend:org:"):
-                return await OrganizationRepository(prisma_client).table.find_unique(
-                    where={"organization_id": counter_key[len("spend:org:") :]}
-                )
-            if counter_key.startswith("spend:project:"):
-                return await ProjectRepository(prisma_client).table.find_unique(
-                    where={"project_id": counter_key[len("spend:project:") :]}
-                )
+            for prefix, repository, id_field in _ENTITY_COUNTER_ROWS:
+                if counter_key.startswith(prefix):
+                    return await repository(prisma_client).table.find_unique(
+                        where={id_field: counter_key[len(prefix) :]}
+                    )
             return None
 
     @staticmethod

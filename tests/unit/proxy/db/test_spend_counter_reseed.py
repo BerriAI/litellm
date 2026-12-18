@@ -22,7 +22,7 @@ from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
 from litellm.proxy.db.db_lookup_gate import LoopBoundSemaphore, db_lookup_stall_tracker
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_counter, user_window_counter
+from litellm.redis.stores.spend_counters import SpendCounterStore, tag_counter, user_counter, user_window_counter
 
 WINDOW_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
@@ -48,6 +48,22 @@ async def test_only_a_users_own_counter_reseeds_from_the_user_row(counter_key: s
     users: Final = _FakeFindUniqueTable(row=SimpleNamespace(spend=7.0))
     prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=users))
     assert await SpendCounterReseed.from_db(prisma, counter_key) == expected
+
+
+@pytest.mark.asyncio
+async def test_cold_tag_counter_reseeds_from_the_tag_row() -> None:
+    tags: Final = _FakeFindUniqueTable(row=SimpleNamespace(tag_name="team:a", spend=50.0))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_tagtable=tags))
+    cache: Final = SpendCounterStore(connect(None).spend_counters())
+    counter_key: Final = tag_counter("team:a")
+
+    seeded: Final = await SpendCounterReseed.coalesced(
+        prisma_client=prisma, spend_counter_store=cache, counter_key=counter_key
+    )
+
+    assert seeded == 50.0
+    assert cache.get_local(counter_key) == 50.0
+    assert tags.where_clauses == [{"tag_name": "team:a"}]
 
 
 @pytest.mark.asyncio
