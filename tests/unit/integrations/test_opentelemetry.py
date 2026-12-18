@@ -7325,6 +7325,42 @@ class TestOpentelemetryUnitTests:
                 f"Expected set_attribute call {expected_call} not found in actual calls: {actual_calls}"
             )
 
+    def test_record_exception_on_span_sets_provider_specific_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.integrations._types.open_inference import ErrorAttributes
+        from litellm.integrations.opentelemetry import OpenTelemetry
+
+        otel_integration: Final = OpenTelemetry()
+        error_info: Final = {
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "llm_provider": "azure",
+            "traceback": "",
+            "error_message": "Filtered",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret user prompt"}],
+            },
+        }
+        kwargs: Final = {
+            "exception": ValueError("Filtered"),
+            "standard_logging_object": {"error_information": error_info, "error_str": "Filtered"},
+        }
+
+        monkeypatch.setattr(otel_integration, "_capture_in_span", lambda: False)
+        redacted_span: Final = MagicMock()
+        otel_integration._record_exception_on_span(span=redacted_span, kwargs=kwargs)
+        redacted_attrs: Final = {call.args[0]: call.args[1] for call in redacted_span.set_attribute.call_args_list}
+        redacted_payload: Final = json.loads(redacted_attrs[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+        assert redacted_payload["innererror"] == {"code": "ContentFiltered"}
+        assert redacted_payload["input"] == "REDACTED_BY_LITELM"
+
+        monkeypatch.setattr(otel_integration, "_capture_in_span", lambda: True)
+        full_span: Final = MagicMock()
+        otel_integration._record_exception_on_span(span=full_span, kwargs=kwargs)
+        full_attrs: Final = {call.args[0]: call.args[1] for call in full_span.set_attribute.call_args_list}
+        full_payload: Final = json.loads(full_attrs[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+        assert full_payload["input"] == [{"content": "secret user prompt"}]
+
     def test_record_exception_on_span_with_fallback(self):
         """
         Test that _record_exception_on_span falls back to error_str when error_information is None.
