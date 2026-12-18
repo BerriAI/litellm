@@ -1810,6 +1810,22 @@ def _chunk_refusal(chunk: object) -> str:
     return refusal if isinstance(refusal, str) else ""
 
 
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            call.model_dump_json(
+                exclude={"id": True, "provider_specific_fields": True, "function": {"provider_specific_fields"}}
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
+
+
 def _message_refusal(choice: object) -> str:
     refusal: Final = _field_of(_field_of(choice, "message"), "refusal")
     return refusal if isinstance(refusal, str) else ""
@@ -2172,7 +2188,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

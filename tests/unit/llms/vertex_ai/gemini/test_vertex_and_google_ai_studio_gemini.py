@@ -9323,6 +9323,64 @@ def test_vertex_stream_chunk_with_only_traffic_type_reports_no_usage(
     assert [getattr(chunk, "service_tier", None) for chunk in relayed] == ["default", "default"]
 
 
+def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: str, thought_signature: str) -> int:
+    respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+                                    "thoughtSignature": thought_signature,
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+        )
+    )
+    stream: Final = completion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        stream=True,
+        vertex_credentials=credentials,
+        vertex_project="test-project",
+        vertex_location="global",
+        client=HTTPHandler(),
+    )
+    next(stream)
+    cut: Final = stream.partial_response()
+    assert cut is not None
+    return cut.usage.completion_tokens
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cut_vertex_tool_call_stream_does_not_bill_the_thought_signature(
+    respx_mock: respx.MockRouter, _cached_vertex_credentials: str
+) -> None:
+    short_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig")
+    long_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig" * 300)
+
+    assert short_signature > 0
+    assert long_signature == short_signature, (
+        "the local estimate of a cut tool call must count the call, not the thought signature Gemini attaches to it"
+    )
+
+
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(("header_tier", "served_tier"), [("priority", "priority"), ("STANDARD", "default")])
 def test_ai_studio_service_tier_header_outranks_traffic_type(
