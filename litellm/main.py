@@ -4568,46 +4568,53 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     ):
         return _complete_bedrock_attempt(ctx)
 
-    def retry(error: BedrockError) -> _CompletionDispatchResult:
-        rejected: Final = params_bedrock_rejected(error, params)
-        if not rejected:
-            raise error
-        verbose_logger.warning(
-            "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], params.get(rejected[0]), ctx.model
-        )
-        ctx.logging.record_dropped_params(rejected)
-        kept: Final = without(params, *rejected)
+    current = replace(ctx, unnarrowed_optional_params=dict(params))  # rebind-ok: narrowed after each rejection
+    while True:
+        try:
+            answer = _complete_bedrock_attempt(current)
+        except BedrockError as error:
+            current = _without_the_params_bedrock_rejected(current, error)
+            continue
+        return _await_bedrock_attempt(answer, current) if isinstance(answer, Coroutine) else answer
 
-        def remap_without_rejected(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), *rejected)
 
-        return _complete_bedrock(
-            replace(
-                ctx,
-                optional_params=kept,
-                unnarrowed_optional_params=kept,
-                optional_params_for_model_info=remap_without_rejected,
-            )
-        )
+def _without_the_params_bedrock_rejected(
+    ctx: CompletionDispatchContext, error: BedrockError
+) -> CompletionDispatchContext:
+    params: Final = ctx.optional_params
+    rejected: Final = params_bedrock_rejected(error, params)
+    if not rejected:
+        raise error
+    verbose_logger.warning(
+        "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], params.get(rejected[0]), ctx.model
+    )
+    ctx.logging.record_dropped_params(rejected)
+    kept: Final = without(params, *rejected)
 
-    try:
-        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
-    except BedrockError as error:
-        return retry(error)
-    if isinstance(initial, Coroutine):
-        return _await_bedrock_attempt(initial, retry)
-    return initial
+    def remap_without_rejected(model_info: Mapping[str, object] | None) -> dict[str, object]:
+        return without(ctx.optional_params_for_model_info(model_info), *rejected)
+
+    return replace(
+        ctx,
+        optional_params=kept,
+        unnarrowed_optional_params=kept,
+        optional_params_for_model_info=remap_without_rejected,
+    )
 
 
 async def _await_bedrock_attempt(
     initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
-    retry: Callable[[BedrockError], _CompletionDispatchResult],
+    ctx: CompletionDispatchContext,
 ) -> ModelResponse | CustomStreamWrapper:
-    try:
-        return await initial
-    except BedrockError as error:
-        result: Final = retry(error)
-    return await result if isinstance(result, Coroutine) else result
+    current = ctx  # rebind-ok: narrowed after each rejection
+    pending: _CompletionDispatchResult | None = initial  # rebind-ok: cleared once awaited
+    while True:
+        try:
+            answer = pending if pending is not None else _complete_bedrock_attempt(current)
+            return await answer if isinstance(answer, Coroutine) else answer
+        except BedrockError as error:
+            current = _without_the_params_bedrock_rejected(current, error)
+            pending = None
 
 
 def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:

@@ -1821,32 +1821,41 @@ def _answered_without_the_params_bedrock_rejects(
     if not drops_rejected_params:
         return attempt(request_params)
 
-    def retry(error: BedrockError) -> _ResponsesAnswer:
-        rejected: Final = params_bedrock_rejected(error, request_params)
+    def narrowed(
+        params: dict[str, object],  # mutable-ok: the handler's params
+        error: BedrockError,
+    ) -> dict[str, object]:  # mutable-ok: the handler's params
+        rejected: Final = params_bedrock_rejected(error, params)
         if not rejected:
             raise error
         verbose_logger.warning(
-            "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], request_params.get(rejected[0]), model
+            "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], params.get(rejected[0]), model
         )
         logging.record_dropped_params(rejected)
-        return _answered_without_the_params_bedrock_rejects(
-            attempt, without(request_params, *rejected), logging, model=model, drops_rejected_params=True
-        )
+        return without(params, *rejected)
 
     async def awaited(
         initial: Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator],
+        sent: dict[str, object],  # mutable-ok: the handler's params
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
-        try:
-            return await initial
-        except BedrockError as error:
-            retried: Final = retry(error)
-        return await retried if isinstance(retried, Coroutine) else retried
+        params = sent  # rebind-ok: narrowed after each rejection
+        pending: _ResponsesAnswer | None = initial  # rebind-ok: cleared once awaited
+        while True:
+            try:
+                answer = pending if pending is not None else attempt(params)
+                return await answer if isinstance(answer, Coroutine) else answer
+            except BedrockError as error:
+                params = narrowed(params, error)
+                pending = None
 
-    try:
-        initial: Final = attempt(request_params)
-    except BedrockError as error:
-        return retry(error)
-    return awaited(initial) if isinstance(initial, Coroutine) else initial
+    current = request_params  # rebind-ok: narrowed after each rejection
+    while True:
+        try:
+            answer = attempt(current)
+        except BedrockError as error:
+            current = narrowed(current, error)
+            continue
+        return awaited(answer, current) if isinstance(answer, Coroutine) else answer
 
 
 @client

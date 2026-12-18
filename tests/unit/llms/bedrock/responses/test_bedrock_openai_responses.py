@@ -1121,6 +1121,26 @@ def test_drop_params_drops_each_param_bedrock_rejects_in_turn_on_a_pinned_respon
     ] == [("flex", 0.5, 64), (None, 0.5, 64), (None, None, 64)]
 
 
+@pytest.mark.asyncio
+async def test_drop_params_drops_each_param_bedrock_rejects_in_turn_on_an_async_pinned_responses_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _bedrock_responses_route_rejecting_top_p_and_service_tier(respx_mock)
+    await _pinned_responses_router().acompletion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        service_tier="flex",
+        drop_params=True,
+    )
+    assert [
+        (body.get("service_tier"), body.get("top_p"), body.get("max_output_tokens"))
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ] == [("flex", 0.5, 64), (None, 0.5, 64), (None, None, 64)]
+
+
 def test_a_rejected_top_p_fails_a_pinned_responses_call_that_does_not_drop_params(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1187,6 +1207,57 @@ def test_drop_params_retries_a_mode_responses_deployment_served_by_converse_with
         {"maxTokens": 64},
     ]
     assert recorder.failures == []
+
+
+def _converse_route_rejecting_top_p_and_service_tier(respx_mock: respx.MockRouter) -> respx.Route:
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        if "serviceTier" in body:
+            return httpx.Response(400, json={"message": "The provided service tier is not supported for this model."})
+        if "topP" in body.get("inferenceConfig", {}):
+            return httpx.Response(
+                400, json={"message": "This model doesn't support the topP field. Remove topP and try again."}
+            )
+        return httpx.Response(200, json=_CONVERSE_ANSWER)
+
+    return respx_mock.post(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.moonshotai.kimi-k3.1/converse"
+    ).mock(side_effect=answer)
+
+
+async def _converse_bodies_of_a_call_sending_a_rejected_tier_and_top_p(
+    route: respx.Route, *, is_async: bool
+) -> list[tuple[bool, dict[str, object]]]:
+    request: Final = {
+        "model": "pinned",
+        "messages": [{"role": "user", "content": "Look up blue."}],
+        "max_tokens": 64,
+        "top_p": 0.5,
+        "service_tier": "flex",
+        "drop_params": True,
+    }
+    if is_async:
+        await _mode_only_responses_router().acompletion(**request)
+    else:
+        _mode_only_responses_router().completion(**request)
+    return [
+        ("serviceTier" in body, body["inferenceConfig"])
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_drop_params_drops_each_param_bedrock_rejects_in_turn_on_converse(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _converse_route_rejecting_top_p_and_service_tier(respx_mock)
+    assert await _converse_bodies_of_a_call_sending_a_rejected_tier_and_top_p(route, is_async=is_async) == [
+        (True, {"maxTokens": 64, "topP": 0.5}),
+        (False, {"maxTokens": 64, "topP": 0.5}),
+        (False, {"maxTokens": 64}),
+    ]
 
 
 def test_a_rejected_top_p_fails_a_converse_call_that_does_not_drop_params(respx_mock: respx.MockRouter) -> None:
