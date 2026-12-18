@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from typing import Final
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -464,12 +465,13 @@ async def test_registration_follows_the_saved_switch_then_the_config_and_leaves_
     monkeypatch: pytest.MonkeyPatch, saved: bool | None, configured: bool, registered: bool
 ) -> None:
     from litellm.proxy.proxy_server import register_prompt_cache_alerts
-    from litellm.repositories.config_repository import ConfigRepository
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
-    monkeypatch.setattr(ConfigRepository, "prompt_cache_alerts_enabled", AsyncMock(return_value=saved))
+    record: Final = None if saved is None else SimpleNamespace(param_value=json.dumps(saved))
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=record)
     async with AsyncExitStack() as resources:
-        await register_prompt_cache_alerts({"prompt_cache_alerts": configured}, MagicMock(), resources)
+        await register_prompt_cache_alerts({"prompt_cache_alerts": configured}, prisma, resources)
         assert [type(callback) for callback in litellm.callbacks] == ([PromptCacheAlertLogger] if registered else [])
     assert litellm.callbacks == []

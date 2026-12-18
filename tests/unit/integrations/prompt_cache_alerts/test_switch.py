@@ -28,6 +28,22 @@ class _Callbacks:
         return PromptCacheAlertSwitch(self.read, self.add, self.remove)
 
 
+class _SteppedSleep:
+    def __init__(self) -> None:
+        self.waiting: Final = asyncio.Semaphore(0)
+        self._tick: Final = asyncio.Semaphore(0)
+        self.intervals: tuple[float, ...] = ()
+
+    async def sleep(self, seconds: float) -> None:
+        self.intervals = (*self.intervals, seconds)
+        self.waiting.release()
+        await self._tick.acquire()
+
+    async def next_check(self) -> None:
+        self._tick.release()
+        await self.waiting.acquire()
+
+
 @pytest.mark.asyncio
 async def test_the_logger_is_registered_only_while_the_switch_is_on() -> None:
     callbacks: Final = _Callbacks()
@@ -61,29 +77,17 @@ async def test_release_removes_a_registered_logger_once() -> None:
 async def test_the_watcher_picks_up_a_change_and_survives_an_unreadable_switch() -> None:
     callbacks: Final = _Callbacks()
     switch: Final = callbacks.switch()
-    waiting: Final = asyncio.Semaphore(0)
-    tick: Final = asyncio.Semaphore(0)
-    intervals: list[float] = []
-
-    async def sleep(seconds: float) -> None:
-        intervals.append(seconds)
-        waiting.release()
-        await tick.acquire()
-
-    async def next_check() -> None:
-        tick.release()
-        await waiting.acquire()
-
-    watcher: Final = asyncio.create_task(switch.watch(timedelta(seconds=60), sleep))
+    clock: Final = _SteppedSleep()
+    watcher: Final = asyncio.create_task(switch.watch(timedelta(seconds=60), clock.sleep))
     try:
-        await waiting.acquire()
+        await clock.waiting.acquire()
         callbacks.readable = False
-        await next_check()
+        await clock.next_check()
         assert callbacks.events == ()
         callbacks.readable = True
         callbacks.enabled = True
-        await next_check()
+        await clock.next_check()
         assert callbacks.events == ("added",)
-        assert intervals == [60.0, 60.0, 60.0]
+        assert clock.intervals == (60.0, 60.0, 60.0)
     finally:
         watcher.cancel()
