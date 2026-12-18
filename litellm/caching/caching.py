@@ -722,9 +722,9 @@ class Cache:
         if "cache" not in litellm._async_success_callback:
             litellm.logging_callback_manager.add_litellm_async_success_callback("cache")
         self.supported_call_types = (
-            supported_call_types
-            if supported_call_types is None or not excluded_call_types
-            else [call_type for call_type in supported_call_types if call_type not in excluded_call_types]
+            None
+            if supported_call_types is None
+            else [call_type for call_type in supported_call_types if call_type not in (excluded_call_types or ())]
         )
         self.type = type
         self.namespace = namespace
