@@ -1269,8 +1269,6 @@ def infer_protocol_value(
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
     text: Final = arguments.decode() if isinstance(arguments, (bytes, bytearray)) else arguments
-    if text == "":  # pass empty dict, if arguments is empty string - prevents call from failing
-        return VertexFunctionCall(name=name, args={"type": "object"})
     if text is not None and not isinstance(text, str):
         raise ValueError(f"Tool call arguments for tool '{name}' must be a JSON string, got {type(text).__name__}")
     args: Final = _DECODED_JSON.validate_python(

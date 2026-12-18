@@ -3862,6 +3862,14 @@ def supports_web_search(model: str, custom_llm_provider: str | None = None) -> b
     )
 
 
+def supports_service_tier(model: str, custom_llm_provider: str | None = None) -> bool:
+    return supports_factory(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        key="supports_service_tier",
+    )
+
+
 def supports_tool_search(model: str, custom_llm_provider: str | None = None) -> bool:
     """
     Check if the given model supports provider-side tool search over deferred tools.
@@ -8492,6 +8500,7 @@ def _look_up_model_info(
                     "supports_bedrock_native_structured_output_by_default", None
                 ),
                 supports_web_search=_model_info.get("supports_web_search", None),
+                supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
@@ -8697,6 +8706,7 @@ def get_model_info(
             supports_audio_output: Optional[bool]
             supports_pdf_input: Optional[bool]
             supports_web_search: Optional[bool]
+            supports_service_tier: Optional[bool]
             supports_url_context: Optional[bool]
             supports_continuation: Optional[bool]
             supports_reasoning: Optional[bool]
@@ -9795,8 +9805,9 @@ def _shorten_text(text: str, ratio: float) -> str:
 
 def _shorten_part(part: object, ratio: float) -> object:
     fields: Final = as_str_mapping(part)
-    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
-    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+    kind: Final = None if fields is None else fields.get("type")
+    text: Final = fields.get(kind) if fields is not None and kind in ("text", "refusal") else None
+    return {**fields, kind: _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
 
 
 def _shorten_content(content: object, ratio: float) -> object:

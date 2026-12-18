@@ -2600,6 +2600,47 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+@pytest.mark.parametrize("model", ["gpt-4o", "azure/gpt-4o", "openai/gpt-5.9"])
+@pytest.mark.parametrize("refusal", ["I cannot help with that request.", ""])
+def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str, model: str) -> None:
+    def history(part: Mapping[str, object]) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [part]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+
+    as_refusal: Final = history({"type": "refusal", "refusal": refusal})
+    as_text: Final = token_counter_new(model=model, messages=history({"type": "text", "text": refusal}))
+
+    assert token_counter_new(model=model, messages=as_refusal) == as_text
+    assert messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text + 1)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-sonnet-4-5",
+        "gemini/gemini-2.5-flash",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "",
+    ],
+)
+def test_refusal_part_stays_uncountable_for_a_model_whose_provider_is_not_sent_the_refusal_turn(model: str) -> None:
+    history: Final = [
+        {"role": "user", "content": "A request"},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "I cannot help with that request."}]},
+        {"role": "user", "content": "Please suggest a safe alternative."},
+    ]
+
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        token_counter_new(model=model, messages=history)
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        messages_reach_token_count(model=model, messages=history, threshold=1_000)
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, naming the type, so a
