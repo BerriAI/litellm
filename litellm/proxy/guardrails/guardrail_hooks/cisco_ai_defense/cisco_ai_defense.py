@@ -19,15 +19,18 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 
 import json
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+import re
+from bisect import bisect_left, bisect_right
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import chain
+from functools import reduce
+from itertools import accumulate, chain
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict, Unpack
 
 from litellm import DualCache
@@ -99,6 +102,8 @@ _ACTION_BLOCK: Final = "block"
 _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
 
+_MASK_TOKEN: Final = re.compile(r"\[[^\[\]\r\n]+\]")
+
 
 @dataclass(frozen=True, slots=True)
 class _ScanContext:
@@ -122,6 +127,61 @@ class _CiscoVerdict:
     sanitized_text: str | None = None
     sanitized_messages: list[dict[str, object]] | None = None
     sanitized_mcp_arguments: dict[str, object] | None = None
+    masked_messages: "tuple[_MaskedMessage, ...] | None" = None
+    mask_spans: "tuple[_MaskSpan, ...]" = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestPath:
+    field: str
+    keys: tuple[str | int, ...] = ()
+
+    def child(self, key: str | int) -> "_RequestPath":
+        return _RequestPath(self.field, (*self.keys, key))
+
+
+@dataclass(frozen=True, slots=True)
+class _TextSlot:
+    """One piece of request text sent for inspection, and where it lives when it can be rewritten."""
+
+    text: str
+    location: _RequestPath | None
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectedMessage:
+    role: str
+    slots: tuple[_TextSlot, ...]
+
+    @property
+    def content(self) -> str:
+        return " ".join(slot.text for slot in self.slots)
+
+
+@dataclass(frozen=True, slots=True)
+class _MaskedMessage:
+    role: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MaskSpan:
+    message_index: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _MaskRegion:
+    start: int
+    end: int
+    token: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SlotEdit:
+    location: _RequestPath
+    text: str
 
 
 class CiscoAIDefenseGuardrailMissingSecrets(Exception):
@@ -1045,6 +1105,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             or ([verdict_dict["classification"]] if verdict_dict.get("classification") else [])
             or []
         )
+        sanitized_messages: Final = self._extract_sanitized_messages(verdict_dict)
         verdict = _CiscoVerdict(
             is_safe=verdict_dict.get("is_safe"),
             classifications=classifications,
@@ -1053,8 +1114,11 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             explanation=verdict_dict.get("explanation"),
             event_id=verdict_dict.get("event_id"),
             sanitized_text=self._extract_sanitized_text(verdict_dict),
-            sanitized_messages=self._extract_sanitized_messages(verdict_dict),
+            sanitized_messages=sanitized_messages,
             sanitized_mcp_arguments=self._extract_sanitized_mcp_arguments(verdict_dict),
+            masked_messages=self._extract_masked_messages(verdict_dict)
+            or (self._masked_messages(sanitized_messages) if sanitized_messages else None),
+            mask_spans=self._extract_mask_spans(verdict_dict),
         )
 
         action_raw: Final = verdict_dict.get("action")
@@ -1110,9 +1174,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
         elif action == _ACTION_REDACT:
             verbose_proxy_logger.warning(
-                "Cisco AI Defense guardrail (%s): redact requested but no "
-                "rewritable surface found — falling through to "
-                "on_flagged_action=%s",
+                "Cisco AI Defense guardrail (%s): redact requested but the "
+                "masked result does not map one to one onto the request, "
+                "falling through to on_flagged_action=%s",
                 context.surface,
                 self.on_flagged_action,
             )
@@ -1380,6 +1444,65 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                         return [m for m in messages if isinstance(m, dict)]
         return None
 
+    @classmethod
+    def _extract_masked_messages(cls, verdict_dict: Mapping[str, object]) -> tuple[_MaskedMessage, ...] | None:
+        """Decode ``redacted_content``, the JSON array of every inspected message with its masks applied."""
+        redacted_content: Final = verdict_dict.get("redacted_content")
+        if not isinstance(redacted_content, str):
+            return None
+        try:
+            decoded: Final = _DECODED_JSON.validate_json(redacted_content)
+        except ValidationError:
+            return None
+        return cls._masked_messages(decoded) if isinstance(decoded, list) else None
+
+    @classmethod
+    def _masked_messages(cls, items: Sequence[object]) -> tuple[_MaskedMessage, ...] | None:
+        parsed: Final = tuple(filter(None, map(cls._masked_message, items)))
+        return parsed if len(parsed) == len(items) else None
+
+    @classmethod
+    def _masked_message(cls, item: object) -> _MaskedMessage | None:
+        if not is_str_keyed_dict(item):
+            return None
+        role: Final = item.get("role")
+        content: Final = item.get("content")
+        if not isinstance(role, str):
+            return None
+        return _MaskedMessage(
+            role=role,
+            content=content if isinstance(content, str) else cls._normalize_message_content(content),
+        )
+
+    @classmethod
+    def _extract_mask_spans(cls, verdict_dict: Mapping[str, object]) -> tuple[_MaskSpan, ...]:
+        """Read ``detected_spans`` and ``detected_pii`` as character offsets into each inspected message."""
+        reported: Final = chain.from_iterable(
+            parts_of(verdict_dict.get(field)) for field in ("detected_spans", "detected_pii")
+        )
+        return tuple(dict.fromkeys(filter(None, map(cls._mask_span, reported))))
+
+    @classmethod
+    def _mask_span(cls, item: object) -> _MaskSpan | None:
+        if not is_str_keyed_dict(item) or cls._span_offset(item.get("content_part_index"), default=0) != 0:
+            return None
+        message_index: Final = cls._span_offset(item.get("message_index"))
+        start: Final = cls._span_offset(item.get("start_index"))
+        end: Final = cls._span_offset(item.get("end_index"))
+        if message_index is None or start is None or end is None:
+            return None
+        return _MaskSpan(message_index=message_index, start=start, end=end) if end > start else None
+
+    @staticmethod
+    def _span_offset(value: object, default: int | None = None) -> int | None:
+        if value is None:
+            return default
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            return int(value)
+        return None
+
     def _apply_redaction(
         self,
         request_data: dict[str, object],
@@ -1402,7 +1525,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+            return self._redact_chat_input(request_data, verdict)
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
@@ -1441,113 +1564,171 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return applied
         return False
 
-    def _redact_chat_input(
-        self,
-        request_data: dict[str, object],
-        sanitized_text: str | None,
-        sanitized_messages: list[dict[str, object]] | None,
-    ) -> bool:
-        """Rewrite chat request input (``messages`` or ``input``)."""
-        uses_input: Final = "input" in request_data and "messages" not in request_data
-        request_input: Final[object] = request_data.get("input")
-        if self._carries_json_part(request_input):
+    def _redact_chat_input(self, request_data: dict[str, object], verdict: _CiscoVerdict) -> bool:
+        """Write each masked message back onto the request text it was built from.
+
+        Roles, tool calls, tool call ids and every non-text field stay as sent. A
+        reply that does not line up one to one with the inspected messages, or
+        that masks text the request cannot carry back (tool call arguments),
+        returns False so the caller falls back to ``on_flagged_action``.
+        """
+        if self._carries_json_part(request_data.get("input")):
             return False
-        has_instructions: Final = request_data.get("instructions") is not None
-        instructions_redacted = False
-        if has_instructions:
-            instructions_redacted = self._redact_responses_instructions(
-                request_data, sanitized_text, sanitized_messages
-            )
-            sanitized_messages = self._non_instruction_messages(sanitized_messages)
-            if not sanitized_messages:
-                return instructions_redacted
-        if sanitized_messages:
-            if uses_input:
-                rewritten: Final = self._sanitized_messages_to_responses_input(sanitized_messages)
-                if rewritten is not None:
-                    request_data["input"] = rewritten
-                    return True
-                return False
-            request_data["messages"] = sanitized_messages
-            return True
-        if sanitized_text:
-            if uses_input:
-                rewritten_input: Final = self._rewrite_responses_input_text(request_input, sanitized_text)
-                if rewritten_input is not None:
-                    request_data["input"] = rewritten_input
-                    return True
-                return False
-            redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
-            messages: Final = request_data.get("messages")
-            redacted_content = False
-            if isinstance(messages, list) and messages:
-                for message in reversed(messages):
-                    if (
-                        isinstance(message, dict)
-                        and message.get("role") == "user"
-                        and isinstance(message.get("content"), str)
-                    ):
-                        message["content"] = sanitized_text
-                        redacted_content = True
-                        break
-            return redacted_content or redacted_arguments
-        return False
-
-    @classmethod
-    def _redact_responses_instructions(
-        cls,
-        request_data: dict[str, object],
-        sanitized_text: str | None,
-        sanitized_messages: list[dict[str, object]] | None,
-    ) -> bool:
-        if sanitized_messages:
-            instruction_text: Final = cls._instruction_text_from_messages(sanitized_messages)
-            if instruction_text:
-                request_data["instructions"] = instruction_text
-                return True
-        if sanitized_text and not any(key in request_data for key in ("input", "messages", "prompt")):
-            request_data["instructions"] = sanitized_text
-            return True
-        return False
-
-    @classmethod
-    def _instruction_text_from_messages(cls, messages: list[dict[str, object]]) -> str | None:
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            if cls._is_instruction_role(message.get("role")):
-                text = cls._normalize_message_content(message.get("content"))
-                if text:
-                    return text
-        return None
-
-    @classmethod
-    def _non_instruction_messages(cls, messages: list[dict[str, object]] | None) -> list[dict[str, object]] | None:
-        if messages is None:
-            return None
-        return [
-            message
-            for message in messages
-            if not (isinstance(message, dict) and cls._is_instruction_role(message.get("role")))
-        ]
+        inspected: Final = self._inspected_messages(request_data)
+        masked: Final = verdict.masked_messages or self._sole_masked_message(inspected, verdict.sanitized_text)
+        if masked is None:
+            return False
+        edits: Final = self._mask_edits(inspected, masked, verdict.mask_spans)
+        if not edits:
+            return False
+        request_data.update(self._apply_slot_edits(request_data, edits))
+        return True
 
     @staticmethod
-    def _is_instruction_role(role: object) -> bool:
-        return isinstance(role, str) and role.lower() in {"system", "developer"}
+    def _sole_masked_message(
+        inspected: Sequence[_InspectedMessage], sanitized_text: str | None
+    ) -> tuple[_MaskedMessage, ...] | None:
+        if sanitized_text is None or len(inspected) != 1:
+            return None
+        return (_MaskedMessage(role=inspected[0].role, content=sanitized_text),)
 
     @classmethod
-    def _clear_chat_input_tool_arguments(cls, request_data: dict[str, object]) -> bool:
-        messages: Final = request_data.get("messages")
-        if not isinstance(messages, list):
-            return False
-        applied = False
-        for message in messages:
-            if not isinstance(message, dict):
+    def _mask_edits(
+        cls,
+        inspected: Sequence[_InspectedMessage],
+        masked: Sequence[_MaskedMessage],
+        spans: Sequence[_MaskSpan],
+    ) -> tuple[_SlotEdit, ...] | None:
+        if len(masked) != len(inspected):
+            return None
+        per_message: Final = tuple(
+            cls._message_mask_edits(sent, masked[index], tuple(span for span in spans if span.message_index == index))
+            for index, sent in enumerate(inspected)
+        )
+        mapped: Final = tuple(edits for edits in per_message if edits is not None)
+        if len(mapped) != len(per_message):
+            return None
+        return tuple(chain.from_iterable(mapped))
+
+    @classmethod
+    def _message_mask_edits(
+        cls, sent: _InspectedMessage, masked: _MaskedMessage, spans: Sequence[_MaskSpan]
+    ) -> tuple[_SlotEdit, ...] | None:
+        if masked.role != sent.role:
+            return None
+        if masked.content == sent.content:
+            return ()
+        if len(sent.slots) == 1:
+            location: Final = sent.slots[0].location
+            return None if location is None else (_SlotEdit(location=location, text=masked.content),)
+        regions: Final = cls._align_masks(sent.content, masked.content, spans)
+        return None if regions is None else cls._slot_mask_edits(sent.slots, regions)
+
+    @staticmethod
+    def _align_masks(sent: str, masked: str, spans: Sequence[_MaskSpan]) -> tuple[_MaskRegion, ...] | None:
+        """Find the masks that turn ``sent`` into ``masked``.
+
+        A mask starts at a reported span start, ends at a reported span end and
+        becomes one ``[TOKEN]``. Spans that were detected but left unmasked are
+        skipped, so this searches depth first over (sent, masked) positions and
+        never revisits one.
+        """
+        starts: Final = sorted({span.start for span in spans})
+        ends: Final = sorted({span.end for span in spans})
+        if not ends or ends[-1] > len(sent):
+            return None
+
+        def steps(i: int, j: int) -> Iterator[tuple[int, int, _MaskRegion]]:
+            for start in starts[bisect_left(starts, i) :]:
+                literal_end = j + start - i
+                if masked[j:literal_end] != sent[i:start]:
+                    return
+                token = _MASK_TOKEN.match(masked, literal_end)
+                if token is None:
+                    continue
+                for end in ends[bisect_right(ends, start) :]:
+                    yield end, token.end(), _MaskRegion(start=start, end=end, token=token.group())
+
+        visited: Final = set[tuple[int, int]]()
+        pending: Final = [(0, 0, tuple[_MaskRegion, ...]())]
+        while pending:
+            i, j, regions = pending.pop()
+            if sent[i:] == masked[j:]:
+                return regions
+            if (i, j) in visited:
                 continue
-            if cls._extract_message_tool_argument_parts(message):
-                cls._clear_tool_call_arguments(message)
-                applied = True
-        return applied
+            visited.add((i, j))
+            pending.extend(
+                (next_i, next_j, (*regions, region)) for next_i, next_j, region in reversed(tuple(steps(i, j)))
+            )
+        return None
+
+    @staticmethod
+    def _slot_mask_edits(slots: Sequence[_TextSlot], regions: Sequence[_MaskRegion]) -> tuple[_SlotEdit, ...] | None:
+        """Split masks found in the joined message text back onto the slots they fall in."""
+        offsets: Final = tuple(accumulate((len(slot.text) + 1 for slot in slots), initial=0))
+        owners: Final = tuple(
+            next(
+                (
+                    index
+                    for index, slot in enumerate(slots)
+                    if offsets[index] <= region.start and region.end <= offsets[index] + len(slot.text)
+                ),
+                None,
+            )
+            for region in regions
+        )
+        if None in owners:
+            return None
+        edited: Final = tuple(dict.fromkeys(owner for owner in owners if owner is not None))
+        locations: Final = tuple(slots[index].location for index in edited)
+        if None in locations:
+            return None
+        return tuple(
+            _SlotEdit(
+                location=location,
+                text=CiscoAIDefenseGuardrail._splice_masks(
+                    slots[index].text,
+                    offsets[index],
+                    tuple(region for region, owner in zip(regions, owners) if owner == index),
+                ),
+            )
+            for index, location in zip(edited, locations)
+            if location is not None
+        )
+
+    @staticmethod
+    def _splice_masks(text: str, offset: int, regions: Sequence[_MaskRegion]) -> str:
+        literal_starts: Final = (0, *(region.end - offset for region in regions))
+        literal_ends: Final = (*(region.start - offset for region in regions), len(text))
+        literals: Final = (text[start:end] for start, end in zip(literal_starts, literal_ends))
+        return "".join(chain.from_iterable(zip(literals, (*(region.token for region in regions), ""))))
+
+    @classmethod
+    def _apply_slot_edits(cls, request_data: Mapping[str, object], edits: Sequence[_SlotEdit]) -> dict[str, object]:
+        fields: Final = dict.fromkeys(edit.location.field for edit in edits)
+        return {
+            field: reduce(
+                lambda value, edit: cls._replaced_at(value, edit.location.keys, edit.text),
+                (edit for edit in edits if edit.location.field == field),
+                request_data.get(field),
+            )
+            for field in fields
+        }
+
+    @classmethod
+    def _replaced_at(cls, value: object, keys: Sequence[str | int], text: str) -> object:
+        if not keys:
+            return text
+        key: Final = keys[0]
+        if isinstance(key, int) and isinstance(value, list):
+            return [
+                cls._replaced_at(item, keys[1:], text) if index == key else item
+                for index, item in enumerate(parts_of(value))
+            ]
+        if isinstance(key, str) and is_str_keyed_dict(value):
+            return {**value, key: cls._replaced_at(value.get(key), keys[1:], text)}
+        return value
 
     def _redact_chat_output(
         self,
@@ -1745,28 +1926,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 applied = True
         return applied
 
-    @staticmethod
-    def _sanitized_messages_to_responses_input(
-        sanitized_messages: list[dict[str, object]],
-    ) -> list[dict[str, object]] | None:
-        """Convert chat-shape sanitized_messages to Responses API ``input``.
-
-        Returns ``None`` if nothing usable could be converted, so the
-        caller falls back to ``on_flagged_action``.
-        """
-        out: Final[list[dict[str, object]]] = []
-        for m in sanitized_messages:
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role") or "user"
-            content = m.get("content")
-            if isinstance(content, str):
-                ptype = "output_text" if role == "assistant" else "input_text"
-                out.append({"role": role, "content": [{"type": ptype, "text": content}]})
-            elif isinstance(content, list):
-                out.append({"role": role, "content": content})
-        return out or None
-
     @classmethod
     def _redacts_json_input(cls, action: str, context: _ScanContext, request_input: object) -> bool:
         return action == _ACTION_REDACT and context.direction == "input" and cls._carries_json_part(request_input)
@@ -1776,48 +1935,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         items: Final = parts_of(request_input)
         nested: Final = chain.from_iterable(parts_of(message_field(item, "content")) for item in items)
         return any(message_field(part, "type") == "input_json" for part in chain(items, nested))
-
-    @staticmethod
-    def _rewrite_responses_input_text(original_input: object, sanitized_text: str) -> object | None:
-        """Apply ``sanitized_text`` to a Responses API ``input`` value.
-
-        Handles plain string, list of message items (rewrites the last
-        user item's first text part), and flat list of content parts.
-        Returns ``None`` if no text part could be rewritten.
-        """
-        if isinstance(original_input, str):
-            return sanitized_text
-        if not isinstance(original_input, list):
-            return None
-
-        text_types: Final = CiscoAIDefenseGuardrail._TEXT_PART_TYPES
-        has_messages: Final = any(isinstance(i, dict) and "role" in i for i in original_input)
-
-        if has_messages:
-            rewritten: Final = list(original_input)
-            for idx in range(len(rewritten) - 1, -1, -1):
-                item = rewritten[idx]
-                if not (isinstance(item, dict) and item.get("role") == "user"):
-                    continue
-                content = item.get("content")
-                if isinstance(content, str):
-                    rewritten[idx] = {**item, "content": sanitized_text}
-                    return rewritten
-                if isinstance(content, list):
-                    new_content = list(content)
-                    for j, part in enumerate(new_content):
-                        if isinstance(part, dict) and part.get("type") in text_types:
-                            new_content[j] = {**part, "text": sanitized_text}
-                            rewritten[idx] = {**item, "content": new_content}
-                            return rewritten
-            return None
-
-        rewritten_parts: Final = list(original_input)
-        for j, part in enumerate(rewritten_parts):
-            if isinstance(part, dict) and part.get("type") in text_types:
-                rewritten_parts[j] = {**part, "text": sanitized_text}
-                return rewritten_parts
-        return None
 
     @staticmethod
     def _extract_masked_entity_count(
@@ -1910,85 +2027,78 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     # conversation history).
     _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text", "summary_text", "reasoning_text"})
 
-    @staticmethod
-    def _extract_inspect_messages_from_request(
-        data: dict,
-    ) -> list[dict[str, str]]:
+    @classmethod
+    def _extract_inspect_messages_from_request(cls, data: Mapping[str, object]) -> list[dict[str, str]]:
         """Build {role, content} messages for the Cisco AI Defense chat API."""
-        messages: Final[list[dict[str, str]]] = []
+        return [{"role": message.role, "content": message.content} for message in cls._inspected_messages(data)]
 
-        instructions_text: Final = CiscoAIDefenseGuardrail._normalize_message_content(data.get("instructions"))
-        if instructions_text:
-            messages.append({"role": "system", "content": instructions_text})
+    @classmethod
+    def _inspected_messages(cls, data: Mapping[str, object]) -> tuple[_InspectedMessage, ...]:
+        """The messages sent for inspection, each with the request fields its text came from."""
+        instructions: Final = cls._content_slots(data.get("instructions"), _RequestPath("instructions"))
+        raw_messages: Final = data.get("messages")
+        messages_path: Final = _RequestPath("messages") if isinstance(raw_messages, list) else None
+        chat_messages: Final = tuple(
+            cls._chat_message(message, cls._child(messages_path, index))
+            for index, message in enumerate(parts_of(raw_messages))
+        )
+        inspected: Final = (
+            *((_InspectedMessage(role="system", slots=instructions),) if cls._joined(instructions) else ()),
+            *(message for message in chat_messages if message is not None),
+            *(cls._responses_input_messages(data.get("input")) if "input" in data else ()),
+        )
+        if inspected or data.get("prompt") is None:
+            return inspected
+        prompt: Final = cls._content_slots(data.get("prompt"), _RequestPath("prompt"))
+        return (_InspectedMessage(role="user", slots=prompt),) if cls._joined(prompt) else ()
 
-        raw_messages: Final = data.get("messages") or []
-        for message in raw_messages:
-            if not isinstance(message, dict):
-                continue
-            role = message.get("role")
-            if not role:
-                continue
-            parts: list[str] = []
-            text = CiscoAIDefenseGuardrail._normalize_message_content(message.get("content"))
-            if text:
-                parts.append(text)
-            parts.extend(CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(message))
-            if parts:
-                messages.append({"role": role, "content": " ".join(parts)})
+    @classmethod
+    def _chat_message(cls, message: object, location: _RequestPath | None) -> _InspectedMessage | None:
+        if not is_str_keyed_dict(message):
+            return None
+        role: Final = message.get("role")
+        if not role:
+            return None
+        content: Final = cls._content_slots(message.get("content"), cls._child(location, "content"))
+        tool_arguments: Final = tuple(
+            _TextSlot(text=arguments, location=None) for arguments in cls._extract_message_tool_argument_parts(message)
+        )
+        slots: Final = (*(content if cls._joined(content) else ()), *tool_arguments)
+        return _InspectedMessage(role=str(role), slots=slots) if slots else None
 
-        if "input" in data:
-            # Responses API ``input`` can be: a plain string, a list of
-            # message-shaped dicts (with role + nested content array), or
-            # a flat list of content-part dicts. Flatten properly so the
-            # scan sees every text segment, not just the top-level ones.
-            messages.extend(CiscoAIDefenseGuardrail._flatten_responses_input(data.get("input")))
+    @classmethod
+    def _responses_input_messages(cls, input_value: object) -> tuple[_InspectedMessage, ...]:
+        """Split the OpenAI Responses API ``input`` into chat messages.
 
-        if not messages and data.get("prompt") is not None:
-            prompt_text: Final = CiscoAIDefenseGuardrail._normalize_message_content(data.get("prompt"))
-            if prompt_text:
-                messages.append({"role": "user", "content": prompt_text})
-
-        return messages
-
-    @staticmethod
-    def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:
-        """Flatten the OpenAI Responses API ``input`` into chat-message form.
-
-        Recognized shapes:
-
-        1. Plain string -> one user message.
-        2. List of message-shaped dicts
-           ``{"role": "...", "content": [<content parts>]}`` -> one
-           message per item, with the role preserved.
-        3. Flat list of content-part dicts
-           ``{"type": "input_text", "text": "..."}`` -> single user
-           message containing the concatenated text.
-
+        A plain string is one user message, a list holding any item with a
+        ``role`` is one message per item (role defaulting to user), and a flat
+        list of content parts is one user message.
         """
         if input_value is None:
-            return []
+            return ()
         if isinstance(input_value, str):
-            return [{"role": "user", "content": input_value}]
+            return (_InspectedMessage(role="user", slots=(_TextSlot(input_value, _RequestPath("input")),)),)
         if not isinstance(input_value, list):
-            text = str(input_value)
-            return [{"role": "user", "content": text}] if text else []
+            text: Final = str(input_value)
+            return (_InspectedMessage(role="user", slots=(_TextSlot(text, None),)),) if text else ()
+        items: Final = parts_of(input_value)
+        if any(is_str_keyed_dict(item) and "role" in item for item in items):
+            item_messages: Final = tuple(
+                cls._responses_item_message(item, _RequestPath("input", (index,))) for index, item in enumerate(items)
+            )
+            return tuple(message for message in item_messages if message is not None)
+        parts: Final = cls._content_slots(input_value, _RequestPath("input"))
+        return (_InspectedMessage(role="user", slots=parts),) if cls._joined(parts) else ()
 
-        if any(isinstance(item, dict) and "role" in item for item in input_value):
-            result: Final[list[dict[str, str]]] = []
-            for item in input_value:
-                if not isinstance(item, dict):
-                    continue
-                role = item.get("role") or "user"
-                text = CiscoAIDefenseGuardrail._normalize_message_content([item])
-                if text:
-                    result.append({"role": role, "content": text})
-            return result
+    @classmethod
+    def _responses_item_message(cls, item: object, location: _RequestPath) -> _InspectedMessage | None:
+        if not is_str_keyed_dict(item):
+            return None
+        slots: Final = cls._part_slots(item, location)
+        return _InspectedMessage(role=str(item.get("role") or "user"), slots=slots) if cls._joined(slots) else None
 
-        text = CiscoAIDefenseGuardrail._normalize_message_content(input_value)
-        return [{"role": "user", "content": text}] if text else []
-
-    @staticmethod
-    def _normalize_message_content(content: object) -> str:
+    @classmethod
+    def _normalize_message_content(cls, content: object) -> str:
         """Coerce OpenAI multi-modal content into a plain text string.
 
         Supports:
@@ -2002,33 +2112,51 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
           item like ``{"role":"user","content":[{"type":"input_text",...}]}``
           gets flattened correctly.
         """
+        return cls._joined(cls._content_slots(content, None))
+
+    @staticmethod
+    def _joined(slots: Sequence[_TextSlot]) -> str:
+        return " ".join(slot.text for slot in slots)
+
+    @staticmethod
+    def _child(location: _RequestPath | None, key: str | int) -> _RequestPath | None:
+        return None if location is None else location.child(key)
+
+    @classmethod
+    def _content_slots(cls, content: object, location: _RequestPath | None) -> tuple[_TextSlot, ...]:
         if content is None:
-            return ""
+            return ()
         if isinstance(content, str):
-            return content
+            return (_TextSlot(content, location),)
         if isinstance(content, list):
-            parts: Final[list[str]] = []
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                part_type = part.get("type")
-                if part_type in CiscoAIDefenseGuardrail._TEXT_PART_TYPES and part.get("text"):
-                    parts.append(str(part["text"]))
-                    continue
-                if part_type == "input_json" and "data" in part:
-                    parts.append(json.dumps(part["data"], ensure_ascii=False))
-                    continue
-                nested = part.get("content")
-                if nested is not None:
-                    nested_text = CiscoAIDefenseGuardrail._normalize_message_content(nested)
-                    if nested_text:
-                        parts.append(nested_text)
-                for key in ("arguments", "output"):
-                    value = part.get(key)
-                    if value:
-                        parts.append(CiscoAIDefenseGuardrail._normalize_message_content(value))
-            return " ".join(parts)
-        return str(content)
+            return tuple(
+                chain.from_iterable(
+                    cls._part_slots(part, cls._child(location, index)) for index, part in enumerate(parts_of(content))
+                )
+            )
+        return (_TextSlot(str(content), None),)
+
+    @classmethod
+    def _part_slots(cls, part: object, location: _RequestPath | None) -> tuple[_TextSlot, ...]:
+        if not is_str_keyed_dict(part):
+            return ()
+        text: Final = part.get("text")
+        if part.get("type") in cls._TEXT_PART_TYPES and text:
+            return (_TextSlot(str(text), cls._child(location, "text") if isinstance(text, str) else None),)
+        if part.get("type") == "input_json" and "data" in part:
+            return (_TextSlot(json.dumps(part["data"], ensure_ascii=False), None),)
+        nested: Final = cls._content_slots(part.get("content"), cls._child(location, "content"))
+        return (
+            *(nested if cls._joined(nested) else ()),
+            *cls._field_slots(part.get("arguments"), None),
+            *cls._field_slots(part.get("output"), cls._child(location, "output")),
+        )
+
+    @classmethod
+    def _field_slots(cls, value: object, location: _RequestPath | None) -> tuple[_TextSlot, ...]:
+        if not value:
+            return ()
+        return cls._content_slots(value, location) or (_TextSlot("", None),)
 
     @staticmethod
     def _extract_response_messages(response: object) -> list[dict[str, str]]:
