@@ -87,6 +87,7 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
     bedrock_arn_without_rates,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
@@ -696,6 +697,16 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **carried_output,
     }
     return priced
+
+
+def batch_pricing_model_info(model_id: str | None, deployment_model: str | None) -> ModelInfo | None:
+    """``deployment_pricing_model_info``, or the cost map row of the ``base_model`` a deployment with no price of its
+    own names, so a batch bills the same model its other calls do"""
+    declared: Final = deployment_pricing_model_info(model_id=model_id, deployment_model=deployment_model)
+    if declared is not None or model_id is None:
+        return declared
+    registered: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    return _published_pricing(base_model_for_pricing(registered.get("base_model")))
 
 
 def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
@@ -1940,8 +1951,8 @@ class Logging(LiteLLMLoggingBaseClass):
         return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
 
     def get_router_deployment_model_info(self) -> ModelInfo | None:
-        """See deployment_pricing_model_info; None means fall back to the global cost map."""
-        return deployment_pricing_model_info(
+        """See batch_pricing_model_info; None means fall back to the global cost map."""
+        return batch_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
         )

@@ -773,7 +773,7 @@ class CheckBatchCost:
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
         from litellm.litellm_core_utils.litellm_logging import (
-            deployment_pricing_model_info,
+            batch_pricing_model_info,
             mask_api_base_credentials,
             resolve_vertex_location_for_cost,
         )
@@ -892,7 +892,7 @@ class CheckBatchCost:
         # rates merged with the model's published rates) so custom batch pricing
         # (input_cost_per_token_batches etc.) is used for cost calc, exactly as
         # the inline retrieve path does.
-        deployment_model_info = deployment_pricing_model_info(
+        deployment_model_info = batch_pricing_model_info(
             model_id=model_id,
             deployment_model=litellm_model_name,
         )
@@ -1055,7 +1055,7 @@ class CheckBatchCost:
         from litellm.batches.batch_utils import fetch_batch_managed_file_content
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
         from litellm.litellm_core_utils.litellm_logging import (
-            deployment_pricing_model_info,
+            batch_pricing_model_info,
             resolve_vertex_location_for_cost,
         )
 
@@ -1095,7 +1095,7 @@ class CheckBatchCost:
                 model=model_name,
                 custom_llm_provider=llm_provider,
                 cost_provider=cost_provider,
-                model_info=deployment_pricing_model_info(model_id=model_id, deployment_model=litellm_model_name),
+                model_info=batch_pricing_model_info(model_id=model_id, deployment_model=litellm_model_name),
                 metadata=line_item_metadata(await self._creator_attribution.batch_metadata(job, batch_id)),
                 vertex_location=resolve_vertex_location_for_cost(
                     custom_llm_provider=llm_provider,
