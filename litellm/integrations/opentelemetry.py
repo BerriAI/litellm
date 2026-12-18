@@ -1942,7 +1942,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
         cost: Final = kwargs.get("response_cost")
-        if self._cost_histogram and cost:
+        if self._cost_histogram and cost is not None:
             self._cost_histogram.record(cost, attributes=common_attrs)
 
         # Record latency metrics (TTFT, TPOT, and Total Generation Time)

@@ -6689,7 +6689,12 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             response_obj = json.load(f)
         return kwargs, response_obj
 
-    def _record(self, attributes, requester_metadata: dict[str, object] | None = None):
+    def _record(
+        self,
+        attributes,
+        requester_metadata: dict[str, object] | None = None,
+        response_cost: float | None = None,
+    ):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
         meter_provider = MeterProvider(metric_readers=[metric_reader])
@@ -6707,10 +6712,27 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         kwargs, response_obj = self._load_fixtures()
         if requester_metadata is not None:
             kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+        if response_cost is not None:
+            kwargs["response_cost"] = response_cost
         start = datetime.utcnow()
         end = start + timedelta(seconds=1)
         otel._handle_success(kwargs, response_obj, start, end)
         return metric_reader
+
+    def test_zero_cost_is_recorded_on_the_cost_histogram(self):
+        data = self._record(None, response_cost=0.0).get_metrics_data()
+        cost_points = [
+            dp
+            for rm in data.resource_metrics
+            for sm in rm.scope_metrics
+            for m in sm.metrics
+            if m.name == "gen_ai.usage.cost"
+            for dp in m.data.data_points
+        ]
+
+        self.assertEqual(len(cost_points), 1)
+        self.assertEqual(cost_points[0].count, 1)
+        self.assertEqual(cost_points[0].sum, 0)
 
     def _attributes(self, reader, metric_name):
         """Attribute dicts, one per recorded data point of `metric_name`."""
