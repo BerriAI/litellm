@@ -5,7 +5,7 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, safe_get
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.openai import AllMessageValues
 
 MAX_IMGS_IN_MEMORY: Final = 10
@@ -68,7 +69,7 @@ def _process_image_response(response: Response, url: str, download_budget: int |
             )
 
     # Stream download with size checking to prevent downloading huge files
-    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    max_bytes: Final = _max_download_bytes()
     image_bytes: Final = bytearray()
     bytes_downloaded = 0
 
@@ -97,6 +98,10 @@ def _process_image_response(response: Response, url: str, download_budget: int |
     result: Final = f"data:{_canonical_media_type(img_type)};base64,{base64_image}"
     in_memory_cache.set_cache(url, result)
     return result
+
+
+def _max_download_bytes() -> int:
+    return int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
 
 
 def _attempt_timeouts(timeout: float | httpx.Timeout | None) -> Iterable[float | httpx.Timeout | None]:
@@ -164,7 +169,11 @@ async def async_convert_url_to_base64(
 
 
 def convert_url_to_base64(
-    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
+    url: str,
+    timeout: float | httpx.Timeout | None = None,
+    *,
+    max_bytes: int | None = None,
+    accepts_compressed: bool = False,
 ) -> str:
     if url.startswith("data:") and ";base64," in url:
         return url
@@ -183,7 +192,7 @@ def convert_url_to_base64(
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
             response = safe_get(
-                client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1),
+                _sync_reader(client, max_bytes, accepts_compressed),
                 url,
                 timeout=attempt_timeout,
             )
@@ -397,6 +406,42 @@ class _AsyncBodyPrefixReader:
             return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
 
+@dataclass(frozen=True, slots=True)
+class _DecodedBodyReader:
+    client: httpx.Client
+    max_bytes: int
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
+    ) -> Response:
+        with self.client.stream(
+            "GET",
+            url,
+            headers=headers,
+            follow_redirects=follow_redirects,
+            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
+        ) as response:
+            return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
+
+
+def _sync_reader(
+    client: HTTPHandler, max_bytes: int | None, accepts_compressed: bool
+) -> HTTPHandler | _ImageBodyReader | _DecodedBodyReader:
+    if max_bytes is None:
+        return client
+    if accepts_compressed:
+        return _DecodedBodyReader(client.client, max_bytes + 1)
+    return _ImageBodyReader(client.client, max_bytes + 1)
+
+
 def _cached_pdf_verdict(url: str) -> bool | None:
     cached: Final = pdf_probe_verdicts.get_cache(url)
     return cached if isinstance(cached, bool) else None
@@ -592,9 +637,14 @@ def _with_pdf_formats(
     return tuple(_with_parts(message, rewrite) for message in messages)
 
 
-async def _fetch_data_url(url: str, in_flight: asyncio.Semaphore, timeout: float | httpx.Timeout | None) -> str:
+async def _fetch_data_url(
+    convert: Callable[[str, float | httpx.Timeout | None], Awaitable[str]],
+    url: str,
+    in_flight: asyncio.Semaphore,
+    timeout: float | httpx.Timeout | None,
+) -> str:
     async with in_flight:
-        return await async_convert_url_to_base64(url, timeout=timeout)
+        return await convert(url, timeout)
 
 
 async def _serves_pdf_within(url: str, in_flight: asyncio.Semaphore) -> bool:
@@ -613,11 +663,14 @@ async def _gather_or_cancel_all(fetches: tuple["asyncio.Task[_Fetched]", ...]) -
 
 
 async def async_convert_urls_to_base64(
-    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None = None
+    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
 ) -> tuple[str, ...]:
     in_flight: Final = asyncio.Semaphore(MAX_CONCURRENT_REMOTE_MEDIA_FETCHES)
+    convert: Final = (
+        async_convert_url_to_base64 if max_bytes is None else partial(async_convert_url_to_base64, max_bytes=max_bytes)
+    )
     return await _gather_or_cancel_all(
-        tuple(asyncio.create_task(_fetch_data_url(url, in_flight, timeout)) for url in remote_urls)
+        tuple(asyncio.create_task(_fetch_data_url(convert, url, in_flight, timeout)) for url in remote_urls)
     )
 
 
@@ -712,12 +765,29 @@ def links_image_url_or_file_data_starting_with(messages: Iterable[AllMessageValu
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    *,
+    max_bytes: int | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
-    data_urls: Final = MappingProxyType({url: convert_url_to_base64(url) for url in remote_urls})
+    convert: Final = (
+        convert_url_to_base64
+        if max_bytes is None
+        else partial(convert_url_to_base64, max_bytes=max_bytes, accepts_compressed=True)
+    )
+    data_urls: Final = MappingProxyType({url: convert(url) for url in remote_urls})
     return [_inline_message(message, data_urls, should_inline) for message in messages]
+
+
+def inline_pdf_links(
+    messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    return inline_remote_media(messages, should_inline=inline_remote_pdf_files, max_bytes=_max_download_bytes())
+
+
+def convert_pdf_link_to_base64(url: str) -> str:
+    return convert_url_to_base64(url, max_bytes=_max_download_bytes(), accepts_compressed=True)
 
 
 def _with_file_data_placeholder(part: object) -> object:
@@ -739,13 +809,23 @@ def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tupl
 async def async_inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    *,
+    max_bytes: int | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
-    data_urls: Final = await async_convert_urls_to_base64(remote_urls)
+    data_urls: Final = await async_convert_urls_to_base64(remote_urls, max_bytes=max_bytes)
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
+
+
+async def async_inline_pdf_links(
+    messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    return await async_inline_remote_media(
+        messages, should_inline=inline_remote_pdf_files, max_bytes=_max_download_bytes()
+    )
 
 
 def format_pdf_links(

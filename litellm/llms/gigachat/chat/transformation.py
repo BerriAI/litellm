@@ -28,9 +28,8 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
-    async_inline_remote_media,
-    convert_url_to_base64,
-    inline_remote_pdf_files,
+    async_inline_pdf_links,
+    convert_pdf_link_to_base64,
     remote_pdf_file_link,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
@@ -75,7 +74,7 @@ def _file_part_upload_source(part: Mapping[str, object]) -> str | None:
         case {"type": "file", "file": {"file_data": str() as file_data}} if file_data:
             return file_data
         case {"type": "file"} if (pdf_link := remote_pdf_file_link(part)) is not None:
-            return convert_url_to_base64(pdf_link)
+            return convert_pdf_link_to_base64(pdf_link)
         case _:
             return None
 
@@ -424,7 +423,7 @@ class GigaChatConfig(BaseConfig):
         return await asyncio.to_thread(
             self.transform_request,
             model,
-            await async_inline_remote_media(messages, should_inline=inline_remote_pdf_files),
+            await async_inline_pdf_links(messages),
             optional_params,
             litellm_params,
             headers,

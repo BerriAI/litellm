@@ -30,9 +30,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_without_file_formats,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
-    async_inline_remote_media,
-    inline_remote_media,
-    inline_remote_pdf_files,
+    async_inline_pdf_links,
+    inline_pdf_links,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_for_wire,
@@ -733,7 +732,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         if extra_body and isinstance(extra_body, dict):
             optional_params.update(extra_body)
         optional_params.pop("max_retries", None)
-        inlined_messages: Final = inline_remote_media(messages, should_inline=inline_remote_pdf_files)
+        inlined_messages: Final = inline_pdf_links(messages)
         deployment_params: Final = _FIELDS.validate_python(litellm_params)
         base_model: Final = deployment_params.get("base_model")
         return {
@@ -762,7 +761,7 @@ class AzureAIStudioConfig(OpenAIConfig):
     ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
         return self.transform_request(
             model=model,
-            messages=await async_inline_remote_media(messages, should_inline=inline_remote_pdf_files),
+            messages=await async_inline_pdf_links(messages),
             optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,

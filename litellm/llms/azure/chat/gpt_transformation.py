@@ -18,9 +18,8 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_azure_openai_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
-    async_inline_remote_media,
-    inline_remote_media,
-    inline_remote_pdf_files,
+    async_inline_pdf_links,
+    inline_pdf_links,
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
@@ -314,7 +313,7 @@ class AzureOpenAIConfig(BaseConfig):
         )
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
-        inlined_messages: Final = inline_remote_media(filled_messages, should_inline=inline_remote_pdf_files)
+        inlined_messages: Final = inline_pdf_links(filled_messages)
         azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(inlined_messages))
         request_params: Final = MappingProxyType(
             {
@@ -340,7 +339,7 @@ class AzureOpenAIConfig(BaseConfig):
     ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
         return self.transform_request(
             model=model,
-            messages=await async_inline_remote_media(messages, should_inline=inline_remote_pdf_files),
+            messages=await async_inline_pdf_links(messages),
             optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,

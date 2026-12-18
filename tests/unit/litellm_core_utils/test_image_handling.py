@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import gzip
 import threading
 import time
 import uuid
@@ -23,10 +24,12 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_convert_url_to_base64,
     async_format_pdf_links,
+    async_inline_pdf_links,
     async_inline_remote_media,
     async_serves_pdf,
     convert_url_to_base64,
     format_pdf_links,
+    inline_pdf_links,
     inline_remote_media,
     is_unformatted_pdf_link_image,
     serves_pdf,
@@ -769,6 +772,7 @@ class _Served:
     hold_open_until: threading.Event | None = None
     respond_after: threading.Event | None = None
     drip_every: float | None = None
+    content_encoding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -805,6 +809,8 @@ def probe_server(monkeypatch):
             self.send_response(206 if ranged and served.status == 200 else served.status)
             if served.content_type is not None:
                 self.send_header("Content-Type", served.content_type)
+            if served.content_encoding is not None:
+                self.send_header("Content-Encoding", served.content_encoding)
             self.send_header("Content-Length", str(served.declared_length or len(body)))
             self.end_headers()
             if served.drip_every is None:
@@ -1053,7 +1059,7 @@ async def _until_requested(probe_server: _ProbeServer, path: str) -> None:
         await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize(
+_PDF_LINK_DOWNLOADING_PROVIDERS: Final = pytest.mark.parametrize(
     ("model", "provider_kwargs"),
     [
         ("azure/gpt-4.1", {"api_key": "fake-key", "api_version": "2025-04-01-preview", "api_base": "http://127.0.0.1:1"}),
@@ -1070,6 +1076,9 @@ async def _until_requested(probe_server: _ProbeServer, path: str) -> None:
     ],
     ids=["azure", "azure_cloudflare_gateway", "azure_ai", "gigachat"],
 )
+
+
+@_PDF_LINK_DOWNLOADING_PROVIDERS
 async def test_a_stalled_pdf_link_leaves_the_shared_executor_free_for_other_requests(
     probe_server: _ProbeServer, monkeypatch: pytest.MonkeyPatch, model: str, provider_kwargs: dict[str, str]
 ) -> None:
@@ -1095,3 +1104,53 @@ async def test_a_stalled_pdf_link_leaves_the_shared_executor_free_for_other_requ
     finally:
         executor_meets_stalled_pdf_host.abort()
         await asyncio.gather(request, return_exceptions=True)
+
+
+def _pdf_link_request(model: str, pdf_link: str, provider_kwargs: dict[str, str]) -> dict[str, object]:
+    return {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "summarize"}, {"type": "file", "file": {"file_id": pdf_link}}]}
+        ],
+        "max_retries": 0,
+        **provider_kwargs,
+    }
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@_PDF_LINK_DOWNLOADING_PROVIDERS
+async def test_an_oversized_pdf_link_fails_without_waiting_for_the_rest_of_its_body(
+    probe_server: _ProbeServer, monkeypatch: pytest.MonkeyPatch, mode: str, model: str, provider_kwargs: dict[str, str]
+) -> None:
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "fake-token")
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1024 / (1024 * 1024))
+    rest_of_body_sent: Final = threading.Event()
+    pdf_link: Final = probe_server.serve(
+        f"/{uuid.uuid4().hex}/report.pdf",
+        _Served(content_type="application/pdf", declared_length=1024**3, hold_open_until=rest_of_body_sent),
+    )
+    request: Final = _pdf_link_request(model, pdf_link, provider_kwargs)
+
+    try:
+        with pytest.raises(litellm.BadRequestError, match="exceeds"):
+            await asyncio.wait_for(
+                asyncio.to_thread(litellm.completion, **request) if mode == "sync" else litellm.acompletion(**request),
+                timeout=10,
+            )
+    finally:
+        rest_of_body_sent.set()
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_gzip_encoded_pdf_link_still_inlines_under_the_size_limit(probe_server: _ProbeServer, mode: str) -> None:
+    pdf_link: Final = probe_server.serve(
+        f"/{uuid.uuid4().hex}/report.pdf",
+        _Served(content_type="application/pdf", body=gzip.compress(PDF_BODY), content_encoding="gzip"),
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "file", "file": {"file_id": pdf_link}}]}]
+
+    inlined: Final = inline_pdf_links(messages) if mode == "sync" else await async_inline_pdf_links(messages)
+
+    assert inlined[0]["content"][0]["file"]["file_data"] == (
+        f"data:application/pdf;base64,{base64.b64encode(PDF_BODY).decode()}"
+    )
