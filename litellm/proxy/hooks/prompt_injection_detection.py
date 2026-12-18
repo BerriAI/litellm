@@ -198,7 +198,8 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                     f"Call Type - {call_type}, not in accepted list - {sorted(PROMPT_FORMAT_BY_CALL_TYPE)}"
                 )
                 return data
-            list_input: Final = data.get(LIST_INPUT_KEY_BY_PROMPT_FORMAT.get(prompt_format, ""))
+            list_input_key: Final = LIST_INPUT_KEY_BY_PROMPT_FORMAT.get(prompt_format)
+            list_input: Final = data.get(list_input_key) if list_input_key is not None else None
             texts: Final = (
                 tuple(item for item in list_input if isinstance(item, str))
                 if isinstance(list_input, list)
