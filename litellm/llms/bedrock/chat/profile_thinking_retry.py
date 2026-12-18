@@ -4,9 +4,10 @@ from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
+from litellm.llms.anthropic.common_utils import adaptive_thinking_from_legacy, validated_object_mapping
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
@@ -119,7 +120,7 @@ def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: s
         mapped_as: Final = profile_model or claude_model
         if mapped_as is not None:
             return ctx.optional_params_for_model_info(model_info, profile_model=mapped_as)
-        return _with_adaptive_thinking(ctx.optional_params_for_model_info(model_info), ctx.request_params)
+        return _with_adaptive_thinking(ctx.optional_params_for_model_info(model_info), ctx)
 
     params: Final = remap(deployment_model_info(ctx.litellm_params))
     return replace(
@@ -130,14 +131,16 @@ def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: s
     )
 
 
-def _with_adaptive_thinking(params: Mapping[str, object], request_params: Mapping[str, object]) -> Mapping[str, object]:
-    if not _sends_budget_thinking(params):
+def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatchContext) -> Mapping[str, object]:
+    thinking: Final = validated_object_mapping(params.get("thinking"))
+    if thinking is None or thinking.get("type") != "enabled":
         return params
-    effort: Final = _output_config_effort(request_params.get("reasoning_effort"))
+    effort: Final = _output_config_effort(ctx.request_params.get("reasoning_effort"))
     output_config: Final = as_str_mapping(params.get("output_config")) or {}
+    drop_params: Final = drops_unsupported_params(ctx.litellm_params.get("drop_params"))
     return {
         **params,
-        "thinking": {"type": "adaptive"},
+        "thinking": adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params),
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
 

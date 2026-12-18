@@ -1443,15 +1443,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             return None
 
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
-        display: Final = thinking.get("display")
-        keeps_display: Final = display in ("summarized", "omitted") or (
-            display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
-        )
-        supported_display: Final = {"display": display} if keeps_display else {}
-        carried_keys: Final = carried_thinking_keys(
-            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
-        )
-        optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
+        optional_params["thinking"] = adaptive_thinking_from_legacy(thinking, custom_llm_provider, drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
         effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
@@ -2382,6 +2374,22 @@ def carried_thinking_keys(
         key: value
         for key, value in thinking.items()
         if key not in rebuilt_keys and (key in _ADAPTIVE_THINKING_KEYS or not drops_unknown_keys)
+    }
+
+
+def adaptive_thinking_from_legacy(
+    thinking: Mapping[object, object], custom_llm_provider: str, drop_params: bool
+) -> Mapping[object, object]:
+    display: Final = thinking.get("display")
+    keeps_display: Final = display in ("summarized", "omitted") or (
+        display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
+    )
+    return {
+        **carried_thinking_keys(
+            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
+        ),
+        "type": "adaptive",
+        **({"display": display} if keeps_display else {}),
     }
 
 

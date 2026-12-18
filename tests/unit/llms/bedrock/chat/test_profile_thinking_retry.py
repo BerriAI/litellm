@@ -354,6 +354,26 @@ def test_denied_lookup_retries_with_adaptive_thinking_at_the_effort_the_caller_a
     assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (400, 200), 1)
 
 
+def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: respx.MockRouter) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    block_binding: Final = {"prefix_mismatch_behavior": "error"}
+
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {
+            "thinking": {
+                "type": "enabled",
+                "budget_tokens": 2048,
+                "display": "summarized",
+                "block_binding": block_binding,
+            }
+        },
+    )
+
+    _, retry = bedrock.bodies()
+    assert _thinking_of(retry) == {"type": "adaptive", "display": "summarized", "block_binding": block_binding}
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_denied_lookup_warns_once_while_later_requests_go_straight_to_adaptive_thinking(
     router: respx.MockRouter, caplog: pytest.LogCaptureFixture, asynchronous: bool
