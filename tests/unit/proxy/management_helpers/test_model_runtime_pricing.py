@@ -5,9 +5,12 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy import proxy_server
 from litellm.proxy.management_helpers.model_runtime_pricing import runtime_pricing, with_billed_prices
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 CATALOG_INPUT: Final = 3e-06
 CATALOG_OUTPUT: Final = 9e-06
@@ -79,7 +82,19 @@ def _listed(
 
 
 def _sources(row: Mapping[str, object]) -> dict[str, tuple[object, str]]:
-    return {price["field"]: (price["value"], price["source"]) for price in row["runtime_pricing"]["prices"]}
+    return {
+        price["field"]: (price["value"], price["source"])
+        for price in row["runtime_pricing"]["prices"]
+        if not price["field"].endswith("_batches")
+    }
+
+
+def _batch_sources(row: Mapping[str, object]) -> dict[str, tuple[object, str]]:
+    return {
+        price["field"]: (price["value"], price["source"])
+        for price in row["runtime_pricing"]["prices"]
+        if price["field"].endswith("_batches")
+    }
 
 
 def test_a_cost_map_priced_row_lists_the_cost_map_rates_with_their_key(catalog: None) -> None:
@@ -244,6 +259,68 @@ def test_provider_total_flag_follows_the_setting_billing_reads(
     row: Final = _listed({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, {"id": "rp-provider-total"})
 
     assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is provider_total_wins
+
+
+@pytest.mark.parametrize("custom_price_overrides", [False, True])
+def test_provider_total_beats_the_rates_of_a_base_model_under_either_setting(
+    catalog: None, monkeypatch: pytest.MonkeyPatch, custom_price_overrides: bool
+) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", custom_price_overrides)
+
+    row: Final = _listed({}, {"id": "rp-base-only", "base_model": "acme-other"})
+
+    assert row["runtime_pricing"]["provider_cost_beats_custom_price"] is True
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [{}, {"input_cost_per_token": 0.001}, {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}],
+)
+def test_a_row_with_no_batch_rate_lists_the_half_rates_a_batch_bills(
+    catalog: None, litellm_params: Mapping[str, object]
+) -> None:
+    row: Final = _listed(litellm_params, {"id": "rp-batch"})
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+    )
+    billed: Final = sum(
+        batch_cost_calculator(
+            usage=usage,
+            model="acme-chat",
+            custom_llm_provider="openai",
+            model_info=deployment_pricing_model_info(model_id="rp-batch", deployment_model="openai/acme-chat"),
+        )
+    )
+
+    batch: Final = _batch_sources(row)
+    standard: Final = _sources(row)
+    listed: Final = (
+        600 * batch["input_cost_per_token_batches"][0]
+        + 400 * batch["cache_read_input_token_cost_batches"][0]
+        + 100 * batch["output_cost_per_token_batches"][0]
+    )
+
+    assert listed == pytest.approx(billed)
+    assert billed > 0
+    assert {field: source for field, (_, source) in batch.items()} == {
+        f"{field}_batches": source for field, (_, source) in standard.items()
+    }
+    assert row["model_info"]["input_cost_per_token_batches"] == batch["input_cost_per_token_batches"][0]
+
+
+def test_a_batch_rate_the_row_sets_is_listed_as_set(catalog: None) -> None:
+    row: Final = _listed(
+        {"input_cost_per_token": 0.001, "input_cost_per_token_batches": 0.0009, "output_cost_per_token": 0.002},
+        {"id": "rp-own-batch"},
+    )
+
+    batch: Final = _batch_sources(row)
+    assert batch["input_cost_per_token_batches"] == (0.0009, "litellm_params")
+    assert "cache_read_input_token_cost_batches" not in batch
+    assert batch["output_cost_per_token_batches"] == (0.001, "litellm_params")
 
 
 def test_provider_total_still_beats_a_custom_price_on_a_deployment_with_a_base_model(catalog: None) -> None:

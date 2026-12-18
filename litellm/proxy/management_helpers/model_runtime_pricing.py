@@ -59,11 +59,13 @@ class RuntimePricing(BaseModel):
     - cost_map_key: the cost map row that bills when billed_from is "cost_map"
     - inherits_from: the model whose cost map rates fill the fields the deployment leaves unset
     - request_dependent: true when no price or base_model is set, so the row can change with the
-      model, region, or service tier the provider reports on a response
-    - provider_cost_beats_custom_price: true when the deployment sets its own price and a total cost the
-      provider returns on a response is billed over it. False for an image or video model, whose calls keep the
-      deployment's price
-    - prices: every price in the billing row with its value and where it came from
+      model, region, or service tier the provider reports on a response. A fixed row still bills a flex,
+      priority, or batch call from its own field for that tier, listed in prices
+    - provider_cost_beats_custom_price: true when the deployment sets its own price or a base_model and a total
+      cost the provider returns on a response is billed over it. False for an image or video model, whose calls
+      keep the deployment's price
+    - prices: every price in the billing row with its value and where it came from. A row with no batch rate
+      bills a batch at half its standard rate, listed as the batch field with the standard field's source
     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
       is true when the reservation is valid and PTU cost attribution is on, so the deployment
       accrues an hourly flat cost in place of per-token rates
@@ -157,6 +159,35 @@ def _video_input_image_rate(model: str | None, provider: str | None) -> Mapping[
     return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
 
 
+_BATCH_SUFFIX: Final = "_batches"
+_HALVED_WITH_INPUT: Final = ("input_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost")
+_HALVED_WITH_OUTPUT: Final = ("output_cost_per_token",)
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _half_rate_batch_fields(entry: Mapping[str, object]) -> Mapping[str, tuple[float, str]]:
+    """The batch rates a row without its own bills at, half the standard rate, each with the field it halves"""
+    halved: Final = (
+        *(_HALVED_WITH_INPUT if entry.get(f"input_cost_per_token{_BATCH_SUFFIX}") is None else ()),
+        *(_HALVED_WITH_OUTPUT if entry.get(f"output_cost_per_token{_BATCH_SUFFIX}") is None else ()),
+    )
+    return {
+        f"{field}{_BATCH_SUFFIX}": (rate / 2, field)
+        for field in halved
+        if entry.get(f"{field}{_BATCH_SUFFIX}") is None and (rate := _number(entry.get(field))) is not None
+    }
+
+
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -223,9 +254,14 @@ def runtime_pricing(
     )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
+    half_rates: Final = _half_rate_batch_fields(entry)
     prices: Final = tuple(
-        RuntimePrice(field=field, value=value, source=_price_source(field, own_params, own_model_info))
-        for field, value in sorted(entry.items())
+        RuntimePrice(
+            field=field,
+            value=value,
+            source=_price_source(half_rates[field][1] if field in half_rates else field, own_params, own_model_info),
+        )
+        for field, value in sorted({**entry, **{field: half[0] for field, half in half_rates.items()}}.items())
         if value is not None and is_price_field(field)
     )
     return RuntimePricing(
@@ -235,7 +271,7 @@ def runtime_pricing(
         base_model=base_model,
         pricing_provider=pricing_provider,
         request_dependent=not custom_pricing and base_model is None,
-        provider_cost_beats_custom_price=custom_pricing
+        provider_cost_beats_custom_price=(custom_pricing or base_model is not None)
         and not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
             custom_cost_per_token=None,
