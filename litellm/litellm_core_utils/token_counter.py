@@ -1126,7 +1126,7 @@ class _MessageCountParams:
 
     @cached_property
     def text_field_by_block_type(self) -> Mapping[str, str]:
-        if _is_openai_or_azure_model(self._model or ""):
+        if is_openai_model(self._model or ""):
             return _TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL
         return _TEXT_FIELD_BY_BLOCK_TYPE
 

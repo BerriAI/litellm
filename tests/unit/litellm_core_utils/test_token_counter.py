@@ -2557,8 +2557,9 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+@pytest.mark.parametrize("model", ["gpt-4o", "azure/gpt-4o", "openai/gpt-5.9"])
 @pytest.mark.parametrize("refusal", ["I cannot help with that request.", ""])
-def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str) -> None:
+def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str, model: str) -> None:
     def history(part: Mapping[str, object]) -> list[dict[str, object]]:
         return [
             {"role": "user", "content": "A request"},
@@ -2567,11 +2568,11 @@ def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusa
         ]
 
     as_refusal: Final = history({"type": "refusal", "refusal": refusal})
-    as_text: Final = token_counter_new(model="gpt-4o", messages=history({"type": "text", "text": refusal}))
+    as_text: Final = token_counter_new(model=model, messages=history({"type": "text", "text": refusal}))
 
-    assert token_counter_new(model="gpt-4o", messages=as_refusal) == as_text
-    assert messages_reach_token_count(model="gpt-4o", messages=as_refusal, threshold=as_text)
-    assert not messages_reach_token_count(model="gpt-4o", messages=as_refusal, threshold=as_text + 1)
+    assert token_counter_new(model=model, messages=as_refusal) == as_text
+    assert messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text + 1)
 
 
 @pytest.mark.parametrize(
