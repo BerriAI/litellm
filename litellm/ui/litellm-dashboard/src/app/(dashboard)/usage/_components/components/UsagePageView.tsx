@@ -512,37 +512,38 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   return (
     <>
-      <PageHeader
-        ref={pageRef}
-        aside={
-          <>
-            {(usageView === "global" || usageView === "my-usage") && (
-              <>
-                <AriaUsageTrigger />
-                <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
-                  <Download />
-                  {t("usage.pageView.exportData")}
-                </Button>
-              </>
-            )}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("usage.pageView.copyShareLink")}
-              title={t("usage.pageView.copyShareLink")}
-              onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
-            >
-              <Link2 />
-            </Button>
-          </>
-        }
-      >
-        <PageHeaderTitle>
-          <BarChart3 />
-          {t("usage.viewSelect.title")}
-        </PageHeaderTitle>
-        <PageHeaderDescription>{t("usage.overview.description")}</PageHeaderDescription>
-        <PageHeaderControls>
+      <div ref={pageRef} className="space-y-5">
+        <PageHeader
+          aside={
+            <>
+              {(usageView === "global" || usageView === "my-usage") && (
+                <>
+                  <AriaUsageTrigger />
+                  <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
+                    <Download />
+                    {t("usage.pageView.exportData")}
+                  </Button>
+                </>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("usage.pageView.copyShareLink")}
+                title={t("usage.pageView.copyShareLink")}
+                onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
+              >
+                <Link2 />
+              </Button>
+            </>
+          }
+        >
+          <PageHeaderTitle>
+            <BarChart3 />
+            {t("usage.viewSelect.title")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>{t("usage.overview.description")}</PageHeaderDescription>
+        </PageHeader>
+        <PageHeaderControls className="mt-0">
           <UsageViewSelect
             title={null}
             value={usageView}
@@ -573,7 +574,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             />
           )}
         </PageHeaderControls>
-      </PageHeader>
+      </div>
       <PageContent>
         {aggregatedFailed && (
           <ErrorState

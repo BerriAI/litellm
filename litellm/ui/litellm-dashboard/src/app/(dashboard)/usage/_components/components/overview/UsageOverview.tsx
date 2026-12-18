@@ -68,8 +68,6 @@ export default function UsageOverview({
         onOpenErrors={onOpenErrors}
         spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
       />
-      {promptCachingAlert}
-
       <UsageBreakdownChart
         results={results}
         loading={loading}
@@ -78,6 +76,7 @@ export default function UsageOverview({
         action={viewAll(onOpenModels, t("usage.overview.viewModels"))}
         chartClassName="h-64"
       />
+      {promptCachingAlert}
 
       <Panel
         icon={KeyRound}
