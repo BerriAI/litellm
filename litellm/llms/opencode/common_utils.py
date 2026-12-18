@@ -72,9 +72,11 @@ def go_headers(
     )
 
 
-def go_reported_cost(usage: object) -> float | None:
-    return provider_reported_usage_cost(usage, "opencode_go")
+def go_reported_cost(usage: object, bill_provider_reported_cost: bool = False) -> float | None:
+    return provider_reported_usage_cost(usage, "opencode_go", bill_provider_reported_cost)
 
 
-def attach_go_reported_cost(response: ModelResponse | ResponsesAPIResponse, usage: object) -> None:
-    set_response_cost_in_hidden_params(response, go_reported_cost(usage))
+def attach_go_reported_cost(
+    response: ModelResponse | ResponsesAPIResponse, usage: object, bill_provider_reported_cost: bool = False
+) -> None:
+    set_response_cost_in_hidden_params(response, go_reported_cost(usage, bill_provider_reported_cost))

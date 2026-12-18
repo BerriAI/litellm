@@ -31,6 +31,15 @@ config:
         id: 91e0c3d2-stored
         db_model: true
         blocked: false
+    - model_name: stored-with-a-flag-written-as-text
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        merge_reasoning_content_in_choices: "false"
+      model_info:
+        id: 4e2b9c71-stored
+        db_model: true
+        blocked: false
     - model_name: stored-blocked
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -60,6 +69,12 @@ requests:
     expect: python
     reason: model
     over: model_list.litellm_params.use_litellm_proxy
+  - name: stored_model_with_a_flag_written_as_text
+    headers: {authorization: Bearer gateway-key}
+    body: {model: stored-with-a-flag-written-as-text, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.merge_reasoning_content_in_choices
   - name: stored_model_blocked
     headers: {authorization: Bearer gateway-key}
     body: {model: stored-blocked, max_tokens: 16, messages: []}

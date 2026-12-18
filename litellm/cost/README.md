@@ -50,7 +50,7 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 `completion_cost` in `entry.py` runs these steps in order.
 
 1. A cache hit returns 0, and so does a call its deployment's reserved PTU capacity served.
-2. A cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is, unless a price passed for this request or a deployment's custom price overrides it (see [Price order](#price-order)).
+2. A cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is, unless a price passed for this request or a deployment's custom price overrides it (see [Price order](#price-order)). A deployment that sets `bill_provider_reported_cost` is billed it whatever prices are set. The setting is read off the logging object's `litellm_params`.
 3. The call type is inferred from the response when it was not passed (`infer_call_type` in `shared/response_usage.py`), and it defaults to `completion`.
 4. A Responses WebSocket session is priced per service tier and returns early.
 5. The usage block is read off the response, and an unbilled Anthropic refusal returns 0.
@@ -81,7 +81,7 @@ The A2A, MCP, and search routes price the call directly from the `CostRequest`. 
 
 `token_cost` in `chat/token_route.py` prices one candidate.
 
-1. A cost the provider reported in the usage block is used, after discount and margin, unless a price overrides it (see [Price order](#price-order)) or the call is a rerank with a registered price.
+1. A cost the provider reported in the usage block is used, after discount and margin, unless a price overrides it (see [Price order](#price-order)) or the call is a rerank with a registered price. A deployment that sets `bill_provider_reported_cost` uses it in both cases, and also for the providers billed from their own usage fields (xAI, Perplexity, OpenCode Go).
 2. Together AI models priced by size and unmapped Replicate models take their own paths.
 3. `cost_per_token` in `dispatch.py` returns the prompt and completion cost.
 4. Azure routing fees and built-in tool costs (`shared/tool_call_cost_tracking.py`) are added.

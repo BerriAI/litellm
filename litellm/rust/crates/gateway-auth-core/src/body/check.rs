@@ -896,6 +896,10 @@ mod tests {
     #[case::entra_credential(json!({"model": "gpt-4o", "client_id": "caller"}), "client_id")]
     #[case::callback_destination(json!({"model": "gpt-4o", "langfuse_host": "https://attacker.example"}), "langfuse_host")]
     #[case::pricing(json!({"model": "gpt-4o", "input_cost_per_token": 0}), "input_cost_per_token")]
+    #[case::the_cost_a_request_is_billed_at(
+        json!({"model": "gpt-4o", "bill_provider_reported_cost": false}),
+        "bill_provider_reported_cost"
+    )]
     #[case::in_extra_body(json!({"model": "gpt-4o", "extra_body": {"api_base": "https://attacker.example"}}), "api_base")]
     #[case::in_an_embedding_config(
         json!({"model": "gpt-4o", "litellm_embedding_config": {"api_base": "https://attacker.example"}}),

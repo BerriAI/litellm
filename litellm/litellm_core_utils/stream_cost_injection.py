@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
+from litellm.litellm_core_utils.core_helpers import bills_provider_reported_cost, stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -210,6 +210,9 @@ def inject_cost_into_usage_dict(
         model_name: Model name for cost calculation
         litellm_logging_obj: The call's logging object, used for pricing
 
+    A deployment that bills its provider's reported cost keeps the provider's frames as sent: the Rust Messages route
+    bills the frames it relays, and a reported cost can arrive in ``message_start`` or a header this frame cannot see.
+
     Returns:
         Modified dictionary with cost injected, or None if no modification needed
     """
@@ -217,6 +220,8 @@ def inject_cost_into_usage_dict(
     if not isinstance(usage, dict):
         return None
     if "cost" in usage and getattr(litellm_logging_obj, "route_prices_call", False) is True:
+        return None
+    if bills_provider_reported_cost(getattr(litellm_logging_obj, "litellm_params", None)):
         return None
     stream_usage: Final = stream_usage_for_event(obj, usage)
     if stream_usage is None:

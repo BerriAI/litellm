@@ -206,6 +206,7 @@ OPTION_NAMES: Final = (
     "base_model",
     "max_budget",
     "budget_duration",
+    "bill_provider_reported_cost",
     "id",
     "metadata",
     "litellm_metadata",
