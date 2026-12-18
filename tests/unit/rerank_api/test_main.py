@@ -896,6 +896,8 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "user_api_key_budget_reset_at": "2027-01-01T00:00:00Z",
         "user_api_key_team_budget_reset_at": "2027-01-02T00:00:00Z",
         "user_api_key_user_budget_reset_at": "2027-01-03T00:00:00Z",
+        "key_id": "caller-key-id",
+        "requester_metadata": {"key_alias": "caller-alias", "mcp_access_groups": ["caller-group"]},
         "user_api_key_auth": {
             "key_alias": "search-team-key",
             "key_type": "llm_api",
@@ -926,7 +928,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
             "query": "hello",
             "documents": documents,
             "pwd": credential,
-            "metadata": {**proxy_identity, "upstream": {"jwt": credential}},
+            "metadata": {**proxy_identity, "key_type": "caller-key-type", "upstream": {"jwt": credential}},
         },
     }
 
@@ -974,6 +976,8 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "return_token_count": True,
         "metadata": {
             **metadata,
+            "key_id": "*" * len("caller-key-id"),
+            "requester_metadata": {"key_alias": "*" * len("caller-alias"), "mcp_access_groups": ["*" * len("caller-group")]},
             "user_api_key_auth": {
                 **metadata["user_api_key_auth"],
                 "token": masked,
@@ -993,7 +997,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
                 "model": "rerank",
                 "query": "hello",
                 "documents": documents,
-                "metadata": {**proxy_identity, "upstream": {"jwt": masked}},
+                "metadata": {**proxy_identity, "key_type": "*" * len("caller-key-type"), "upstream": {"jwt": masked}},
             },
         },
         "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},

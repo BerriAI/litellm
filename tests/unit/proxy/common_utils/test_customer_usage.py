@@ -433,7 +433,7 @@ async def test_request_enrichment_replaces_forged_stamps_and_preserves_valid_att
     from pydantic import TypeAdapter
 
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request, get_metadata_variable_name
     from litellm.proxy.proxy_server import ProxyConfig
 
@@ -465,7 +465,7 @@ async def test_request_enrichment_replaces_forged_stamps_and_preserves_valid_att
 async def test_a_customer_bound_request_is_attributed_whatever_the_ledger_setting(
     monkeypatch: pytest.MonkeyPatch, settings: dict[str, object] | None
 ) -> None:
-    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request, get_metadata_variable_name
     from litellm.proxy.proxy_server import ProxyConfig
 

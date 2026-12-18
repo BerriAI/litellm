@@ -42,6 +42,8 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
+_PROXY_METADATA: Final = "metadata"
+_KEY_RECORD: Final = "user_api_key_auth"
 _PROXY_FIELD_NAME_LISTS: Final = ("caller_credential_fields", "credential_fields")
 _FIELD_NAMES: Final = TypeAdapter(tuple[CallerCredentialField, ...])
 _BUDGET_SNAPSHOT_FIELDS: Final = tuple(
@@ -50,57 +52,82 @@ _BUDGET_SNAPSHOT_FIELDS: Final = tuple(
         for snapshot in (KeyBudgetSnapshot, TeamBudgetSnapshot, UserBudgetSnapshot, OrgBudgetSnapshot)
     )
 )
-_NON_CREDENTIAL_FIELDS: Final = {
-    "user_api_key",
-    *StandardLoggingUserAPIKeyMetadata.__annotations__,
-    "user_api_key_object_permission_id",
-    "user_api_key_team_object_permission_id",
-    CUSTOMER_USAGE_METADATA_KEY,
-    EXACT_CACHE_PARTITION_METADATA_KEY,
-    MODEL_ACCESS_GROUP_METADATA_KEY,
-    *(field.serialization_alias for field in _BUDGET_SNAPSHOT_FIELDS if field.serialization_alias),
-    "access_group_ids",
-    "access_groups",
-    "agent_access_groups",
-    "cache_key",
-    "key_alias",
-    "key_id",
-    "key_rotation_at",
-    "key_type",
-    "matched_model_access_groups",
-    "mcp_access_groups",
-    "mcp_auth_profiles",
-    "partition_key",
-    "return_token_count",
-    "sort_key",
-    "token_count",
-    "token_limit",
-}
+_NON_CREDENTIAL_FIELDS: Final = frozenset(
+    {
+        "user_api_key",
+        *StandardLoggingUserAPIKeyMetadata.__annotations__,
+        "user_api_key_object_permission_id",
+        "user_api_key_team_object_permission_id",
+        CUSTOMER_USAGE_METADATA_KEY,
+        EXACT_CACHE_PARTITION_METADATA_KEY,
+        MODEL_ACCESS_GROUP_METADATA_KEY,
+        *(field.serialization_alias for field in _BUDGET_SNAPSHOT_FIELDS if field.serialization_alias),
+        "access_groups",
+        "cache_key",
+        "partition_key",
+        "return_token_count",
+        "sort_key",
+        "token_count",
+        "token_limit",
+    }
+)
+_KEY_RECORD_FIELDS: Final = frozenset(
+    {
+        "access_group_ids",
+        "agent_access_groups",
+        "key_alias",
+        "key_id",
+        "key_rotation_at",
+        "key_type",
+        "matched_model_access_groups",
+        "mcp_access_groups",
+    }
+)
 
 
 class _RerankCredentialNames(SensitiveDataMasker):
+    def __init__(self, non_credential_fields: frozenset[str]) -> None:
+        super().__init__(
+            extra_sensitive_patterns=frozenset(
+                ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
+            ),
+            split_camel_case=True,
+            visible_prefix=0,
+            visible_suffix=0,
+        )
+        self.non_credential_fields: Final = non_credential_fields
+
     def is_sensitive_key(
         self,
         key: str,
         excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
     ) -> bool:
-        return super().is_sensitive_key(key, _NON_CREDENTIAL_FIELDS | (excluded_keys or set()))
+        return super().is_sensitive_key(key, {*self.non_credential_fields, *(excluded_keys or ())})
 
 
-_CREDENTIAL_NAMES: Final = _RerankCredentialNames(
-    extra_sensitive_patterns=frozenset(
-        ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
-    ),
-    split_camel_case=True,
-    visible_prefix=0,
-    visible_suffix=0,
-)
+_CREDENTIAL_NAMES: Final = _RerankCredentialNames(_NON_CREDENTIAL_FIELDS)
+_KEY_RECORD_CREDENTIAL_NAMES: Final = _RerankCredentialNames(_NON_CREDENTIAL_FIELDS | _KEY_RECORD_FIELDS)
 
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: _request_snapshot_safe_to_log(value) if name == _REQUEST_SNAPSHOT else value
+        name: _request_snapshot_safe_to_log(value)
+        if name == _REQUEST_SNAPSHOT
+        else _proxy_metadata_safe_to_log(optional_rerank_params[name])
+        if name == _PROXY_METADATA
+        else value
         for name, value in _request_fields_safe_to_log(optional_rerank_params).items()
+    }
+
+
+def _proxy_metadata_safe_to_log(value: object) -> object:
+    metadata: Final = as_str_mapping(value)
+    if metadata is None or _KEY_RECORD not in metadata:
+        return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+    caller_and_proxy_fields: Final = {name: item for name, item in metadata.items() if name != _KEY_RECORD}
+    return {
+        **(as_str_mapping(mask_credentials_in_payload(caller_and_proxy_fields, _CREDENTIAL_NAMES)) or {}),
+        _KEY_RECORD: mask_credentials_in_payload(metadata[_KEY_RECORD], _KEY_RECORD_CREDENTIAL_NAMES),
     }
 
 
