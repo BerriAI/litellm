@@ -27408,26 +27408,6 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
-    "/wrapped/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Wrapped Summary
-         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
-         */
-        get: operations["get_wrapped_summary_wrapped_summary_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/{mcp_server_name}/authorize": {
         parameters: {
             query?: never;
@@ -30717,6 +30697,11 @@ export interface components {
              */
             forward_messages_as_sent: boolean | null;
             /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
+            /**
              * Guard Name
              * @description Name of the guardrail in guardrails.ai
              */
@@ -33975,6 +33960,12 @@ export interface components {
              */
             background_health_checks?: boolean | null;
             /**
+             * Bill All Guardrail Entries On Failure
+             * @description Include custom guardrail charges added after the proxy cleans request metadata on failed calls
+             * @default false
+             */
+            bill_all_guardrail_entries_on_failure: boolean;
+            /**
              * Blocked File Extensions
              * @description file extensions (e.g. ['.exe', '.sh']) rejected on /v1/files uploads, for any purpose, matched case-insensitively against the uploaded filename. Deprecated in favour of allowed_file_extensions; still enforced, after the allowlist, when set
              */
@@ -34159,6 +34150,12 @@ export interface components {
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */
             fail_closed_rate_limit_enforcement?: boolean | null;
+            /**
+             * Fail Startup On Invalid Guardrail
+             * @description Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.
+             * @default false
+             */
+            fail_startup_on_invalid_guardrail: boolean;
             /**
              * Failed Login Block Seconds
              * @description How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300
@@ -34446,6 +34443,12 @@ export interface components {
              * @description [BETA] OpenTelemetry support - this might change, use with caution.
              */
             otel?: boolean | null;
+            /**
+             * Parse Request Body Like Route
+             * @description Parse request bodies consistently during authorization and routing.
+             * @default true
+             */
+            parse_request_body_like_route: boolean;
             /**
              * Pass Through Endpoints
              * @description Set-up pass-through endpoints for provider-specific endpoints. Docs - https://docs.litellm.ai/docs/proxy/pass_through
@@ -41990,6 +41993,11 @@ export interface components {
              * @default false
              */
             forward_messages_as_sent: boolean | null;
+            /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
             /**
              * Gateway Name
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans
@@ -50338,6 +50346,25 @@ export interface components {
              */
             type: "tool_search_output";
         };
+        /** ResponsesAPIAllowedToolsToolChoice */
+        ResponsesAPIAllowedToolsToolChoice: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "auto" | "required";
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Type
+             * @constant
+             */
+            type: "allowed_tools";
+        } & {
+            [key: string]: unknown;
+        };
         /** ResponsesAPIBackgroundOptions */
         ResponsesAPIBackgroundOptions: {
             /**
@@ -50562,7 +50589,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** Tool Choice */
-            tool_choice?: ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
+            tool_choice?: components["schemas"]["ResponsesAPIAllowedToolsToolChoice"] | ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
             /** Tools */
             tools?: (components["schemas"]["FunctionTool"] | components["schemas"]["FileSearchTool"] | components["schemas"]["ComputerTool"] | components["schemas"]["ComputerUsePreviewTool"] | components["schemas"]["WebSearchTool"] | components["schemas"]["Mcp"] | components["schemas"]["CodeInterpreter"] | components["schemas"]["ImageGeneration"] | components["schemas"]["LocalShell"] | components["schemas"]["FunctionShellTool"] | components["schemas"]["CustomTool"] | components["schemas"]["NamespaceTool"] | components["schemas"]["ToolSearchTool"] | components["schemas"]["WebSearchPreviewTool"] | components["schemas"]["ApplyPatchTool"])[] | components["schemas"]["ResponseFunctionToolCall"][] | {
                 [key: string]: unknown;
@@ -58013,101 +58040,6 @@ export interface components {
             } | null;
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
-        };
-        /** WrappedDay */
-        WrappedDay: {
-            /**
-             * Date
-             * Format: date
-             */
-            date: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedGrowth */
-        WrappedGrowth: {
-            /** First Month */
-            first_month: number;
-            /** Last Month */
-            last_month: number;
-            /** Multiple */
-            multiple: number;
-        };
-        /** WrappedInsights */
-        WrappedInsights: {
-            /** Breakout Multiple */
-            breakout_multiple: number | null;
-            growth: components["schemas"]["WrappedGrowth"] | null;
-            /** Longest Streak Days */
-            longest_streak_days: number;
-            top_ai_tool: components["schemas"]["WrappedRank"] | null;
-            /** Top Model Share */
-            top_model_share: number | null;
-        };
-        /** WrappedProvider */
-        WrappedProvider: {
-            /** Name */
-            name: string | null;
-            /** Percent */
-            percent: number;
-        };
-        /** WrappedRank */
-        WrappedRank: {
-            /** Name */
-            name: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedStatus */
-        WrappedStatus: {
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "preparing" | "partial";
-        };
-        /** WrappedSummary */
-        WrappedSummary: {
-            /** Busiest Weekday */
-            busiest_weekday: string;
-            /** Cache Savings */
-            cache_savings: number;
-            /** Daily Requests */
-            daily_requests: components["schemas"]["WrappedDay"][];
-            /**
-             * Gateway Level
-             * @enum {string}
-             */
-            gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
-            insights?: components["schemas"]["WrappedInsights"] | null;
-            /** Models Used */
-            models_used: number;
-            /** Monthly Requests */
-            monthly_requests: number[];
-            /** Partial */
-            partial: boolean;
-            peak_day: components["schemas"]["WrappedDay"];
-            /** Providers */
-            providers: components["schemas"]["WrappedProvider"][];
-            /** Top Agents */
-            top_agents: components["schemas"]["WrappedRank"][];
-            /** Top Clients */
-            top_clients: components["schemas"]["WrappedRank"][];
-            /** Top Model */
-            top_model: string | null;
-            /**
-             * Top Models
-             * @default []
-             */
-            top_models: components["schemas"]["WrappedRank"][];
-            /** Total Requests */
-            total_requests: number;
-            /** Total Spend */
-            total_spend: number;
-            /** Total Tokens */
-            total_tokens: number;
-            /** Year */
-            year: number;
         };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
@@ -100069,38 +100001,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_wrapped_summary_wrapped_summary_get: {
-        parameters: {
-            query?: {
-                /** @description Calendar year, defaults to the current UTC year */
-                year?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
                 };
             };
             /** @description Validation Error */

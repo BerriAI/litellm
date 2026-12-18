@@ -43,6 +43,7 @@ export interface RuntimePricing {
   pricing_provider: string | null;
   request_dependent: boolean;
   provider_cost_beats_custom_price: boolean;
+  custom_priced: boolean;
   prices: RuntimePrice[];
   ptu: {
     ptu_count: number | string | null;

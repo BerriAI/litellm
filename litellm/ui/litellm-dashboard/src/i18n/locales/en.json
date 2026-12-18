@@ -16553,80 +16553,6 @@
     "placeholder": "Select policies (production or published versions)"
   },
   "usage": {
-    "wrapped": {
-      "open": "LiteLLM Wrapped",
-      "announcement": "See your {{year}} Wrapped",
-      "homeBadge": "New",
-      "banner": {
-        "description": "Revisit your gateway’s year in requests, models, and more.",
-        "open": "Open Wrapped",
-        "dismiss": "Dismiss"
-      },
-      "release": "Installed v{{version}}",
-      "version": "v{{version}}",
-      "cardTitle": "My {{year}}",
-      "insights": {
-        "growth": "Request growth",
-        "growthMonths": "{{first}} to {{last}}",
-        "tool": "Top AI tool",
-        "multiple": "{{value}}×",
-        "cacheBaseline": "of estimated pre-cache spend"
-      },
-      "title": "Your gateway’s {{year}}, wrapped.",
-      "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
-      "share": {
-        "linkedIn": "Share on LinkedIn",
-        "x": "Share on X",
-        "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
-        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
-      },
-      "releaseNotes": "Read the release notes",
-      "download": "Download PNG",
-      "downloading": "Downloading PNG",
-      "downloadFailed": "Couldn’t download the image. Try again.",
-      "metric": {
-        "label": "Recap metric",
-        "spend": "Spend"
-      },
-      "close": "Close",
-      "requests": "Requests",
-      "tokens": "Tokens",
-      "routed": "Routed through LiteLLM",
-      "topModel": "Top model",
-      "topAgents": "Top agents by requests",
-      "topClients": "Top clients by requests",
-      "empty": "No usage recorded for this year yet.",
-      "preparing": "Preparing your recap",
-      "unavailable": "Recap unavailable",
-      "partial": "Partial recap. Some usage could not be included.",
-      "peakDay": "Peak day",
-      "requestCount_one": "{{formatted}} request",
-      "requestCount_other": "{{formatted}} requests",
-      "cacheSaved": "Cache saved",
-      "providers": "Providers",
-      "unattributed": "Unattributed",
-      "modelsUsed": "Models used",
-      "busiestWeekday": "Busiest weekday",
-      "totalSpend": "Total spend",
-      "gatewayLevel": "Gateway level",
-      "monthlyRequests": "Requests by month",
-      "dailyRequests": "Requests by day",
-      "weekdays": {
-        "Monday": "Monday",
-        "Tuesday": "Tuesday",
-        "Wednesday": "Wednesday",
-        "Thursday": "Thursday",
-        "Friday": "Friday",
-        "Saturday": "Saturday",
-        "Sunday": "Sunday"
-      },
-      "levels": {
-        "active": "Active Gateway",
-        "single_model": "Model Specialist",
-        "multi_model": "Multi-Model Maestro",
-        "multi_provider": "Multi-Provider Maestro"
-      }
-    },
     "pageView": {
       "accessDenied": "You don't have access to that usage view",
       "linkCopied": "Link copied",
@@ -16641,12 +16567,14 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
+        "providerCostReconciliation": "Provider Cost Reconciliation",
+        "more": "More"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
         "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
         "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
+        "moreFlagged": "+{{count}} more",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",
@@ -16898,8 +16826,24 @@
       }
     },
     "overview": {
+      "viewAll": "View all",
+      "selectedPeriod": "For the selected period",
+      "description": "Understand spend, traffic, and request health.",
+      "viewModels": "View all models",
+      "viewKeys": "View all virtual keys",
+      "viewUsers": "View all users",
+      "successRate": "Success rate",
+      "successDescription": "Successful requests / total requests",
+      "notAvailable": "N/A",
+      "noRequests": "No requests in this period",
+      "investigateFailures_one": "Investigate {{count}} failed request",
+      "investigateFailures_other": "Investigate {{count}} failed requests",
+      "metricHint": "Select a metric to explore the trend below",
+      "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
+      "requestCount_one": "{{total}} request",
+      "requestCount_other": "{{total}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },
@@ -17420,6 +17364,13 @@
       "loadMore": "Load more",
       "panelTitle": "User activity",
       "noUser": "(no user)"
+    },
+    "topTeams": {
+      "title": "Top Teams by Spend",
+      "viewAll": "View all teams",
+      "loading": "Loading top teams",
+      "failed": "Couldn't load team usage.",
+      "empty": "No team usage in this range"
     },
     "topUsers": {
       "failed": "Could not load top users.",
@@ -21781,6 +21732,7 @@
     "billedFromCostMap": "Billed from the cost map row {{row}}.",
     "requestDependent": "The row can change with the model, region, or service tier the provider reports on a response.",
     "providerCostBeatsCustomPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices, except on image and video calls. Set custom_pricing_overrides_provider_returned_cost: true under litellm_settings to bill these prices instead.",
+    "providerCostBeatsListedPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices.",
     "unresolved": "No price for this model can be resolved before a call. Its calls bill from the cost map row the response names, or at $0 when no row prices it.",
     "baseModel": "base_model: {{value}}",
     "pricingProvider": "pricing_provider: {{value}}",

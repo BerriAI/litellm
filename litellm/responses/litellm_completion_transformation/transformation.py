@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, groupby, takewhile
+from itertools import accumulate, chain, groupby, starmap, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -159,8 +159,8 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStatus,
-    ToolChoice,
     ToolMessageContentPart,
     ValidChatCompletionMessageContentTypesLiteral,
 )
@@ -373,7 +373,9 @@ _InputItemT = TypeVar("_InputItemT")
 _CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
 _TEXT_ADAPTER: Final = TypeAdapter(str)
-_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ToolChoice]] = TypeAdapter(ToolChoice)
+_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ResponsesAPIResponseToolChoice]] = TypeAdapter(
+    ResponsesAPIResponseToolChoice
+)
 
 
 def _tool_mapping(entry: object) -> Mapping[str, object] | None:
@@ -704,6 +706,41 @@ def _indexed_non_string_item_fields(
     for index, item in _read_positions(input, read_input):
         for field, value in _non_string_item_fields(item, convert_item):
             yield f"input[{index}].{field}", value
+
+
+class _InvalidWebSearchCall(BadRequestError):
+    pass
+
+
+def _invalid_web_search_call(exc: ValidationError, item_path: str = "") -> _InvalidWebSearchCall | None:
+    errors: Final = exc.errors(include_url=False, include_input=False)
+    if len(errors) == 1 and errors[0]["type"] == "missing" and errors[0]["loc"] == ("action",):
+        return None
+    paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
+    fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
+    return _InvalidWebSearchCall(
+        message=f"Invalid web_search_call input item. {'; '.join(fields)}",
+        model="",
+        llm_provider="",
+        body={"param": paths[0]},
+    )
+
+
+def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
+    if message_field(item, "type") != "web_search_call" or is_gemini_web_search_call(item):
+        return None
+    try:
+        ResponseFunctionWebSearch.model_validate(item)
+    except ValidationError as exc:
+        return _invalid_web_search_call(exc, f"input[{index}]")
+    return None
+
+
+def _first_invalid_web_search_call(
+    input: str | ResponseInputParam, read_input: str | ResponseInputParam
+) -> _InvalidWebSearchCall | None:
+    invalid_searches: Final = starmap(_invalid_web_search_call_at, _read_positions(parts_of(input), read_input))
+    return next(filter(None, invalid_searches), None)
 
 
 def _invalid_input_type(field_path: str, value: object) -> BadRequestError:
@@ -1500,7 +1537,7 @@ class LiteLLMCompletionResponsesConfig:
         return tool_choice
 
     @staticmethod
-    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ToolChoice:
+    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         if tool_choice is None:
             return "auto"
         try:
@@ -1511,7 +1548,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_tool_choice_for_responses_api_response = transform_tool_choice_for_responses_api_response
 
     @staticmethod
-    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ToolChoice:
+    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         match tool_choice, LiteLLMCompletionResponsesConfig._transform_tool_choice(tool_choice):
             case {"type": "custom"}, {"function": {"name": str(custom_name)}}:
                 return ToolChoiceCustomParam(type="custom", name=custom_name)
@@ -1945,6 +1982,11 @@ class LiteLLMCompletionResponsesConfig:
             if call_id_error is None:
                 raise
             raise call_id_error from error
+        except _InvalidWebSearchCall as error:
+            raise (
+                _first_invalid_web_search_call(dumped_input if caller_input is None else caller_input, read_input)
+                or error
+            ) from error
         messages.extend(converted)
         if route_fills_empty_user_turns is not None:
             messages.extend(
@@ -2857,9 +2899,9 @@ class LiteLLMCompletionResponsesConfig:
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:
-                errors: Final = exc.errors(include_url=False, include_input=False)
-                if len(errors) != 1 or errors[0]["type"] != "missing" or errors[0]["loc"] != ("action",):
-                    raise
+                invalid_search: Final = _invalid_web_search_call(exc)
+                if invalid_search is not None:
+                    raise invalid_search from exc
                 replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [
                     GenericChatCompletionMessage(

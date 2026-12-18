@@ -65,6 +65,7 @@ from litellm.router_rust.invoke.streaming import (
     open_attempt_stream,
     open_attempt_stream_sync,
     wrap_anthropic_stream,
+    wrap_chat_stream,
     wrap_chat_stream_sync,
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
@@ -1258,3 +1259,186 @@ def test_leased_async_stream_second_sync_close_without_running_loop_is_idempoten
     stream.close()
     stream.close()
     assert events == ["source_aclose", "lease_released"]
+
+
+@pytest.mark.asyncio
+async def test_wrap_chat_stream_disconnect_after_mid_stream_fallback_exposes_fallback_billing_state() -> None:
+    primary_messages: Final[list[dict[str, str]]] = [{"role": "user", "content": "Say hello"}]
+    fallback_messages: Final[list[dict[str, str]]] = [
+        {"role": "user", "content": "Say hello"},
+        {"role": "assistant", "content": "prefix"},
+    ]
+    primary_logging: Final = Logging(
+        model="gpt-4o-mini",
+        messages=primary_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="primary-call",
+        function_id="primary-fn",
+        supports_correlation_logging=False,
+    )
+    fallback_logging: Final = Logging(
+        model="claude-sonnet-4-6",
+        messages=fallback_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback-call",
+        function_id="fallback-fn",
+        supports_correlation_logging=False,
+    )
+
+    role_chunk: Final = ModelResponseStream(
+        id="chatcmpl-primary",
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""))],
+    )
+    fb_chunk_1: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="Hello "))],
+    )
+    fb_chunk_2: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content="from fallback"))],
+    )
+    fb_chunk_3: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content=" never read"))],
+    )
+
+    async def empty_async() -> AsyncGenerator[object, None]:
+        if False:
+            yield None
+
+    primary_source: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=primary_logging,
+    )
+    primary_source.chunks.append(role_chunk)
+
+    fallback_inner: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="claude-sonnet-4-6",
+        custom_llm_provider="anthropic",
+        logging_obj=fallback_logging,
+    )
+    fallback_inner._hidden_params = {"model_id": "dep-fallback", "api_base": "https://fallback.example/v1"}
+
+    async def fallback_rest() -> AsyncGenerator[object, None]:
+        fallback_inner.chunks.append(fb_chunk_2)
+        yield fb_chunk_2
+        fallback_inner.chunks.append(fb_chunk_3)
+        yield fb_chunk_3
+
+    class _FakeCore:
+        enable_mid_stream_fallback_continuation: bool = False
+
+        def __init__(self, fallback_stream: object) -> None:
+            self._fallback_stream: Final = fallback_stream
+
+        def outcome_callbacks(self, kwargs: Mapping[str, object], *, sync: bool) -> Mapping[str, bool]:
+            return MappingProxyType({})
+
+        async def report_stream_failure(
+            self, logged: Mapping[str, object], callbacks: Mapping[str, bool], *, sent: Mapping[str, object]
+        ) -> None:
+            return None
+
+        async def report_stream_success(
+            self,
+            logged: Mapping[str, object],
+            last: object,
+            callbacks: Mapping[str, bool],
+            *,
+            cached_tokens: int = 0,
+        ) -> None:
+            return None
+
+        async def recover_stream(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return self._fallback_stream
+
+    fallback_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(None)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": fallback_messages},
+        kwargs={},
+        group="stream-fallback",
+        order=None,
+        depth=1,
+        level=1,
+        deployment_id="dep-fallback",
+        attempted_retries=0,
+    )
+    fallback_inner.chunks.append(fb_chunk_1)
+    fallback_wrapped: Final = wrap_chat_stream(
+        fallback_attempt,
+        fallback_inner,
+        _FirstChunk(chunk=fb_chunk_1, rest=fallback_rest()),
+    )
+
+    primary_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(fallback_wrapped)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": primary_messages},
+        kwargs={},
+        group="stream-primary",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="dep-primary",
+        attempted_retries=0,
+    )
+
+    async def primary_rest() -> AsyncGenerator[object, None]:
+        raise MidStreamFallbackError(
+            message="upstream reset after role chunk",
+            model="gpt-4o-mini",
+            llm_provider="openai",
+            original_exception=litellm.APIConnectionError(
+                message="upstream reset after role chunk",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            ),
+            generated_content="",
+            is_pre_first_chunk=False,
+        )
+        yield None  # pragma: no cover
+
+    wrapped: Final = wrap_chat_stream(
+        primary_attempt,
+        primary_source,
+        _FirstChunk(chunk=role_chunk, rest=primary_rest()),
+    )
+
+    received: Final[list[object]] = []
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    await wrapped.aclose()
+
+    assert len(received) == 3
+    assert wrapped.model == "claude-sonnet-4-6"
+    assert wrapped.custom_llm_provider == "anthropic"
+    assert wrapped.messages == fallback_messages
+    assert wrapped.chunks == [fb_chunk_1, fb_chunk_2]
+
+    partial: Final = litellm.stream_chunk_builder(chunks=wrapped.chunks, messages=wrapped.messages)
+    assert partial is not None
+    assert partial.id == "chatcmpl-fallback"
+    assert partial.usage is not None
+    assert partial.usage.completion_tokens > 0

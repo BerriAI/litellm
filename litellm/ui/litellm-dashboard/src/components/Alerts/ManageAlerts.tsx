@@ -16,6 +16,7 @@ import { backgroundFetchClient } from "@/lib/http/api";
 import { getProxyBaseUrl } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
 import AlertThresholds from "./AlertThresholds";
+import BetaBadge from "@/components/BetaBadge";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 
 function statusMessage(data: components["schemas"]["AlertMonitoring"]) {
@@ -110,9 +111,12 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
                 </div>
                 <div className="flex items-start justify-between gap-6 py-4">
                   <div className="space-y-1">
-                    <label htmlFor="prompt-cache-monitoring" className="text-sm font-medium">
-                      {t("alerts.monitoring.promptCache")}
-                    </label>
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="prompt-cache-monitoring" className="text-sm font-medium">
+                        {t("alerts.monitoring.promptCache")}
+                      </label>
+                      <BetaBadge />
+                    </div>
                     <p id="prompt-cache-monitoring-description" className="text-sm text-muted-foreground">
                       {t("alerts.monitoring.promptCacheDescription")}
                     </p>
