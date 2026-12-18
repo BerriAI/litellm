@@ -702,6 +702,24 @@ async def test_agent_serving_no_card_is_reached_through_its_registered_card(isol
 
 
 @pytest.mark.asyncio
+async def test_agent_serving_no_card_under_a_path_is_sent_to_its_full_url(isolated_client_cache):
+    """The proxy passes the registered url as api_base, so both carry the agent's JSON-RPC path."""
+    agent_url = "http://agent.test:8000/a2a/jsonrpc"
+    recorder = await _seed_shared_a2a_client(card=404)
+
+    response = await asend_message(
+        request=_send_request("no-card-path"),
+        api_base=agent_url,
+        registered_agent_card={**_registered_card("0.3", streaming=False), "url": agent_url},
+    )
+
+    assert recorder.card_urls, "the live card has to be probed before the registered one is used"
+    assert response.result["parts"][0]["text"] == "pong"
+    assert recorder.rpc_urls == [agent_url]
+    assert recorder.rpc_bodies[-1]["method"] == "message/send"
+
+
+@pytest.mark.asyncio
 async def test_agent_serving_no_card_without_a_registered_card_still_fails_discovery(isolated_client_cache):
     recorder = await _seed_shared_a2a_client(card=404)
 
