@@ -2756,6 +2756,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             raise ValueError("Only one mapping is allowed for each baggage key/value, including its any-value fallback")
         return rules
 
+    safeguards_classifier_model: str | None = Field(
+        None,
+        description="Model name from the router model_list to use as the auto-mode safety classifier. Supports both chat models and decision models (model_info.mode: decisions).",
+    )
+
     completion_model: str | None = Field(None, description="proxy level default model for all chat completion calls")
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"

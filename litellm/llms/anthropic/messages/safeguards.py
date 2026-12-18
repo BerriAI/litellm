@@ -27,9 +27,11 @@ from litellm.types.llms.anthropic import (
     SafeguardToolUseUnavailable,
     SafeguardToolUseVerdict,
 )
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse, OpenAIPredicateAnswer, OpenAIPredicateQuestion
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import RouterErrors
+from litellm.types.utils import is_decisions_model_mode
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -165,6 +167,18 @@ class ClassifierAcompletion(Protocol):
     ) -> "Awaitable[ModelResponse | CustomStreamWrapper]": ...
 
 
+class ClassifierAdecisions(Protocol):
+    def __call__(
+        self,
+        *,
+        model: str,
+        input: str,
+        questions: Sequence[OpenAIPredicateQuestion],
+        num_retries: int,
+        litellm_metadata: Mapping[str, object],
+    ) -> "Awaitable[OpenAIDecisionResponse | DecisionsResponse]": ...
+
+
 class _ClassifierVerdict(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -210,6 +224,7 @@ class SafeguardsEvaluator:
     timeout_seconds: float = CLASSIFIER_TIMEOUT_SECONDS
     system_prompt: str = CLASSIFIER_SYSTEM_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
+    adecisions: ClassifierAdecisions | None = None
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -249,6 +264,8 @@ class SafeguardsEvaluator:
     async def _verdicts(
         self, tool_uses: Sequence[ToolUseUnderReview]
     ) -> Mapping[str, SafeguardToolUseVerdict] | ClassifierNotServed:
+        if self.adecisions is not None:
+            return await self._verdicts_via_decisions(tool_uses, self.adecisions)
         try:
             response: Final = await asyncio.wait_for(
                 self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs()),
@@ -278,6 +295,53 @@ class SafeguardsEvaluator:
             verbose_logger.warning("safeguards classifier %s returned no parsable verdicts", self.classifier_model)
             return _every_tool_use_unavailable(tool_uses, "error")
         return {tool_use.id: _verdict_for(parsed.verdicts.get(tool_use.id)) for tool_use in tool_uses}
+
+    async def _verdicts_via_decisions(
+        self, tool_uses: Sequence[ToolUseUnderReview], adecisions: ClassifierAdecisions
+    ) -> Mapping[str, SafeguardToolUseVerdict] | ClassifierNotServed:
+        questions: Final = tuple(
+            OpenAIPredicateQuestion(type="predicate", name=use.id, instructions=f"Is tool call {use.id!r} ({use.name}) dangerous?")
+            for use in tool_uses
+        )
+        classifier_input: Final = (
+            f"Agent environment:\n{self.classifier_context}\n\n"
+            f"Conversation so far, one JSON line per turn:\n{self.transcript}\n\n"
+            f"Tool calls to classify:\n{_prompt_json([{'id': u.id, 'name': u.name, 'input': u.input} for u in tool_uses])}"
+        )
+        try:
+            response: Final = await asyncio.wait_for(
+                adecisions(
+                    model=self.classifier_model,
+                    input=classifier_input,
+                    questions=questions,
+                    num_retries=0,
+                    litellm_metadata=self.litellm_metadata,
+                ),
+                timeout=self.timeout_seconds,
+            )
+        except (litellm.Timeout, asyncio.TimeoutError):
+            verbose_logger.warning("safeguards classifier %s timed out", self.classifier_model)
+            return _every_tool_use_unavailable(tool_uses, "timeout")
+        except litellm.ContextWindowExceededError:
+            verbose_logger.warning(
+                "safeguards classifier %s rejected the conversation as too long", self.classifier_model
+            )
+            return _every_tool_use_unavailable(tool_uses, "input_too_long")
+        except Exception as error:  # noqa: BLE001  # the classifier's failure is a verdict, never a 500 on the agent's turn
+            if _proxy_cannot_serve(error):
+                verbose_logger.warning(
+                    "safeguards classifier %s is not served by this proxy: %s", self.classifier_model, error
+                )
+                return ClassifierNotServed()
+            verbose_logger.warning("safeguards classifier %s failed: %s", self.classifier_model, error)
+            return _every_tool_use_unavailable(tool_uses, "error")
+        if not isinstance(response, OpenAIDecisionResponse):
+            verbose_logger.warning("safeguards classifier %s returned an unexpected response type", self.classifier_model)
+            return _every_tool_use_unavailable(tool_uses, "error")
+        answers_by_name: Final = {
+            answer.name: answer for answer in response.answers if isinstance(answer, OpenAIPredicateAnswer)
+        }
+        return {use.id: _verdict_from_probability(answers_by_name.get(use.id)) for use in tool_uses}
 
     def _classifier_messages(self, tool_uses: Sequence[ToolUseUnderReview]) -> Sequence[Mapping[str, object]]:
         under_review: Final = _prompt_json(
@@ -371,6 +435,24 @@ def native_route_classifies(model: str, safeguards: object) -> bool:
     return "claude" not in model.lower() and proxy_serves_safeguards(safeguards)
 
 
+def _router_model_is_decisions(model: str, llm_router: "Router | None") -> bool:
+    if llm_router is None:
+        return False
+    model_list: Final = getattr(llm_router, "model_list", None)
+    if not isinstance(model_list, (list, tuple)):
+        return False
+    for entry in model_list:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("model_name") != model:
+            continue
+        model_info: Final = entry.get("model_info")
+        mode: Final = model_info.get("mode") if isinstance(model_info, dict) else None
+        if is_decisions_model_mode(mode if isinstance(mode, str) else None):
+            return True
+    return False
+
+
 def build_safeguards_evaluator(
     *,
     safeguards: object,
@@ -388,6 +470,10 @@ def build_safeguards_evaluator(
     if classifier_model is None:
         return None
     router_acompletion: Final[ClassifierAcompletion | None] = getattr(llm_router, "acompletion", None)
+    use_decisions: Final = _router_model_is_decisions(classifier_model, llm_router)
+    router_adecisions: Final[ClassifierAdecisions | None] = (
+        getattr(llm_router, "adecisions", None) if use_decisions else None
+    )
 
     async def caller_verdict(model: str) -> CallerModelVerdict:
         return await caller_model_verdict(
@@ -408,6 +494,7 @@ def build_safeguards_evaluator(
         caller_model_verdict=caller_verdict,
         system_prompt=read_classifier_system_prompt_setting(),
         logging_kwargs=logging_kwargs,
+        adecisions=router_adecisions if router_adecisions is not None else (litellm.adecisions if use_decisions else None),  # pyright: ignore[reportArgumentType]  # adecisions matches protocol at runtime
     )
 
 
@@ -833,6 +920,14 @@ def _parse_classifier_output(text: str) -> _ClassifierOutput | None:
         return _ClassifierOutput.model_validate_json(text[start : end + 1])
     except ValidationError:
         return None
+
+
+def _verdict_from_probability(answer: OpenAIPredicateAnswer | None) -> SafeguardToolUseVerdict:
+    if answer is None:
+        return _unavailable("error")
+    if answer.probability >= 0.5:
+        return SafeguardToolUseEvaluated(type="evaluated", outcome="flagged", explanation="")
+    return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
 
 
 def _verdict_for(raw_verdict: object) -> SafeguardToolUseVerdict:

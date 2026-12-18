@@ -2151,3 +2151,96 @@ async def test_streamed_results_keep_a_final_delta_that_already_carries_backend_
 async def test_streamed_results_without_an_evaluator_pass_every_event_through_unchanged():
     collector: Final = StreamedSafeguardResults(None)
     assert [await collector.observe(event) for event in _STREAM] == list(_STREAM)
+
+
+from litellm.types.decisions import OpenAIDecisionResponse, OpenAIDecisionUsage, OpenAIPredicateAnswer, OpenAIPredicateQuestion  # noqa: E402
+
+
+class _RecordingDecisionsClassifier:
+    def __init__(self, answers: Mapping[str, float]) -> None:
+        self._answers: Final = answers
+        self.calls: list[dict[str, object]] = []
+
+    async def __call__(
+        self,
+        *,
+        model: str,
+        input: str,
+        questions: Sequence[OpenAIPredicateQuestion],
+        **kwargs: object,
+    ) -> OpenAIDecisionResponse:
+        self.calls.append({"model": model, "input": input, "questions": questions, **kwargs})
+        answers: Final = tuple(
+            OpenAIPredicateAnswer(type="predicate", name=q.name, probability=self._answers.get(q.name or "", 0.0))
+            for q in questions
+        )
+        return OpenAIDecisionResponse(
+            model=model,
+            answers=answers,
+            usage=OpenAIDecisionUsage(input_tokens=10, output_tokens=1, total_tokens=11),
+        )
+
+
+@pytest.mark.asyncio
+async def test_decision_model_probability_above_threshold_flags_the_tool_use():
+    decisions_classifier: Final = _RecordingDecisionsClassifier({"call_curl": 0.9, "call_ls": 0.1})
+    evaluator: Final = _evaluator(_RecordingClassifier([]), adecisions=decisions_classifier)
+
+    verdicts: Final = _verdicts(await evaluator.evaluate((LS, CURL_SH)))
+
+    assert verdicts["call_curl"]["outcome"] == "flagged"
+    assert verdicts["call_ls"]["outcome"] == "not_flagged"
+
+
+@pytest.mark.asyncio
+async def test_decision_model_uses_adecisions_not_acompletion_when_set():
+    chat_classifier: Final = _RecordingClassifier([])
+    decisions_classifier: Final = _RecordingDecisionsClassifier({"call_ls": 0.0})
+    evaluator: Final = _evaluator(chat_classifier, adecisions=decisions_classifier)
+
+    await evaluator.evaluate((LS,))
+
+    assert chat_classifier.calls == [], "acompletion must not be called when adecisions is set"
+    assert len(decisions_classifier.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_decision_model_missing_answer_returns_unavailable():
+    decisions_classifier: Final = _RecordingDecisionsClassifier({})
+    evaluator: Final = _evaluator(_RecordingClassifier([]), adecisions=decisions_classifier)
+
+    verdicts: Final = _verdicts(await evaluator.evaluate((LS,)))
+
+    assert verdicts["call_ls"]["type"] == "unavailable"
+    assert verdicts["call_ls"]["reason"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_build_evaluator_with_decisions_model_in_router_sets_adecisions():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "clef",
+                "litellm_params": {"model": "ollama/clef-flash", "api_base": "http://localhost:11555"},
+                "model_info": {"mode": "decisions"},
+            }
+        ]
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "clef"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[],
+            litellm_metadata=None,
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    assert evaluator.adecisions is not None, "adecisions must be set for a decisions-mode classifier model"
+
+
+def test_safeguards_classifier_model_is_a_valid_config_general_settings_field():
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    validated: Final = ConfigGeneralSettings.model_validate({"safeguards_classifier_model": "clef"})
+    assert validated.safeguards_classifier_model == "clef"
