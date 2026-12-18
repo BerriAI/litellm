@@ -274,9 +274,7 @@ def _without_forced_native_tool_search(
     )
 
 
-def _bridged_call_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    """Keeps the bridged call out of the response cache when the /v1/messages call caches the response itself,
-    since both would otherwise store their own response shapes under the caller's cache_key."""
+def _without_duplicate_bridge_cache(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     messages_cache: Final = logging_obj.llm_caching_handler if isinstance(logging_obj, LiteLLMLoggingObj) else None
     if messages_cache is None or not messages_cache.should_store_result_in_cache(
@@ -997,7 +995,7 @@ def anthropic_messages_handler(
             request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
         )
         bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
-        bridged_kwargs: Final = _bridged_call_kwargs(kwargs)
+        bridged_kwargs: Final = _without_duplicate_bridge_cache(kwargs)
         if kwargs.get("compaction") is None and _should_route_to_responses_api(
             custom_llm_provider,
             original_model,
