@@ -137,7 +137,14 @@ def _name_takes_response_json_schema(model: str) -> bool:
 
 
 def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
-    provider: Final = "vertex_ai" if custom_llm_provider == "vertex_ai_beta" else custom_llm_provider
+    # A route that wraps the Google AI Studio API, like opencode_go, reads the same rows AI Studio does.
+    provider: Final = (
+        custom_llm_provider
+        if custom_llm_provider in (None, "gemini", "vertex_ai")
+        else "vertex_ai"
+        if custom_llm_provider == "vertex_ai_beta"
+        else "gemini"
+    )
     flag: Final = _gemini_catalog_flag(model, key, provider)
     if flag is not None:
         return flag

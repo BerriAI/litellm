@@ -704,6 +704,21 @@ def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
     assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
 
 
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
+    monkeypatch: pytest.MonkeyPatch, row_value: bool
+) -> None:
+    model, key = "gemini-custom-flash", "gemini_uses_thinking_level"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {key: not row_value})
+
+    assert (
+        gemini_row_flag(model, key, custom_llm_provider="opencode_go"),
+        gemini_row_flag(model, key, custom_llm_provider="gemini"),
+        gemini_row_flag(model, key, custom_llm_provider="vertex_ai_beta"),
+    ) == (row_value, row_value, not row_value)
+
+
 @pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
 @pytest.mark.parametrize(
     "uses_thinking_level, expected",
