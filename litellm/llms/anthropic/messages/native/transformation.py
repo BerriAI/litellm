@@ -708,7 +708,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
             return
 
-        supports_thinking: Final = "supports_reasoning" in self._deployment_thinking_capabilities or (
+        deployment_reasoning: Final = "supports_reasoning" in self._deployment_thinking_capabilities and (
+            not disables_thinking(optional_params.get("thinking"))
+        )
+        supports_thinking: Final = deployment_reasoning or (
             AnthropicModelInfo.supports_model_capability(model, "supports_reasoning", custom_llm_provider)
         )
         try:

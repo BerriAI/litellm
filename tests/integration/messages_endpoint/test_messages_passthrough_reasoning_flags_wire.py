@@ -9,7 +9,10 @@ from integration._support.safeguards_rig import native_message, native_stream_fr
 from integration._support.wire import Reply, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
-from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
+from litellm.constants import (
+    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+)
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _ADAPTIVE: Final[dict[str, JsonValue]] = {"type": "adaptive"}
@@ -19,6 +22,11 @@ _CLAUDE_CODE_FIELDS: Final[dict[str, JsonValue]] = {"output_config": _EFFORT_LOW
 _LOW_BUDGET: Final[dict[str, JsonValue]] = {
     "type": "enabled",
     "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+}
+_MAX_TOKENS: Final = 4096
+_HIGH_BUDGET: Final[dict[str, JsonValue]] = {
+    "type": "enabled",
+    "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, _MAX_TOKENS - 1),
 }
 
 
@@ -78,10 +86,37 @@ def _only_body(wire: Wire) -> dict[str, JsonValue]:
             {"supports_adaptive_thinking": True},
             True,
             _LEGACY,
-            {},
+            {"temperature": 0.2},
             False,
             (_LEGACY, None, None),
             id="legacy-thinking-verbatim",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            True,
+            None,
+            {"reasoning_effort": "high", "temperature": 0.2},
+            False,
+            (_HIGH_BUDGET, None, None),
+            id="adaptive-flag-reasoning-effort-alias-drops-temperature",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            True,
+            None,
+            _CLAUDE_CODE_FIELDS,
+            False,
+            (_LOW_BUDGET, None, None),
+            id="reasoning-flag-translates-effort-only-to-budget",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            True,
+            {"type": "disabled"},
+            {"output_config": _EFFORT_LOW},
+            False,
+            (None, None, None),
+            id="reasoning-flag-keeps-disabled-thinking",
         ),
     ],
 )
@@ -89,7 +124,7 @@ async def test_native_passthrough_honors_the_called_deployments_reasoning_flags(
     gateway: Gateway,
     flags: dict[str, JsonValue],
     call_flagged: bool,
-    thinking: dict[str, JsonValue],
+    thinking: dict[str, JsonValue] | None,
     extra_fields: dict[str, JsonValue],
     stream: bool,
     expected: tuple[JsonValue, JsonValue, JsonValue],
@@ -112,10 +147,9 @@ async def test_native_passthrough_honors_the_called_deployments_reasoning_flags(
         )
         response: Final = await client.messages.create(
             model=flagged if call_flagged else unflagged,
-            max_tokens=4096,
+            max_tokens=_MAX_TOKENS,
             messages=[{"role": "user", "content": f"Say done {marker}"}],
-            thinking=thinking,  # pyright: ignore[reportArgumentType]  # plain JSON thinking config
-            extra_body=extra_fields,
+            extra_body=extra_fields if thinking is None else {**extra_fields, "thinking": thinking},
             stream=stream,
         )
         if isinstance(response, anthropic.AsyncStream):

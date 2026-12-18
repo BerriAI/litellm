@@ -1899,6 +1899,13 @@ _CLAUDE_CODE_EFFORT_REQUEST: Final = {
             id="reasoning-translates-to-budget",
         ),
         pytest.param(
+            {"supports_reasoning": True},
+            "declared",
+            {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}},
+            (None, None, None),
+            id="reasoning-keeps-explicitly-disabled-thinking-off",
+        ),
+        pytest.param(
             {"supports_adaptive_thinking": True, "supports_reasoning": True},
             "undeclared-twin",
             _CLAUDE_CODE_EFFORT_REQUEST,
